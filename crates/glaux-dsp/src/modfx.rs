@@ -13,6 +13,8 @@ const TAU: f32 = std::f32::consts::TAU;
 // 192kHz で 18ms(delay_ms 10 + depth_ms 8 = 3456 サンプル)まで入る長さ
 const FL_LEN: usize = 4096;
 const FL_MASK: usize = FL_LEN - 1;
+/// flanger のディレイに要る長さ(左右を続けて並べる)
+pub(crate) const FL_BUF: usize = FL_LEN * 2;
 /// つまみ(ミックス・深さ・カットオフ)をオートメーションで動かしたときの平滑化の係数
 /// (48kHz で約 5ms。ブロックごとの段差のジッパー音を消す)
 const SMOOTH_K: f32 = 1.0 / 240.0;
@@ -179,8 +181,7 @@ pub struct ModFxState {
     ap_x: [[f32; 8]; 2],
     ap_y: [[f32; 8]; 2],
     ph_fb: [f32; 2],
-    // flanger のディレイ
-    fl: [Vec<f32>; 2],
+    // flanger のディレイの次に書く位置(ディレイ本体は呼ぶ側が渡す)
     fl_idx: usize,
     // trance_gate の平滑化した音量
     gate: f32,
@@ -198,16 +199,6 @@ pub struct ModFxState {
 impl Default for ModFxState {
     fn default() -> Self {
         ModFxState {
-            fl: [vec![0.0; FL_LEN], vec![0.0; FL_LEN]],
-            ..Self::light()
-        }
-    }
-}
-
-impl ModFxState {
-    /// flanger のバッファを持たない軽い状態(flanger は素通し)
-    pub fn light() -> Self {
-        ModFxState {
             tick: 0.0,
             tps: 0.0,
             phase: 0.0,
@@ -216,7 +207,6 @@ impl ModFxState {
             ap_x: [[0.0; 8]; 2],
             ap_y: [[0.0; 8]; 2],
             ph_fb: [0.0; 2],
-            fl: [Vec::new(), Vec::new()],
             fl_idx: 0,
             gate: 1.0,
             svf: Default::default(),
@@ -227,8 +217,10 @@ impl ModFxState {
             sm: Default::default(),
         }
     }
+}
 
-    /// 状態を初めに戻す(種類が変わったとき。確保しない)
+impl ModFxState {
+    /// 状態を初めに戻す(種類が変わったとき。確保しない)。flanger のディレイは呼ぶ側が消す
     pub fn reset(&mut self) {
         self.phase = 0.0;
         self.held = [0.0; 2];
@@ -236,9 +228,6 @@ impl ModFxState {
         self.ap_x = [[0.0; 8]; 2];
         self.ap_y = [[0.0; 8]; 2];
         self.ph_fb = [0.0; 2];
-        for b in &mut self.fl {
-            b.fill(0.0);
-        }
         self.fl_idx = 0;
         self.gate = 1.0;
         self.svf = Default::default();
@@ -265,7 +254,8 @@ impl ModFxState {
         }
     }
 
-    pub fn process(&mut self, p: &ModFxParams, l: f32, r: f32) -> (f32, f32) {
+    /// `buf` は flanger のディレイ([`FL_BUF`]。足りなければ flanger は素通し)
+    pub fn process(&mut self, p: &ModFxParams, buf: &mut [f32], l: f32, r: f32) -> (f32, f32) {
         let out = match *p {
             ModFxParams::Clipper {
                 drive,
@@ -349,23 +339,24 @@ impl ModFxState {
                 feedback,
                 mix,
             } => {
-                if self.fl[0].is_empty() {
+                if buf.len() < FL_BUF {
                     return (l, r);
                 }
+                let (fl, fr) = buf[..FL_BUF].split_at_mut(FL_LEN);
+                let fl = [fl, fr];
                 let mix = self.sm[0].next(mix, SMOOTH_K);
                 let ph = self.lfo_phase(&rate);
                 let idx = self.fl_idx;
                 let mut out = [0.0f32; 2];
-                for (ch, x) in [l, r].into_iter().enumerate() {
+                for ((ch, x), buf) in [l, r].into_iter().enumerate().zip(fl) {
                     // 左右で LFO を 90° ずらす
                     let m = (TAU * (ph + 0.25 * ch as f32)).sin() * 0.5 + 0.5;
                     let d = (base + depth * m).clamp(1.0, (FL_LEN - 2) as f32);
                     let pos = idx as f32 + FL_LEN as f32 - d;
                     let i0 = pos.floor() as usize & FL_MASK;
                     let fr = pos.fract();
-                    let buf = &self.fl[ch];
                     let y = buf[i0] * (1.0 - fr) + buf[(i0 + 1) & FL_MASK] * fr;
-                    self.fl[ch][idx] = x + y * feedback;
+                    buf[idx] = x + y * feedback;
                     out[ch] = x * (1.0 - mix * 0.5) + y * mix * 0.5;
                 }
                 self.fl_idx = (idx + 1) & FL_MASK;
@@ -953,7 +944,10 @@ mod tests {
         let mut st = ModFxState::default();
         // 1 サンプルあたりの tick
         st.set_clock(0.0, glaux_core::PPQ as f64 * bpm / 60.0 / SR as f64);
-        (0..n).map(|i| st.process(p, input(i), input(i))).collect()
+        let mut buf = vec![0.0; FL_BUF];
+        (0..n)
+            .map(|i| st.process(p, &mut buf, input(i), input(i)))
+            .collect()
     }
 
     #[test]
@@ -1078,8 +1072,8 @@ mod tests {
         }
         // flanger はバッファが無ければ素通し
         let p = bake("flanger", &ParamMap::new(), SR).unwrap();
-        let mut st = ModFxState::light();
-        assert_eq!(st.process(&p, 0.5, 0.25), (0.5, 0.25));
+        let mut st = ModFxState::default();
+        assert_eq!(st.process(&p, &mut [], 0.5, 0.25), (0.5, 0.25));
     }
 
     #[test]
@@ -1090,7 +1084,7 @@ mod tests {
         let mut st = ModFxState::default();
         for i in 0..4800 {
             let x = (i as f32 * 0.05).sin();
-            let (l, r) = st.process(&p, x, x);
+            let (l, r) = st.process(&p, &mut [], x, x);
             assert!(l.is_finite() && r.is_finite());
         }
     }

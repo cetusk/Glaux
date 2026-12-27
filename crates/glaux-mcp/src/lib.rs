@@ -33,6 +33,7 @@ pub mod plan_view;
 pub mod plugin_catalog;
 pub mod preset_index;
 pub mod presets;
+mod project_view;
 pub mod recipes;
 pub mod recon;
 pub mod roles;

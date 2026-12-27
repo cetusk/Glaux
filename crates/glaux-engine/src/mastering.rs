@@ -132,11 +132,7 @@ fn apply(stereo: &[f32], chain: &[PlannedEffect]) -> Vec<f32> {
         .collect();
     let mut states: Vec<glaux_dsp::EffectState> = baked
         .iter()
-        .map(|p| {
-            let mut s = glaux_dsp::EffectState::without_delay_buffers();
-            s.ensure_kind(p);
-            s
-        })
+        .map(glaux_dsp::EffectState::for_params)
         .collect();
     let mut out = Vec::with_capacity(stereo.len());
     for c in stereo.as_chunks::<2>().0 {

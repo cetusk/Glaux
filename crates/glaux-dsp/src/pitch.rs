@@ -255,7 +255,7 @@ struct Voice {
 
 /// 共有の遅延線の左右の和(`d` サンプル前。0 = 今書いた音)
 #[inline]
-fn mono(dly: &[Vec<f32>; 2], idx: usize, d: usize) -> f32 {
+fn mono(dly: &[&mut [f32]; 2], idx: usize, d: usize) -> f32 {
     let i = idx.wrapping_sub(d) & DLY_MASK;
     dly[0][i] + dly[1][i]
 }
@@ -263,7 +263,7 @@ fn mono(dly: &[Vec<f32>; 2], idx: usize, d: usize) -> f32 {
 impl Voice {
     /// 入ってくる方を置き直す: 中心から `dev·n` ずれた所の前後 `search` で、今鳴っている方と
     /// 波形がいちばんそろう位置(相互相関 ÷ 候補の大きさ)を探す
-    fn splice(&mut self, p: &PitchParams, ratio: f32, dly: &[Vec<f32>; 2], idx: usize) {
+    fn splice(&mut self, p: &PitchParams, ratio: f32, dly: &[&mut [f32]; 2], idx: usize) {
         let dev = ratio - 1.0;
         let lat = p.lat as f32;
         let room = lat - BASE as f32 - p.search as f32;
@@ -333,7 +333,7 @@ impl Voice {
         &mut self,
         p: &PitchParams,
         ratio: f32,
-        dly: &[Vec<f32>; 2],
+        dly: &[&mut [f32]; 2],
         idx: usize,
     ) -> [(f32, f32); 2] {
         if !self.started {
@@ -472,7 +472,7 @@ impl PitchState {
     pub fn process(
         &mut self,
         p: &PitchParams,
-        dly: &mut [Vec<f32>; 2],
+        dly: &mut [&mut [f32]; 2],
         idx: usize,
         l: f32,
         r: f32,
@@ -485,7 +485,7 @@ impl PitchState {
         let (wl, wr) = match p.mode {
             PitchMode::Shift { ratio, .. } => {
                 let t = self.voices[0].step(p, ratio, dly, idx);
-                (read(&dly[0], idx, &t), read(&dly[1], idx, &t))
+                (read(dly[0], idx, &t), read(dly[1], idx, &t))
             }
             PitchMode::Harmonizer {
                 ratios,
@@ -512,8 +512,8 @@ impl PitchState {
                     } else {
                         0.0
                     };
-                    wl += read(&dly[0], idx, &t) * (1.0 - pan).min(1.0);
-                    wr += read(&dly[1], idx, &t) * (1.0 + pan).min(1.0);
+                    wl += read(dly[0], idx, &t) * (1.0 - pan).min(1.0);
+                    wr += read(dly[1], idx, &t) * (1.0 + pan).min(1.0);
                 }
                 (wl, wr)
             }
@@ -555,7 +555,7 @@ impl PitchState {
                 }
                 self.corr += (self.target - self.corr) * speed;
                 let t = self.voices[0].step(p, ratio_of(self.corr), dly, idx);
-                (read(&dly[0], idx, &t), read(&dly[1], idx, &t))
+                (read(dly[0], idx, &t), read(dly[1], idx, &t))
             }
         };
         (dl + (wl - dl) * mix, dr + (wr - dr) * mix)
@@ -717,7 +717,8 @@ mod tests {
 
     fn run(p: &PitchParams, n: usize, input: impl Fn(usize) -> (f32, f32)) -> Vec<(f32, f32)> {
         let mut st = PitchState::default();
-        let mut dly = [vec![0.0; DLY_LEN], vec![0.0; DLY_LEN]];
+        let (mut a, mut b) = (vec![0.0; DLY_LEN], vec![0.0; DLY_LEN]);
+        let mut dly = [&mut a[..], &mut b[..]];
         (0..n)
             .map(|i| {
                 let (l, r) = input(i);
@@ -835,7 +836,8 @@ mod tests {
         assert!((got - 493.88).abs() < 2.0, "{got}");
         // 測った音程
         let mut st = PitchState::default();
-        let mut dly = [vec![0.0; DLY_LEN], vec![0.0; DLY_LEN]];
+        let (mut a, mut b) = (vec![0.0; DLY_LEN], vec![0.0; DLY_LEN]);
+        let mut dly = [&mut a[..], &mut b[..]];
         for i in 0..24_000 {
             let (l, r) = sine(196.0)(i);
             st.process(&p, &mut dly, i & DLY_MASK, l, r);

@@ -320,7 +320,7 @@ pub struct MonitorShared {
     points: [AtomicU32; SCOPE_LEN * 2],
     /// 次に書く点の位置
     write: AtomicU32,
-    /// マスターの音(左, 右 の f32 ビット列を交互に)。輪のバッファ
+    /// マスターの音(左, 右 の f32 ビット列を交互に)。輪のバッファ。空なら測らない(書き出し・解析)
     audio: Box<[AtomicU32]>,
     /// 書いたフレームの総数(輪の中の位置は AUDIO_RING で割った余り)
     audio_written: std::sync::atomic::AtomicU64,
@@ -328,19 +328,30 @@ pub struct MonitorShared {
 
 impl Default for MonitorShared {
     fn default() -> Self {
+        MonitorShared::with_ring(AUDIO_RING)
+    }
+}
+
+impl MonitorShared {
+    fn with_ring(frames: usize) -> Self {
         MonitorShared {
             settings: AtomicU32::new(0),
             speaker: AtomicU32::new(0),
             correlation: AtomicU32::new(f32::NAN.to_bits()),
             points: std::array::from_fn(|_| AtomicU32::new(0)),
             write: AtomicU32::new(0),
-            audio: (0..AUDIO_RING * 2).map(|_| AtomicU32::new(0)).collect(),
+            audio: (0..frames * 2).map(|_| AtomicU32::new(0)).collect(),
             audio_written: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
 
 impl MonitorShared {
+    /// 書き出し・解析用。相関・ゴニオメーター・メーター用の音を測らない(音の輪を持たない)
+    pub fn without_metering() -> Self {
+        MonitorShared::with_ring(0)
+    }
+
     pub fn set(&self, mode: MonitorMode, crossfeed: bool) {
         let bits = mode.bits() | if crossfeed { XFEED_BIT } else { 0 };
         self.settings.store(bits, Ordering::Release);
@@ -400,6 +411,9 @@ pub struct MonitorState {
 impl MonitorState {
     /// マスターの音を 1 サンプル測る(相関とゴニオメーター)
     pub fn measure(&mut self, shared: &MonitorShared, l: f32, r: f32, sr: f32) {
+        if shared.audio.is_empty() {
+            return;
+        }
         if self.corr_coef.0 != sr {
             self.corr_coef = (sr, 1.0 - (-1.0 / (CORR_SECS * sr.max(1.0))).exp());
         }

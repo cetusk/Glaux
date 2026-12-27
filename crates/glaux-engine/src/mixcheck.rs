@@ -1,6 +1,6 @@
 //! 音と混ぜ具合の点検のための測定(MCP の critique_mix の材料)。
 //!
-//! トラックごとのソロの描き出し([`crate::analyze::render_tracks_solo`])から:
+//! トラックごとのソロの描き出し([`crate::analyze::map_tracks_solo`])から:
 //! - **低域の左右の広がり**: 150Hz より下の左右の差 ÷ 中央。低域が広がっているとモノで減り、クラブで揺れる
 //! - **音の頭と終わりのクリック**: 無音から一気に立ち上がる段差・鳴っている途中でいきなり無音になる所
 //!   (アタック・リリースが短すぎる、サンプルにフェードが無い)
@@ -236,8 +236,11 @@ fn low_band_frames(stereo: &[f32]) -> Vec<f64> {
 
 /// キックとベースの低域が同時に強い割合(キックが強い時間のうち)
 pub fn kick_bass_overlap(kick: &[f32], bass: &[f32]) -> Option<f64> {
-    let k = low_band_frames(kick);
-    let b = low_band_frames(bass);
+    low_band_overlap(&low_band_frames(kick), &low_band_frames(bass))
+}
+
+/// [`kick_bass_overlap`] の本体(20ms ごとの低域のエネルギーから)
+fn low_band_overlap(k: &[f64], b: &[f64]) -> Option<f64> {
     let n = k.len().min(b.len());
     if n == 0 {
         return None;
@@ -269,38 +272,33 @@ pub fn check_mix(
     let _job = crate::budget::heavy();
     let range = range.or_else(|| default_range(project));
     let mix = crate::analyze::analyze_project(project, None, range, bank)?;
-    let rendered = crate::analyze::render_tracks_solo(project, range, bank);
     let offset = range.map_or(0.0, |(s, _)| project.tempo_map.tick_to_seconds(s));
-    let mut tracks = Vec::new();
-    for (t, r) in project.tracks.iter().zip(&rendered) {
-        let Some(st) = r else { continue };
-        if st.len() < 8192 {
-            continue;
-        }
-        let mut c = measure_track(st, offset, !no_clicks.contains(&t.id));
-        c.track_id = t.id.to_string();
-        c.name = t.name.clone();
-        tracks.push(c);
-    }
+    // 音はトラックごとにその場で測って捨てる(全トラックの波形を同時に持たない)
+    let solos = crate::analyze::map_tracks_solo(project, range, bank, |i, st| {
+        let t = &project.tracks[i];
+        let low = (kick == Some(&t.id) || bass == Some(&t.id)).then(|| low_band_frames(st));
+        let solo = crate::analyze::analyze_solo(project, i, range, st).map(|a| {
+            let mut c = measure_track(st, offset, !no_clicks.contains(&t.id));
+            c.track_id = t.id.to_string();
+            c.name = t.name.clone();
+            (c, a)
+        });
+        (low, solo)
+    });
     let find = |id: Option<&TrackId>| {
-        id.and_then(|id| {
-            project
-                .tracks
-                .iter()
-                .position(|t| &t.id == id)
-                .and_then(|i| rendered[i].as_deref())
-        })
+        let i = project.tracks.iter().position(|t| Some(&t.id) == id)?;
+        solos[i].as_ref()?.0.as_deref()
     };
     let kick_bass_overlap = match (find(kick), find(bass)) {
-        (Some(k), Some(b)) => kick_bass_overlap(k, b),
+        (Some(k), Some(b)) => low_band_overlap(k, b),
         _ => None,
     };
-    let ma = crate::analyze::analyze_mix_rendered(project, &rendered);
-    for c in &mut tracks {
-        if let Some(a) = ma.tracks.iter().find(|a| a.track_id == c.track_id) {
-            c.centroid_hz = a.spectral_centroid_hz;
-            c.crest_db = a.crest_factor_db;
-        }
+    let (mut tracks, parts): (Vec<TrackCheck>, Vec<_>) =
+        solos.into_iter().flatten().filter_map(|(_, s)| s).unzip();
+    let ma = crate::analyze::mix_from_solos(parts);
+    for (c, a) in tracks.iter_mut().zip(&ma.tracks) {
+        c.centroid_hz = a.spectral_centroid_hz;
+        c.crest_db = a.crest_factor_db;
     }
     let masking = ma.masking;
     Ok(MixCheck {

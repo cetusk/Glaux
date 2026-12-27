@@ -107,9 +107,9 @@ pub fn linked_plan_msg() -> &'static str {
 
 /// 旋律の計画への要求(曲とは別の文書・別の履歴。曲のフォルダが変わったら開き直す)
 pub enum PlanRequest {
-    /// 計画のセッションの複製(計画と履歴。小さいので丸ごと渡し、読み取りはサーバー側で行う)
+    /// 今の計画のセッション(計画と履歴。複製せずに共有し、読み取りは受け取った側で行う)
     Get {
-        reply: oneshot::Sender<Result<PlanSession, String>>,
+        reply: oneshot::Sender<Result<std::sync::Arc<PlanSession>, String>>,
     },
     /// 経緯付きで適用して保存する
     Apply {
@@ -137,7 +137,9 @@ pub enum PlanRequest {
 /// アクターが持つ計画の状態(曲のフォルダごと)
 struct Plans {
     store: PlanStore,
-    session: PlanSession,
+    /// 読み取りにはこのまま渡す。変えるときだけ [`std::sync::Arc::make_mut`] で分ける
+    /// (誰も読んでいなければ複製しない)
+    session: std::sync::Arc<PlanSession>,
     /// 計画の版(開いてから変えた回数。変更の通知に載せる)
     version: u64,
     /// 曲の区間に残っていた設計を計画へ移し終えたか(開いてから 1 回だけ確かめる)
@@ -163,7 +165,7 @@ fn open_plans(plans: &mut Option<Plans>, dir: &std::path::Path) -> Result<(), St
         })?;
         *plans = Some(Plans {
             store,
-            session,
+            session: std::sync::Arc::new(session),
             version: 0,
             migrated: false,
         });
@@ -242,7 +244,7 @@ fn migrate_section_design(
         .to_owned(),
         ..Default::default()
     };
-    match p.session.apply_with_note(
+    match std::sync::Arc::make_mut(&mut p.session).apply_with_note(
         command,
         Author::System,
         t(
@@ -359,6 +361,11 @@ pub enum Request {
         since: Option<EntryId>,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<HistoryEntry>, CoreError>>,
+    },
+    /// 履歴の項目 1 件の要約(`id` を省略すると最新)。コマンド本体は複製しない。無ければ None
+    GetEntrySummary {
+        id: Option<EntryId>,
+        reply: oneshot::Sender<Option<EntrySummary>>,
     },
     /// 履歴の地点でのプロジェクト(今のセッションは変えない)。聴き比べ用。
     /// 返り値は (その地点のプロジェクト, 今のプロジェクト, 今のバージョン, 戻した編集の数)
@@ -695,6 +702,13 @@ impl SessionHandle {
         .await
     }
 
+    /// 履歴の項目 1 件の要約(`id` を省略すると最新)。無ければ None。
+    /// 時刻や最新の ID だけが要るときに、履歴をコマンドごと複製しないで済む
+    pub async fn entry_summary(&self, id: Option<EntryId>) -> Result<Option<EntrySummary>, String> {
+        self.request(|reply| Request::GetEntrySummary { id, reply })
+            .await
+    }
+
     /// 履歴の地点でのプロジェクトと今のプロジェクト(今のセッションは変えない)
     pub async fn project_at(
         &self,
@@ -731,8 +745,8 @@ impl SessionHandle {
         self.request(|reply| Request::Flush { reply }).await?
     }
 
-    /// 計画と計画の履歴(複製)
-    pub async fn get_plans(&self) -> Result<PlanSession, String> {
+    /// 今の計画と計画の履歴(複製せずに共有する。後から計画が変わっても、受け取ったものは変わらない)
+    pub async fn get_plans(&self) -> Result<std::sync::Arc<PlanSession>, String> {
         self.request(|reply| Request::Plan(PlanRequest::Get { reply }))
             .await?
     }
@@ -925,7 +939,7 @@ fn actor_loop(
         if let Request::Plan(req) = req {
             // 計画は曲とは別。曲のフォルダ(切り替え・移動・読み直しで変わる)に合わせて開く
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_plan(&mut plans, store.dir(), req)
+                handle_plan(&mut plans, store.dir(), &session, req)
             }));
             match result {
                 // 計画が変わったことを画面(と購読者)に知らせる。曲の中身は変わらない
@@ -984,8 +998,14 @@ fn actor_loop(
 }
 
 /// 計画の要求を処理する。曲のフォルダと違うフォルダの計画を開いていたら開き直す。
-/// 計画が変わったら、新しい計画の版を返す
-fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanRequest) -> Option<u64> {
+/// 計画が変わったら、新しい計画の版を返す。`song` は曲のセッション(計画の履歴を畳むときに、曲の側で
+/// まだ取り消せる編集と一組の項目を残すため)
+fn handle_plan(
+    plans: &mut Option<Plans>,
+    dir: &std::path::Path,
+    song: &Session,
+    req: PlanRequest,
+) -> Option<u64> {
     if let Err(msg) = open_plans(plans, dir) {
         match req {
             PlanRequest::Get { reply } => drop(reply.send(Err(msg))),
@@ -1007,7 +1027,7 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
     };
     match req {
         PlanRequest::Get { reply } => {
-            let _ = reply.send(Ok(p.session.clone()));
+            let _ = reply.send(Ok(std::sync::Arc::clone(&p.session)));
         }
         PlanRequest::Apply {
             command,
@@ -1016,7 +1036,8 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
             note,
             reply,
         } => {
-            let result = match p.session.apply_with_note(*command, author, label, note) {
+            let session = std::sync::Arc::make_mut(&mut p.session);
+            let result = match session.apply_with_note(*command, author, label, note) {
                 Ok((id, _)) => {
                     changed = true;
                     save(p).map(|_| id)
@@ -1029,11 +1050,16 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
             let mut done = 0;
             let mut err = None;
             for _ in 0..n {
-                let r = if redo {
-                    p.session.redo()
+                let can = if redo {
+                    p.session.can_redo()
                 } else {
-                    p.session.undo()
+                    p.session.can_undo()
                 };
+                if !can {
+                    break;
+                }
+                let session = std::sync::Arc::make_mut(&mut p.session);
+                let r = if redo { session.redo() } else { session.undo() };
                 match r {
                     Ok(Some(_)) => done += 1,
                     Ok(None) => break,
@@ -1057,7 +1083,8 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
             note,
             reply,
         } => {
-            let result = match p.session.revert_with_note(&id, author, Some(note)) {
+            let session = std::sync::Arc::make_mut(&mut p.session);
+            let result = match session.revert_with_note(&id, author, Some(note)) {
                 Ok(r) => {
                     changed = true;
                     save(p).map(|_| (r.entry, r.conflicts))
@@ -1068,6 +1095,13 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
         }
     }
     if changed {
+        let in_song = |id: &EntryId| {
+            let h = song.history();
+            h.applied().iter().chain(h.redoable()).any(|e| &e.id == id)
+        };
+        if let Err(e) = p.store.maybe_compact(&mut p.session, in_song) {
+            tracing::warn!("計画の履歴を畳めませんでした: {e:#}");
+        }
         p.version += 1;
         Some(p.version)
     } else {
@@ -1136,6 +1170,7 @@ fn handle(
         req,
         Request::GetProject { .. }
             | Request::GetEntries { .. }
+            | Request::GetEntrySummary { .. }
             | Request::ProjectAt { .. }
             | Request::GetHistory { .. }
             | Request::ProjectDir { .. }
@@ -1276,6 +1311,14 @@ fn handle(
             });
             let _ = reply.send(result);
         }
+        Request::GetEntrySummary { id, reply } => {
+            let h = session.history();
+            let entry = match &id {
+                Some(id) => h.entry(id),
+                None => h.applied().last(),
+            };
+            let _ = reply.send(entry.map(EntrySummary::from));
+        }
         Request::ProjectAt { point, reply } => {
             let v = version(session, store);
             let result = session.resolve_point(&point).and_then(|at| {
@@ -1296,11 +1339,17 @@ fn handle(
             if let Err(e) = store.flush() {
                 tracing::error!("切り替えの前の保存に失敗しました: {e:#}");
             }
+            let from = store.dir().to_path_buf();
             let result = match Store::open_or_create(&dir) {
                 Ok((mut new_store, new_session)) => {
                     new_store.enable_background_writes();
+                    // 前の曲の Store はここで捨てる(裏で書く係も書き終えて止まる)。その後でロックを外し、
+                    // ほかの Glaux が前の曲を開けるようにする。同じ曲を開き直したときはロックを使い回している
                     *store = new_store;
                     *session = new_session;
+                    if !crate::store::same_folder(&from, store.dir()) {
+                        crate::store::release_lock(&from);
+                    }
                     let version = version(session, store);
                     // 購読者(UI 再取得・エンジン再構築)に全体更新を促す
                     let _ = events.send(ProjectChanged {
@@ -1313,7 +1362,14 @@ fn handle(
                     tracing::info!("プロジェクトを切り替えました: {dir}");
                     Ok((session.project().meta.title.clone(), version))
                 }
-                Err(e) => Err(format!("{e:#}")),
+                Err(e) => {
+                    // 読めなかった曲のロックを取ったままにしない(今の曲のロックは残す)
+                    let target = std::path::Path::new(&dir);
+                    if !crate::store::same_folder(&from, target) {
+                        crate::store::release_lock(target);
+                    }
+                    Err(format!("{e:#}"))
+                }
             };
             let _ = reply.send(result);
         }
@@ -1553,6 +1609,131 @@ mod tests {
             .await
             .unwrap();
         assert!(outside.join("project.json").exists() && !dir.exists());
+    }
+
+    /// 別のプロセスの代わりに、同じロックファイルを別に開いてロックを取れるか
+    fn can_lock(dir: &std::path::Path) -> bool {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(crate::store::LOCK_FILE))
+            .unwrap();
+        f.try_lock().is_ok()
+    }
+
+    #[tokio::test]
+    async fn switching_songs_releases_the_lock_of_the_previous_song() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("A.glaux"), tmp.path().join("B.glaux"));
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (store, session) = Store::open_or_create(&a).unwrap();
+        let handle = SessionHandle::spawn(session, store);
+        assert!(!can_lock(&a), "開いている曲はロックしている");
+
+        // 同じ曲を開き直しても、ロックは持ったまま(書き方が違っても同じ曲と分かる)
+        handle.switch_project(text(&a)).await.unwrap();
+        assert!(!can_lock(&a));
+        let roundabout = tmp.path().join("..").join(tmp.path().file_name().unwrap());
+        handle
+            .switch_project(text(&roundabout.join("A.glaux")))
+            .await
+            .unwrap();
+        assert!(!can_lock(&a));
+
+        // 別の曲へ切り替えたら、前の曲は外れて新しい曲だけを持つ
+        handle.switch_project(text(&b)).await.unwrap();
+        assert!(can_lock(&a), "前の曲のロックが残っている");
+        assert!(!can_lock(&b));
+
+        // 開けない曲へ切り替えようとしても、今の曲は持ったまま。開けなかった曲のロックは残さない
+        let broken = tmp.path().join("Broken.glaux");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("project.json"), "{").unwrap();
+        handle.switch_project(text(&broken)).await.unwrap_err();
+        assert!(can_lock(&broken));
+        assert!(!can_lock(&b));
+
+        // 前の曲に戻れて、編集も保存もできる
+        handle.switch_project(text(&a)).await.unwrap();
+        assert!(!can_lock(&a) && can_lock(&b));
+        handle
+            .apply(
+                Command::SetTitle { title: "A2".into() },
+                Author::Human,
+                "題名".into(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        handle.flush().await.unwrap();
+        let json = std::fs::read_to_string(a.join("project.json")).unwrap();
+        assert!(json.contains("A2"));
+    }
+
+    #[tokio::test]
+    async fn plans_are_shared_until_they_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, session) = Store::open_or_create(tmp.path().join("P.glaux")).unwrap();
+        let handle = SessionHandle::spawn(session, store);
+        let id = glaux_core::PlanId::new();
+        let plan: glaux_core::plan::Plan = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "a", "kind": "melody", "rev": 1, "body": { "seed": 1 }
+        }))
+        .unwrap();
+        let note = EntryNote {
+            why: "試す".into(),
+            ..Default::default()
+        };
+        handle
+            .apply_plan(
+                PlanCommand::Create { plan },
+                Author::Human,
+                "作る".into(),
+                note,
+            )
+            .await
+            .unwrap();
+        let before = handle.get_plans().await.unwrap();
+        let again = handle.get_plans().await.unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &again),
+            "読むだけなら複製しない"
+        );
+        // 変えても、先に受け取ったものは変わらない
+        assert_eq!(handle.step_plan(1, false).await.unwrap(), 1);
+        assert_eq!(before.doc().plans.len(), 1);
+        let after = handle.get_plans().await.unwrap();
+        assert!(after.doc().plans.is_empty());
+        // 動くものが無い undo では複製しない
+        assert_eq!(handle.step_plan(1, false).await.unwrap(), 0);
+        assert!(std::sync::Arc::ptr_eq(
+            &after,
+            &handle.get_plans().await.unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn entry_summary_finds_one_entry_or_the_latest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, session) = Store::open_or_create(tmp.path().join("E.glaux")).unwrap();
+        let handle = SessionHandle::spawn(session, store);
+        assert!(handle.entry_summary(None).await.unwrap().is_none());
+        let mut ids = vec![];
+        for title in ["一", "二"] {
+            let set = Command::SetTitle {
+                title: title.into(),
+            };
+            let applied = handle.apply(set, Author::Human, title.into()).await;
+            ids.push(applied.unwrap().unwrap().0);
+        }
+        let latest = handle.entry_summary(None).await.unwrap().unwrap();
+        assert_eq!((&latest.id, latest.label.as_str()), (&ids[1], "二"));
+        let first = handle.entry_summary(Some(ids[0].clone())).await.unwrap();
+        let full = handle.get_entries(None, 10).await.unwrap().unwrap();
+        assert_eq!(first.unwrap().timestamp, full[0].timestamp);
+        let none = handle.entry_summary(Some(EntryId::new())).await.unwrap();
+        assert!(none.is_none());
     }
 
     #[test]

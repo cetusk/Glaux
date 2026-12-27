@@ -166,6 +166,19 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// 入力デバイスを開かない、音の写しだけのもの
+    #[cfg(test)]
+    pub(crate) fn for_test(sample_rate: u32) -> Self {
+        Recording {
+            stop: Default::default(),
+            done: mpsc::channel().1,
+            path: None,
+            sample_rate,
+            ring: Arc::new(Ring::new(1024)),
+            tap: Some(Arc::new(Ring::new(1024))),
+        }
+    }
+
     /// 入力レベルのピーク(dBFS)を読み出してリセットする。
     pub fn take_peak_db(&self) -> f32 {
         self.ring.take_peak_db()

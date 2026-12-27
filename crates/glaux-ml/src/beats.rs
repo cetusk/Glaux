@@ -5,8 +5,9 @@
 //! ロジットを出し、公式の「最小の後処理」(7 フレームの極大 + ロジット > 0)で時刻にする。
 //! 長い音声は 1500 フレーム(30 秒)ずつ、両端 6 フレームを重ねて推論する(公式と同じ区切り方)。
 
+use crate::plans::PlanCache;
 use rustfft::{num_complex::Complex, FftPlanner};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tract_onnx::prelude::*;
 
 static MODEL_BYTES: &[u8] = include_bytes!("../models/beat_this_small.onnx");
@@ -147,33 +148,25 @@ fn load_plan(frames: usize) -> TractResult<Plan> {
         .into_runnable()
 }
 
-/// 長さごとの推論計画。30 秒の窓は使い回す。それより短い窓(短い音声・最後の窓)は長さごとに作り、
-/// 直近の 2 つを覚えておく(同じ音声を続けて解析するときに最適化をやり直さない。1 回数百 ms)。
+/// 長さごとの推論計画。30 秒の窓と、それより短い窓(短い音声・最初と最後の窓)を直近の 3 つまで覚えておく
+/// (同じ音声を続けて解析するときに最適化をやり直さない。1 回数百 ms)。並列の窓が同じ長さを頼んでも
+/// 最適化は 1 回だけ。5 分使わなければ解放する。
 /// 長さを記号の次元にする手もあるが、最適化の効きが変わるので長さを決めて作る
 fn plan(frames: usize) -> Result<Plan, crate::MlError> {
-    if frames == CHUNK {
-        static FULL: OnceLock<Result<Plan, String>> = OnceLock::new();
-        return FULL
-            .get_or_init(|| load_plan(CHUNK).map_err(|e| e.to_string()))
-            .clone()
-            .map_err(crate::MlError::Model);
-    }
-    static RECENT: std::sync::Mutex<Vec<(usize, Plan)>> = std::sync::Mutex::new(Vec::new());
-    if let Some(p) = RECENT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(n, _)| *n == frames)
-        .map(|(_, p)| p.clone())
-    {
-        return Ok(p);
-    }
-    let p = load_plan(frames).map_err(|e| crate::MlError::Model(e.to_string()))?;
-    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    recent.retain(|(n, _)| *n != frames);
-    recent.insert(0, (frames, p.clone()));
-    recent.truncate(2);
-    Ok(p)
+    static PLANS: PlanCache<Plan> = PlanCache::new(3);
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        // 見張り: 1 分ごとに、しばらく使っていなければ解放する
+        let _ = std::thread::Builder::new()
+            .name("glaux-beats-release".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                PLANS.release_idle(crate::plans::IDLE_RELEASE);
+            });
+    });
+    PLANS.get(frames, || {
+        load_plan(frames).map_err(|e| crate::MlError::Model(e.to_string()))
+    })
 }
 
 /// 任意のサンプルレートのモノラル音声のビート・小節頭を推定する。

@@ -4608,7 +4608,7 @@ fn assign_missing_ids(cmd: &mut Value, index: usize, assigned: &mut Vec<Value>) 
 }
 
 /// ノートを配列 `[id, pos, dur, pitch, vel]` にする(奏法などがあれば 6 番目にまとめる)
-fn compact_note(n: &Value) -> Value {
+pub(crate) fn compact_note(n: &Value) -> Value {
     let mut a = vec![
         n["id"].clone(),
         n["pos"].clone(),
@@ -5240,7 +5240,7 @@ const PROTECTED_NOTE: &str =
     人に「残した」と伝え、作り直してよいと言われたときだけ overwrite_edits: true でもう一度呼ぶ";
 
 /// get_project で CLAP プラグインの状態を省略したときの表示(apply_commands で元に戻す目印)
-const ELIDED_CLAP_STATE: &str = "(省略: CLAP プラグインの状態 ";
+pub(crate) const ELIDED_CLAP_STATE: &str = "(省略: CLAP プラグインの状態 ";
 
 #[tool_router]
 impl GlauxServer {
@@ -5254,153 +5254,8 @@ impl GlauxServer {
         let _activity = self.handle.begin_activity("get_project");
         let p = params.0;
         let (shared, version) = self.handle.get_project_shared().await?;
-        // 曲の複製と JSON にする処理は大きな曲では重いので、ほかの要求を止めないよう包む
-        cpu_bound(move || {
-            let mut project = (*shared).clone();
-            let compact = match p.note_format.as_deref() {
-                None | Some("full") => false,
-                Some("compact") => true,
-                Some(other) => return Err(format!("note_format は full / compact(got: {other})")),
-            };
-            let range = match (p.start_tick, p.end_tick) {
-                (None, None) => None,
-                (s, e) => {
-                    let (s, e) = (s.unwrap_or(0), e.unwrap_or(u64::MAX));
-                    if e <= s {
-                        return Err("end_tick は start_tick より大きくすること".to_owned());
-                    }
-                    Some((s, e))
-                }
-            };
-            // JSON にする前に、型のまま絞り込む(全体を JSON にしてから削ると、大きな曲で毎回重い)
-            if let Some(ids) = &p.track_ids {
-                project
-                    .tracks
-                    .retain(|t| ids.iter().any(|x| x == t.id.as_str()));
-            }
-            // 範囲で削ったクリップ(ID → 元のノート数)
-            let mut trimmed: std::collections::HashMap<String, usize> = Default::default();
-            if p.clip_ids.is_some() || range.is_some() {
-                for t in &mut project.tracks {
-                    t.clips.retain(|c| {
-                        let by_id = p
-                            .clip_ids
-                            .as_ref()
-                            .is_none_or(|ids| ids.iter().any(|x| x == c.id.as_str()));
-                        let by_range =
-                            range.is_none_or(|(s, e)| c.start.0 < e && c.start.0 + c.length.0 > s);
-                        by_id && by_range
-                    });
-                    if let Some((s, e)) = range {
-                        for c in &mut t.clips {
-                            let start = c.start.0;
-                            let looped = c.loop_len().is_some();
-                            let id = c.id.to_string();
-                            if let Some(notes) = c.notes_mut() {
-                                // ループクリップは繰り返しの位置が分かりにくいので削らない
-                                if looped {
-                                    continue;
-                                }
-                                let before = notes.len();
-                                notes.retain(|n| {
-                                    let a = start + n.pos.0;
-                                    a < e && a + n.dur.0 > s
-                                });
-                                if notes.len() != before {
-                                    trimmed.insert(id, before);
-                                }
-                            }
-                        }
-                    }
-                }
-                if p.clip_ids.is_some() {
-                    project.tracks.retain(|t| !t.clips.is_empty());
-                }
-            }
-            let mut v = serde_json::to_value(&project).map_err(|e| e.to_string())?;
-            // 拍子: まとまり(省略時は既定値)・1 小節の tick・16 分の数を添える(AI が拍を数え間違えないように)
-            if let Some(arr) = v.get_mut("time_sig_map").and_then(Value::as_array_mut) {
-                for (e, sig) in arr.iter_mut().zip(&project.time_sig_map) {
-                    let len = glaux_core::PPQ * 4 * sig.num as u64 / sig.den.max(1) as u64;
-                    let m = glaux_core::meter::BarMeter::from_sig(sig, sig.tick.0, len);
-                    e["meter"] = json!(m.label());
-                    e["bar_ticks"] = json!(m.len);
-                    e["steps_16th"] = json!(m.steps());
-                }
-            }
-            let include_notes = p.include_notes.unwrap_or(true);
-            let include_automation = p.include_automation.unwrap_or(true);
-            // CLAP プラグインの状態は巨大な不透明データなので省略して見せる
-            let elide = |d: &mut Value| {
-                if d.get("type").and_then(Value::as_str) != Some("clap") {
-                    return;
-                }
-                if let Some(state) = d.get_mut("state") {
-                    let len = state.as_str().map_or(0, str::len);
-                    *state = json!(format!("{ELIDED_CLAP_STATE}{len} 文字)"));
-                }
-            };
-            if let Some(fx) = v
-                .get_mut("master")
-                .and_then(|m| m.get_mut("effects"))
-                .and_then(Value::as_array_mut)
-            {
-                fx.iter_mut().for_each(elide);
-            }
-            if let Some(tracks) = v.get_mut("tracks").and_then(Value::as_array_mut) {
-                for track in tracks {
-                    if let Some(d) = track.get_mut("device") {
-                        elide(d);
-                    }
-                    if let Some(fx) = track.get_mut("effects").and_then(Value::as_array_mut) {
-                        fx.iter_mut().for_each(elide);
-                    }
-                    if !include_automation {
-                        if let Some(a) = track.get_mut("automation") {
-                            *a = json!([]);
-                        }
-                    }
-                    if let Some(clips) = track.get_mut("clips").and_then(Value::as_array_mut) {
-                        for clip in clips.iter_mut() {
-                            let id = clip.get("id").and_then(Value::as_str).unwrap_or_default();
-                            if let Some(total) = trimmed.get(id) {
-                                clip["notes_in_range"] = json!(true);
-                                clip["note_count"] = json!(total);
-                            }
-                            if compact && include_notes {
-                                if let Some(notes) =
-                                    clip.get_mut("notes").and_then(Value::as_array_mut)
-                                {
-                                    for n in notes.iter_mut() {
-                                        *n = compact_note(n);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !include_notes {
-                        if let Some(clips) = track.get_mut("clips").and_then(Value::as_array_mut) {
-                            for clip in clips {
-                                if clip.get("kind").and_then(Value::as_str) == Some("midi") {
-                                    let count = clip
-                                        .get("notes")
-                                        .and_then(Value::as_array)
-                                        .map_or(0, Vec::len);
-                                    clip["note_count"] = json!(count);
-                                    clip["notes"] = json!([]);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut out = json!({ "project_version": version, "project": v });
-            if compact {
-                out["note_fields"] = json!(["id", "pos", "dur", "pitch", "vel", "extra?"]);
-            }
-            Ok(JsonText(out))
-        })
+        // JSON にする処理は大きな曲では重いので、ほかの要求を止めないよう包む
+        cpu_bound(move || crate::project_view::project_view(&shared, version, &p).map(JsonText))
     }
 
     #[tool(

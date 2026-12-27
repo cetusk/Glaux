@@ -291,11 +291,8 @@ pub fn fx_probe(track: &glaux_core::Track) -> FxProbe {
     let run = |input: &[f32]| -> Vec<f32> {
         let mut states: Vec<glaux_dsp::EffectState> = chain
             .iter()
-            .map(|_| glaux_dsp::EffectState::default())
+            .map(|(_, p)| glaux_dsp::EffectState::for_params(p))
             .collect();
-        for (st, (_, p)) in states.iter_mut().zip(&chain) {
-            st.ensure_kind(p);
-        }
         input
             .iter()
             .map(|&x| {

@@ -487,6 +487,31 @@ impl Clone for ConvCache {
     }
 }
 
+impl ConvCache {
+    /// 曲にもう無い(消された・別の種類になった)エフェクトの本体を捨てる(1 つで最大 9MB ほどになる)。
+    /// 鳴っている本体は再生データも持っているので、ここで捨ててもオーディオスレッドでは解放されない。
+    /// バイパス中のものは残す(戻したときに IR の FFT をやり直さない)
+    fn retain_used(&mut self, project: &Project) {
+        let used: std::collections::HashSet<&glaux_core::FxId> = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.effects.iter())
+            .chain(project.master.effects.iter())
+            .filter(|e| is_convolution(e))
+            .map(|e| &e.id)
+            .collect();
+        self.map
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| used.contains(id));
+    }
+}
+
+/// 畳み込みリバーブか
+fn is_convolution(e: &Effect) -> bool {
+    matches!(&e.source, glaux_core::PluginSource::Builtin { name } if name == "convolution")
+}
+
 /// 焼き込みの間に作る畳み込みリバーブの本体
 struct ConvBuild<'a> {
     bank: &'a SampleBank,
@@ -665,8 +690,8 @@ pub struct SampleBank {
     sf2_dir: PathBuf,
     /// パース済み SoundFont(ファイル名 → フォント)
     fonts: HashMap<String, Arc<rustysynth::SoundFont>>,
-    /// 使われなくなったフォントのうち最近の 2 つ(新しい順)。プリセットを戻したときにパースし直さない
-    /// (パースだけで約 0.3 秒)。変換済みの波形は持たない
+    /// 使われなくなったフォントのうち最近の [`RECENT_FONTS`] 個(新しい順)。プリセットを戻したときに
+    /// パースし直さない(パースだけで約 0.3 秒)。変換済みの波形は持たない
     recent_fonts: Vec<(String, Arc<rustysynth::SoundFont>)>,
     /// 構築済みゾーン列((ファイル名, bank, preset) → zones)
     multis: HashMap<(String, u16, u16), Arc<Vec<glaux_dsp::Zone>>>,
@@ -698,8 +723,9 @@ pub struct SampleBank {
     conv: ConvCache,
 }
 
-/// 使われなくなっても残しておく SoundFont の数
-const RECENT_FONTS: usize = 2;
+/// 使われなくなっても残しておく SoundFont の数。大きなものは 1 つで 150〜250MB あるので 1 つだけ
+/// (試しに替えて戻す、の往復には 1 つで足りる)
+const RECENT_FONTS: usize = 1;
 
 /// 再生エンジンの bank([`SampleBank::for_offline`] 用。エンジンが終われば無効になる)
 static ENGINE_BANK: std::sync::Mutex<Option<std::sync::Weak<std::sync::Mutex<SampleBank>>>> =
@@ -1058,6 +1084,9 @@ impl SampleBank {
             }
         }
         self.sync_sfz(project, evict);
+        if evict {
+            self.conv.retain_used(project);
+        }
     }
 
     /// テンポ追従するサンプラー(orig_bpm > 0)の波形を、曲の頭のテンポに合わせて伸縮しておく
@@ -1732,8 +1761,7 @@ fn bake_one(
         }
         _ => None,
     };
-    let is_conv =
-        matches!(&e.source, glaux_core::PluginSource::Builtin { name } if name == "convolution");
+    let is_conv = is_convolution(e);
     let params = match plugin {
         Some(_) => EffectParams::External,
         // 畳み込みは本体を用意する(IR が無ければ素通し)

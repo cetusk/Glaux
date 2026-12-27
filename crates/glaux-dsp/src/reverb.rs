@@ -325,10 +325,9 @@ impl Ring {
     }
 }
 
-/// リバーブの状態(1 スロット分、ステレオ)
+/// リバーブの状態(1 スロット分、ステレオ)。遅延線の置き場([`Self::buf_len`])は呼ぶ側が渡す
 #[derive(Clone)]
 pub struct FdnState {
-    buf: Vec<f32>,
     lines: [Ring; LINES],
     diff: [Ring; 4],
     pre: Ring,
@@ -354,7 +353,12 @@ impl Default for FdnState {
 }
 
 impl FdnState {
-    /// バッファを確保する(96kHz の部屋の長さ + プリディレイ 100ms)
+    /// 遅延線の置き場に要る長さ
+    pub fn buf_len(&self) -> usize {
+        self.er.off + self.er.cap
+    }
+
+    /// 遅延線の区切りを決める(96kHz の部屋の長さ + プリディレイ 100ms)。計算だけでアロケーションしない
     pub fn new() -> Self {
         let mut off = 0;
         let mut ring = |cap: usize| {
@@ -362,27 +366,22 @@ impl FdnState {
             off += cap;
             r
         };
-        let longest = (0..LINES).map(|i| {
-            ROOM_LENS[i]
+        let lines: [Ring; LINES] = std::array::from_fn(|i| {
+            let longest = ROOM_LENS[i]
                 .max(PLATE_LENS[i])
                 .max(HALL_LENS[i])
-                .max(CHAMBER_LENS[i])
+                .max(CHAMBER_LENS[i]);
+            // 揺らぎで読む位置が伸びる分も
+            ring(((longest + MOD_MAX * 2.0) * MAX_SCALE) as usize + 4)
         });
-        // 揺らぎで読む位置が伸びる分も
-        let lines: Vec<Ring> = longest
-            .map(|l| ring(((l + MOD_MAX * 2.0) * MAX_SCALE) as usize + 4))
-            .collect();
-        let diff: Vec<Ring> = DIFF_LENS
-            .iter()
-            .map(|l| ring((l * MAX_SCALE) as usize + 2))
-            .collect();
+        let diff: [Ring; 4] =
+            std::array::from_fn(|i| ring((DIFF_LENS[i] * MAX_SCALE) as usize + 2));
         let pre = ring((PREDELAY_MAX_MS * 0.001 * 48_000.0 * MAX_SCALE) as usize + 2);
         let shim = ring((SHIMMER_WIN * MAX_SCALE) as usize + SHIMMER_BASE + 4);
         let er = ring((ER_LENS[ER_TAPS - 1] * ER_MAX_SCALE * MAX_SCALE) as usize + 4);
         FdnState {
-            buf: vec![0.0; off],
-            lines: std::array::from_fn(|i| lines[i]),
-            diff: std::array::from_fn(|i| diff[i]),
+            lines,
+            diff,
             pre,
             lp: [0.0; LINES],
             shim,
@@ -397,8 +396,8 @@ impl FdnState {
         }
     }
 
+    /// 状態を初めに戻す(遅延線の中身は呼ぶ側が消す)
     pub fn reset(&mut self) {
-        self.buf.fill(0.0);
         self.lp = [0.0; LINES];
         self.shim_d = [0, 0];
         self.shim_prev = 0.0;
@@ -409,19 +408,19 @@ impl FdnState {
 
     /// シマー: 前のサンプルの響きを 1 オクターブ上げた音
     #[inline]
-    fn shimmer(&mut self, p: &ReverbParams) -> f32 {
+    fn shimmer(&mut self, buf: &mut [f32], p: &ReverbParams) -> f32 {
         let w = p.shimmer_win;
         if self.shim_d[0] == 0 {
             self.shim_d = [SHIMMER_BASE + w, SHIMMER_BASE + w / 2];
         }
         // 折り返しを減らすために高域を丸めてから(約 5kHz)
         self.shim_lp += (self.shim_prev - self.shim_lp) * 0.5;
-        self.shim.write(&mut self.buf, self.shim_lp);
+        self.shim.write(buf, self.shim_lp);
         let mut y = 0.0;
         for d in self.shim_d.iter_mut() {
             let ph = (*d - SHIMMER_BASE) as f32 / w as f32;
             let g = (std::f32::consts::PI * ph).sin();
-            y += g * g * self.shim.read(&self.buf, *d);
+            y += g * g * self.shim.read(buf, *d);
             // 読み出しを 2 倍の速さで回す(1 サンプルごとに遅れが 1 減る)= 1 オクターブ上
             *d -= 1;
             if *d <= SHIMMER_BASE {
@@ -431,15 +430,14 @@ impl FdnState {
         y
     }
 
-    /// ステレオ 1 サンプル。戻り値はウェットだけ(ミックスは呼ぶ側)
+    /// ステレオ 1 サンプル。`buf` は遅延線の置き場。戻り値はウェットだけ(ミックスは呼ぶ側)
     #[inline]
-    pub fn process(&mut self, p: &ReverbParams, l: f32, r: f32) -> (f32, f32) {
+    pub fn process(&mut self, buf: &mut [f32], p: &ReverbParams, l: f32, r: f32) -> (f32, f32) {
         let mut x = (l + r) * 0.5;
         if p.shimmer > 0.0 {
             // 戻す量が大きすぎても発散しないよう、なめらかに頭打ちにする
-            x += (self.shimmer(p) * p.shimmer).tanh();
+            x += (self.shimmer(buf, p) * p.shimmer).tanh();
         }
-        let buf = &mut self.buf;
         // プリディレイ
         self.pre.write(buf, x);
         if p.pre > 0 {
@@ -546,6 +544,21 @@ fn hadamard8(v: &mut [f32; LINES]) {
 mod tests {
     use super::*;
 
+    /// 遅延線の置き場込みの状態
+    struct Fdn(FdnState, Vec<f32>);
+
+    impl Fdn {
+        fn new() -> Self {
+            let st = FdnState::new();
+            let buf = vec![0.0; st.buf_len()];
+            Fdn(st, buf)
+        }
+
+        fn process(&mut self, p: &ReverbParams, l: f32, r: f32) -> (f32, f32) {
+            self.0.process(&mut self.1, p, l, r)
+        }
+    }
+
     fn raw(size: f32, plate: bool, sr: f32) -> ReverbRaw {
         ReverbRaw {
             size,
@@ -563,7 +576,7 @@ mod tests {
 
     /// インパルス応答のエネルギーが -60dB になるまでの秒数
     fn t60(p: &ReverbParams, sr: f32) -> f32 {
-        let mut st = FdnState::new();
+        let mut st = Fdn::new();
         let n = (sr * 30.0) as usize;
         let block = (sr * 0.05) as usize;
         let mut first = 0.0f32;
@@ -616,7 +629,7 @@ mod tests {
     fn output_is_wide_and_stable() {
         // 左右の相関が低い(広がる)こと、長く回しても発散しないこと
         let p = ReverbParams::new(1.0, raw(1.0, false, 48_000.0));
-        let mut st = FdnState::new();
+        let mut st = Fdn::new();
         let mut rng: u32 = 7;
         let (mut lr, mut ll, mut rr) = (0.0f64, 0.0f64, 0.0f64);
         let mut peak = 0.0f32;
@@ -647,7 +660,7 @@ mod tests {
         let mut r = raw(0.5, false, 48_000.0);
         r.predelay_ms = 50.0;
         let p = ReverbParams::new(1.0, r);
-        let mut st = FdnState::new();
+        let mut st = Fdn::new();
         let first = (0..48_000)
             .position(|i| {
                 let x = if i == 0 { 1.0 } else { 0.0 };
@@ -664,7 +677,7 @@ mod tests {
         // プレートは最初の反射が早い(短い線)
         let onset = |plate: bool| {
             let p = ReverbParams::new(1.0, raw(0.5, plate, 48_000.0));
-            let mut st = FdnState::new();
+            let mut st = Fdn::new();
             (0..48_000)
                 .position(|i| {
                     let x = if i == 0 { 1.0 } else { 0.0 };
@@ -698,7 +711,7 @@ mod tests {
 
     /// `hz` のサイン波を 0.3 秒入れたあと、0.5〜1.5 秒の響きのその周波数の大きさ
     fn tail_at(p: &ReverbParams, hz: f32) -> f64 {
-        let mut st = FdnState::new();
+        let mut st = Fdn::new();
         let (mut re, mut im) = (0.0f64, 0.0f64);
         for i in 0..72_000 {
             let t = i as f32 / 48_000.0;
@@ -763,7 +776,7 @@ mod tests {
         let (a, b) = (t60(&base, 48_000.0), t60(&moved, 48_000.0));
         assert!((b / a - 1.0).abs() < 0.15, "残響時間はほぼ同じ: {a} {b}");
         let run = |p: &ReverbParams| {
-            let mut st = FdnState::new();
+            let mut st = Fdn::new();
             (0..48_000)
                 .map(|i| st.process(p, if i == 0 { 1.0 } else { 0.0 }, 0.0).0)
                 .collect::<Vec<f32>>()
@@ -776,7 +789,7 @@ mod tests {
     #[test]
     fn early_reflections_arrive_before_the_late_reverb() {
         let first_sound = |p: &ReverbParams| {
-            let mut st = FdnState::new();
+            let mut st = Fdn::new();
             (0..48_000)
                 .position(|i| {
                     let (l, r) = st.process(p, if i == 0 { 1.0 } else { 0.0 }, 0.0);
@@ -789,7 +802,7 @@ mod tests {
         let (a, b) = (first_sound(&base), first_sound(&early));
         assert!(b < a, "初期反射のほうが先に届く: {b} < {a}");
         // 初期反射は左右に振ってある(最初の跳ね返りは左が大きい)
-        let mut st = FdnState::new();
+        let mut st = Fdn::new();
         let mut first = (0.0f32, 0.0f32);
         for i in 0..400 {
             let (l, r) = st.process(
@@ -825,7 +838,7 @@ mod tests {
     fn shimmer_climbs_an_octave_and_stays_bounded() {
         // 220Hz を 0.5 秒入れたあとの響きに、440Hz(オクターブ上)が育つ。いちばん強くしても発散しない
         let energy_at = |p: &ReverbParams, hz: f32| {
-            let mut st = FdnState::new();
+            let mut st = Fdn::new();
             let (mut re, mut im) = (0.0f64, 0.0f64);
             let mut peak = 0.0f32;
             for i in 0..48_000 * 6 {

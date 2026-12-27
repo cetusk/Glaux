@@ -576,8 +576,7 @@ pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
     let Some(p) = glaux_dsp::bake_effect(&e, sr, &|_| None) else {
         return;
     };
-    let mut st = glaux_dsp::EffectState::without_delay_buffers();
-    st.ensure_kind(&p);
+    let mut st = glaux_dsp::EffectState::for_params(&p);
     for v in x.iter_mut() {
         let (l, r) = st.process(&p, *v, *v, 0.0);
         *v = (l + r) * 0.5;
@@ -972,6 +971,13 @@ mod tests {
             .collect()
     }
 
+    /// 当てはめのテストは 1 つずつ動かす。同じ計算の組を取り合って、安全のための時間の上限
+    /// ([`TIME_CAP_FACTOR`])に届くと、評価の回数で区切る「毎回同じ結果」が確かめられない
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn distance_is_zero_for_same_and_grows_with_difference() {
         let sr = 32_000.0;
@@ -1024,6 +1030,7 @@ mod tests {
 
     #[test]
     fn fm_fits_a_bell_better_than_subtractive() {
+        let _one = one_at_a_time();
         // 目標: 非整数比の FM ベル(減衰し続ける)
         let sr = 32_000.0;
         let bell = param(&[
@@ -1059,6 +1066,7 @@ mod tests {
 
     #[test]
     fn reverb_is_found_when_the_target_has_it() {
+        let _one = one_at_a_time();
         let sr = 32_000.0;
         let dry = param(&[
             ("waveform", ParamValue::Enum("saw".into())),
@@ -1096,6 +1104,7 @@ mod tests {
 
     #[test]
     fn fit_recovers_a_known_patch() {
+        let _one = one_at_a_time();
         // 目標: 暗めの矩形波のプラック(フィルタエンベロープ付き)
         let sr = 32_000.0;
         let target_params = param(&[
@@ -1131,6 +1140,7 @@ mod tests {
 
     #[test]
     fn wavetable_fit_recovers_a_vocal_patch_and_is_deterministic() {
+        let _one = one_at_a_time();
         let sr = 32_000.0;
         let target_params = param(&[
             ("table", ParamValue::Enum("vocal".into())),

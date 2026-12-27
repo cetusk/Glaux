@@ -785,8 +785,13 @@ pub(crate) fn welch_power(mono: &[f32], n: usize) -> Vec<f64> {
         }
         power
     };
-    let parts: Vec<Vec<f64>> =
-        crate::budget::par_ranges(windows, windows.div_ceil(16).clamp(1, 8), part);
+    // 区切りは窓の数だけで決める(係の数で変えると足す順が変わり、並列の係の中で呼んだときなどに
+    // 最後の桁が変わる)
+    let count = windows.div_ceil(16).clamp(1, 8).min(windows.max(1));
+    let chunk = windows.div_ceil(count).max(1);
+    let parts: Vec<Vec<f64>> = crate::budget::par_map(windows.div_ceil(chunk), count, |k| {
+        part(k * chunk..((k + 1) * chunk).min(windows))
+    });
     let mut power = vec![0.0f64; n / 2];
     for p in parts {
         for (a, b) in power.iter_mut().zip(p) {
@@ -1186,86 +1191,89 @@ pub fn analyze_mix(
     bank: &crate::data::SampleBank,
 ) -> MixAnalysis {
     let _job = crate::budget::heavy();
-    let rendered = render_tracks_solo(project, range, bank);
-    let mut mix = analyze_mix_rendered(project, &rendered);
-    // 区間ごとの音量とクレスト(範囲の頭がどこかは描き出した側しか知らないので、ここで)
-    for t in &mut mix.tracks {
-        if let Some(Some(stereo)) = project
-            .tracks
-            .iter()
-            .position(|x| x.id.to_string() == t.track_id)
-            .and_then(|i| rendered.get(i))
-        {
-            t.sections = section_levels(project, range, stereo);
-        }
-    }
-    mix
+    // 音はトラックごとにその場で要約して捨てる(全トラックの波形を同時に持つと、長い曲では数 GB になる)
+    let parts = map_tracks_solo(project, range, bank, |i, stereo| {
+        analyze_solo(project, i, range, stereo)
+    });
+    mix_from_solos(parts.into_iter().flatten().flatten())
 }
 
-/// トラックごとにソロで描き出す(48kHz、インターリーブのステレオ。鳴らないトラックは None)。
+/// トラックごとにソロで描き出し(48kHz、インターリーブのステレオ)、`f(トラックの番号, 音)` の結果だけを
+/// 集める(鳴らないトラックは None)。音は `f` が終わったら捨てるので、同時に持つのは係の数の分だけ。
 /// 互いに独立なので並列にする(CLAP を含むものは、プラグインのインスタンスを作るので 1 つずつ)。
 /// 再生スレッドと競合しないよう、係の数は [`crate::budget`] に従う
-pub fn render_tracks_solo(
+pub fn map_tracks_solo<T: Send>(
     project: &Project,
     range: Option<(Tick, Tick)>,
     bank: &crate::data::SampleBank,
-) -> Vec<Option<Vec<f32>>> {
+    f: impl Fn(usize, &[f32]) -> T + Sync,
+) -> Vec<Option<T>> {
+    enum Solo<T> {
+        Done(Option<T>),
+        /// プラグインを含むので後で 1 つずつ
+        Later,
+    }
     let _job = crate::budget::heavy();
     // 曲の中で聞こえるとおりに単体で(バス・センドの響きとサイドチェインは残し、マスターのエフェクトは外す)
-    let solo = |t: &glaux_core::Track| solo_view(project, std::slice::from_ref(&t.id), false);
-    let rendered: Vec<Option<Vec<f32>>> = {
-        let n = project.tracks.len();
-        let targets: Vec<Project> = project.tracks.iter().map(solo).collect();
+    let solo = |i: usize| solo_view(project, std::slice::from_ref(&project.tracks[i].id), false);
+    let run = |i: usize, target: &Project| {
+        let stereo = render_for_analysis(target, range, bank).ok()?;
+        Some(f(i, &stereo))
+    };
+    let first = crate::budget::par_map(project.tracks.len(), usize::MAX, |i| {
+        let t = &project.tracks[i];
         // バスは単体では鳴らさない(流れ込むトラックの和になり、トラックごとの比べ・かぶりの判定が二重になる)。
         // 参考曲は曲の音に入らないので鳴らさない
-        let is_bus: Vec<bool> = project
-            .tracks
-            .iter()
-            .map(|t| t.kind == glaux_core::TrackKind::Bus || t.reference)
-            .collect();
-        let has_plugins: Vec<bool> = targets
-            .iter()
-            .map(|t| !crate::plugins::project_plugins(t).is_empty())
-            .collect();
-        let mut out: Vec<Option<Vec<f32>>> = crate::budget::par_map(n, usize::MAX, |i| {
-            if has_plugins[i] || is_bus[i] {
-                return None;
-            }
-            render_for_analysis(&targets[i], range, bank).ok()
-        });
-        for i in (0..n).filter(|&i| has_plugins[i] && !is_bus[i]) {
-            out[i] = render_for_analysis(&targets[i], range, bank).ok();
+        if t.kind == glaux_core::TrackKind::Bus || t.reference {
+            return Solo::Done(None);
         }
-        out
-    };
-    rendered
+        let target = solo(i);
+        if !crate::plugins::project_plugins(&target).is_empty() {
+            return Solo::Later;
+        }
+        Solo::Done(run(i, &target))
+    });
+    first
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            Solo::Done(v) => v,
+            Solo::Later => run(i, &solo(i)),
+        })
+        .collect()
 }
 
-/// 描き出し済みのトラックごとの音([`render_tracks_solo`])から、要約とかぶり(マスキング)を求める
-pub fn analyze_mix_rendered(project: &Project, rendered: &[Option<Vec<f32>>]) -> MixAnalysis {
-    let mut tracks = Vec::new();
-    let mut frames: Vec<(String, Vec<BandFrame>)> = Vec::new();
-    for (t, stereo) in project.tracks.iter().zip(rendered) {
-        let Some(stereo) = stereo else {
-            continue;
-        };
-        let sliced: &[f32] = stereo;
-        if sliced.len() < 8192 {
-            continue;
-        }
-        let mono: Vec<f32> = sliced
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| (c[0] + c[1]) * 0.5)
-            .collect();
-        let peak = sliced.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        let mean_sq = sliced.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / sliced.len() as f64;
-        let (centroid, band_energy) = spectrum_stats(&mono);
-        let lufs = integrated_lufs(sliced);
-        let rms_db = 10.0 * mean_sq.max(1e-12).log10();
-        let r1 = |v: f64| (v * 10.0).round() / 10.0;
-        tracks.push(TrackAnalysis {
+/// 1 トラックのソロの音から取り出した、要約とかぶりの判定の材料(波形は持たない)
+pub(crate) struct SoloTrack {
+    analysis: TrackAnalysis,
+    frames: Vec<BandFrame>,
+}
+
+/// トラック `i` のソロの音([`map_tracks_solo`])を要約する。短すぎれば None
+pub(crate) fn analyze_solo(
+    project: &Project,
+    i: usize,
+    range: Option<(Tick, Tick)>,
+    stereo: &[f32],
+) -> Option<SoloTrack> {
+    let t = &project.tracks[i];
+    if stereo.len() < 8192 {
+        return None;
+    }
+    let mono: Vec<f32> = stereo
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| (c[0] + c[1]) * 0.5)
+        .collect();
+    let peak = stereo.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let mean_sq = stereo.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / stereo.len() as f64;
+    let (centroid, band_energy) = spectrum_stats(&mono);
+    let lufs = integrated_lufs(stereo);
+    let rms_db = 10.0 * mean_sq.max(1e-12).log10();
+    let r1 = |v: f64| (v * 10.0).round() / 10.0;
+    Some(SoloTrack {
+        analysis: TrackAnalysis {
             track_id: t.id.to_string(),
             name: t.name.clone(),
             loudness_lufs: lufs,
@@ -1275,13 +1283,24 @@ pub fn analyze_mix_rendered(project: &Project, rendered: &[Option<Vec<f32>>]) ->
             band_energy,
             crest_factor_db: r1(amp_db(peak as f64) - rms_db),
             plr_db: if lufs.is_finite() {
-                r1(crate::loudness::true_peak_db(sliced) - lufs)
+                r1(crate::loudness::true_peak_db(stereo) - lufs)
             } else {
                 f64::NAN
             },
-            sections: vec![],
-        });
-        frames.push((t.name.clone(), band_frames(&mono)));
+            // 区間ごとの音量とクレスト
+            sections: section_levels(project, range, stereo),
+        },
+        frames: band_frames(&mono),
+    })
+}
+
+/// トラックごとの要約([`analyze_solo`]、曲のトラックの順)から、かぶり(マスキング)を求めてまとめる
+pub(crate) fn mix_from_solos(solos: impl IntoIterator<Item = SoloTrack>) -> MixAnalysis {
+    let mut tracks = Vec::new();
+    let mut frames: Vec<(String, Vec<BandFrame>)> = Vec::new();
+    for s in solos {
+        frames.push((s.analysis.name.clone(), s.frames));
+        tracks.push(s.analysis);
     }
     let thresholds: Vec<Vec<[f64; 24]>> =
         frames.iter().map(|(_, f)| masking_threshold(f)).collect();
@@ -2008,6 +2027,41 @@ mod tests {
         left.tracks.push(t);
         let a = analyze_project(&left, None, None, &Default::default()).unwrap();
         assert!(a.stereo.balance_db < -10.0, "{:?}", a.stereo);
+    }
+
+    /// 1 トラックずつ要約して捨てても、全部の音を持ってから順に(並列の係の外で)解析したのと 1 ビットも変わらない
+    #[test]
+    fn streaming_mix_analysis_equals_holding_every_track() {
+        let mut project = Project::new("t");
+        for (k, pitch) in [40u8, 52, 60, 69, 69].into_iter().enumerate() {
+            let len = 1920 * (k as u64 + 3);
+            let mut t = midi_track(&format!("T{k}"), vec![(k as u64 * 240, len, pitch, 90)]);
+            t.pan = k as f32 * 0.4 - 0.8;
+            // 同じ高さの次のトラックに覆われる(覆いの結果が空のままの比較にしない)
+            t.volume_db = if k == 3 { -18.0 } else { 0.0 };
+            project.tracks.push(t);
+        }
+        // 鳴らないトラックが混ざっても、番号がずれない
+        project.tracks.insert(2, midi_track("空", vec![]));
+        let range = Some((Tick(0), Tick(960 * 12)));
+        let bank = Default::default();
+        let held: Vec<Option<Vec<f32>>> = project
+            .tracks
+            .iter()
+            .map(|t| {
+                let target = solo_view(&project, std::slice::from_ref(&t.id), false);
+                render_for_analysis(&target, range, &bank).ok()
+            })
+            .collect();
+        let want = mix_from_solos(
+            held.iter()
+                .enumerate()
+                .filter_map(|(i, st)| analyze_solo(&project, i, range, st.as_ref()?)),
+        );
+        let got = analyze_mix(&project, range, &bank);
+        assert_eq!(got.tracks.len(), 5);
+        assert!(!got.masking.is_empty());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
     }
 
     #[test]

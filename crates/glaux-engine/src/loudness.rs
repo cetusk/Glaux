@@ -51,7 +51,7 @@ fn par_ranges<T: Send>(n: usize, f: impl Fn(std::ops::Range<usize>) -> T + Sync)
 pub fn true_peak_frames(stereo: &[f32]) -> Vec<f32> {
     let k = kernel();
     par_ranges(stereo.len() / 2, |r| {
-        r.map(|i| peak_at(stereo, &k, i)).collect::<Vec<_>>()
+        r.map(|i| peak_at(stereo, k, i)).collect::<Vec<_>>()
     })
     .concat()
 }
@@ -64,7 +64,7 @@ pub fn true_peak_blocks(stereo: &[f32], block: usize) -> Vec<f32> {
     par_ranges(n.div_ceil(block), |r| {
         r.map(|b| {
             (b * block..((b + 1) * block).min(n))
-                .map(|i| peak_at(stereo, &k, i))
+                .map(|i| peak_at(stereo, k, i))
                 .fold(0.0f32, f32::max)
         })
         .collect::<Vec<_>>()
@@ -76,7 +76,7 @@ pub fn true_peak_blocks(stereo: &[f32], block: usize) -> Vec<f32> {
 pub fn true_peak_db(stereo: &[f32]) -> f64 {
     let k = kernel();
     let p = par_ranges(stereo.len() / 2, |r| {
-        r.map(|i| peak_at(stereo, &k, i)).fold(0.0f32, f32::max)
+        r.map(|i| peak_at(stereo, k, i)).fold(0.0f32, f32::max)
     })
     .into_iter()
     .fold(0.0f32, f32::max);

@@ -3354,27 +3354,26 @@ async fn rewind_targets(
     state: &AppState,
     since: Option<String>,
     after_ms: Option<f64>,
-) -> Result<(Vec<glaux_core::HistoryEntry>, Vec<(EntryId, bool)>), String> {
+) -> Result<(Vec<glaux_mcp::actor::EntrySummary>, Vec<(EntryId, bool)>), String> {
     let since_id = match &since {
         Some(s) => Some(EntryId::parse(s).map_err(|e| e.to_string())?),
         None => None,
     };
+    // 要るのは ID・作者・見出しだけなので、コマンド本体は複製せず要約で受け取る
     let song = state
         .handle
-        .get_entries(since_id.clone(), 1000)
+        .get_history(None, since_id.clone(), Some(1000))
         .await?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .entries;
     // 計画は時刻で切る(指示を送った時刻。無ければ since の項目の時刻、それも無ければ全部)
     let after: Option<chrono::DateTime<chrono::Utc>> = match after_ms {
         Some(ms) => chrono::DateTime::from_timestamp_millis(ms as i64),
         None => match since_id {
             Some(id) => state
                 .handle
-                .get_entries(None, 100_000)
+                .entry_summary(Some(id))
                 .await?
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|e| e.id == id)
                 .map(|e| e.timestamp),
             None => None,
         },
@@ -3461,10 +3460,8 @@ async fn chat_rewind(
         state.chat.rewind(chain_end);
         let latest = state
             .handle
-            .get_entries(None, 100_000)
+            .entry_summary(None)
             .await?
-            .map_err(|e| e.to_string())?
-            .last()
             .map(|e| e.id.to_string());
         state.chat.set_last_seen_entry(latest);
         Ok(json!({ "song": song.len(), "plan": plan.len() }))

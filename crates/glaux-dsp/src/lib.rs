@@ -52,6 +52,7 @@ mod wavetable;
 mod width;
 pub mod wtedit;
 mod wtexpr;
+pub mod zerobuf;
 
 pub use additive::{AdditiveParams, AdditiveVoice};
 pub use drum::{DrumKit, DrumParams};

@@ -774,8 +774,8 @@ impl Store {
 // ---- 二重に開くことの防止 -----------------------------------------------------
 
 /// このプロセスが開いているプロジェクトのロック(フォルダ → ロックしたファイル)。
-/// 同じプロセスが開き直す(切り替えて戻る・読み直す)ときは使い回す。
-/// ロックはプロセスが終わるか [`release_lock`] で外れる
+/// 同じプロセスが開き直す(読み直す)ときは使い回す。
+/// ロックは [`release_lock`](別の曲へ切り替えたとき・フォルダを動かすとき)かプロセスの終わりで外れる
 static LOCKS: std::sync::Mutex<Vec<(PathBuf, fs::File)>> = std::sync::Mutex::new(Vec::new());
 
 /// プロジェクトフォルダのロックファイル
@@ -783,6 +783,11 @@ pub const LOCK_FILE: &str = ".glaux.lock";
 
 fn lock_key(dir: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// 同じフォルダを指しているか(書き方の違い・大文字小文字の違いを吸収する。ロックの単位と同じ)
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    lock_key(a) == lock_key(b)
 }
 
 /// 同じ曲を別のプロセス(アプリと stdio の MCP サーバーなど)で同時に開くと、後から保存した側が

@@ -4,10 +4,12 @@
 //!
 //! - パラメータはデータ構築時(UI スレッド)に**係数まで焼き込む**([`bake_effect`])。
 //!   オーディオスレッドは焼き込み済みの [`EffectParams`] を読むだけ
-//! - 状態([`EffectState`])はエンジンが起動時にプール確保する。リバーブの
-//!   ディレイバッファ込みで、オーディオスレッドでのアロケーションはない
+//! - 状態([`EffectState`])は、再生用のエンジンが全種類分を起動時にプール確保する([`EffectState::full`])。
+//!   オーディオスレッドでのアロケーションはない。書き出し・解析など種類が決まっている所では、
+//!   その種類に要る分だけを持つ([`EffectState::for_params`])
 //! - 処理はステレオ 1 サンプルずつ(`process`)
 
+use crate::zerobuf::ZeroBuf;
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
 
 // ============================== EQ =====================================
@@ -786,8 +788,11 @@ enum EffectKind {
     Pitch(u8),
 }
 
-/// エフェクト 1 スロット分の状態。全種類のバッファを持ち、起動時に確保して使い回す。
-#[derive(Clone)]
+/// エフェクト 1 スロット分の状態。
+///
+/// 1 スロットは同時に 1 種類しか使わないので、大きな遅延線(ディレイ系・リバーブ・フランジャー)は
+/// 1 本のバッファ(`buf`)を種類ごとに読み替えて使う。種類が変わったら、前の種類が書いた分だけ消す。
+/// そのほかの大きな状態は、持っていなければ素通しになる
 pub struct EffectState {
     kind: EffectKind,
     // EQ: 5 バンド × 2ch
@@ -812,10 +817,15 @@ pub struct EffectState {
     tape_os: [crate::oversample::Halfband; 2],
     // Amp のフィルタ群(2ch)
     amp: [AmpChState; 2],
-    // Reverb
+    // Reverb(遅延線の本体は buf)
     reverb: crate::reverb::FdnState,
-    // Delay / Chorus / Tape の共有ディレイバッファ(2ch)
-    dly: [Vec<f32>; 2],
+    /// 遅延線の置き場。ディレイ系は左右を DLY_LEN ずつ、リバーブ・フランジャーは頭から使う
+    buf: ZeroBuf,
+    /// `buf` のうち、音を書いたかもしれない頭からの長さ(ここより後ろは 0 のまま)
+    buf_dirty: usize,
+    /// いまのエフェクトが `buf` を使っているか
+    buf_user: bool,
+    // Delay / Chorus / Tape の次に書く位置
     dly_idx: usize,
     dly_lp: [f32; 2],
     // Chorus / Tape の LFO 位相(0..1)
@@ -827,21 +837,18 @@ pub struct EffectState {
     // マルチバンドコンプ・トランジェントシェイパー
     multiband: crate::dynamics::MultibandState,
     transient: crate::dynamics::TransientState,
-    limiter: crate::limiter::LimiterState,
-    width: crate::width::WidthState,
+    limiter: Option<Box<crate::limiter::LimiterState>>,
+    width: Option<Box<crate::width::WidthState>>,
     dyn_eq: crate::dynamics::DynEqState,
-    resonance: crate::resonance::ResonanceState,
+    resonance: Option<Box<crate::resonance::ResonanceState>>,
     virtual_bass: crate::dynamics::VirtualBassState,
     /// 変調系・質感系の状態
     modfx: crate::modfx::ModFxState,
     /// スタジオ系・音程の状態
     studio: crate::studio::StudioState,
-    pitch: Box<crate::pitch::PitchState>,
+    pitch: Option<Box<crate::pitch::PitchState>>,
     /// つまみの平滑化(ミックス・ゲインなど。種類ごとに使い方が違う)
     sm: [Smoothed; 3],
-    /// 共有ディレイバッファを今のエフェクトが使っている / 前に使って汚れている
-    dly_user: bool,
-    dly_dirty: bool,
     /// 曲の 1 サンプルあたりの tick(テンポに合わせるディレイ用。停止中は 0)
     clock_tps: f64,
     /// ディレイ: いまの長さ(なめらかに追う)・テンポに合わせた最後の長さ・tape の低域の削り・bbd の 2 段目のローパス
@@ -858,26 +865,119 @@ pub struct EffectState {
 const RNG_SEED: u32 = 0x9E37_79B9;
 
 impl Default for EffectState {
+    /// どの種類にもなれる状態
     fn default() -> Self {
-        EffectState {
-            dly: [vec![0.0; DLY_LEN], vec![0.0; DLY_LEN]],
-            modfx: crate::modfx::ModFxState::default(),
-            ..Self::light()
-        }
+        Self::full(ZeroBuf::new(Self::FULL_BUF))
     }
 }
 
 impl EffectState {
-    /// ディレイ系(delay / chorus / tape)のバッファを持たない軽い状態(オフラインで reverb 等を
-    /// 何度も掛ける用。1 回あたり 512KB の確保を省く)。ディレイ系を渡すと素通しになる。
-    pub fn without_delay_buffers() -> Self {
+    /// どの種類にもなれる状態の `buf` の長さ(ディレイ系の左右。リバーブ・フランジャーはこれに収まる)
+    pub const FULL_BUF: usize = DLY_LEN * 2;
+
+    /// どの種類にもなれる状態(再生用)。種類が変わってもアロケーションしない。
+    /// `buf` は [`Self::FULL_BUF`] の長さで渡す
+    pub fn full(buf: ZeroBuf) -> Self {
         EffectState {
-            dly: [Vec::new(), Vec::new()],
-            ..Self::light()
+            buf,
+            limiter: Some(Default::default()),
+            width: Some(Default::default()),
+            resonance: Some(Default::default()),
+            pitch: Some(Default::default()),
+            ..Self::empty()
         }
     }
 
-    fn light() -> Self {
+    /// `p` の種類に要る分だけを持つ状態(書き出し・解析用)。ほかの種類を渡すと素通しになる
+    pub fn for_params(p: &EffectParams) -> Self {
+        Self::for_params_in(p, false, ZeroBuf::new(Self::buf_needed(p, false)))
+    }
+
+    /// [`Self::for_params`] の、`buf`([`Self::buf_needed`] の長さ)を外から渡す版。
+    /// `automated` = 処理の途中でつまみが動く(コンプの先読みが 0 から増えうる)
+    pub fn for_params_in(p: &EffectParams, automated: bool, buf: ZeroBuf) -> Self {
+        debug_assert!(buf.len() >= Self::buf_needed(p, automated));
+        let mut st = EffectState {
+            buf,
+            limiter: matches!(p, EffectParams::Limiter(_)).then(Default::default),
+            width: matches!(p, EffectParams::Width(_)).then(Default::default),
+            resonance: matches!(p, EffectParams::Resonance(_)).then(Default::default),
+            pitch: matches!(p, EffectParams::Pitch(_)).then(Default::default),
+            ..Self::empty()
+        };
+        st.ensure_kind(p);
+        st
+    }
+
+    /// `p` を処理できるだけの置き場を持っているか([`Self::for_params`] で作った状態の使い回しの確認用)
+    pub fn holds(&self, p: &EffectParams, automated: bool) -> bool {
+        self.buf.len() >= Self::buf_needed(p, automated)
+            && match p {
+                EffectParams::Limiter(_) => self.limiter.is_some(),
+                EffectParams::Width(_) => self.width.is_some(),
+                EffectParams::Resonance(_) => self.resonance.is_some(),
+                EffectParams::Pitch(_) => self.pitch.is_some(),
+                _ => true,
+            }
+    }
+
+    /// `p` の処理に要る `buf` の長さ(0 = 使わない)
+    pub fn buf_needed(p: &EffectParams, automated: bool) -> usize {
+        match p {
+            EffectParams::Compressor(_) if automated => Self::FULL_BUF,
+            _ => Self::buf_use(p),
+        }
+    }
+
+    /// `p` が `buf` を使う長さ(0 = 使わない)
+    fn buf_use(p: &EffectParams) -> usize {
+        match p {
+            EffectParams::Delay(_)
+            | EffectParams::Chorus(_)
+            | EffectParams::Tape(_)
+            | EffectParams::Pitch(_) => DLY_LEN * 2,
+            EffectParams::Compressor(c) if c.ext.lookahead > 0 => DLY_LEN * 2,
+            EffectParams::Reverb(_) => crate::reverb::FdnState::new().buf_len(),
+            EffectParams::Mod(crate::modfx::ModFxParams::Flanger { .. }) => crate::modfx::FL_BUF,
+            _ => 0,
+        }
+    }
+
+    /// 持っている置き場のおよその大きさ(バイト)。メモリの見積もり・テスト用
+    pub fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.buf.len() * size_of::<f32>()
+            + self
+                .limiter
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .width
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .pitch
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self.resonance.as_ref().map_or(0, |v| v.bytes())
+    }
+
+    /// 遅延線(左 = 0、右 = 1)
+    #[inline]
+    fn dly(&self, ch: usize) -> &[f32] {
+        &self.buf[ch * DLY_LEN..(ch + 1) * DLY_LEN]
+    }
+
+    /// 遅延線の `idx` に左右を書く
+    #[inline]
+    fn dly_put(&mut self, idx: usize, l: f32, r: f32) {
+        self.buf[idx] = l;
+        self.buf[DLY_LEN + idx] = r;
+    }
+
+    /// 大きな置き場を持たない状態(要る種類は素通しになる)
+    pub fn empty() -> Self {
         EffectState {
             kind: EffectKind::None,
             eq: Default::default(),
@@ -894,7 +994,9 @@ impl EffectState {
             tape_os: Default::default(),
             amp: Default::default(),
             reverb: crate::reverb::FdnState::new(),
-            dly: [Vec::new(), Vec::new()],
+            buf: ZeroBuf::default(),
+            buf_dirty: 0,
+            buf_user: false,
             dly_idx: 0,
             dly_lp: [0.0; 2],
             lfo: [0.0; 2],
@@ -902,17 +1004,15 @@ impl EffectState {
             crackle: [0.0; 2],
             multiband: Default::default(),
             transient: Default::default(),
-            limiter: Default::default(),
-            width: Default::default(),
+            limiter: None,
+            width: None,
             dyn_eq: Default::default(),
-            resonance: Default::default(),
+            resonance: None,
             virtual_bass: Default::default(),
-            modfx: crate::modfx::ModFxState::light(),
+            modfx: Default::default(),
             studio: Default::default(),
-            pitch: Default::default(),
+            pitch: None,
             sm: Default::default(),
-            dly_user: false,
-            dly_dirty: false,
             clock_tps: 0.0,
             dly_time: Smoothed::default(),
             sync_time: 0.0,
@@ -963,26 +1063,10 @@ impl EffectState {
         }
     }
 
-    /// 共有のディレイバッファを使うか
-    fn uses_dly(p: &EffectParams) -> bool {
-        match p {
-            EffectParams::Delay(_)
-            | EffectParams::Chorus(_)
-            | EffectParams::Tape(_)
-            | EffectParams::Pitch(_) => true,
-            EffectParams::Compressor(c) => c.ext.lookahead > 0,
-            _ => false,
-        }
-    }
-
     /// 鳴り残り(残響・ディレイ・先読み・エンベロープなど)を消して、今の種類のまま作り直す(アロケーションなし)。
     /// 止めた位置と違う所から鳴らし始めるときに呼ぶ(止めた直前の音が新しい位置で鳴らないように)
     pub fn flush(&mut self, p: &EffectParams) {
         self.kind = EffectKind::None;
-        if self.dly_user {
-            self.dly_user = false;
-            self.dly_dirty = true;
-        }
         self.ensure_kind(p);
     }
 
@@ -1003,21 +1087,13 @@ impl EffectState {
             self.adaa = Default::default();
             self.tape_os = Default::default();
             self.amp = Default::default();
-            // 大きなバッファは、その種類に切り替わるときだけ消す(使わない種類の領域に触れて
-            // 実メモリにしない。戻ってきたときにはここで消える)
+            // 大きな状態は、その種類に切り替わるときだけ戻す(使わない種類の領域に触れて
+            // 実メモリにしない。遅延線は下で消す)
             if kind == EffectKind::Reverb {
                 self.reverb.reset();
             }
-            if matches!(
-                kind,
-                EffectKind::Delay | EffectKind::Chorus | EffectKind::Tape
-            ) {
-                self.dly[0].fill(0.0);
-                self.dly[1].fill(0.0);
-                self.dly_dirty = false;
-            }
             self.dly_idx = 0;
-            self.dly_user = false;
+            self.buf_user = false;
             self.comp_y2 = 0.0;
             self.sm = Default::default();
             self.dly_time = Smoothed::default();
@@ -1028,8 +1104,8 @@ impl EffectState {
             if matches!(kind, EffectKind::Studio(_)) {
                 self.studio.reset();
             }
-            if matches!(kind, EffectKind::Pitch(_)) {
-                self.pitch.reset();
+            if let (EffectKind::Pitch(_), Some(s)) = (kind, &mut self.pitch) {
+                s.reset();
             }
             self.dly_lp = [0.0; 2];
             self.lfo = [0.0; 2];
@@ -1037,31 +1113,31 @@ impl EffectState {
             self.crackle = [0.0; 2];
             self.multiband = Default::default();
             self.transient = Default::default();
-            self.limiter = Default::default();
-            self.width = Default::default();
+            if let (EffectKind::Limiter, Some(s)) = (kind, &mut self.limiter) {
+                **s = Default::default();
+            }
+            if let (EffectKind::Width, Some(s)) = (kind, &mut self.width) {
+                **s = Default::default();
+            }
             self.dyn_eq = Default::default();
-            if kind == EffectKind::Resonance {
-                self.resonance.reset();
+            if let (EffectKind::Resonance, Some(s)) = (kind, &mut self.resonance) {
+                s.reset();
             }
             self.virtual_bass = Default::default();
             if matches!(kind, EffectKind::Mod(_)) {
                 self.modfx.reset();
             }
         }
-        // 共有のディレイバッファを使い始めるとき、前の種類が残した音を消す
+        // 遅延線を使い始めるとき、前の種類が残した音を消す(書いた分だけ。まだ触っていない所は 0 のまま)
         // (コンプの先読みは種類を変えずに入る・切れるので、ここで見る)
-        let uses = Self::uses_dly(p);
-        if uses && !self.dly_user {
-            if self.dly_dirty {
-                self.dly[0].fill(0.0);
-                self.dly[1].fill(0.0);
-            }
+        let used = Self::buf_use(p).min(self.buf.len());
+        if used > 0 && !self.buf_user {
+            self.buf[..self.buf_dirty].fill(0.0);
+            self.buf_dirty = 0;
             self.dly_idx = 0;
         }
-        self.dly_user = uses;
-        if uses && !self.dly[0].is_empty() {
-            self.dly_dirty = true;
-        }
+        self.buf_user = used > 0;
+        self.buf_dirty = self.buf_dirty.max(used);
     }
 
     /// 区間をまとめて処理できるエフェクトなら処理して true(今は EQ。1 サンプルずつ通すのと同じ結果)。
@@ -1083,7 +1159,7 @@ impl EffectState {
     /// ステレオ 1 サンプル処理。`key` はサイドチェインの検出信号
     /// (通常はソーストラックのモノ合算。サイドチェイン以外は無視する)。
     pub fn process(&mut self, p: &EffectParams, l: f32, r: f32, key: f32) -> (f32, f32) {
-        if self.dly[0].is_empty()
+        if self.buf.len() < Self::FULL_BUF
             && matches!(
                 p,
                 EffectParams::Delay(_)
@@ -1110,13 +1186,14 @@ impl EffectState {
             }
             EffectParams::Compressor(c) => {
                 // 先読み: 音は遅らせて出し、検出は今の音で走らせる(減衰が音より先に効き始める)
-                let (xl, xr) = if c.ext.lookahead > 0 && !self.dly[0].is_empty() {
+                let (xl, xr) = if c.ext.lookahead > 0 && self.buf.len() >= Self::FULL_BUF {
                     let idx = self.dly_idx;
-                    self.dly[0][idx] = l;
-                    self.dly[1][idx] = r;
+                    self.dly_put(idx, l, r);
+                    // オートメーションで途中から先読みが入ったときも、次の種類の前に消せるように
+                    self.buf_dirty = Self::FULL_BUF;
                     self.dly_idx = (idx + 1) & DLY_MASK;
                     let back = idx.wrapping_sub(c.ext.lookahead as usize) & DLY_MASK;
-                    (self.dly[0][back], self.dly[1][back])
+                    (self.buf[back], self.buf[DLY_LEN + back])
                 } else {
                     (l, r)
                 };
@@ -1177,7 +1254,10 @@ impl EffectState {
                 (xl * gain, xr * gain)
             }
             EffectParams::Reverb(rv) => {
-                let (mut wl, mut wr) = self.reverb.process(rv, l, r);
+                if self.buf.len() < self.reverb.buf_len() {
+                    return (l, r);
+                }
+                let (mut wl, mut wr) = self.reverb.process(&mut self.buf, rv, l, r);
                 if rv.gate > 0.0 {
                     // ゲートリバーブ: 入ってくる音が -34dB を下回ってから gate サンプルで残響を閉じる(約 5ms で開閉)
                     if l.abs().max(r.abs()) > 0.02 {
@@ -1285,15 +1365,14 @@ impl EffectState {
             EffectParams::Delay(d) => self.process_delay(d, l, r),
             EffectParams::Chorus(c) => {
                 let idx = self.dly_idx;
-                self.dly[0][idx] = l;
-                self.dly[1][idx] = r;
+                self.dly_put(idx, l, r);
                 let tau = std::f32::consts::TAU;
                 let ph = self.lfo[0];
                 // 左右で LFO を 90° ずらして広がりを出す
                 let ml = (tau * ph).sin();
                 let mr = (tau * (ph + 0.25)).sin();
-                let yl = read_frac(&self.dly[0], idx, c.base + c.depth * ml);
-                let yr = read_frac(&self.dly[1], idx, c.base + c.depth * mr);
+                let yl = read_frac(self.dly(0), idx, c.base + c.depth * ml);
+                let yr = read_frac(self.dly(1), idx, c.base + c.depth * mr);
                 self.lfo[0] = (ph + c.rate_inc).fract();
                 self.dly_idx = (idx + 1) & DLY_MASK;
                 let mix = self.sm[0].next(c.mix, c.smooth);
@@ -1301,25 +1380,37 @@ impl EffectState {
             }
             EffectParams::Multiband(m) => self.multiband.process(m, l, r),
             EffectParams::Transient(t) => self.transient.process(t, l, r),
-            EffectParams::Limiter(m) => self.limiter.process(m, l, r),
-            EffectParams::Width(w) => self.width.process(w, l, r),
+            EffectParams::Limiter(m) => match &mut self.limiter {
+                Some(s) => s.process(m, l, r),
+                None => (l, r),
+            },
+            EffectParams::Width(w) => match &mut self.width {
+                Some(s) => s.process(w, l, r),
+                None => (l, r),
+            },
             EffectParams::DynamicEq(d) => self.dyn_eq.process(d, l, r, key),
             // 本体はエンジンが(再生データの畳み込みの本体で)通す
             EffectParams::Convolution(_) => (l, r),
-            EffectParams::Resonance(rp) => self.resonance.process(rp, l, r),
+            EffectParams::Resonance(rp) => match &mut self.resonance {
+                Some(s) => s.process(rp, l, r),
+                None => (l, r),
+            },
             EffectParams::VirtualBass(vb) => self.virtual_bass.process(vb, l, r),
-            EffectParams::Mod(m) => self.modfx.process(m, l, r),
+            EffectParams::Mod(m) => self.modfx.process(m, &mut self.buf, l, r),
             EffectParams::Studio(sp) => self.studio.process(sp, l, r, key),
             EffectParams::Pitch(pp) => {
                 let idx = self.dly_idx;
-                let out = self.pitch.process(pp, &mut self.dly, idx, l, r);
+                let Some(s) = &mut self.pitch else {
+                    return (l, r);
+                };
+                let (dl, dr) = self.buf[..Self::FULL_BUF].split_at_mut(DLY_LEN);
+                let out = s.process(pp, &mut [dl, dr], idx, l, r);
                 self.dly_idx = (idx + 1) & DLY_MASK;
                 out
             }
             EffectParams::Tape(t) => {
                 let idx = self.dly_idx;
-                self.dly[0][idx] = l;
-                self.dly[1][idx] = r;
+                self.dly_put(idx, l, r);
                 let tau = std::f32::consts::TAU;
                 // 回転むらは左右共通(テープ全体が揺れる)
                 let delay = t.base
@@ -1346,7 +1437,7 @@ impl EffectState {
                 }
                 let mut out = [0.0f32; 2];
                 for (ch, o) in out.iter_mut().enumerate() {
-                    let x = read_frac(&self.dly[ch], idx, delay);
+                    let x = read_frac(self.dly(ch), idx, delay);
                     // 飽和(小さい音はほぼ素通し、大きい音ほど丸く潰れる)。折り返さないよう 2 倍のレートで
                     let drive = t.drive;
                     let mut y = self.tape_os[ch].run(x, |u| (u * drive).tanh() / drive);
@@ -1398,7 +1489,7 @@ impl EffectState {
             DelayKind::Digital => {
                 // やまびこは毎回トーンの LP を通る(回を重ねるほど暗くなる)
                 for ch in 0..2 {
-                    let y = read_frac(&self.dly[ch], idx, time);
+                    let y = read_frac(self.dly(ch), idx, time);
                     self.dly_lp[ch] += (y - self.dly_lp[ch]) * (1.0 - d.tone_coef);
                 }
                 let [el, er] = self.dly_lp;
@@ -1408,8 +1499,7 @@ impl EffectState {
                 } else {
                     (l + el * feedback, r + er * feedback)
                 };
-                self.dly[0][idx] = wl;
-                self.dly[1][idx] = wr;
+                self.dly_put(idx, wl, wr);
                 (el, er)
             }
             DelayKind::Tape | DelayKind::Bbd => {
@@ -1431,7 +1521,7 @@ impl EffectState {
                 }
                 let mut e = [0.0f32; 2];
                 for (ch, ech) in e.iter_mut().enumerate() {
-                    let y = read_frac(&self.dly[ch], idx, time + wobble);
+                    let y = read_frac(self.dly(ch), idx, time + wobble);
                     self.dly_lp[ch] += (y - self.dly_lp[ch]) * (1.0 - d.tone_coef);
                     let mut v = self.dly_lp[ch];
                     if tape {
@@ -1452,8 +1542,7 @@ impl EffectState {
                 } else {
                     (l + fb(el), r + fb(er))
                 };
-                self.dly[0][idx] = wl;
-                self.dly[1][idx] = wr;
+                self.dly_put(idx, wl, wr);
                 (el, er)
             }
             DelayKind::Multitap => {
@@ -1463,8 +1552,8 @@ impl EffectState {
                 let mut g = 1.0;
                 for k in 1..=n {
                     let at = time * k as f32 / n as f32;
-                    let yl = read_frac(&self.dly[0], idx, at);
-                    let yr = read_frac(&self.dly[1], idx, at);
+                    let yl = read_frac(self.dly(0), idx, at);
+                    let yr = read_frac(self.dly(1), idx, at);
                     if d.ping_pong {
                         let m = 0.5 * (yl + yr) * g;
                         if k % 2 == 1 {
@@ -1482,7 +1571,7 @@ impl EffectState {
                 self.dly_lp[0] += (wl - self.dly_lp[0]) * (1.0 - d.tone_coef);
                 self.dly_lp[1] += (wr - self.dly_lp[1]) * (1.0 - d.tone_coef);
                 for ch in 0..2 {
-                    let last = read_frac(&self.dly[ch], idx, time);
+                    let last = read_frac(self.dly(ch), idx, time);
                     self.dly_lp2[ch] += (last - self.dly_lp2[ch]) * (1.0 - d.tone_coef);
                 }
                 let (il, ir) = if d.ping_pong {
@@ -1491,8 +1580,8 @@ impl EffectState {
                 } else {
                     (l, r)
                 };
-                self.dly[0][idx] = il + self.dly_lp2[0] * feedback;
-                self.dly[1][idx] = ir + self.dly_lp2[1] * feedback;
+                let [bl, br] = self.dly_lp2;
+                self.dly_put(idx, il + bl * feedback, ir + br * feedback);
                 (self.dly_lp[0], self.dly_lp[1])
             }
         };
@@ -3774,8 +3863,7 @@ mod tests {
         let none = |_: &str| None;
         let first_echo_secs = |sr: f32| {
             let p = bake_effect(&effect("reverb", &[("mix", 1.0)]), sr, &none).unwrap();
-            let mut st = EffectState::without_delay_buffers();
-            st.ensure_kind(&p);
+            let mut st = EffectState::for_params(&p);
             let mut t = 0usize;
             loop {
                 let x = if t == 0 { 1.0 } else { 0.0 };
@@ -4369,12 +4457,16 @@ mod tests {
     }
 
     #[test]
-    fn light_state_passes_delay_through_and_still_reverbs() {
-        let mut st = EffectState::without_delay_buffers();
-        let d = bake(&effect("delay", &[("mix", 1.0)])).unwrap();
-        st.ensure_kind(&d);
-        assert_eq!(st.process(&d, 0.3, -0.2, 0.0), (0.3, -0.2));
+    fn state_for_one_kind_passes_others_through_and_still_reverbs() {
         let rv = bake(&effect("reverb", &[("mix", 0.5)])).unwrap();
+        let mut st = EffectState::for_params(&rv);
+        for name in ["delay", "chorus", "tape", "pitch_shift", "limiter", "width"] {
+            let d = bake(&effect(name, &[])).unwrap();
+            assert!(!st.holds(&d, false), "{name}");
+            st.ensure_kind(&d);
+            assert_eq!(st.process(&d, 0.3, -0.2, 0.0), (0.3, -0.2), "{name}");
+        }
+        assert!(st.holds(&rv, false));
         st.ensure_kind(&rv);
         st.process(&rv, 1.0, 1.0, 0.0);
         let tail = (0..48_000)
@@ -4446,12 +4538,74 @@ mod tests {
         assert_eq!(g.key_source(), Some(2));
     }
 
+    /// 種類ごとの状態は全種類分の状態と同じ音になり、置き場はずっと小さい。
+    /// 全種類分の状態を使い回しても(前の種類の残りがあっても)、作りたてと同じ音になる
     #[test]
-    fn pitch_effects_without_delay_buffers_pass_through() {
-        let p = bake(&effect("pitch_shift", &[("semitones", 7.0)])).unwrap();
-        let mut st = EffectState::without_delay_buffers();
-        st.ensure_kind(&p);
-        assert_eq!(st.process(&p, 0.3, -0.2, 0.0), (0.3, -0.2));
+    fn state_for_one_kind_matches_the_full_state_for_every_effect() {
+        let input = |i: usize| {
+            let n = ((i as u32).wrapping_mul(2_654_435_761) >> 8) as f32 / (1u32 << 24) as f32;
+            let x = (i as f32 * 0.05).sin() * 0.6 + (n - 0.5) * 0.2;
+            (x, x * 0.7 - n * 0.1)
+        };
+        let run = |st: &mut EffectState, p: &EffectParams| -> Vec<(f32, f32)> {
+            st.set_clock(0.0, 960.0 * 2.0 / 48_000.0);
+            (0..12_000)
+                .map(|i| {
+                    let (l, r) = input(i);
+                    st.process(p, l, r, l)
+                })
+                .collect()
+        };
+        let full_bytes = EffectState::default().bytes();
+        let mut reused = EffectState::default();
+        let mut kinds: Vec<(String, EffectParams)> = effect_catalog()
+            .iter()
+            .filter_map(|c| bake(&effect(c.name, &[])).map(|p| (c.name.to_owned(), p)))
+            .collect();
+        assert!(kinds.len() >= 25, "{}", kinds.len());
+        let la = bake(&effect("compressor", &[("lookahead_ms", 5.0)])).unwrap();
+        kinds.push(("compressor(先読み)".into(), la));
+        let mut light = 0usize;
+        for (name, p) in &kinds {
+            assert!(EffectState::buf_needed(p, true) <= EffectState::FULL_BUF);
+            let mut full = EffectState::default();
+            full.ensure_kind(p);
+            let want = run(&mut full, p);
+            let mut slim = EffectState::for_params(p);
+            assert!(slim.holds(p, false), "{name}");
+            assert!(slim.bytes() < full_bytes, "{name}");
+            light += usize::from(slim.bytes() * 10 < full_bytes);
+            assert!(run(&mut slim, p) == want, "{name}: 種類ごとの状態");
+            // リバーブは輪の書く位置・揺らぎの位相を引き継ぐ作りなので、ここでは比べない
+            reused.ensure_kind(p);
+            let again = run(&mut reused, p);
+            if name != "reverb" {
+                // つまみの平滑化・時計の残りも含めて、作りたてと同じ
+                assert!(again == want, "{name}: 使い回した状態");
+            }
+        }
+        assert!(light * 2 > kinds.len(), "半分以上は 1/10 未満: {light}");
+    }
+
+    /// 先読みがオートメーションで途中から入っても、前の種類の残りや、その後の種類に音が漏れない
+    #[test]
+    fn buffer_written_by_an_automated_lookahead_is_cleared_for_the_next_kind() {
+        let off = bake(&effect("compressor", &[])).unwrap();
+        let on = bake(&effect("compressor", &[("lookahead_ms", 5.0)])).unwrap();
+        let mut st = EffectState::for_params_in(
+            &off,
+            true,
+            crate::zerobuf::ZeroBuf::new(EffectState::buf_needed(&off, true)),
+        );
+        for _ in 0..1000 {
+            st.process(&on, 0.5, 0.5, 0.0);
+        }
+        let d = bake(&effect("delay", &[("mix", 1.0), ("time_ms", 10.0)])).unwrap();
+        st.ensure_kind(&d);
+        let tail = (0..48_000)
+            .map(|_| st.process(&d, 0.0, 0.0, 0.0).0.abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(tail, 0.0);
     }
 
     /// 大きな音が急に来たときの、頭の数 ms の出力の山

@@ -210,6 +210,12 @@ pub fn new_slots() -> [PluginSlot; MAX_PLUGINS] {
     std::array::from_fn(|_| PluginSlot::default())
 }
 
+/// プラグインの無い曲の書き出し・解析で使う、空の受け渡し口(誰も積まないので、全部の書き出しで共有する)
+pub fn no_slots() -> &'static Arc<[PluginSlot; MAX_PLUGINS]> {
+    static NONE: OnceLock<Arc<[PluginSlot; MAX_PLUGINS]>> = OnceLock::new();
+    NONE.get_or_init(|| Arc::new(new_slots()))
+}
+
 // ---- プラグインの一覧 ----
 
 fn catalog_cell() -> &'static Mutex<Option<Vec<PluginInfo>>> {
@@ -391,6 +397,14 @@ pub fn live_values(owner: &PluginOwner) -> Option<ParamValues> {
         .cloned()
 }
 
+/// 載せなくなったプラグインの今の値を表から消す
+fn forget_live_values(owner: &PluginOwner) {
+    live_values_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(owner);
+}
+
 /// テスト用: 共有表に「プラグインの今の値」を置く。
 #[doc(hidden)]
 pub fn set_live_values_for_test(owner: &PluginOwner, id: u32, value: f64, text: &str) {
@@ -493,6 +507,9 @@ impl Live {
     /// 今の値を読み直して共有の表に書く(AI・UI が読む)。
     fn refresh_values(&mut self) {
         self.refresh_at = None;
+        if self.dying {
+            return; // 片付け待ち。消した値を書き戻さない
+        }
         let Some(infos) = param_info_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -633,6 +650,9 @@ fn host_thread(
             Ok(HostCmd::Destroy { slot, gen }) => {
                 if let Some(l) = live.iter_mut().find(|l| l.gen == gen) {
                     l.dying = true;
+                    // sync が消した後に、このスレッドが書き戻しているかもしれない
+                    // (載せ直したものの値は、この後の Create の読み込みで入る)
+                    forget_live_values(&l.owner);
                 }
                 slots[slot].request_remove(gen);
                 // まだオーディオスレッドが受け取っていなければ、ここで取り戻して片付ける
@@ -794,6 +814,7 @@ impl PluginManager {
             .collect();
         for tid in stale {
             if let Some(a) = assigned.remove(&tid) {
+                forget_live_values(&tid);
                 let _ = self.tx.send(HostCmd::Destroy {
                     slot: a.slot,
                     gen: a.gen,
@@ -1203,6 +1224,32 @@ impl OfflinePlugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 載せなくなったプラグインの値は、曲を反映したときに表から消える(ほかの持ち主の値は残る)
+    #[test]
+    fn live_values_of_removed_plugins_are_forgotten() {
+        let manager = PluginManager::start(Arc::new(new_slots()));
+        let gone = PluginOwner::Track(TrackId::new());
+        let other = PluginOwner::Track(TrackId::new());
+        for o in [&gone, &other] {
+            set_live_values_for_test(o, 1, 0.5, "半分");
+        }
+        manager.assigned.lock().unwrap().insert(
+            gone.clone(),
+            Assigned {
+                slot: 0,
+                gen: 1,
+                plugin_id: "org.example.none".into(),
+                state_sig: 0,
+                sample_rate: 48_000.0,
+                params: HashMap::new(),
+            },
+        );
+        assert!(manager.sync(&Project::new("t"), 48_000.0).is_empty());
+        assert!(live_values(&gone).is_none());
+        assert!(live_values(&other).is_some());
+        forget_live_values(&other);
+    }
 
     /// 実プラグインを使うテストは 1 つずつ回す(テストごとにプラグインのスレッドを立てるので、並べると
     /// JUCE 製など「メッセージのスレッドはプロセスに 1 つ」のプラグインが取り合いになる。探し場所の

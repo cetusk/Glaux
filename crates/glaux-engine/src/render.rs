@@ -18,6 +18,7 @@ use crate::plugins::{PluginSlot, Processor, MAX_PLUGINS};
 use arc_swap::ArcSwap;
 use glaux_clap::{NoteMsg, MAX_EVENTS, MAX_FRAMES};
 use glaux_core::Curve;
+use glaux_dsp::zerobuf::{ZeroBuf, ZeroPool};
 use glaux_dsp::{EffectParams, EffectState, VoiceState};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -432,6 +433,28 @@ impl RefMode {
 
 impl Shared {
     pub fn new(data: PlaybackData) -> Self {
+        Self::build(
+            data,
+            Arc::new(crate::plugins::new_slots()),
+            Default::default(),
+        )
+    }
+
+    /// 書き出し・解析用([`Renderer::new_offline`] と組で使う)。メーター用の音の輪を持たない。
+    /// `slots` はプラグインの受け渡し口(プラグインの無い曲なら [`crate::plugins::no_slots`])
+    pub fn new_offline(data: PlaybackData, slots: Arc<[PluginSlot; MAX_PLUGINS]>) -> Self {
+        Self::build(
+            data,
+            slots,
+            crate::monitor::MonitorShared::without_metering(),
+        )
+    }
+
+    fn build(
+        data: PlaybackData,
+        plugin_slots: Arc<[PluginSlot; MAX_PLUGINS]>,
+        monitor: crate::monitor::MonitorShared,
+    ) -> Self {
         Shared {
             ab: arc_swap::ArcSwapOption::empty(),
             ab_side: std::sync::atomic::AtomicU8::new(0),
@@ -467,9 +490,9 @@ impl Shared {
             epoch: std::time::Instant::now(),
             block_frames: AtomicU32::new(0),
             pos_nanos: AtomicU64::new(0),
-            plugin_slots: Arc::new(crate::plugins::new_slots()),
+            plugin_slots,
             levels: Levels::default(),
-            monitor: Default::default(),
+            monitor,
         }
     }
 
@@ -705,9 +728,16 @@ const BRANCH_RINGS: usize = 16;
 /// 分岐の揃えを使わない印
 const NO_RING: u8 = u8::MAX;
 
+/// 音のバッファ(`Vec<f32>` か、大きな領域から切り出した [`ZeroBuf`])
+trait Buf: std::ops::DerefMut<Target = [f32]> {}
+impl<T: std::ops::DerefMut<Target = [f32]>> Buf for T {}
+
 /// 輪状バッファの `start` から(折り返して)左右の音を `amp` 倍して足す
-fn ring_add(ring: &mut [Vec<f32>; 2], start: usize, l: &[f32], r: &[f32], amp: f32) {
+fn ring_add<B: Buf>(ring: &mut [B; 2], start: usize, l: &[f32], r: &[f32], amp: f32) {
     let n = ring[0].len();
+    if n == 0 {
+        return;
+    }
     let start = start % n;
     let first = l.len().min(n - start);
     for (side, src) in [(0, l), (1, r)] {
@@ -722,8 +752,13 @@ fn ring_add(ring: &mut [Vec<f32>; 2], start: usize, l: &[f32], r: &[f32], amp: f
 }
 
 /// 輪状バッファの `start` から `l.len()` 分を取り出し(上書き)、その区間を 0 に戻す
-fn ring_take(ring: &mut [Vec<f32>; 2], start: usize, l: &mut [f32], r: &mut [f32]) {
+fn ring_take<B: Buf>(ring: &mut [B; 2], start: usize, l: &mut [f32], r: &mut [f32]) {
     let n = ring[0].len();
+    if n == 0 {
+        l.fill(0.0);
+        r.fill(0.0);
+        return;
+    }
     let start = start % n;
     let first = l.len().min(n - start);
     for (side, dst) in [(0, l), (1, r)] {
@@ -738,12 +773,12 @@ fn ring_take(ring: &mut [Vec<f32>; 2], start: usize, l: &mut [f32], r: &mut [f32
 
 /// つながりのノードの入口: 入ってくる線の音を足す。`ring` があれば、各線を「入口の時刻 − 線の元の出口の時刻」
 /// だけ先に書いてから読み出し、遅れの違う枝を揃える
-fn gather(
+fn gather<B: Buf>(
     inputs: &[(u16, f32)],
-    done: &[[Vec<f32>; 2]],
+    done: &[[B; 2]],
     ol: &mut [f32],
     or: &mut [f32],
-    ring: Option<(&mut [Vec<f32>; 2], usize)>,
+    ring: Option<(&mut [B; 2], usize)>,
     times: &[u32],
     in_time: u32,
 ) {
@@ -903,7 +938,7 @@ pub struct Renderer {
     /// このブロックでプラグインへ送るノート(スロット別、時刻順)
     plugin_notes: Vec<Vec<NoteMsg>>,
     /// プラグインの出力(スロット別の左右。このブロックの分)
-    plugin_out: Vec<[Vec<f32>; 2]>,
+    plugin_out: Vec<[ZeroBuf; 2]>,
     plugin_pending: Vec<PendingOff>,
     /// このブロックでプラグインが鳴らすトラック → スロット
     track_plugin: [Option<usize>; MAX_TRACKS],
@@ -921,7 +956,9 @@ pub struct Renderer {
     plugin_released: Vec<(u8, u8)>,
     /// スロットごとの「この位置で余韻を切る」(u64::MAX = 予定なし)
     plugin_choke_at: [u64; MAX_PLUGINS],
-    /// エフェクト状態プール(リバーブのバッファ込みで起動時に確保)
+    /// 書き出し・解析用([`Self::new_offline`])。曲が使う分のバッファだけを持ち、曲が差し替わったら足す
+    slim: bool,
+    /// エフェクト状態プール(再生用は全スロット・全種類分を起動時に確保。オフラインは使う種類の分だけ)
     effect_states: Vec<EffectState>,
     /// このブロックの頭の曲の位置(tick)と 1 サンプルあたりの tick(停止中は 0)。テンポに合わせるエフェクト用
     blk_tick: f64,
@@ -932,22 +969,22 @@ pub struct Renderer {
     slot_done: [bool; MAX_PLUGINS],
     /// ブロック用バッファ(起動時に MAX_FRAMES で確保): トラックごとのエフェクト前の合算、
     /// エフェクトを通さずマスターへ行く分(左右)、クリック、各フレームの再生位置
-    blk_mono: Vec<Vec<f32>>,
+    blk_mono: Vec<ZeroBuf>,
     /// トラックごとのステレオ素材の左右差成分(エフェクト前)
-    blk_side: Vec<Vec<f32>>,
+    blk_side: Vec<ZeroBuf>,
     blk_direct: [Vec<f32>; 2],
     blk_click: Vec<f32>,
     blk_pos: Vec<u64>,
     /// エフェクトチェーンの作業用(左右)と、マスター前の合算(左右)
     fx_l: Vec<f32>,
     /// エフェクトのつながり(分岐・合流)用: 入力と各エフェクトの出力(ステレオ)。起動時に確保
-    graph_bufs: Vec<[Vec<f32>; 2]>,
+    graph_bufs: Vec<[ZeroBuf; 2]>,
     fx_r: Vec<f32>,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     /// バスの入力(このブロックで受けた音。まだ処理していないバスは前のブロックの音。サイドチェインのキーにも使う)
-    bus_l: Vec<Vec<f32>>,
-    bus_r: Vec<Vec<f32>>,
+    bus_l: Vec<ZeroBuf>,
+    bus_r: Vec<ZeroBuf>,
     /// 遅延補正(PDC)。各トラックの音が出口に届く時刻(入力の遅れ + 自分の遅れ)と、入口に揃える時刻
     /// (流れ込む音のうち一番遅いもの)。送る音は「受け側の入口 − 送り側の出口」だけ先の位置に書いておく
     pdc_out: [u32; MAX_TRACKS],
@@ -956,14 +993,18 @@ pub struct Renderer {
     /// テスト用: 各トラックの出力先(バスかマスター)へ書くときの遅らせる量
     pdc_delay: [u32; MAX_TRACKS],
     /// 送り先(バス)ごとの輪状バッファと、マスター前の合算の輪状バッファ。位置は全部で共通
-    route_ring: Vec<[Vec<f32>; 2]>,
-    master_ring: [Vec<f32>; 2],
+    route_ring: Vec<[ZeroBuf; 2]>,
+    /// 送り先ごとの、書いた音が輪に残っている長さ(0 なら全部 0 なので触らない)
+    route_live: [u32; MAX_TRACKS],
+    master_ring: [ZeroBuf; 2],
     ring_pos: usize,
     /// エフェクトの分岐の遅れ揃え: つながりごと(トラック + マスター)の各ノードの出口の時刻と、
     /// 入口で揃えるのに使う輪状バッファの番号(NO_RING なら揃えない)。末尾が出口
     graph_time: Vec<[u32; crate::data::MAX_GRAPH_NODES + 2]>,
     graph_ring: Vec<[u8; crate::data::MAX_GRAPH_NODES + 2]>,
-    branch_rings: Vec<[Vec<f32>; 2]>,
+    branch_rings: Vec<[ZeroBuf; 2]>,
+    /// これまでに使った branch_rings の数(それより後ろは 0 のまま)
+    branch_used: usize,
     /// トラックごとの無音連続サンプル数(残響が消えたらエフェクト処理を省く)
     track_silence: [u32; MAX_TRACKS],
     /// オートメーション評価カーソル(vol, pan)。単調前進、resync でリセット
@@ -1107,6 +1148,109 @@ pub fn retire_channel() -> std::sync::mpsc::SyncSender<glaux_dsp::InstrumentPara
     tx
 }
 
+/// エフェクト 1 スロットに要る状態
+enum FxNeed {
+    /// 使わない(CLAP・畳み込みリバーブは状態を別に持つ)
+    None,
+    /// どの種類にもなれる(再生用)
+    Any,
+    /// この種類の分だけ(オートメーションで動くか)
+    Of(Box<EffectParams>, bool),
+}
+
+/// レンダラの置き場をどれだけ用意するか
+struct Needs {
+    tracks: usize,
+    /// 音を受けるトラック(バス。出力先・センド先)
+    buses: [bool; MAX_TRACKS],
+    /// エフェクトのつながり用のバッファの数と、分岐の遅れを揃える輪の数
+    graph: usize,
+    branch: usize,
+    plugins: usize,
+    /// スロットごと
+    fx: Vec<FxNeed>,
+}
+
+impl Needs {
+    /// 上限まで(再生用)
+    fn full() -> Self {
+        Needs {
+            tracks: MAX_TRACKS,
+            buses: [true; MAX_TRACKS],
+            graph: crate::data::MAX_GRAPH_NODES + 1,
+            branch: BRANCH_RINGS,
+            plugins: MAX_PLUGINS,
+            fx: (0..MAX_EFFECT_SLOTS).map(|_| FxNeed::Any).collect(),
+        }
+    }
+
+    /// 曲 `data` が使う分だけ
+    fn of(data: &PlaybackData, shared: &Shared) -> Self {
+        let tracks = &data.tracks[..data.tracks.len().min(MAX_TRACKS)];
+        let mut buses = [false; MAX_TRACKS];
+        let targets = tracks.iter().flat_map(|t| {
+            let sends = t.sends.iter().map(|s| s.target);
+            t.output.into_iter().chain(sends)
+        });
+        for b in targets {
+            if let Some(b) = buses.get_mut(b as usize) {
+                *b = true;
+            }
+        }
+        for (b, t) in buses.iter_mut().zip(tracks) {
+            *b |= t.is_bus;
+        }
+        // エフェクトの列(トラックとマスター)と、つながり・オートメーション
+        let chains = || {
+            tracks
+                .iter()
+                .map(|t| (&t.effects, &t.fx_graph, &t.fx_auto))
+                .chain(std::iter::once((
+                    &data.master_effects,
+                    &data.master_fx_graph,
+                    &data.master_fx_auto,
+                )))
+        };
+        let nodes = crate::data::MAX_GRAPH_NODES;
+        let (mut graph, mut branch) = (0, 0);
+        for (effects, plan, _) in chains() {
+            if let Some(g) = plan {
+                graph = graph.max(effects.len().min(nodes) + 1);
+                // 揃えが要るのは、2 本以上の線が合流する所だけ
+                let ends = g.inputs.iter().chain(std::iter::once(&g.output));
+                branch += ends.filter(|i| i.len() > 1).count();
+            }
+        }
+        let mut fx: Vec<FxNeed> = Vec::new();
+        for (effects, _, auto) in chains() {
+            for e in effects.iter() {
+                let slot = e.slot as usize;
+                if fx.len() <= slot {
+                    fx.resize_with(slot + 1, || FxNeed::None);
+                }
+                let external = e.plugin.is_some()
+                    || matches!(
+                        e.params,
+                        EffectParams::External | EffectParams::Convolution(_)
+                    );
+                if !external {
+                    fx[slot] = FxNeed::Of(Box::new(e.params), auto.iter().any(|a| a.0 == e.slot));
+                }
+            }
+        }
+        // プラグインは、曲で使っていないもの(バイパス中)も処理するので、受け渡し口があれば全部
+        let plugins = !Arc::ptr_eq(&shared.plugin_slots, crate::plugins::no_slots());
+        Needs {
+            tracks: tracks.len(),
+            buses,
+            graph,
+            branch: branch.min(BRANCH_RINGS),
+            plugins: if plugins { MAX_PLUGINS } else { 0 },
+            fx,
+        }
+    }
+}
+
 impl Renderer {
     /// 手放す楽器データの送り先を設定する(リアルタイムの出力で使う)
     pub fn with_retire(
@@ -1144,11 +1288,15 @@ impl Renderer {
             c.clear();
         }
         // 遅れの補正で先の位置へ書いてある合流の音も(止めた直前の音が数 ms 残っている)
+        // (書いていない輪は 0 のままなので触らない)
+        let live = std::mem::replace(&mut self.route_live, [0; MAX_TRACKS]);
         for ring in self
             .route_ring
             .iter_mut()
+            .zip(live)
+            .filter_map(|(ring, live)| (live > 0).then_some(ring))
             .chain(std::iter::once(&mut self.master_ring))
-            .chain(self.branch_rings.iter_mut())
+            .chain(self.branch_rings.iter_mut().take(self.branch_used))
         {
             ring[0].fill(0.0);
             ring[1].fill(0.0);
@@ -1171,21 +1319,154 @@ impl Renderer {
         self.retrig.get(track as usize).copied().unwrap_or(true)
     }
 
+    /// 再生用。トラック・エフェクトがどう変わってもオーディオスレッドでアロケーションしないよう、
+    /// 上限の数だけ置き場を持つ。ただし 1 つの大きな領域から切り出すので、触った所だけが実メモリになる
     pub fn new(shared: Arc<Shared>) -> Self {
+        let mut r = Self::build(shared, false);
+        r.fit(&Needs::full());
+        r
+    }
+
+    /// 書き出し・解析用。いまの曲が使うトラック・バス・エフェクトの分だけ置き場を持つ。
+    /// 曲が差し替わったら足りない分をその場で確保するので、オーディオスレッドでは使わない
+    pub fn new_offline(shared: Arc<Shared>) -> Self {
+        let needs = Needs::of(&shared.data.load(), &shared);
+        let mut r = Self::build(shared, true);
+        r.fit(&needs);
+        r
+    }
+
+    /// 置き場のおよその大きさ(バイト)。メモリの見積もり・テスト用
+    #[doc(hidden)]
+    pub fn buffer_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let pairs = [
+            &self.plugin_out,
+            &self.graph_bufs,
+            &self.route_ring,
+            &self.branch_rings,
+        ];
+        let singles = [&self.blk_mono, &self.blk_side, &self.bus_l, &self.bus_r];
+        let samples = pairs
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(std::iter::once(&self.master_ring))
+            .map(|b| b[0].len() + b[1].len())
+            .sum::<usize>()
+            + singles
+                .iter()
+                .flat_map(|v| v.iter())
+                .map(|b| b.len())
+                .sum::<usize>()
+            + self.slow_buf.len();
+        samples * size_of::<f32>()
+            + self.effect_states.iter().map(|s| s.bytes()).sum::<usize>()
+            + self.voices.capacity() * size_of::<Voice>()
+            + self.live_voices.capacity() * size_of::<LiveVoice>()
+            + self.inst_scratch.capacity() * size_of::<glaux_dsp::InstrumentParams>()
+            + self.fx_scratch.capacity() * size_of::<Option<EffectParams>>()
+            + self
+                .plugin_notes
+                .iter()
+                .map(|n| n.capacity() * size_of::<NoteMsg>())
+                .sum::<usize>()
+    }
+
+    /// `n` に足りない置き場を確保する(足りていれば何もしない)。1 つの大きな領域からまとめて切り出す
+    fn fit(&mut self, n: &Needs) {
+        fn grow<T: Default>(v: &mut Vec<T>, len: usize) {
+            if v.len() < len {
+                v.resize_with(len, T::default);
+            }
+        }
+        if self.effect_states.len() < n.fx.len() {
+            self.effect_states
+                .resize_with(n.fx.len(), EffectState::empty);
+        }
+        grow(&mut self.blk_mono, n.tracks);
+        grow(&mut self.blk_side, n.tracks);
+        grow(&mut self.bus_l, n.tracks);
+        grow(&mut self.bus_r, n.tracks);
+        grow(&mut self.route_ring, n.tracks);
+        grow(&mut self.graph_bufs, n.graph);
+        grow(&mut self.branch_rings, n.branch);
+        grow(&mut self.plugin_out, n.plugins);
+        grow(&mut self.inst_scratch, n.tracks);
+        grow(&mut self.fx_scratch, n.fx.len());
+        // 足りない音のバッファと、その長さ
+        let mut bufs: Vec<(&mut ZeroBuf, usize)> = Vec::new();
+        for v in [&mut self.blk_mono, &mut self.blk_side] {
+            bufs.extend(v.iter_mut().take(n.tracks).map(|b| (b, MAX_FRAMES)));
+        }
+        for v in [&mut self.bus_l, &mut self.bus_r] {
+            let buses = v.iter_mut().zip(n.buses).filter(|(_, bus)| *bus);
+            bufs.extend(buses.map(|(b, _)| (b, MAX_FRAMES)));
+        }
+        let routes = self.route_ring.iter_mut().zip(n.buses);
+        bufs.extend(
+            routes
+                .filter(|(_, bus)| *bus)
+                .flat_map(|(b, _)| b.iter_mut())
+                .chain(self.master_ring.iter_mut())
+                .chain(self.branch_rings.iter_mut().take(n.branch).flatten())
+                .map(|b| (b, RING)),
+        );
+        bufs.extend(
+            self.graph_bufs
+                .iter_mut()
+                .take(n.graph)
+                .chain(self.plugin_out.iter_mut().take(n.plugins))
+                .flatten()
+                .map(|b| (b, MAX_FRAMES)),
+        );
+        bufs.retain(|(b, len)| b.len() < *len);
+        // 足りないエフェクトの状態と、その遅延線の長さ
+        let states: Vec<(&mut EffectState, &FxNeed, usize)> = self
+            .effect_states
+            .iter_mut()
+            .zip(&n.fx)
+            .filter_map(|(st, need)| match need {
+                FxNeed::None => None,
+                FxNeed::Any => Some((st, need, EffectState::FULL_BUF)),
+                FxNeed::Of(p, automated) => (!st.holds(p, *automated))
+                    .then(|| (st, need, EffectState::buf_needed(p, *automated))),
+            })
+            .collect();
+        let total = bufs.iter().map(|(_, len)| *len);
+        let total = total.chain(states.iter().map(|(_, _, len)| *len));
+        let mut pool = ZeroPool::new(total.map(ZeroPool::size_of).sum());
+        for (b, len) in bufs {
+            *b = pool.take(len);
+        }
+        for (st, need, len) in states {
+            let buf = pool.take(len);
+            *st = match need {
+                FxNeed::Of(p, automated) => EffectState::for_params_in(p, *automated, buf),
+                FxNeed::Any | FxNeed::None => EffectState::full(buf),
+            };
+        }
+    }
+
+    /// 置き場([`Self::fit`])の前の状態を作る。`slim` = オフライン用
+    fn build(shared: Arc<Shared>, slim: bool) -> Self {
+        // 再生では上限まで確保しておく。オフラインでは要るときに伸ばす
+        let cap = |n: usize| if slim { 0 } else { n };
         // 撥弦の弦の置き場(最初の 1 回だけ確保する。オーディオスレッドより前のここで)
         glaux_dsp::string_pool::init();
+        // 既定の音源も最初の 1 回だけ作る(同じ理由)
+        drop(glaux_dsp::InstrumentParams::default());
         let sr = shared.data.load().sample_rate.max(8_000.0) as f32;
         Renderer {
             shared,
-            voices: Vec::with_capacity(MAX_VOICES + STEAL_RESERVE),
+            voices: Vec::with_capacity(cap(MAX_VOICES + STEAL_RESERVE)),
             audio_voices: Vec::with_capacity(MAX_AUDIO_VOICES),
             next_audio: 0,
-            preview_voices: Vec::with_capacity(MAX_PREVIEW_VOICES),
+            preview_voices: Vec::with_capacity(cap(MAX_PREVIEW_VOICES)),
             last_preview: 0,
-            live_voices: Vec::with_capacity(MAX_LIVE_VOICES),
+            live_voices: Vec::with_capacity(cap(MAX_LIVE_VOICES)),
             retired: None,
             offline: None,
-            live_pending: Vec::with_capacity(MAX_LIVE_EVENTS_PER_BLOCK),
+            live_pending: Vec::with_capacity(cap(MAX_LIVE_EVENTS_PER_BLOCK)),
             live_head: 0,
             live_chunk_start: 0,
             live_prev_ns: None,
@@ -1196,57 +1477,48 @@ impl Renderer {
             live_tail: 0,
             plugins: (0..MAX_PLUGINS).map(|_| None).collect(),
             plugin_notes: (0..MAX_PLUGINS)
-                .map(|_| Vec::with_capacity(MAX_EVENTS))
+                .map(|_| Vec::with_capacity(cap(MAX_EVENTS)))
                 .collect(),
-            plugin_out: (0..MAX_PLUGINS)
-                .map(|_| [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]])
-                .collect(),
-            plugin_pending: Vec::with_capacity(MAX_PENDING_OFFS),
+            plugin_out: Vec::new(),
+            plugin_pending: Vec::with_capacity(cap(MAX_PENDING_OFFS)),
             track_plugin: [None; MAX_TRACKS],
             clock: 0,
             plugin_auto_last: vec![[f32::NAN; MAX_PLUGIN_LANES]; MAX_TRACKS],
-            mod_sent: Vec::with_capacity(MAX_MOD_SENT),
+            mod_sent: Vec::with_capacity(cap(MAX_MOD_SENT)),
             next_note_id: 1,
-            timed: Vec::with_capacity(MAX_TIMED_NOTES),
-            plugin_released: Vec::with_capacity(MAX_PENDING_OFFS),
+            timed: Vec::with_capacity(cap(MAX_TIMED_NOTES)),
+            plugin_released: Vec::with_capacity(cap(MAX_PENDING_OFFS)),
             plugin_choke_at: [u64::MAX; MAX_PLUGINS],
-            // clone で複製すると 0 のバッファを実際に書き写してしまう(64 × 512KB)。1 つずつ確保すれば
-            // ディレイ系を使うまでページは実体化しない
             blk_tick: 0.0,
             blk_tps: 0.0,
-            effect_states: (0..MAX_EFFECT_SLOTS)
-                .map(|_| EffectState::default())
-                .collect(),
+            slim,
+            effect_states: Vec::new(),
             slot_is_fx: [false; MAX_PLUGINS],
             slot_done: [false; MAX_PLUGINS],
-            blk_mono: (0..MAX_TRACKS).map(|_| vec![0.0; MAX_FRAMES]).collect(),
-            blk_side: (0..MAX_TRACKS).map(|_| vec![0.0; MAX_FRAMES]).collect(),
+            blk_mono: Vec::new(),
+            blk_side: Vec::new(),
             blk_direct: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             blk_click: vec![0.0; MAX_FRAMES],
             blk_pos: vec![0; MAX_FRAMES],
             fx_l: vec![0.0; MAX_FRAMES],
-            graph_bufs: (0..=crate::data::MAX_GRAPH_NODES)
-                .map(|_| [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]])
-                .collect(),
+            graph_bufs: Vec::new(),
             fx_r: vec![0.0; MAX_FRAMES],
             mix_l: vec![0.0; MAX_FRAMES],
             mix_r: vec![0.0; MAX_FRAMES],
-            bus_l: (0..MAX_TRACKS).map(|_| vec![0.0; MAX_FRAMES]).collect(),
-            bus_r: (0..MAX_TRACKS).map(|_| vec![0.0; MAX_FRAMES]).collect(),
+            bus_l: Vec::new(),
+            bus_r: Vec::new(),
             pdc_out: [0; MAX_TRACKS],
             pdc_in: [0; MAX_TRACKS],
             pdc_master_in: 0,
             pdc_delay: [0; MAX_TRACKS],
-            route_ring: (0..MAX_TRACKS)
-                .map(|_| [vec![0.0; RING], vec![0.0; RING]])
-                .collect(),
-            master_ring: [vec![0.0; RING], vec![0.0; RING]],
+            route_ring: Vec::new(),
+            route_live: [0; MAX_TRACKS],
+            master_ring: Default::default(),
             ring_pos: 0,
             graph_time: vec![[0; crate::data::MAX_GRAPH_NODES + 2]; MAX_TRACKS + 1],
             graph_ring: vec![[NO_RING; crate::data::MAX_GRAPH_NODES + 2]; MAX_TRACKS + 1],
-            branch_rings: (0..BRANCH_RINGS)
-                .map(|_| [vec![0.0; RING], vec![0.0; RING]])
-                .collect(),
+            branch_rings: Vec::new(),
+            branch_used: 0,
             track_silence: [u32::MAX; MAX_TRACKS],
             auto_cursors: [(0, 0); MAX_TRACKS],
             master_cursor: 0,
@@ -1266,16 +1538,15 @@ impl Renderer {
             ref_ref_w: 0.0,
             ref_cursor: 0,
             ref_last_pos: 0,
-            stretcher: Some(Box::new(glaux_dsp::varispeed::TimeStretcher::new(
-                sr,
-                SLOW_MAX_BLOCK,
-            ))),
-            slow_buf: vec![0.0; SLOW_CHUNK * 2],
+            // 遅い再生は書き出し・解析には無い
+            stretcher: (!slim)
+                .then(|| Box::new(glaux_dsp::varispeed::TimeStretcher::new(sr, SLOW_MAX_BLOCK))),
+            slow_buf: vec![0.0; cap(SLOW_CHUNK * 2)],
             slow_on: false,
             voice_samples: [0; MAX_TRACKS],
             monitor: Default::default(),
-            inst_scratch: vec![glaux_dsp::InstrumentParams::default(); MAX_TRACKS],
-            fx_scratch: vec![None; MAX_EFFECT_SLOTS],
+            inst_scratch: Vec::new(),
+            fx_scratch: Vec::new(),
             next_event: 0,
             last_data: 0,
             prev_tracks: [(0, 0); MAX_TRACKS],
@@ -1483,6 +1754,9 @@ impl Renderer {
             swapped = self.last_data != 0;
             self.last_data = data_addr;
             resync = true;
+            if self.slim {
+                self.fit(&Needs::of(data, &self.shared));
+            }
         }
         let seek = self.shared.seek.swap(NO_SEEK, Ordering::AcqRel);
         if swapped && self.was_playing {
@@ -2531,7 +2805,12 @@ impl Renderer {
             }
         }
         // 読まれなかった送り先(バスでなくなった添字など)の区間を消しておく(古い音が後で出ないように)
-        for ring in self.route_ring.iter_mut() {
+        // 最後に書いてから 1 周した輪は全部 0 なので触らない
+        for (ring, live) in self.route_ring.iter_mut().zip(self.route_live.iter_mut()) {
+            if *live == 0 {
+                continue;
+            }
+            *live = live.saturating_sub(frames as u32);
             for side in ring.iter_mut() {
                 let start = pos % RING;
                 let first = frames.min(RING - start);
@@ -2592,6 +2871,7 @@ impl Renderer {
         for snd in mix.sends.iter().filter(|s| s.pre_fader) {
             let t = snd.target as usize;
             let start = at(self.pdc_in[t]);
+            self.route_live[t] = RING as u32;
             ring_add(
                 &mut self.route_ring[t],
                 start,
@@ -2671,6 +2951,7 @@ impl Renderer {
             Some(b) => {
                 let b = b as usize;
                 let start = at(self.pdc_in[b]);
+                self.route_live[b] = RING as u32;
                 ring_add(
                     &mut self.route_ring[b],
                     start,
@@ -2693,6 +2974,7 @@ impl Renderer {
         for snd in post.iter().filter(|s| !s.pre_fader) {
             let t = snd.target as usize;
             let start = at(self.pdc_in[t]);
+            self.route_live[t] = RING as u32;
             ring_add(
                 &mut self.route_ring[t],
                 start,
@@ -2947,6 +3229,7 @@ impl Renderer {
             data.master_fx_graph.as_ref(),
             self,
         );
+        self.branch_used = self.branch_used.max(next_ring);
         let mut inn = [0u32; MAX_TRACKS];
         let mut master_in = 0u32;
         let (order, n) = process_order(data, ntracks);
@@ -3219,6 +3502,9 @@ impl Renderer {
 
     /// 窓口の受け取り(新しい世代)と返却(外すよう頼まれた・置き換えられた世代)。
     fn exchange_plugins(&mut self) {
+        if self.plugin_out.is_empty() {
+            return; // プラグインの無い曲の書き出し・解析
+        }
         let slots = self.shared.plugin_slots.clone();
         for (i, slot) in slots.iter().enumerate() {
             let remove = slot.remove_requested();
@@ -4819,6 +5105,26 @@ mod tests {
         let out = render_block(&mut r, 48_000);
         assert!(rms(&out) > 1e-4);
         assert_eq!(r.pdc_delay(1), glaux_dsp::convolver::PART as u32);
+        // バイパスしただけなら本体を残し、エフェクトを消したら bank は手放す(鳴っている再生データは持ち続ける)
+        let mut sync = |p: &glaux_core::Project| {
+            bank.sync_with(p, &mut |_| Err("読み直さない".into()), &mut |_| {
+                Err("なし".into())
+            });
+        };
+        let playing = shared.data.load_full();
+        let engine = Arc::downgrade(&playing.conv[0]);
+        drop(again);
+        let mut bypassed = p.clone();
+        bypassed.tracks[0].effects[0].bypass = true;
+        sync(&bypassed);
+        assert_eq!(engine.strong_count(), 2, "bank と再生データ");
+        let mut removed = p.clone();
+        removed.tracks[0].effects.clear();
+        sync(&removed);
+        assert_eq!(engine.strong_count(), 1, "再生データだけ");
+        shared.data.store(Default::default());
+        drop(playing);
+        assert_eq!(engine.strong_count(), 0);
         // IR が無ければ素通し(本体は作らない)
         let mut none = p.clone();
         none.assets.clear();

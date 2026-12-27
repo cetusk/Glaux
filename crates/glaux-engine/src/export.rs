@@ -155,9 +155,13 @@ fn render_serial(
     range: Option<(u64, u64)>,
     master_clip: bool,
 ) -> Result<Vec<f32>, ExportError> {
-    let slots = Arc::new(crate::plugins::new_slots());
     // CLAP の音源・エフェクトがあれば、このスレッドで書き出し専用のインスタンスを作る
     let has_plugins = !crate::plugins::project_plugins(project).is_empty();
+    let slots = if has_plugins {
+        Arc::new(crate::plugins::new_slots())
+    } else {
+        crate::plugins::no_slots().clone()
+    };
     let (offline, data) = if has_plugins {
         let (offline, map) = crate::plugins::OfflinePlugins::create(project, sample_rate, &slots);
         let mut bank = bank.clone();
@@ -201,15 +205,13 @@ fn render_serial(
             .unwrap_or(from);
         sounding.min(from.saturating_sub(preroll)).max(limit)
     });
-    let mut shared = Shared::new(data);
-    shared.plugin_slots = slots;
-    let shared = Arc::new(shared);
+    let shared = Arc::new(Shared::new_offline(data, slots));
     shared.playing.store(true, Ordering::Release);
     shared.no_master_clip.store(!master_clip, Ordering::Release);
     if let Some(start) = start {
         shared.seek.store(start, Ordering::Release);
     }
-    let mut renderer = Renderer::new(shared.clone());
+    let mut renderer = Renderer::new_offline(shared.clone());
 
     const BLOCK: usize = 4096;
     // 安全上限: 曲の終端 + 10 秒(自動停止が先に来るのが通常)。範囲指定なら範囲の終わりまで

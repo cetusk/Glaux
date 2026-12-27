@@ -60,8 +60,13 @@ impl InstrumentParams {
 }
 
 impl Default for InstrumentParams {
+    /// 作るのは最初の 1 回だけで、後は写すだけ(つまみの名前を組み立てて引くのでヒープを使う。
+    /// レンダラがオーディオスレッドで空きを埋めるのに使うため、2 回目からはアロケーションしない)
     fn default() -> Self {
-        crate::params::bake_instrument(None).1
+        static DEFAULT: std::sync::OnceLock<InstrumentParams> = std::sync::OnceLock::new();
+        DEFAULT
+            .get_or_init(|| crate::params::bake_instrument(None).1)
+            .clone()
     }
 }
 

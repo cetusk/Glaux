@@ -178,11 +178,7 @@ fn process(dry: &[f32], chain: &[Effect], knobs: &[Knob], x: &[f64]) -> Vec<f32>
         .collect();
     let mut states: Vec<glaux_dsp::EffectState> = baked
         .iter()
-        .map(|p| {
-            let mut s = glaux_dsp::EffectState::default();
-            s.ensure_kind(p);
-            s
-        })
+        .map(glaux_dsp::EffectState::for_params)
         .collect();
     let mut out = Vec::with_capacity(dry.len() / 2);
     for c in dry.as_chunks::<2>().0 {

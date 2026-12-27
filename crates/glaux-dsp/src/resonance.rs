@@ -6,10 +6,11 @@
 //! 下げる量は、上げるときは速く・戻すときは `release_ms` でゆっくり。
 //!
 //! 遅れは 1 フレーム(1024 サンプル。48kHz で約 21ms)。原音も同じだけ遅らせて混ぜる(遅延補正に申告)。
-//! バッファ・FFT の計画は状態を作るときに用意する(オーディオスレッドではアロケーションしない)。
+//! バッファは状態を作るときに用意する(オーディオスレッドではアロケーションしない)。
+//! FFT の計画と窓は変わらないので、最初の 1 回だけ作って全部の状態で共有する。
 
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// フレームの長さ
 pub const FRAME: usize = 1024;
@@ -65,11 +66,41 @@ impl ResonanceParams {
     }
 }
 
-#[derive(Clone)]
-pub struct ResonanceState {
+/// 変わらない表(FFT の計画と平方根 Hann 窓)。全部の状態で共有する
+struct Tables {
     fft: Arc<dyn Fft<f32>>,
     ifft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
+    /// FFT の作業用に要る長さ
+    scratch: usize,
+}
+
+fn tables() -> &'static Tables {
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FRAME);
+        let ifft = planner.plan_fft_inverse(FRAME);
+        let scratch = fft
+            .get_inplace_scratch_len()
+            .max(ifft.get_inplace_scratch_len());
+        // 平方根 Hann(分析と合成で 2 回掛けると Hann。1/4 ずつずらして重ねると 2 倍になるので後で割る)
+        let window = (0..FRAME)
+            .map(|i| (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FRAME as f32).cos()).sqrt())
+            .collect();
+        Tables {
+            fft,
+            ifft,
+            window,
+            scratch,
+        }
+    })
+}
+
+#[derive(Clone)]
+pub struct ResonanceState {
+    /// 共有の表(状態を作るときに用意済みなので、処理の中では作らない)
+    tables: &'static Tables,
     /// 入力の輪(左右、FRAME)
     input: [Vec<f32>; 2],
     /// 出力の重ね足し(左右、FRAME)
@@ -90,20 +121,9 @@ pub struct ResonanceState {
 
 impl Default for ResonanceState {
     fn default() -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FRAME);
-        let ifft = planner.plan_fft_inverse(FRAME);
-        let scratch = fft
-            .get_inplace_scratch_len()
-            .max(ifft.get_inplace_scratch_len());
-        // 平方根 Hann(分析と合成で 2 回掛けると Hann。1/4 ずつずらして重ねると 2 倍になるので後で割る)
-        let window = (0..FRAME)
-            .map(|i| (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FRAME as f32).cos()).sqrt())
-            .collect();
+        let tables = tables();
         ResonanceState {
-            fft,
-            ifft,
-            window,
+            tables,
             input: [vec![0.0; FRAME], vec![0.0; FRAME]],
             output: [vec![0.0; FRAME], vec![0.0; FRAME]],
             dry: [vec![0.0; FRAME], vec![0.0; FRAME]],
@@ -113,7 +133,7 @@ impl Default for ResonanceState {
                 vec![Complex::new(0.0, 0.0); FRAME],
                 vec![Complex::new(0.0, 0.0); FRAME],
             ],
-            scratch: vec![Complex::new(0.0, 0.0); scratch],
+            scratch: vec![Complex::new(0.0, 0.0); tables.scratch],
             power: vec![0.0; BINS],
             prefix: vec![0.0; BINS + 1],
             logmag: vec![0.0; BINS],
@@ -123,6 +143,21 @@ impl Default for ResonanceState {
 }
 
 impl ResonanceState {
+    /// 状態の大きさ(バイト。共有の表は含まない)
+    pub(crate) fn bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        size_of::<Self>()
+            + [&self.input, &self.output, &self.dry]
+                .iter()
+                .flat_map(|b| b.iter())
+                .chain([&self.power, &self.logmag, &self.reduction])
+                .map(|b| size_of_val(&b[..]))
+                .sum::<usize>()
+            + self.spec.iter().map(|b| size_of_val(&b[..])).sum::<usize>()
+            + size_of_val(&self.scratch[..])
+            + size_of_val(&self.prefix[..])
+    }
+
     pub fn reset(&mut self) {
         for c in 0..2 {
             self.input[c].fill(0.0);
@@ -163,13 +198,15 @@ impl ResonanceState {
     /// 直近 FRAME サンプルを処理して、出力の重ね足しに足す
     fn frame(&mut self, p: &ResonanceParams) {
         let bin_hz = p.sample_rate / FRAME as f32;
+        let tables = self.tables;
         // 分析(輪の中は古い順に pos から)
         for c in 0..2 {
             for k in 0..FRAME {
-                let v = self.input[c][(self.pos + k) % FRAME] * self.window[k];
+                let v = self.input[c][(self.pos + k) % FRAME] * tables.window[k];
                 self.spec[c][k] = Complex::new(v, 0.0);
             }
-            self.fft
+            tables
+                .fft
                 .process_with_scratch(&mut self.spec[c], &mut self.scratch);
         }
         // 左右の大きい方のパワーを時間でなめらかにし(約 50ms)、その対数と累積和
@@ -214,11 +251,12 @@ impl ResonanceState {
                     self.spec[c][FRAME - k] *= g;
                 }
             }
-            self.ifft
+            tables
+                .ifft
                 .process_with_scratch(&mut self.spec[c], &mut self.scratch);
             for k in 0..FRAME {
                 let idx = (self.pos + k) % FRAME;
-                self.output[c][idx] += self.spec[c][k].re * self.window[k] * norm;
+                self.output[c][idx] += self.spec[c][k].re * tables.window[k] * norm;
             }
         }
     }

@@ -60,11 +60,46 @@ fn index_path(plugin_id: &str) -> PathBuf {
         .join(format!("{safe}.json"))
 }
 
-/// 読み込んだ索引(プラグイン → (ファイルの更新時刻, 索引))。検索のたびに JSON を解析し直さない
-#[allow(clippy::type_complexity)]
-static LOADED: std::sync::Mutex<
-    BTreeMap<String, (std::time::SystemTime, std::sync::Arc<IndexFile>)>,
-> = std::sync::Mutex::new(BTreeMap::new());
+/// 読み込んだ索引を持っておくプラグインの数(1 つで数千プリセット分の埋め込みを持つ)
+const MAX_LOADED: usize = 16;
+
+/// 読み込んだ索引((プラグイン, ファイルの更新時刻, 索引)。新しく使った順)。検索のたびに JSON を解析し直さない
+#[derive(Default)]
+struct Loaded(Vec<(String, std::time::SystemTime, std::sync::Arc<IndexFile>)>);
+
+impl Loaded {
+    /// 前に読んだもの(ファイルが変わっていなければ)
+    fn get(
+        &mut self,
+        plugin_id: &str,
+        mtime: std::time::SystemTime,
+    ) -> Option<std::sync::Arc<IndexFile>> {
+        let i = self
+            .0
+            .iter()
+            .position(|(id, at, _)| id == plugin_id && *at == mtime)?;
+        self.0[..=i].rotate_right(1);
+        Some(self.0[0].2.clone())
+    }
+
+    fn remove(&mut self, plugin_id: &str) {
+        self.0.retain(|(id, _, _)| id != plugin_id);
+    }
+
+    /// 覚える(前の版は置き換える)。[`MAX_LOADED`] を超えたら、いちばん使っていないものを捨てる
+    fn insert(
+        &mut self,
+        plugin_id: &str,
+        mtime: std::time::SystemTime,
+        file: std::sync::Arc<IndexFile>,
+    ) {
+        self.remove(plugin_id);
+        self.0.insert(0, (plugin_id.to_owned(), mtime, file));
+        self.0.truncate(MAX_LOADED);
+    }
+}
+
+static LOADED: std::sync::Mutex<Loaded> = std::sync::Mutex::new(Loaded(Vec::new()));
 
 /// 読むだけの索引(ファイルが変わっていなければ前に読んだものを返す)
 fn load_index_shared(plugin_id: &str) -> std::sync::Arc<IndexFile> {
@@ -72,19 +107,13 @@ fn load_index_shared(plugin_id: &str) -> std::sync::Arc<IndexFile> {
         .and_then(|m| m.modified())
         .ok();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if let (Some(t), Some((at, f))) = (mtime, loaded.get(plugin_id)) {
-        if *at == t {
-            return f.clone();
-        }
+    if let Some(f) = mtime.and_then(|t| loaded.get(plugin_id, t)) {
+        return f;
     }
     let f = std::sync::Arc::new(load_index(plugin_id));
     match mtime {
-        Some(t) => {
-            loaded.insert(plugin_id.to_owned(), (t, f.clone()));
-        }
-        None => {
-            loaded.remove(plugin_id);
-        }
+        Some(t) => loaded.insert(plugin_id, t, f.clone()),
+        None => loaded.remove(plugin_id),
     }
     f
 }
@@ -627,6 +656,27 @@ pub fn refine_params(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn loaded_indexes_are_limited_to_the_recently_used() {
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let later = at + Duration::from_secs(1);
+        let file = || std::sync::Arc::new(load_index("org.example.not-indexed"));
+        let mut l = Loaded::default();
+        for k in 0..MAX_LOADED {
+            l.insert(&format!("p{k}"), at, file());
+        }
+        // 使ったものは残り、いちばん使っていないものから捨てる
+        assert!(l.get("p0", at).is_some());
+        l.insert("new", at, file());
+        assert_eq!(l.0.len(), MAX_LOADED);
+        assert!(l.get("p0", at).is_some() && l.get("new", at).is_some());
+        assert!(l.get("p1", at).is_none());
+        // ファイルが変わっていれば読み直し、同じプラグインを二重に持たない
+        assert!(l.get("p0", later).is_none());
+        l.insert("p0", later, file());
+        assert_eq!(l.0.iter().filter(|(id, _, _)| id == "p0").count(), 1);
+    }
 
     #[test]
     fn only_one_index_build_per_plugin_at_a_time() {

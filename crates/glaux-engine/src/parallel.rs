@@ -184,10 +184,11 @@ pub(crate) fn render_whole_with(
 
 /// 描き出し用のレンダラを用意する(再生中の状態から始める)
 fn start(data: PlaybackData, route: OfflineRoute, master_clip: bool) -> (Arc<Shared>, Renderer) {
-    let shared = Arc::new(Shared::new(data));
+    let slots = crate::plugins::no_slots().clone();
+    let shared = Arc::new(Shared::new_offline(data, slots));
     shared.playing.store(true, Ordering::Release);
     shared.no_master_clip.store(!master_clip, Ordering::Release);
-    let r = Renderer::new(shared.clone()).with_offline_route(route);
+    let r = Renderer::new_offline(shared.clone()).with_offline_route(route);
     (shared, r)
 }
 

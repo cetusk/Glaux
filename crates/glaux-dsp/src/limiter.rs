@@ -14,8 +14,17 @@ pub const TP_HALF: usize = 6;
 pub const TP_OS: usize = 4;
 
 /// True Peak の補間係数(窓付き sinc、Kaiser β=7、ITU-R BS.1770 附属書 2 と同じ 4 倍)。
-/// 位相 p(1..4)の係数を x[n - HALF + 1 ..= n + HALF] に掛けると x(n + p/4) になる
-pub fn true_peak_kernel() -> [[f32; 2 * TP_HALF]; TP_OS - 1] {
+/// 位相 p(1..4)の係数を x[n - HALF + 1 ..= n + HALF] に掛けると x(n + p/4) になる。
+/// 最初の 1 回だけ計算して共有する
+pub fn true_peak_kernel() -> &'static TruePeakKernel {
+    static KERNEL: std::sync::OnceLock<TruePeakKernel> = std::sync::OnceLock::new();
+    KERNEL.get_or_init(build_true_peak_kernel)
+}
+
+/// 補間係数の表(位相ごと)
+pub type TruePeakKernel = [[f32; 2 * TP_HALF]; TP_OS - 1];
+
+fn build_true_peak_kernel() -> TruePeakKernel {
     const BETA: f64 = 7.0;
     fn bessel_i0(x: f64) -> f64 {
         let mut sum = 1.0;
@@ -101,7 +110,8 @@ impl LimiterParams {
 
 #[derive(Clone, Debug)]
 pub struct LimiterState {
-    kernel: [[f32; 2 * TP_HALF]; TP_OS - 1],
+    /// 共有の補間係数(状態を作るときに用意済み)
+    kernel: &'static TruePeakKernel,
     /// 入力の履歴(補間用、左右)
     hist: [[f32; 2 * TP_HALF]; 2],
     hist_pos: usize,
@@ -163,7 +173,7 @@ impl LimiterState {
         let mut tp = 0.0f32;
         for c in 0..2 {
             tp = tp.max(at(c, TP_HALF - 1).abs());
-            for phase in &self.kernel {
+            for phase in self.kernel {
                 let mut acc = 0.0;
                 for (k, coef) in phase.iter().enumerate() {
                     acc += coef * at(c, k);
@@ -217,7 +227,7 @@ mod tests {
             let x: Vec<f32> = v.iter().map(|s| if c == 0 { s.0 } else { s.1 }).collect();
             for i in TP_HALF..x.len() - TP_HALF {
                 peak = peak.max(x[i].abs());
-                for phase in &k {
+                for phase in k {
                     let acc: f32 = phase
                         .iter()
                         .enumerate()

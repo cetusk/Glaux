@@ -50,7 +50,7 @@ pub struct EngineHandle {
     /// 入力テスト(録音せずレベルだけ見る)
     monitor: Arc<Mutex<Option<crate::record::Recording>>>,
     /// 入力テストの音を出力で聴くか(入力テストを開き直しても続ける)と、最後に渡した受け口
-    /// (オーディオスレッドで最後の参照が外れて解放されないよう、次に差し替えるまでここで持つ)
+    /// (オーディオスレッドで最後の参照が外れて解放されないよう、使い終わるまでここで持つ)
     listen_on: Arc<AtomicBool>,
     listen_keep: Arc<Mutex<Vec<Arc<crate::render::ListenTap>>>>,
     /// 再生ヘッドの tick 変換・シーク用に最新のテンポマップを持つ
@@ -295,12 +295,13 @@ impl EngineHandle {
         self.reclaim_graveyard();
     }
 
-    /// 差し替えた旧データ(曲・聴き比べの音)のうち、オーディオスレッドが使い終わったものを解放する。
+    /// 差し替えた旧データ(曲・聴き比べの音・入力テストの受け口)のうち、オーディオスレッドが使い終わったものを解放する。
     /// 画面が定期的に呼ぶ読み出し([`take_stats`](Self::take_stats) など)からも呼び、
     /// 次の編集を待たずに片付ける。オーディオスレッドからは呼ばない
     pub fn reclaim_graveyard(&self) {
         reclaim(&self.graveyard);
         reclaim(&self.ab_graveyard);
+        reclaim(&self.listen_keep);
     }
 
     /// アプリから鳴る音の音量(dB)。聴く音量だけで、曲・メーター・書き出しには入らない。-60 以下で無音
@@ -904,17 +905,13 @@ impl EngineHandle {
             }))
         });
         self.shared.listen.store(tap.clone());
-        // 受け口はここ(UI 側のスレッド)で手放す。差し替えた直後はオーディオスレッドがまだ前のものを
-        // 読んでいることがあるので、直近のいくつかは持っておく
-        let mut keep = self
-            .listen_keep
+        // 受け口はここ(UI 側のスレッド)で手放す。いま使っているものと、差し替えた直後でオーディオスレッドが
+        // まだ読んでいるものだけを持っておく(読み終えたら、次の reclaim_graveyard で解放する)
+        self.listen_keep
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        keep.extend(tap);
-        let n = keep.len();
-        if n > 3 {
-            keep.drain(..n - 3);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(tap);
+        reclaim(&self.listen_keep);
     }
 
     pub fn input_monitoring(&self) -> bool {
@@ -1511,6 +1508,27 @@ mod handle_tests {
         drop(reading);
         h.playhead_tick();
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn input_listen_taps_are_kept_only_while_in_use() {
+        let h = handle();
+        let input = || crate::record::Recording::for_test(48_000);
+        let first = input();
+        h.attach_listen(Some(&first));
+        // オーディオスレッドが読んでいる最中のつもり
+        let reading = h.shared.listen.load();
+        let weak = Arc::downgrade(reading.as_ref().expect("受け口がある"));
+        h.attach_listen(Some(&input()));
+        assert_eq!(h.listen_keep.lock().unwrap().len(), 2, "読んでいる間は残す");
+        drop(reading);
+        assert_eq!(weak.strong_count(), 1, "読み手の側では解放されない");
+        h.take_stats();
+        assert_eq!(weak.strong_count(), 0);
+        // いま使っているものだけが残り、聴くのをやめたら何も残らない
+        assert_eq!(h.listen_keep.lock().unwrap().len(), 1);
+        h.attach_listen(None);
+        assert!(h.listen_keep.lock().unwrap().is_empty());
     }
 
     #[test]

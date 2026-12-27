@@ -138,14 +138,27 @@ pub struct FoundProject {
     pub title: String,
 }
 
+/// `project.json` から曲名だけを読むための形。ほかの欄(トラック・ノート・プラグインの状態)は
+/// 読み飛ばし、メモリに組み立てない
+#[derive(serde::Deserialize)]
+struct TitleOnly {
+    #[serde(default)]
+    meta: Option<TitleMeta>,
+}
+
+#[derive(serde::Deserialize)]
+struct TitleMeta {
+    #[serde(default)]
+    title: Option<String>,
+}
+
 fn project_title(dir: &std::path::Path) -> Option<String> {
-    let json = std::fs::read_to_string(dir.join("project.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let json = std::fs::read(dir.join("project.json")).ok()?;
+    let head: TitleOnly = serde_json::from_slice(&json).ok()?;
     Some(
-        v.pointer("/meta/title")
-            .and_then(|t| t.as_str())
-            .unwrap_or(glaux_core::i18n::t("(無題)", "(Untitled)"))
-            .to_owned(),
+        head.meta
+            .and_then(|m| m.title)
+            .unwrap_or_else(|| glaux_core::i18n::t("(無題)", "(Untitled)").to_owned()),
     )
 }
 
@@ -218,6 +231,33 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, "Stage 1");
         assert!(find_projects(&tmp.join("songs/empty").to_string_lossy()).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_title_is_read_without_the_rest_of_the_song() {
+        let tmp = std::env::temp_dir().join(format!("glaux-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let write = |text: &str| std::fs::write(tmp.join("project.json"), text).unwrap();
+        let untitled = glaux_core::i18n::t("(無題)", "(Untitled)");
+        // 本物の曲
+        let json = serde_json::to_string(&glaux_core::Project::new("夜の\"曲\"")).unwrap();
+        write(&json);
+        assert_eq!(project_title(&tmp).as_deref(), Some("夜の\"曲\""));
+        // 曲名が無くても曲として扱う
+        for text in [
+            r#"{"tracks":[1,2]}"#,
+            r#"{"meta":null}"#,
+            r#"{"meta":{"title":null}}"#,
+        ] {
+            write(text);
+            assert_eq!(project_title(&tmp).as_deref(), Some(untitled), "{text}");
+        }
+        // 壊れたファイル・無いフォルダは曲ではない
+        write(&json[..json.len() - 10]);
+        assert_eq!(project_title(&tmp), None);
+        assert_eq!(project_title(&tmp.join("none")), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
