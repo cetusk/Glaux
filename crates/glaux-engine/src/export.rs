@@ -288,18 +288,18 @@ pub fn render_track_note(
         .track(track_id)
         .filter(|t| t.kind == TrackKind::Midi)
         .ok_or(ExportError::Empty)?;
-    let mut p = project.clone();
+    // 曲は写さない(ノートが何万個もある曲で、1 音のたびに全体を複製して捨てていた)。
+    // 鳴らすトラックの設定だけを、ほかに何も無い曲に置く
+    let mut p = Project::new("");
+    p.ppq = project.ppq;
+    p.time_sig_map = project.time_sig_map.clone();
     // 120 BPM 固定(1 秒 = 1920 tick)
     p.tempo_map = TempoMap::new(vec![TempoEvent {
         tick: Tick::ZERO,
         bpm: 120.0,
     }])
     .map_err(|_| ExportError::Empty)?;
-    p.master.effects.clear();
-    p.master.fx_links = None;
-    p.master.automation.clear();
-    p.master.volume_db = 0.0;
-    let mut t = track.clone();
+    let mut t = track.shell();
     t.automation.clear();
     t.mute = false;
     t.solo = false;
@@ -382,27 +382,56 @@ pub fn note_harmonics(
         .collect();
     let wsum: f64 = win.iter().sum::<f64>().max(1e-9);
     let count = (max_mult / step).floor().max(0.0) as usize;
+    let omegas: Vec<f64> = (1..=count)
+        .map(|j| 2.0 * std::f64::consts::PI * f0 * (j as f64 * step) / sample_rate)
+        .collect();
+    let mut windowed = vec![0.0f64; n];
     times
         .iter()
         .map(|t| {
             let start = peak_at.saturating_add((t.max(0.0) * sample_rate) as usize);
-            (1..=count)
-                .map(|j| {
-                    if start + n > samples.len() {
-                        return 0.0;
-                    }
-                    let w = 2.0 * std::f64::consts::PI * f0 * (j as f64 * step) / sample_rate;
-                    let (mut re, mut im) = (0.0f64, 0.0f64);
-                    for (k, x) in samples[start..start + n].iter().enumerate() {
-                        let v = *x as f64 * win[k];
-                        re += v * (w * k as f64).cos();
-                        im -= v * (w * k as f64).sin();
-                    }
-                    (2.0 * (re * re + im * im).sqrt() / wsum) as f32
+            let Some(part) = start.checked_add(n).and_then(|end| samples.get(start..end)) else {
+                return vec![0.0; count];
+            };
+            // 窓は倍数によらないので、時刻ごとに 1 回だけ掛ける
+            for ((w, x), h) in windowed.iter_mut().zip(part).zip(&win) {
+                *w = *x as f64 * h;
+            }
+            omegas
+                .chunks(LANES)
+                .flat_map(|ws| {
+                    let mags = tone_magnitudes(&windowed, ws);
+                    (0..ws.len()).map(move |i| (2.0 * mags[i] / wsum) as f32)
                 })
                 .collect()
         })
         .collect()
+}
+
+/// [`tone_magnitudes`] が 1 度に求める周波数の数
+const LANES: usize = 8;
+
+/// `x` の、角周波数 `omegas`(rad/サンプル、最大 [`LANES`] 個)の成分の大きさ。
+/// 1 サンプルごとに cos・sin を計算せず、単位円の上を回す(掛け算 4 つ)。倍精度なので、最長の
+/// 16384 サンプル回しても誤差は 1e-11 程度
+fn tone_magnitudes(x: &[f64], omegas: &[f64]) -> [f64; LANES] {
+    // 1 サンプルぶんの回転と、今の位置
+    let (mut dc, mut ds) = ([1.0f64; LANES], [0.0f64; LANES]);
+    for ((c, s), w) in dc.iter_mut().zip(&mut ds).zip(omegas) {
+        (*s, *c) = w.sin_cos();
+    }
+    let (mut c, mut s) = ([1.0f64; LANES], [0.0f64; LANES]);
+    let (mut re, mut im) = ([0.0f64; LANES], [0.0f64; LANES]);
+    for v in x {
+        for i in 0..LANES {
+            re[i] += v * c[i];
+            im[i] -= v * s[i];
+            let nc = c[i] * dc[i] - s[i] * ds[i];
+            s[i] = s[i] * dc[i] + c[i] * ds[i];
+            c[i] = nc;
+        }
+    }
+    std::array::from_fn(|i| (re[i] * re[i] + im[i] * im[i]).sqrt())
 }
 
 /// プロジェクトを 16bit ステレオ WAV に書き出す。返り値は書き出した秒数。
@@ -1262,8 +1291,143 @@ mod tests {
 }
 
 #[cfg(test)]
+mod track_note_tests {
+    use super::*;
+    use crate::data::SampleBank;
+    use glaux_core::{ClipContent, Tick, TrackKind};
+
+    /// 曲を丸ごと写してから 1 音だけにする作り方(軽い曲で描く前のもの)
+    fn from_whole_song(project: &Project, i: usize, pitch: u8, secs: f64) -> Vec<f32> {
+        let mut p = project.clone();
+        p.tempo_map = glaux_core::TempoMap::constant(120.0).unwrap();
+        p.master.effects.clear();
+        p.master.fx_links = None;
+        p.master.automation.clear();
+        p.master.volume_db = 0.0;
+        let mut t = p.tracks[i].clone();
+        t.automation.clear();
+        (t.mute, t.solo, t.volume_db, t.pan) = (false, false, 0.0, 0.0);
+        let dur = (secs * 1920.0) as u64;
+        let mut clip = glaux_core::Clip::new_midi(
+            glaux_core::ClipId::new(),
+            "test",
+            Tick::ZERO,
+            Tick(dur + 1920),
+        );
+        clip.notes_mut().unwrap().push(glaux_core::Note {
+            locked: false,
+            id: glaux_core::NoteId::parse("nt_audition").unwrap(),
+            pos: Tick::ZERO,
+            dur: Tick(dur),
+            pitch,
+            vel: 100,
+            articulation: Default::default(),
+            pitch_curve: vec![],
+            glide_ms: None,
+            vibrato: None,
+            volume_curve: vec![],
+            brightness_curve: vec![],
+            condition: None,
+        });
+        t.clips = vec![clip];
+        p.tracks = vec![t];
+        render_inner(&p, 48_000.0, &SampleBank::default(), None, true)
+            .unwrap()
+            .chunks(2)
+            .map(|c| (c[0] + c[1]) * 0.5)
+            .collect()
+    }
+
+    /// 曲を写さずに描いた 1 音が、曲を丸ごと写したときとビット単位で同じ(デモ曲の全トラック)
+    #[test]
+    fn audition_equals_the_whole_song_copy() {
+        let mut p = Project::from_json(include_str!("../../../app/src-tauri/demo/CyberNeon.json"))
+            .expect("デモ曲");
+        p.master.volume_db = -5.0;
+        let mut checked = 0;
+        for (i, t) in p.tracks.iter().enumerate() {
+            if t.kind != TrackKind::Midi {
+                continue;
+            }
+            let want = from_whole_song(&p, i, 48, 0.4);
+            let got = render_track_note(&p, &t.id, 48, 100, 0.4, 48_000.0, &SampleBank::default())
+                .unwrap();
+            assert_eq!(got.len(), want.len(), "{}", t.name);
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{}",
+                t.name
+            );
+            checked += 1;
+        }
+        assert!(checked >= 3);
+        // 元の曲は変えない
+        assert!(p.tracks.iter().any(
+            |t| matches!(&t.clips[0].content, ClipContent::Midi { notes, .. } if notes.len() > 1)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod harmonics_tests {
     use super::note_harmonics;
+
+    /// 回して求めた値が、1 サンプルごとに cos・sin を計算した値と合う(窓の長さの両端・割り切れない個数でも)
+    #[test]
+    fn recurrence_matches_direct_sin_cos() {
+        let sr = 48_000.0;
+        let mut r = 1u32;
+        let x: Vec<f32> = (0..60_000)
+            .map(|i| {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                let noise = r as f32 / u32::MAX as f32 - 0.5;
+                ((i as f32 * 0.03).sin() * 0.6 + noise * 0.3) * (-(i as f32) / 30_000.0).exp()
+            })
+            .collect();
+        // (高さ, 刻み, 倍数の上限): 窓が 16384 点・ふつう・256 点になる高さ
+        for (f0, step, max) in [(20.0, 0.5, 40.0), (220.0, 0.5, 10.3), (6000.0, 1.0, 3.0)] {
+            let times = [0.0, 0.3, 100.0];
+            let got = note_harmonics(&x, sr, f0, &times, step, max);
+            let n = ((sr / f0) * 8.0).round().clamp(256.0, 16384.0) as usize;
+            let win: Vec<f64> = (0..n)
+                .map(|k| 0.5 - 0.5 * (std::f64::consts::TAU * k as f64 / n as f64).cos())
+                .collect();
+            let wsum: f64 = win.iter().sum();
+            let hop = (n / 4).max(1);
+            let energy =
+                |i: usize| -> f64 { x[i..i + n].iter().map(|v| (*v as f64).powi(2)).sum() };
+            let mut peak = (0usize, -1.0f64);
+            for i in (0..=x.len() - n).step_by(hop) {
+                let e = energy(i);
+                if e > peak.1 {
+                    peak = (i, e);
+                }
+            }
+            for (t, row) in times.iter().zip(&got) {
+                let start = peak.0 + (t * sr) as usize;
+                assert_eq!(row.len(), (max / step).floor() as usize);
+                for (j, g) in row.iter().enumerate() {
+                    let want = if start + n > x.len() {
+                        0.0
+                    } else {
+                        let w = std::f64::consts::TAU * f0 * ((j + 1) as f64 * step) / sr;
+                        let (mut re, mut im) = (0.0f64, 0.0f64);
+                        for k in 0..n {
+                            let v = x[start + k] as f64 * win[k];
+                            re += v * (w * k as f64).cos();
+                            im -= v * (w * k as f64).sin();
+                        }
+                        (2.0 * (re * re + im * im).sqrt() / wsum) as f32
+                    };
+                    assert!((g - want).abs() < 1e-7, "{f0}Hz {j}: {g} / {want}");
+                }
+            }
+        }
+    }
 
     /// 基音と半分の強さの 2 倍音の音: 1 倍 ≒ 1、1.5 倍 ≒ 0、2 倍 ≒ 0.5(いちばん大きい所から測る)
     #[test]

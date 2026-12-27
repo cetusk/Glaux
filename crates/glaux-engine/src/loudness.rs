@@ -56,22 +56,6 @@ pub fn true_peak_frames(stereo: &[f32]) -> Vec<f32> {
     .concat()
 }
 
-/// `block` フレームごとの True Peak の最大(リニア。最後の区間は短いことがある)
-pub fn true_peak_blocks(stereo: &[f32], block: usize) -> Vec<f32> {
-    let k = kernel();
-    let n = stereo.len() / 2;
-    let block = block.max(1);
-    par_ranges(n.div_ceil(block), |r| {
-        r.map(|b| {
-            (b * block..((b + 1) * block).min(n))
-                .map(|i| peak_at(stereo, k, i))
-                .fold(0.0f32, f32::max)
-        })
-        .collect::<Vec<_>>()
-    })
-    .concat()
-}
-
 /// 全体の True Peak(dBTP)
 pub fn true_peak_db(stereo: &[f32]) -> f64 {
     let k = kernel();
@@ -83,19 +67,19 @@ pub fn true_peak_db(stereo: &[f32]) -> f64 {
     20.0 * (p as f64).max(1e-9).log10()
 }
 
-/// PSR(ピークと短期ラウドネスの差)の最小値(dB)。短期ラウドネスは 1 秒ごと(3 秒窓)の値、
-/// ピークは同じ 3 秒窓(1 秒ごとの区間 3 つ)の True Peak。無音に近い所(-60 LUFS 未満)は除く。測れなければ None
-pub fn psr_min_db(stereo: &[f32], sample_rate: f64, short_term_lufs: &[f64]) -> Option<f64> {
-    let tp = true_peak_blocks(stereo, (sample_rate as usize).max(1));
+/// PSR(ピークと短期ラウドネスの差)の最小値(dB)。`short_term_lufs` は 1 秒ごと(3 秒窓)の短期ラウドネス、
+/// `peaks` は 1 秒ごとの区間の True Peak(リニア)。ピークは同じ 3 秒窓(区間 3 つ)の最大を使う。
+/// 無音に近い所(-60 LUFS 未満)は除く。測れなければ None
+pub fn psr_min_db(peaks: &[f64], short_term_lufs: &[f64]) -> Option<f64> {
     short_term_lufs
         .iter()
         .enumerate()
         .filter(|(_, st)| **st > -60.0)
         .filter_map(|(k, st)| {
-            let end = (k + 1).min(tp.len());
+            let end = (k + 1).min(peaks.len());
             let start = end.saturating_sub(3);
-            let p = tp[start..end].iter().copied().fold(0.0f32, f32::max);
-            (p > 0.0).then(|| 20.0 * (p as f64).log10() - st)
+            let p = peaks[start..end].iter().copied().fold(0.0f64, f64::max);
+            (p > 0.0).then(|| 20.0 * p.log10() - st)
         })
         .reduce(f64::min)
 }

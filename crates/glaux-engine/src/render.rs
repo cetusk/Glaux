@@ -732,6 +732,30 @@ const NO_RING: u8 = u8::MAX;
 trait Buf: std::ops::DerefMut<Target = [f32]> {}
 impl<T: std::ops::DerefMut<Target = [f32]>> Buf for T {}
 
+/// 止めている間、出てくる音がこれ以下なら「鳴っていない」とみなす(-120 dBFS)
+const IDLE_PEAK: f32 = 1e-6;
+
+/// 負荷の計に、`t` からの経過時間を足す
+fn add_elapsed(sum: &AtomicU64, t: std::time::Instant) {
+    sum.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// 音がどのサンプルでも [`IDLE_PEAK`] 以下か
+fn is_quiet(l: &[f32], r: &[f32]) -> bool {
+    l.iter().chain(r).all(|v| v.abs() <= IDLE_PEAK)
+}
+
+/// 残響が確実に消えるまでの猶予(秒)。これを超えて無音ならエフェクトの処理を省く
+/// (畳み込みリバーブの IR は最長 8 秒なので、それがあれば長めに待つ)
+fn tail_secs(effects: &[crate::data::BakedEffect]) -> f32 {
+    let conv = |e: &crate::data::BakedEffect| matches!(e.params, EffectParams::Convolution(_));
+    if effects.iter().any(conv) {
+        9.0
+    } else {
+        4.0
+    }
+}
+
 /// 輪状バッファの `start` から(折り返して)左右の音を `amp` 倍して足す
 fn ring_add<B: Buf>(ring: &mut [B; 2], start: usize, l: &[f32], r: &[f32], amp: f32) {
     let n = ring[0].len();
@@ -996,6 +1020,16 @@ pub struct Renderer {
     route_ring: Vec<[ZeroBuf; 2]>,
     /// 送り先ごとの、書いた音が輪に残っている長さ(0 なら全部 0 なので触らない)
     route_live: [u32; MAX_TRACKS],
+    /// 送り先ごとの、このブロックの区間を取り出して(0 に戻して)から誰も書いていないか。
+    /// そうなら区間はもう 0 なので、最後にもう一度消さない
+    route_taken: [bool; MAX_TRACKS],
+    /// テスト用: 輪の区間を消した回数(取り出しのついでは含めない)と、止めている間に休んだブロックの数
+    #[cfg(test)]
+    route_clears: usize,
+    #[cfg(test)]
+    idle_blocks: usize,
+    /// 止めている間、出てくる音が消えてからの長さ(サンプル)
+    idle_quiet: u64,
     master_ring: [ZeroBuf; 2],
     ring_pos: usize,
     /// エフェクトの分岐の遅れ揃え: つながりごと(トラック + マスター)の各ノードの出口の時刻と、
@@ -1513,6 +1547,12 @@ impl Renderer {
             pdc_delay: [0; MAX_TRACKS],
             route_ring: Vec::new(),
             route_live: [0; MAX_TRACKS],
+            route_taken: [false; MAX_TRACKS],
+            #[cfg(test)]
+            route_clears: 0,
+            #[cfg(test)]
+            idle_blocks: 0,
+            idle_quiet: 0,
             master_ring: Default::default(),
             ring_pos: 0,
             graph_time: vec![[0; crate::data::MAX_GRAPH_NODES + 2]; MAX_TRACKS + 1],
@@ -1590,7 +1630,7 @@ impl Renderer {
     /// `out` はインターリーブされた出力バッファ。
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         flush_denormals();
-        let t0 = std::time::Instant::now();
+        let t0 = self.stopwatch();
         let was_playing = self.was_playing;
         // プラグインのバッファ長を超えないよう、長いブロックは分けて処理する。
         // 音色・エフェクトのオートメーションは処理単位の頭で評価するので、それがある曲では
@@ -1628,7 +1668,10 @@ impl Renderer {
             .live_voice_count
             .store(self.live_voices.len() as u32, Ordering::Relaxed);
 
-        // 負荷統計(ロック・アロケーションなし)
+        // 負荷統計(ロック・アロケーションなし。書き出し・解析では測らない)
+        let Some(t0) = t0 else {
+            return;
+        };
         let sr = self.shared.data.load().sample_rate.max(1.0);
         let frames = out.len() / channels.max(1);
         let budget = (frames as f64 / sr * 1e9) as u64;
@@ -1650,6 +1693,12 @@ impl Renderer {
             }
         }
         self.last_call = Some(t0);
+    }
+
+    /// 負荷を測るときの今の時刻。書き出し・解析では負荷の表示が無いので時計を見ない(None)
+    #[inline]
+    fn stopwatch(&self) -> Option<std::time::Instant> {
+        (!self.slim).then(std::time::Instant::now)
     }
 
     /// 遅い再生(音程そのまま): 曲をふつうに描いてから [`glaux_dsp::varispeed::TimeStretcher`] で伸ばす。
@@ -2115,12 +2164,13 @@ impl Renderer {
                     continue;
                 };
                 // 音源(やバイパス中のエフェクト)には音声を入れない
-                let t = std::time::Instant::now();
+                let t = (!self.slim).then(std::time::Instant::now);
                 p.clap.clear_input(frames);
                 p.clap.process(frames, &self.plugin_notes[slot]);
-                let ns = t.elapsed().as_nanos() as u64;
-                if let Some(ti) = self.track_plugin.iter().position(|s| *s == Some(slot)) {
-                    self.shared.stats.track_ns[ti].fetch_add(ns, Ordering::Relaxed);
+                if let Some(t) = t {
+                    if let Some(ti) = self.track_plugin.iter().position(|s| *s == Some(slot)) {
+                        add_elapsed(&self.shared.stats.track_ns[ti], t);
+                    }
                 }
                 let [ol, or] = &mut self.plugin_out[slot];
                 match p.clap.output() {
@@ -2136,13 +2186,53 @@ impl Renderer {
             }
         }
 
+        // 止めていて、鳴らすものも残っている音も無いか(プラグインだけは処理を続ける)
+        let can_rest = any_plugin
+            && !self.slim
+            && !playing
+            && !resync
+            && self.preview_voices.is_empty()
+            && self.live_voices.is_empty()
+            && self.timed.is_empty()
+            && self.live_tail == 0
+            && self.plugin_pending.is_empty()
+            && !self.click.active;
+        // 音源のプラグインが鳴っているか(プラグインの画面の鍵盤は、止めている間も Glaux を通らずに鳴る)
+        let plugin_sound = any_plugin
+            && self.track_plugin.iter().flatten().any(|&s| {
+                let [l, r] = &self.plugin_out[s];
+                !is_quiet(&l[..frames], &r[..frames])
+            });
+        if can_rest && !plugin_sound && self.idle_quiet > 0 {
+            let tail = std::iter::once(&data.master_effects)
+                .chain(data.tracks.iter().map(|t| &t.effects))
+                .map(|e| tail_secs(e))
+                .fold(0.0, f32::max);
+            if self.idle_quiet as f32 >= tail * sr {
+                // 残響も消えてから十分たった: エフェクトのプラグインに無音を通すだけにして、
+                // 発音・トラックとマスターのチェーン・遅延補正を省く。
+                // エフェクトが自分から音を出したら、次のブロックからふつうの処理に戻る
+                if !self.keep_effects_alive(frames) {
+                    self.idle_quiet = 0;
+                }
+                #[cfg(test)]
+                {
+                    self.idle_blocks += 1;
+                }
+                self.last_tick = data.sample_to_tick(self.pos);
+                self.clock += frames as u64;
+                self.publish_pos(frames);
+                return;
+            }
+        }
+
         // 1. フレームごとに発音し、トラックごとの合算(エフェクト前)をブロック用のバッファに溜める
         let ntracks = data.tracks.len().min(MAX_TRACKS);
         // トラックごとのモノ合算(エフェクト前)。毎フレーム消すのは使っているトラックの分だけ
         // (それより後ろのトラックの値は写さないので消さなくてよい)
         let mut track_mono = [0.0f32; MAX_TRACKS];
         let mut track_side = [0.0f32; MAX_TRACKS];
-        let t_voices = std::time::Instant::now();
+        let t_voices = self.stopwatch();
         self.voice_samples = [0; MAX_TRACKS];
         for frame in 0..frames {
             // ループ終端に達したら区間頭へ。発音中の音は note_off でリリースに回し
@@ -2655,29 +2745,36 @@ impl Renderer {
         }
 
         // 発音にかかった時間を、トラックごとに鳴らした声の数で按分する
-        let voice_ns = t_voices.elapsed().as_nanos() as u64;
-        let total: u64 = self.voice_samples.iter().map(|c| *c as u64).sum();
-        for (ti, c) in self.voice_samples.iter().enumerate().take(ntracks) {
-            if let Some(ns) = (voice_ns * *c as u64)
-                .checked_div(total)
-                .filter(|ns| *ns > 0)
-            {
-                self.shared.stats.track_ns[ti].fetch_add(ns, Ordering::Relaxed);
+        if let Some(t) = t_voices {
+            let voice_ns = t.elapsed().as_nanos() as u64;
+            let total: u64 = self.voice_samples.iter().map(|c| *c as u64).sum();
+            for (ti, c) in self.voice_samples.iter().enumerate().take(ntracks) {
+                if let Some(ns) = (voice_ns * *c as u64)
+                    .checked_div(total)
+                    .filter(|ns| *ns > 0)
+                {
+                    self.shared.stats.track_ns[ti].fetch_add(ns, Ordering::Relaxed);
+                }
             }
         }
 
         // 2. トラックごとに エフェクトチェーン → 音量/パン(ブロック単位。CLAP エフェクトもここで通す)
         self.process_track_chains(data, frames, ntracks, sr);
         // 3. マスターのエフェクト → マスター音量 → ソフトクリップ
-        let t_master = std::time::Instant::now();
-        self.process_master(data, frames, sr, out, channels);
-        self.shared
-            .stats
-            .master_ns
-            .fetch_add(t_master.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t_master = self.stopwatch();
+        let peak = self.process_master(data, frames, sr, out, channels);
+        if let Some(t) = t_master {
+            add_elapsed(&self.shared.stats.master_ns, t);
+        }
         // 4. 鳴っていないトラックのエフェクトも毎ブロック無音で処理する(処理を呼ばれないと、
         //    画面を開くときに音声処理側の応答を待って固まるプラグインがある: Surge XT Effects)
         self.keep_effects_alive(frames);
+        // 止めている間、出てくる音が消えてからの長さ(十分続いたら次のブロックから休む)
+        self.idle_quiet = if can_rest && !plugin_sound && peak <= IDLE_PEAK {
+            self.idle_quiet.saturating_add(frames as u64)
+        } else {
+            0
+        };
 
         // 曲が終わって余韻も消えたら自動停止(ループ中・録音中は止めない)
         let tail = (TAIL_SECS * data.sample_rate) as u64;
@@ -2724,6 +2821,7 @@ impl Renderer {
             &self.blk_direct[1][..frames],
             1.0,
         );
+        self.route_taken = [false; MAX_TRACKS];
         let (order, n) = process_order(data, ntracks);
         for &ti in &order[..n] {
             let ti = ti as usize;
@@ -2735,12 +2833,15 @@ impl Renderer {
                 self.track_plugin[ti]
             };
             let any = if mix.is_bus {
-                ring_take(
-                    &mut self.route_ring[ti],
-                    pos,
-                    &mut self.bus_l[ti][..frames],
-                    &mut self.bus_r[ti][..frames],
-                );
+                let (bl, br) = (&mut self.bus_l[ti][..frames], &mut self.bus_r[ti][..frames]);
+                if self.route_live[ti] > 0 {
+                    ring_take(&mut self.route_ring[ti], pos, bl, br);
+                    self.route_taken[ti] = true;
+                } else {
+                    // 何も届いていない(輪は全部 0)
+                    bl.fill(0.0);
+                    br.fill(0.0);
+                }
                 // 書き出しを並べて描くとき: 入口の音を取っておく(このバスは後でまとめて鳴らす)か、
                 // ほかで描いた入口の音を足す
                 if let Some(off) = self.offline.as_deref_mut() {
@@ -2782,10 +2883,11 @@ impl Renderer {
                 }
                 any
             };
-            let t = std::time::Instant::now();
+            let t = self.stopwatch();
             self.track_block(data, ti, mix, pslot, any, frames, sr, &mut fl, &mut fr);
-            self.shared.stats.track_ns[ti]
-                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some(t) = t {
+                add_elapsed(&self.shared.stats.track_ns[ti], t);
+            }
         }
         ring_take(
             &mut self.master_ring,
@@ -2805,12 +2907,24 @@ impl Renderer {
             }
         }
         // 読まれなかった送り先(バスでなくなった添字など)の区間を消しておく(古い音が後で出ないように)
-        // 最後に書いてから 1 周した輪は全部 0 なので触らない
-        for (ring, live) in self.route_ring.iter_mut().zip(self.route_live.iter_mut()) {
+        // 最後に書いてから 1 周した輪は全部 0、取り出した後に書かれていない区間も 0 なので触らない
+        for ((ring, live), taken) in self
+            .route_ring
+            .iter_mut()
+            .zip(self.route_live.iter_mut())
+            .zip(self.route_taken)
+        {
             if *live == 0 {
                 continue;
             }
             *live = live.saturating_sub(frames as u32);
+            if taken {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.route_clears += 1;
+            }
             for side in ring.iter_mut() {
                 let start = pos % RING;
                 let first = frames.min(RING - start);
@@ -2840,13 +2954,7 @@ impl Renderer {
         fl: &mut [f32],
         fr: &mut [f32],
     ) -> bool {
-        // 残響テールが確実に消えるまでの猶予(これを超えて無音ならチェーンごと省く)
-        // (畳み込みリバーブの IR は最長 8 秒なので、それがあるトラックは長めに待つ)
-        let long_tail = mix
-            .effects
-            .iter()
-            .any(|e| matches!(e.params, EffectParams::Convolution(_)));
-        let tail_limit = ((if long_tail { 9.0 } else { 4.0 }) * sr) as u32;
+        let tail_limit = (tail_secs(&mix.effects) * sr) as u32;
         let silent_before = self.track_silence[ti];
         self.track_silence[ti] = if any {
             0
@@ -2872,6 +2980,7 @@ impl Renderer {
             let t = snd.target as usize;
             let start = at(self.pdc_in[t]);
             self.route_live[t] = RING as u32;
+            self.route_taken[t] = false;
             ring_add(
                 &mut self.route_ring[t],
                 start,
@@ -2952,6 +3061,7 @@ impl Renderer {
                 let b = b as usize;
                 let start = at(self.pdc_in[b]);
                 self.route_live[b] = RING as u32;
+                self.route_taken[b] = false;
                 ring_add(
                     &mut self.route_ring[b],
                     start,
@@ -2975,6 +3085,7 @@ impl Renderer {
             let t = snd.target as usize;
             let start = at(self.pdc_in[t]);
             self.route_live[t] = RING as u32;
+            self.route_taken[t] = false;
             ring_add(
                 &mut self.route_ring[t],
                 start,
@@ -3282,7 +3393,9 @@ impl Renderer {
     }
 
     /// このブロックで処理しなかった CLAP エフェクトに無音を通す(出力は捨てる)。
-    fn keep_effects_alive(&mut self, frames: usize) {
+    /// 通したエフェクトがどれも音を出さなかったら true
+    fn keep_effects_alive(&mut self, frames: usize) -> bool {
+        let mut quiet = true;
         for slot in 0..MAX_PLUGINS {
             if !self.slot_is_fx[slot] || self.slot_done[slot] {
                 continue;
@@ -3291,7 +3404,26 @@ impl Renderer {
             if let Some(p) = self.plugins[slot].as_mut() {
                 p.clap.clear_input(frames);
                 p.clap.process(frames, notes);
+                if let Some((l, r)) = p.clap.output() {
+                    quiet &= is_quiet(&l[..frames], &r[..frames]);
+                }
             }
+        }
+        quiet
+    }
+
+    /// テスト用: 止めている間に、発音とチェーンを省いたブロックの数
+    #[cfg(test)]
+    pub(crate) fn idle_blocks(&self) -> usize {
+        self.idle_blocks
+    }
+
+    /// テスト用: Glaux の知らないところでプラグインに音を鳴らさせる(プラグインの画面の鍵盤の代わり)
+    #[cfg(test)]
+    pub(crate) fn poke_plugin(&mut self, slot: usize, msg: NoteMsg) {
+        if let Some(Some(p)) = self.plugins.get_mut(slot) {
+            p.clap.clear_input(16);
+            p.clap.process(16, &[msg]);
         }
     }
 
@@ -3304,7 +3436,6 @@ impl Renderer {
             .map(|p| p.clap.frames_processed())
     }
 
-    /// マスターのエフェクト → マスター音量 → ソフトクリップ → 出力。
     /// 参考曲を聴いている(参考曲・重ね)ときの参考曲の終わり。聴いていなければ 0
     fn reference_end(&self, data: &PlaybackData) -> u64 {
         match RefMode::from_code(self.shared.ref_mode.load(Ordering::Relaxed)) {
@@ -3339,6 +3470,8 @@ impl Renderer {
         (l, r)
     }
 
+    /// マスターのエフェクト → マスター音量 → ソフトクリップ → 出力。
+    /// 返すのはピーク(クリックを含む。聴き方の切り替え・アプリの音量の前)
     fn process_master(
         &mut self,
         data: &PlaybackData,
@@ -3346,7 +3479,7 @@ impl Renderer {
         sr: f32,
         out: &mut [f32],
         channels: usize,
-    ) {
+    ) -> f32 {
         let clip = !self.shared.no_master_clip.load(Ordering::Relaxed);
         let mut l = std::mem::take(&mut self.mix_l);
         let mut r = std::mem::take(&mut self.mix_r);
@@ -3367,6 +3500,8 @@ impl Renderer {
         }
         let mut peak = 0.0f32;
         let k = gain_smooth_coef(sr);
+        // 書き出し・解析では、相関・ゴニオメーター・ラウドネス用の音を測らない
+        let metering = self.shared.monitor.metering();
         let (mon_mode, xfeed) = self.shared.monitor.get();
         let speaker = self.shared.monitor.speaker();
         let monitoring = mon_mode != crate::monitor::MonitorMode::Stereo
@@ -3466,7 +3601,9 @@ impl Renderer {
                 }
             }
             // メーター・相関はミックスそのもの(聴き方の切り替えの前)で測る
-            self.monitor.measure(&self.shared.monitor, ol, or, sr);
+            if metering {
+                self.monitor.measure(&self.shared.monitor, ol, or, sr);
+            }
             peak = peak.max((ol + click).abs()).max((or + click).abs());
             let (ol, or) = if monitoring {
                 self.monitor.apply(mon_mode, xfeed, speaker, ol, or, sr)
@@ -3495,9 +3632,12 @@ impl Renderer {
             }
         }
         Levels::note(&self.shared.levels.master, peak);
-        self.monitor.publish(&self.shared.monitor);
+        if metering {
+            self.monitor.publish(&self.shared.monitor);
+        }
         self.mix_l = l;
         self.mix_r = r;
+        peak
     }
 
     /// 窓口の受け取り(新しい世代)と返却(外すよう頼まれた・置き換えられた世代)。
@@ -4139,8 +4279,11 @@ impl Renderer {
         let sh = &self.shared;
         sh.pos.store(self.pos, Ordering::Release);
         sh.block_frames.store(frames as u32, Ordering::Release);
-        sh.pos_nanos
-            .store(sh.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        // 書き出し・解析では、聞こえている位置([`Shared::audible_pos`])を誰も見ない
+        if !self.slim {
+            sh.pos_nanos
+                .store(sh.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+        }
     }
 
     /// ライブ演奏キューを取り出して発音・消音する(アロケーションなし)。
@@ -5280,6 +5423,93 @@ mod tests {
         grouped.tracks[2].volume_db = 0.0;
         grouped.tracks[2].mute = true;
         assert!(rms(&render_project(&grouped, 20)) < 1e-6);
+    }
+
+    /// 送り先の輪は、バスが取り出した区間を重ねて消さない(バスが無ければ 1 度も消さない)。
+    /// 読まれないまま残った音(バスを外した後の、遅延補正で先に書いた分)は 1 周するうちに必ず消える
+    #[test]
+    fn route_rings_are_cleared_only_when_something_was_left_unread() {
+        let play = |p: &glaux_core::Project| {
+            let shared = Arc::new(Shared::new((*build(p)).clone()));
+            shared.playing.store(true, Ordering::Release);
+            let mut r = Renderer::new(shared.clone());
+            for _ in 0..50 {
+                let _ = render_block(&mut r, 480);
+            }
+            (shared, r)
+        };
+        // バス無し
+        let (_, r) = play(&two_pads());
+        assert_eq!(r.route_clears, 0);
+        assert!(r.route_live.iter().all(|v| *v == 0));
+        // バスあり(片方のトラックに遅れのあるエフェクトがあり、もう片方の音は先の位置に書かれる)
+        let mut p = with_buses(2);
+        let (b0, b1) = (p.tracks[2].id.clone(), p.tracks[3].id.clone());
+        for t in &mut p.tracks[..2] {
+            t.output = Some(b0.clone());
+        }
+        p.tracks[2].output = Some(b1);
+        p.tracks[0].effects.push(glaux_core::Effect::builtin(
+            glaux_core::FxId::new(),
+            "limiter",
+        ));
+        let (shared, mut r) = play(&p);
+        assert_eq!(r.route_clears, 0, "受けた音はバスが取り出している");
+        assert!(r.route_live[2] > 0 && r.route_live[3] > 0);
+        // バスを外す: 先の位置に書いた音が読まれずに残る → 消していく
+        let mut q = p.clone();
+        q.tracks.truncate(2);
+        for t in &mut q.tracks {
+            t.output = None;
+        }
+        shared.data.store(build(&q));
+        for _ in 0..RING / 480 + 2 {
+            let _ = render_block(&mut r, 480);
+        }
+        assert!(r.route_clears > 0);
+        assert!(r.route_live.iter().all(|v| *v == 0));
+        for ring in &r.route_ring {
+            assert!(ring.iter().all(|side| side.iter().all(|v| *v == 0.0)));
+        }
+        let cleared = r.route_clears;
+        let _ = render_block(&mut r, 480);
+        assert_eq!(r.route_clears, cleared, "1 周したら触らない");
+    }
+
+    /// 書き出し・解析用のレンダラは時計を見ず、負荷・メーターを測らない(再生用と同じ音を出す)
+    #[test]
+    fn offline_renderer_skips_load_and_metering() {
+        let mut p = with_buses(1);
+        let bus = p.tracks[2].id.clone();
+        p.tracks[0].output = Some(bus);
+        let data = build(&p);
+        let slots = crate::plugins::no_slots().clone();
+        let off = Arc::new(Shared::new_offline((*data).clone(), slots));
+        let live = Arc::new(Shared::new((*data).clone()));
+        for s in [&off, &live] {
+            s.playing.store(true, Ordering::Release);
+        }
+        let mut a = Renderer::new_offline(off.clone());
+        let mut b = Renderer::new(live.clone());
+        for _ in 0..20 {
+            assert_eq!(render_block(&mut a, 480), render_block(&mut b, 480));
+        }
+        let sums = |s: &Shared| {
+            let st = &s.stats;
+            let tracks: u64 = st.track_ns.iter().map(|v| v.load(Ordering::Relaxed)).sum();
+            [
+                tracks,
+                st.master_ns.load(Ordering::Relaxed),
+                st.busy_ns.load(Ordering::Relaxed),
+                st.budget_ns.load(Ordering::Relaxed),
+                s.pos_nanos.load(Ordering::Relaxed),
+            ]
+        };
+        assert_eq!(sums(&off), [0; 5]);
+        assert!(sums(&live).iter().all(|v| *v > 0), "{:?}", sums(&live));
+        assert!(!off.monitor.metering() && live.monitor.metering());
+        assert_eq!(off.monitor.correlation(), None);
+        assert!(live.monitor.correlation().is_some());
     }
 
     #[test]

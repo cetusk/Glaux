@@ -9,7 +9,7 @@
 //! (n_fft 1024、hop 480、周期ハン窓、パワー)、Slaney のメル尺度 50〜14000Hz 64 帯域(面積正規化あり)、
 //! 10·log10。10 秒より長い音は、公式のランダムな切り出しの代わりに先頭・中央・末尾の 10 秒の平均を使う。
 
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use tract_onnx::prelude::*;
@@ -239,11 +239,8 @@ fn log_mel(audio: &[f32]) -> Vec<f32> {
         }
         audio[k as usize] as f64
     };
-    let window: Vec<f64> = (0..N_FFT)
-        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos())
-        .collect();
-    let fb = mel_filterbank();
-    let fft = FftPlanner::<f64>::new().plan_fft_forward(N_FFT);
+    let MelTables { window, bank, fft } = mel_tables();
+    let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
     let n_frames = 1 + audio.len() / HOP;
     let mut buf = vec![Complex::new(0.0f64, 0.0); N_FFT];
     let mut power = vec![0.0f64; N_FFT / 2 + 1];
@@ -253,16 +250,34 @@ fn log_mel(audio: &[f32]) -> Vec<f32> {
         for (i, b) in buf.iter_mut().enumerate() {
             *b = Complex::new(reflect(start + i as isize) * window[i], 0.0);
         }
-        fft.process(&mut buf);
+        fft.process_with_scratch(&mut buf, &mut scratch);
         for (p, c) in power.iter_mut().zip(&buf) {
             *p = c.norm_sqr();
         }
-        for (lo, weights) in &fb {
+        for (lo, weights) in bank {
             let e: f64 = weights.iter().zip(&power[*lo..]).map(|(w, p)| w * p).sum();
             out.push((10.0 * e.max(1e-10).log10()) as f32);
         }
     }
     out
+}
+
+/// 対数メルの計算で毎回同じもの(ハン窓・フィルタバンク・FFT の計画)。最初の 1 回だけ作って共有する
+struct MelTables {
+    window: Vec<f64>,
+    bank: Vec<(usize, Vec<f64>)>,
+    fft: Arc<dyn Fft<f64>>,
+}
+
+fn mel_tables() -> &'static MelTables {
+    static TABLES: OnceLock<MelTables> = OnceLock::new();
+    TABLES.get_or_init(|| MelTables {
+        window: (0..N_FFT)
+            .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos())
+            .collect(),
+        bank: mel_filterbank(),
+        fft: FftPlanner::new().plan_fft_forward(N_FFT),
+    })
 }
 
 /// Slaney のメル尺度・面積正規化のフィルタバンク(librosa / transformers の mel_filter_bank と同じ)。
@@ -421,6 +436,40 @@ pub fn describe(embedding: &[f32], per_category: usize) -> Vec<WordScore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 窓・フィルタバンク・FFT の計画を使い回しても、毎回作り直したときと同じ値になる
+    #[test]
+    fn shared_mel_tables_give_the_same_result_as_fresh_ones() {
+        let audio: Vec<f32> = (0..20_000)
+            .map(|i| (i as f32 * 0.031).sin() * 0.4 + ((i * 7919) % 1000) as f32 * 1e-4)
+            .collect();
+        let first = log_mel(&audio);
+        // 別の長さの音を挟む(前の計算の途中の値が残らないこと)
+        log_mel(&audio[..20_000 / 3]);
+        assert!(first == log_mel(&audio));
+        // 端に掛からないフレームを、その場で作った窓・計画・フィルタバンクで求める
+        let t = 5;
+        let at = t * HOP - N_FFT / 2;
+        let mut buf: Vec<Complex<f64>> = (0..N_FFT)
+            .map(|i| {
+                let w = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos();
+                Complex::new(audio[at + i] as f64 * w, 0.0)
+            })
+            .collect();
+        FftPlanner::new().plan_fft_forward(N_FFT).process(&mut buf);
+        let want: Vec<f32> = mel_filterbank()
+            .iter()
+            .map(|(lo, weights)| {
+                let e: f64 = weights
+                    .iter()
+                    .zip(&buf[*lo..])
+                    .map(|(w, c)| w * c.norm_sqr())
+                    .sum();
+                (10.0 * e.max(1e-10).log10()) as f32
+            })
+            .collect();
+        assert_eq!(&first[t * N_MELS..(t + 1) * N_MELS], want.as_slice());
+    }
 
     #[test]
     fn inference_concurrency_is_bounded() {

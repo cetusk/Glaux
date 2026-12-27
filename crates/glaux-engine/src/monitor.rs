@@ -352,6 +352,11 @@ impl MonitorShared {
         MonitorShared::with_ring(0)
     }
 
+    /// 相関・ゴニオメーター・メーター用の音を測るか(書き出し・解析では測らない)
+    pub fn metering(&self) -> bool {
+        !self.audio.is_empty()
+    }
+
     pub fn set(&self, mode: MonitorMode, crossfeed: bool) {
         let bits = mode.bits() | if crossfeed { XFEED_BIT } else { 0 };
         self.settings.store(bits, Ordering::Release);
@@ -406,12 +411,38 @@ pub struct MonitorState {
     speaker: SpeakerSim,
     /// 相関の平滑化の係数(サンプルレート, 係数)。サンプルレートが変わったときだけ求め直す
     corr_coef: (f32, f32),
+    /// クロスフィードの係数(同上)
+    xfeed: CrossfeedCoefs,
+}
+
+/// クロスフィードの係数。冪と指数の計算なので、サンプルレートが変わったときだけ求める
+#[derive(Clone, Copy, Default)]
+struct CrossfeedCoefs {
+    /// 求めたときのサンプルレート(0 = まだ)
+    rate: f32,
+    /// 低域の直接音と回り込みの量
+    a: f32,
+    c: f32,
+    /// ローパスの係数
+    k: f32,
+}
+
+impl CrossfeedCoefs {
+    fn new(sr: f32) -> Self {
+        let c = 1.0 / (1.0 + 10.0_f32.powf(XFEED_DB / 20.0));
+        CrossfeedCoefs {
+            rate: sr,
+            a: 1.0 - c,
+            c,
+            k: 1.0 - (-std::f32::consts::TAU * XFEED_HZ / sr.max(1.0)).exp(),
+        }
+    }
 }
 
 impl MonitorState {
     /// マスターの音を 1 サンプル測る(相関とゴニオメーター)
     pub fn measure(&mut self, shared: &MonitorShared, l: f32, r: f32, sr: f32) {
-        if shared.audio.is_empty() {
+        if !shared.metering() {
             return;
         }
         if self.corr_coef.0 != sr {
@@ -483,9 +514,10 @@ impl MonitorState {
         // 反対側の低域を回り込ませ(ヘッドホンでの極端な左右の分離をやわらげる)、
         // 直接音の高域を少し持ち上げて、モノラルの音の高さの釣り合い(周波数特性)は平らに保つ。
         // 低域: 直接 a・回り込み c(c / a = -4.5dB、a + c = 1)。高域: 直接 a + c = 1
-        let c = 1.0 / (1.0 + 10.0_f32.powf(XFEED_DB / 20.0));
-        let a = 1.0 - c;
-        let k = 1.0 - (-std::f32::consts::TAU * XFEED_HZ / sr.max(1.0)).exp();
+        if self.xfeed.rate != sr {
+            self.xfeed = CrossfeedCoefs::new(sr);
+        }
+        let CrossfeedCoefs { a, c, k, .. } = self.xfeed;
         self.lp.0 += (l - self.lp.0) * k;
         self.lp.1 += (r - self.lp.1) * k;
         let (hl, hr) = (l - self.lp.0, r - self.lp.1);
@@ -806,6 +838,37 @@ mod tests {
         assert_eq!(pts.len(), SCOPE_LEN);
         assert!(pts.windows(2).all(|w| w[1].0 > w[0].0), "古い順");
         assert_eq!(pts.last().unwrap().0, (SCOPE_LEN * 3 - 1) as f32);
+    }
+
+    /// 係数を覚えておいても、1 サンプルごとに求めたときとビット単位で同じ(途中でサンプルレートが変わっても)
+    #[test]
+    fn cached_crossfeed_equals_computing_every_sample() {
+        let mut m = MonitorState::default();
+        let mut lp = (0.0f32, 0.0f32);
+        let mut x = 1u32;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 - 0.5
+        };
+        for sr in [44_100.0f32, 48_000.0, 96_000.0, 44_100.0] {
+            for _ in 0..2000 {
+                let (l, r) = (noise(), noise());
+                let c = 1.0 / (1.0 + 10.0_f32.powf(XFEED_DB / 20.0));
+                let a = 1.0 - c;
+                let k = 1.0 - (-std::f32::consts::TAU * XFEED_HZ / sr.max(1.0)).exp();
+                lp.0 += (l - lp.0) * k;
+                lp.1 += (r - lp.1) * k;
+                let (hl, hr) = (l - lp.0, r - lp.1);
+                let want = (a * l + c * hl + c * lp.1, a * r + c * hr + c * lp.0);
+                let got = m.apply(MonitorMode::Stereo, true, Speaker::Off, l, r, sr);
+                assert_eq!(
+                    (got.0.to_bits(), got.1.to_bits()),
+                    (want.0.to_bits(), want.1.to_bits())
+                );
+            }
+        }
     }
 
     #[test]

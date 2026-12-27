@@ -1912,6 +1912,127 @@ mod tests {
         assert!(f2 > f1 * 1.05, "ピッチベンドで音が上がる: {f1} → {f2}");
     }
 
+    /// 止めている間、音も残響も消えたら発音・チェーンを省く(`GLAUX_TEST_CLAP`)。
+    /// その間もプラグインは毎ブロック処理し、音が出たら(試聴・鍵盤・プラグインの画面の鍵盤)そのブロックから鳴らす
+    #[test]
+    fn stopped_renderer_rests_after_silence_and_wakes_on_sound() {
+        use glaux_clap::NoteMsg;
+        let _serial = serial();
+        let Some(id) = setup() else {
+            eprintln!("GLAUX_TEST_CLAP が未設定のためスキップ");
+            return;
+        };
+        let mut project = project_with_plugin(&id);
+        // 残響が途中で切れないこともみる
+        project.tracks[0].effects.push(glaux_core::Effect::builtin(
+            glaux_core::FxId::new(),
+            "reverb",
+        ));
+        let shared = Arc::new(Shared::new(Default::default()));
+        let manager = PluginManager::start(shared.plugin_slots.clone());
+        let mut bank = SampleBank::default();
+        bank.plugin_slots = manager.sync(&project, 48_000.0);
+        shared
+            .data
+            .store(Arc::new(build_playback_data(&project, 48_000.0, &bank)));
+        shared
+            .live_track
+            .store(0, std::sync::atomic::Ordering::Release);
+        let mut r = Renderer::new(shared.clone());
+        const N: usize = 480;
+        let mut buf = vec![0.0f32; N * 2];
+        for _ in 0..300 {
+            r.process(&mut buf, 2);
+            if r.has_plugins() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(r.has_plugins());
+        // 休み始めるまでのブロック数と、休む直前の 1 秒のピーク
+        let mut rest = |r: &mut Renderer| -> (usize, f32) {
+            let start = r.idle_blocks();
+            let mut peaks = Vec::new();
+            for _ in 0..4000 {
+                r.process(&mut buf, 2);
+                if r.idle_blocks() > start {
+                    break;
+                }
+                peaks.push(buf.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+            }
+            assert!(r.idle_blocks() > start, "休まない");
+            let tail = peaks.len().saturating_sub(100);
+            (
+                peaks.len(),
+                peaks[tail..].iter().copied().fold(0.0, f32::max),
+            )
+        };
+        let (blocks, _) = rest(&mut r);
+        assert!(blocks >= 390, "4 秒は待つ: {blocks}");
+        // 休んでいる間もプラグインと時計は進み、出力は無音
+        let mut out = vec![1.0f32; N * 2];
+        let (frames, clock, idle) = (
+            r.plugin_frames_processed(0).unwrap(),
+            r.clock(),
+            r.idle_blocks(),
+        );
+        for _ in 0..50 {
+            r.process(&mut out, 2);
+            assert!(out.iter().all(|v| *v == 0.0));
+        }
+        assert_eq!(r.idle_blocks() - idle, 50);
+        assert_eq!(
+            r.plugin_frames_processed(0).unwrap() - frames,
+            50 * N as u64
+        );
+        assert_eq!(r.clock() - clock, 50 * N as u64);
+
+        // 起こして鳴らし、残響が消えるまで待ってからまた休む
+        let sounds = |r: &mut Renderer| -> f32 {
+            let mut buf = vec![0.0f32; N * 2];
+            let mut m = 0.0f32;
+            // 再生では 0.5 秒目のノートまで
+            for _ in 0..80 {
+                r.process(&mut buf, 2);
+                m = m.max(rms(&buf));
+            }
+            m
+        };
+        use crate::midi::LiveEvent;
+        // MIDI キーボード
+        shared.live.push(LiveEvent::NoteOn {
+            track: 0,
+            pitch: 60,
+            vel: 110,
+            ch: 0,
+        });
+        assert!(sounds(&mut r) > 1e-3, "鍵盤で鳴る");
+        shared.live.push(LiveEvent::NoteOff { pitch: 60, ch: 0 });
+        let (_, tail) = rest(&mut r);
+        assert!(tail <= 1e-6, "残響が消えてから休む: {tail}");
+        // Glaux を通らない音(プラグインの画面の鍵盤)
+        r.poke_plugin(
+            0,
+            NoteMsg::On {
+                time: 0,
+                key: 60,
+                velocity: 0.8,
+                note_id: None,
+            },
+        );
+        let idle = r.idle_blocks();
+        assert!(sounds(&mut r) > 1e-3, "プラグインの画面の鍵盤で鳴る");
+        assert!(r.idle_blocks() - idle < 5, "鳴っている間は休まない");
+        r.poke_plugin(0, NoteMsg::Off { time: 0, key: 60 });
+        let (_, tail) = rest(&mut r);
+        assert!(tail <= 1e-6, "残響が消えてから休む: {tail}");
+        // 再生を始めたら鳴る
+        shared
+            .playing
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(sounds(&mut r) > 1e-3, "再生で鳴る");
+    }
+
     #[test]
     fn live_sustain_pedal_holds_plugin_notes() {
         let _serial = serial();
@@ -2163,6 +2284,21 @@ mod tests {
             after.1 - before.1,
             48_000,
             "バイパス中のエフェクトも処理される"
+        );
+        // 音が消えて発音・チェーンを省くようになってからも、毎ブロック処理される
+        for _ in 0..500 {
+            r.process(&mut buf, 2);
+        }
+        assert!(r.idle_blocks() > 0, "休んでいる");
+        assert_eq!(
+            r.plugin_frames_processed(sa).unwrap() - after.0,
+            500 * 480,
+            "休んでいる間も処理される"
+        );
+        assert_eq!(
+            r.plugin_frames_processed(sb).unwrap() - after.1,
+            500 * 480,
+            "休んでいる間も処理される(バイパス中)"
         );
     }
 

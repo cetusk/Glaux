@@ -35,6 +35,7 @@ pub mod midi;
 pub mod mir_eval;
 pub mod mixcheck;
 pub mod monitor;
+mod note_key;
 pub mod notefit;
 pub mod notestream;
 pub mod output;

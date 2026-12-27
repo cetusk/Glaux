@@ -13,7 +13,7 @@
 //!
 //! 音を変えすぎないよう、EQ は ±6dB、幅は 0.6〜1.4 に抑える。
 
-use crate::analyze::{integrated_lufs, stereo_info, tonal_balance};
+use crate::analyze::{integrated_lufs, stereo_info, tonal_balance, TonalBalance};
 use glaux_core::{Effect, FxId, ParamMap, ParamValue};
 use serde::Serialize;
 
@@ -91,7 +91,8 @@ impl PlannedEffect {
     }
 }
 
-fn metrics(stereo: &[f32]) -> MasterMetrics {
+/// 音の要約と、その途中で求めた音色の釣り合い(EQ の当てはめで使い回す)
+fn metrics(stereo: &[f32]) -> (MasterMetrics, TonalBalance) {
     let lufs = integrated_lufs(stereo);
     let tp = crate::loudness::true_peak_db(stereo);
     let mono: Vec<f32> = stereo
@@ -110,14 +111,15 @@ fn metrics(stereo: &[f32]) -> MasterMetrics {
         .sum::<f64>()
         / 2.0;
     let r1 = |v: f64| (v * 10.0).round() / 10.0;
-    MasterMetrics {
+    let m = MasterMetrics {
         loudness_lufs: r1(lufs),
         true_peak_dbtp: r1(tp),
         plr_db: r1(tp - lufs),
         tonal_slope_db_per_oct: tb.slope_db_per_oct,
         side_to_mid_db: r1(side),
         low_correlation: st.low_correlation,
-    }
+    };
+    (m, tb)
 }
 
 /// エフェクトを順に通す(オフライン)
@@ -145,17 +147,6 @@ fn apply(stereo: &[f32], chain: &[PlannedEffect]) -> Vec<f32> {
     }
     // リミッタの遅れの分だけ先頭がずれるが、測るだけなので気にしない
     out
-}
-
-/// 1/3 オクターブの釣り合い(全体に対する dB)
-fn tonal(stereo: &[f32]) -> Vec<(u32, f64)> {
-    let mono: Vec<f32> = stereo
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| (c[0] + c[1]) * 0.5)
-        .collect();
-    tonal_balance(&mono).third_octave
 }
 
 /// 当てはめる帯域の重み(40Hz〜16kHz。両端は軽く)
@@ -293,23 +284,16 @@ fn loudest_excerpt(stereo: &[f32]) -> &[f32] {
 /// `mix` はマスター音量 0dB で描き出したもの
 pub fn plan_master(mix: &[f32], reference: Option<&[f32]>, target: LoudnessTarget) -> MasterPlan {
     let mut notes = Vec::new();
-    let before = metrics(mix);
-    let ref_metrics = reference.map(metrics);
-    let mix_tonal = tonal(mix);
+    let (before, mix_balance) = metrics(mix);
+    let (ref_metrics, ref_balance) = reference.map(metrics).unzip();
+    let mix_tonal = mix_balance.third_octave;
     let bands: Vec<u32> = mix_tonal.iter().map(|(b, _)| *b).collect();
 
     // 1. EQ
-    let target_curve: Vec<f64> = match reference {
-        Some(r) => tonal(r).into_iter().map(|(_, d)| d).collect(),
+    let target_curve: Vec<f64> = match ref_balance {
+        Some(r) => r.third_octave.into_iter().map(|(_, d)| d).collect(),
         None => {
             // 曲自身の傾きの直線: 出っ張り・へこみだけを均す
-            let mono: Vec<f32> = mix
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| (c[0] + c[1]) * 0.5)
-                .collect();
-            let tb = tonal_balance(&mono);
             let pts: Vec<(f64, f64)> = mix_tonal
                 .iter()
                 .filter(|(b, _)| (50..=10_000).contains(b))
@@ -320,7 +304,7 @@ pub fn plan_master(mix: &[f32], reference: Option<&[f32]>, target: LoudnessTarge
             mix_tonal
                 .iter()
                 .map(|(b, d)| {
-                    let line = my + tb.slope_db_per_oct * ((*b as f64).log2() - mx);
+                    let line = my + mix_balance.slope_db_per_oct * ((*b as f64).log2() - mx);
                     // 2dB 未満のずれは目標にしない(曲の個性を残す)
                     if (d - line).abs() < 2.0 {
                         *d
@@ -389,8 +373,8 @@ pub fn plan_master(mix: &[f32], reference: Option<&[f32]>, target: LoudnessTarge
         (LoudnessTarget::Reference, None) => -14.0,
     };
     let pre = apply(mix, &chain);
-    let pre_loud = loudest_excerpt(&pre).to_vec();
-    let offset = integrated_lufs(&pre_loud) - integrated_lufs(&pre);
+    let pre_loud = loudest_excerpt(&pre);
+    let offset = integrated_lufs(pre_loud) - integrated_lufs(&pre);
     let limiter = |input: f64| PlannedEffect {
         name: "limiter",
         label: "マスターのリミッタ",
@@ -401,7 +385,7 @@ pub fn plan_master(mix: &[f32], reference: Option<&[f32]>, target: LoudnessTarge
         ],
         choices: vec![],
     };
-    let lufs_with = |input: f64| integrated_lufs(&apply(&pre_loud, &[limiter(input)])) - offset;
+    let lufs_with = |input: f64| integrated_lufs(&apply(pre_loud, &[limiter(input)])) - offset;
     let mut master_volume_db = 0.0;
     let at0 = lufs_with(0.0);
     let input = if at0 >= target_lufs {
@@ -429,14 +413,15 @@ pub fn plan_master(mix: &[f32], reference: Option<&[f32]>, target: LoudnessTarge
         }
         hi.max(lo)
     };
-    chain.push(limiter(input));
-
-    let mut out = apply(mix, &chain);
+    // 手前のエフェクトは通し終わっているので、残りのリミッタだけを通す(状態は互いに独立なので結果は同じ)
+    let last = limiter(input);
+    let mut out = apply(&pre, std::slice::from_ref(&last));
+    chain.push(last);
     if master_volume_db != 0.0 {
         let g = 10f32.powf(master_volume_db as f32 / 20.0);
         out.iter_mut().for_each(|v| *v *= g);
     }
-    let after = metrics(&out);
+    let (after, _) = metrics(&out);
     if after.plr_db < 8.0 && after.plr_db < before.plr_db - 1.0 {
         notes.push(format!(
             "PLR が {:.1} → {:.1} dB に縮んだ(8 を下回ると潰しすぎの目安)。目標のラウドネスを下げるか、元のミックスのピークを整えるとよい",
@@ -478,6 +463,39 @@ mod tests {
                 [v, v]
             })
             .collect()
+    }
+
+    /// 手前のエフェクトを通した音にリミッタだけを足して通した結果が、全体を通した結果とビット単位で同じ
+    #[test]
+    fn applying_the_rest_of_the_chain_equals_the_whole_chain() {
+        let mix = tilted_noise(7, 48_000 * 3, 3.0, 0.4);
+        let plan = plan_master(
+            &mix,
+            Some(&tilted_noise(8, 48_000 * 3, 1.0, 0.4)),
+            LoudnessTarget::Lufs(-9.0),
+        );
+        let (last, head) = plan.effects.split_last().unwrap();
+        assert_eq!(last.name, "limiter");
+        let whole = apply(&mix, &plan.effects);
+        let split = apply(&apply(&mix, head), std::slice::from_ref(last));
+        assert!(whole
+            .iter()
+            .zip(&split)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        // 案の「後」の値も、全体を通した音を測ったもの
+        let g = 10f32.powf(plan.master_volume_db as f32 / 20.0);
+        let out: Vec<f32> = whole
+            .iter()
+            .map(|v| {
+                if plan.master_volume_db != 0.0 {
+                    v * g
+                } else {
+                    *v
+                }
+            })
+            .collect();
+        let json = |m: &MasterMetrics| serde_json::to_string(m).unwrap();
+        assert_eq!(json(&metrics(&out).0), json(&plan.after));
     }
 
     #[test]

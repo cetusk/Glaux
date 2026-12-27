@@ -15,17 +15,45 @@ use crate::data::{build_playback_data, BakedEffect, PlaybackData, SampleBank, MA
 use crate::render::{block_step, OfflineRoute, Renderer, Shared};
 use glaux_core::{MasterBus, Project, TrackKind};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 
 /// 1 回の処理の長さ(フレーム)。1 つで描くときと同じ
 pub(crate) const BLOCK: usize = 4096;
 
-/// 係が 1 回の処理ごとに送る音: マスターの入口(左右)と、バスの入口(バスの並び順・左右)
+/// 係が先に描いて待たせておける回数
+const QUEUE: usize = 8;
+
+/// 係 1 人あたりの入れ物([`Block`])の数の上限: 待たせている分 + 係の手元 1 つ + 2 段目の手元 1 つ
+const BLOCKS_PER_WORKER: usize = QUEUE + 2;
+
+/// 係が 1 回の処理ごとに送る音: マスターの入口(左右)と、バスの入口(バスの並び順・左右)。
+/// 2 段目が使い終わった入れ物は係へ返し、次の回にまた使う(曲の長さだけ確保し直さない)
+#[derive(Default)]
 struct Block {
     master: [Vec<f32>; 2],
     buses: Vec<[Vec<f32>; 2]>,
+}
+
+impl Block {
+    fn new(buses: usize) -> Self {
+        Block {
+            master: Default::default(),
+            buses: (0..buses).map(|_| Default::default()).collect(),
+        }
+    }
+
+    /// レンダラが取っておいた 1 回分の音を受け取り、空にした入れ物を代わりに渡す
+    fn swap_from(&mut self, off: &mut OfflineRoute) {
+        let mine = std::iter::once(&mut self.master).chain(&mut self.buses);
+        let theirs = std::iter::once(&mut off.master_out).chain(&mut off.captured);
+        for (m, t) in mine.flatten().zip(theirs.flatten()) {
+            m.clear();
+            std::mem::swap(m, t);
+            m.resize(BLOCK, 0.0);
+        }
+    }
 }
 
 /// 同時発音の見積もりがこれを超える曲は並べない(発音数の上限で古い音を奪う所が、1 つで描いたときと変わるため。
@@ -55,6 +83,25 @@ pub(crate) fn render_whole_with(
     master_clip: bool,
     threads: usize,
 ) -> Option<Vec<f32>> {
+    render_whole_counted(
+        project,
+        sample_rate,
+        bank,
+        master_clip,
+        threads,
+        &AtomicUsize::new(0),
+    )
+}
+
+/// `made` に、作った入れ物([`Block`])の数を足す(使い回せていることを確かめる用)
+fn render_whole_counted(
+    project: &Project,
+    sample_rate: f64,
+    bank: &SampleBank,
+    master_clip: bool,
+    threads: usize,
+    made: &AtomicUsize,
+) -> Option<Vec<f32>> {
     if threads < 2
         || project.tracks.len() > MAX_TRACKS
         || project.tracks.iter().any(|t| t.solo)
@@ -77,7 +124,8 @@ pub(crate) fn render_whole_with(
 
     std::thread::scope(|scope| {
         // 1 段目: 係ごとに、受け持つトラックとすべてのバス(鳴らさない)だけの曲を描く
-        let mut rxs: Vec<Receiver<Block>> = Vec::new();
+        // (受け取る口, 使い終わった入れ物を返す口)
+        let mut rxs: Vec<(Receiver<Block>, SyncSender<Block>)> = Vec::new();
         for bucket in &buckets {
             let keep: HashSet<_> = bucket
                 .iter()
@@ -87,8 +135,9 @@ pub(crate) fn render_whole_with(
             let mut part = project.clone();
             part.tracks.retain(|t| keep.contains(&t.id));
             part.master = MasterBus::default();
-            let (tx, rx) = sync_channel::<Block>(8);
-            rxs.push(rx);
+            let (tx, rx) = sync_channel::<Block>(QUEUE);
+            let (back_tx, back_rx) = sync_channel::<Block>(BLOCKS_PER_WORKER);
+            rxs.push((rx, back_tx));
             let job = move || {
                 let mut data = build_playback_data(&part, sample_rate, bank);
                 data.end_sample = end;
@@ -108,27 +157,23 @@ pub(crate) fn render_whole_with(
                 };
                 let (shared, mut r) = start(data, route, false);
                 let mut buf = vec![0.0f32; BLOCK * 2];
-                let mut made = 0usize;
+                let mut frames = 0usize;
                 loop {
                     let base = r.clock();
                     r.offline_route().expect("設定済み").base = base;
                     r.process(&mut buf, 2);
                     let off = r.offline_route().expect("設定済み");
-                    let take = |v: &mut [Vec<f32>; 2]| {
-                        let mut out = [std::mem::take(&mut v[0]), std::mem::take(&mut v[1])];
-                        out[0].resize(BLOCK, 0.0);
-                        out[1].resize(BLOCK, 0.0);
-                        out
-                    };
-                    let blk = Block {
-                        master: take(&mut off.master_out),
-                        buses: off.captured.iter_mut().map(take).collect(),
-                    };
+                    // 返ってきた入れ物があれば使い、無ければ作る
+                    let mut blk = back_rx.try_recv().unwrap_or_else(|_| {
+                        made.fetch_add(1, Ordering::Relaxed);
+                        Block::new(nb)
+                    });
+                    blk.swap_from(off);
                     if tx.send(blk).is_err() {
                         break;
                     }
-                    made += BLOCK;
-                    if !shared.playing.load(Ordering::Acquire) || made >= cap {
+                    frames += BLOCK;
+                    if !shared.playing.load(Ordering::Acquire) || frames >= cap {
                         break;
                     }
                 }
@@ -152,26 +197,25 @@ pub(crate) fn render_whole_with(
             ((end as usize).min(cap).min((600.0 * sample_rate) as usize) + BLOCK) * 2,
         );
         let mut buf = vec![0.0f32; BLOCK * 2];
-        let zero = || [vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]];
         while shared.playing.load(Ordering::Acquire) && out.len() / 2 < cap {
-            let mut master = zero();
-            let mut buses: Vec<[Vec<f32>; 2]> = (0..nb).map(|_| zero()).collect();
-            for rx in &rxs {
+            let base = r.clock();
+            let off = r.offline_route().expect("設定済み");
+            off.base = base;
+            // 足し合わせる先も使い回す(前の回の音は 0 にしてから)
+            let master = off.master_in.get_or_insert_with(Default::default);
+            zero(master);
+            off.inject.iter_mut().for_each(|(_, b)| zero(b));
+            for (rx, back) in &rxs {
                 // 係が先に終わっていたら(同じ所で止まるので通常は無い)無音
                 let Ok(blk) = rx.recv() else {
                     continue;
                 };
-                add(&mut master, &blk.master);
-                for (acc, b) in buses.iter_mut().zip(&blk.buses) {
+                add(master, &blk.master);
+                for ((_, acc), b) in off.inject.iter_mut().zip(&blk.buses) {
                     add(acc, b);
                 }
-            }
-            let base = r.clock();
-            let off = r.offline_route().expect("設定済み");
-            off.base = base;
-            off.master_in = Some(master);
-            for ((_, dst), src) in off.inject.iter_mut().zip(buses) {
-                *dst = src;
+                // 係がもう終わっていれば受け手がいないので、そのまま捨てる
+                let _ = back.try_send(blk);
             }
             r.process(&mut buf, 2);
             out.extend_from_slice(&buf);
@@ -190,6 +234,14 @@ fn start(data: PlaybackData, route: OfflineRoute, master_clip: bool) -> (Arc<Sha
     shared.no_master_clip.store(!master_clip, Ordering::Release);
     let r = Renderer::new_offline(shared.clone()).with_offline_route(route);
     (shared, r)
+}
+
+/// 1 回分の長さの無音にする(2 回目からは確保しない)
+fn zero(b: &mut [Vec<f32>; 2]) {
+    for v in b {
+        v.clear();
+        v.resize(BLOCK, 0.0);
+    }
 }
 
 fn add(acc: &mut [Vec<f32>; 2], src: &[Vec<f32>; 2]) {
@@ -408,6 +460,28 @@ mod tests {
             "4 小節ぶん: {}",
             serial.len()
         );
+    }
+
+    /// 入れ物は使い回され、描く回数(曲の長さ)が増えても、係 1 人あたりの数が増えない
+    #[test]
+    fn blocks_are_reused_between_rounds() {
+        let p = song();
+        let bank = SampleBank::default();
+        let made = AtomicUsize::new(0);
+        let out = render_whole_counted(&p, 48_000.0, &bank, true, 3, &made).expect("並べて描く");
+        let rounds = out.len() / 2 / BLOCK;
+        let made = made.load(Ordering::Relaxed);
+        assert!(rounds > BLOCKS_PER_WORKER * 3, "回数が足りない: {rounds}");
+        assert!(
+            made <= BLOCKS_PER_WORKER * 3,
+            "{rounds} 回で係 3 人に {made} 個"
+        );
+        // 使い回しても、毎回新しく描いたときと同じ音(2 回描いてビット一致)
+        let again = render_whole_with(&p, 48_000.0, &bank, true, 3).expect("並べて描く");
+        assert!(out
+            .iter()
+            .zip(&again)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]

@@ -374,13 +374,14 @@ fn analyze_stereo_with_power(
     let rms_db = 10.0 * mean_sq.max(1e-12).log10();
     let clipped = peak >= 0.999;
 
-    let loudness_lufs = integrated_lufs(sliced);
     let r128 = r128_stats(sliced);
+    let loudness_lufs = r128.integrated;
     let mut stereo = stereo_info(sliced);
     if loudness_lufs.is_finite() {
         let mono_lufs = integrated_lufs_mono(&mono);
         stereo.mono_loudness_change_db = if mono_lufs.is_finite() {
-            ((mono_lufs - loudness_lufs) * 10.0).round() / 10.0
+            // + 0.0: 測り方の最後の桁の差で -0.0 と出さない
+            ((mono_lufs - loudness_lufs) * 10.0).round() / 10.0 + 0.0
         } else {
             -70.0
         };
@@ -388,8 +389,13 @@ fn analyze_stereo_with_power(
     let balance_power = welch_power(&mono, BALANCE_N);
     let tonal_balance = tonal_balance_of(&balance_power);
 
-    // ---- スペクトル系(Welch 平均) ----
-    let (spectral_centroid_hz, band_energy) = spectrum_stats(&mono);
+    // ---- スペクトル系(Welch 平均。音色の釣り合いと同じスペクトルを使い、FFT は 1 回だけ) ----
+    let (spectral_centroid_hz, band_energy) = if mono.len() >= BALANCE_N {
+        spectrum_stats_of(&balance_power, BALANCE_N)
+    } else {
+        // 8192 点の窓が 1 つも入らない短い音
+        spectrum_stats(&mono)
+    };
 
     // ---- オンセット ----
     let onsets_ticks = detect_onsets(&mono, offset_seconds, &project.tempo_map);
@@ -407,17 +413,17 @@ fn analyze_stereo_with_power(
         onset_count,
         clipped,
         master_clip: None,
-        loudness_range_lu: r128.0,
-        true_peak_dbtp: r128.1,
-        short_term_lufs: r128.2,
-        max_short_term_lufs: r128.3,
+        loudness_range_lu: r128.range,
+        true_peak_dbtp: r128.true_peak_db,
+        short_term_lufs: r128.short_term,
+        max_short_term_lufs: r128.max_short_term,
         plr_db: if loudness_lufs.is_finite() {
-            ((r128.1 - loudness_lufs) * 10.0).round() / 10.0
+            ((r128.true_peak_db - loudness_lufs) * 10.0).round() / 10.0
         } else {
             f64::NAN
         },
-        psr_min_db: r128.4.map(|v| (v * 10.0).round() / 10.0),
-        streaming: crate::loudness::streaming_previews(loudness_lufs, r128.1),
+        psr_min_db: r128.psr_min.map(|v| (v * 10.0).round() / 10.0),
+        streaming: crate::loudness::streaming_previews(loudness_lufs, r128.true_peak_db),
         stereo,
         tonal_balance,
     };
@@ -827,17 +833,44 @@ fn octave_levels_of(power: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// EBU R128: (LRA, True Peak dBTP, 短期ラウドネスの 1 秒ごとの推移, その最大, PSR の最小)。
-fn r128_stats(stereo: &[f32]) -> (f64, f64, Vec<f64>, f64, Option<f64>) {
+/// EBU R128 の測定(K 特性のフィルタと True Peak の補間は 1 回だけ通す)
+struct R128Stats {
+    /// 統合ラウドネス(LUFS)。ゲートを通る区間が無ければ -70
+    integrated: f64,
+    /// ラウドネスレンジ(LRA、LU)
+    range: f64,
+    true_peak_db: f64,
+    /// 短期ラウドネスの 1 秒ごとの推移(180 点以内に間引いたもの)
+    short_term: Vec<f64>,
+    max_short_term: f64,
+    /// PSR の最小(dB)。測れなければ None
+    psr_min: Option<f64>,
+}
+
+fn r128_stats(stereo: &[f32]) -> R128Stats {
     use ebur128::{EbuR128, Mode};
-    let Ok(mut m) = EbuR128::new(2, SAMPLE_RATE as u32, Mode::LRA | Mode::TRUE_PEAK | Mode::S)
-    else {
-        return (0.0, -120.0, vec![], -70.0, None);
+    let Ok(mut m) = EbuR128::new(
+        2,
+        SAMPLE_RATE as u32,
+        Mode::I | Mode::LRA | Mode::TRUE_PEAK | Mode::S,
+    ) else {
+        return R128Stats {
+            integrated: integrated_lufs(stereo),
+            range: 0.0,
+            true_peak_db: -120.0,
+            short_term: vec![],
+            max_short_term: -70.0,
+            psr_min: None,
+        };
     };
     let sec = SAMPLE_RATE as usize * 2;
     let mut timeline = Vec::new();
+    // 1 秒ごとの True Peak(左右の大きい方、リニア)。PSR に使う
+    let mut peaks = Vec::new();
+    let mut complete = true;
     for chunk in stereo.chunks(sec) {
         if m.add_frames_f32(chunk).is_err() {
+            complete = false;
             break;
         }
         let st = m.loudness_shortterm().unwrap_or(f64::NEG_INFINITY);
@@ -846,17 +879,36 @@ fn r128_stats(stereo: &[f32]) -> (f64, f64, Vec<f64>, f64, Option<f64>) {
         } else {
             -70.0
         });
+        peaks.push(
+            (0..2)
+                .filter_map(|c| m.prev_true_peak(c).ok())
+                .fold(0.0f64, f64::max),
+        );
     }
-    let lra = m.loudness_range().unwrap_or(0.0);
+    // 400ms に満たない音はゲートの区間が 1 つも作れないので、全体の平均で測る
+    let integrated = if complete && stereo.len() / 2 >= (0.4 * SAMPLE_RATE) as usize {
+        m.loudness_global()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(-70.0)
+    } else {
+        integrated_lufs(stereo)
+    };
     let tp = (0..2)
         .filter_map(|c| m.true_peak(c).ok())
         .fold(0.0f64, f64::max);
     let max_st = timeline.iter().copied().fold(-70.0f64, f64::max);
-    let psr = crate::loudness::psr_min_db(stereo, SAMPLE_RATE, &timeline);
+    let psr = crate::loudness::psr_min_db(&peaks, &timeline);
     // 長い曲は間引いて 180 点以内に
     let step = timeline.len().div_ceil(180).max(1);
-    let timeline: Vec<f64> = timeline.iter().step_by(step).copied().collect();
-    (lra, amp_db(tp), timeline, max_st, psr)
+    R128Stats {
+        integrated,
+        range: m.loudness_range().unwrap_or(0.0),
+        true_peak_db: amp_db(tp),
+        short_term: timeline.iter().step_by(step).copied().collect(),
+        max_short_term: max_st,
+        psr_min: psr,
+    }
 }
 
 /// RBJ の 2 次ローパス(48kHz)。
@@ -982,9 +1034,7 @@ fn negative_correlation_ratio(stereo: &[f32]) -> f64 {
 
 pub(crate) fn stereo_info(stereo: &[f32]) -> StereoInfo {
     let (mut ll, mut rr, mut lr) = (0.0f64, 0.0f64, 0.0f64);
-    let (mut lo_ll, mut lo_rr, mut lo_lr) = (0.0f64, 0.0f64, 0.0f64);
     let (mut mid, mut side) = (0.0f64, 0.0f64);
-    let (mut fl, mut fr) = (lowpass(250.0), lowpass(250.0));
     // 帯域ごと: 低 = 250Hz 未満、中 = 250Hz〜4kHz、高 = 4kHz 以上([ll, rr, lr, mid, side])
     let mut band_acc = [[0.0f64; 5]; 3];
     let mut split = [
@@ -1008,10 +1058,6 @@ pub(crate) fn stereo_info(stereo: &[f32]) -> StereoInfo {
         lr += l * r;
         mid += (l + r).powi(2);
         side += (l - r).powi(2);
-        let (a, b) = (fl.next(l), fr.next(r));
-        lo_ll += a * a;
-        lo_rr += b * b;
-        lo_lr += a * b;
         let mut bands_of = |ch: usize, x: f64| {
             let s = &mut split[ch];
             let low = s[0].next(x);
@@ -1037,6 +1083,7 @@ pub(crate) fn stereo_info(stereo: &[f32]) -> StereoInfo {
         }
     };
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let [lo_ll, lo_rr, lo_lr, ..] = band_acc[0];
     StereoInfo {
         correlation: r3(corr(lr, ll, rr)),
         low_correlation: r3(corr(lo_lr, lo_ll, lo_rr)),
@@ -1408,32 +1455,45 @@ impl Biquad {
     }
 }
 
+/// K 特性(高域シェルフ + ハイパス)1 チャンネル分
+struct KWeight(Biquad, Biquad);
+
+impl KWeight {
+    fn new() -> Self {
+        KWeight(
+            Biquad::new(
+                [1.53512485958697, -2.69169618940638, 1.19839281085285],
+                [-1.69065929318241, 0.73248077421585],
+            ),
+            Biquad::new([1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621]),
+        )
+    }
+
+    /// 重み付けした 2 乗
+    fn power(&mut self, x: f32) -> f64 {
+        let v = self.1.next(self.0.next(x as f64));
+        v * v
+    }
+}
+
 /// ITU-R BS.1770-4 の統合ラウドネス(48kHz 固定係数)。
 pub(crate) fn integrated_lufs(stereo: &[f32]) -> f64 {
-    integrated_lufs_of(stereo.len() / 2, |i| (stereo[i * 2], stereo[i * 2 + 1]))
+    let (mut l, mut r) = (KWeight::new(), KWeight::new());
+    let frames = stereo.as_chunks::<2>().0;
+    integrated_lufs_of(frames.len(), |i| {
+        l.power(frames[i][0]) + r.power(frames[i][1])
+    })
 }
 
-/// モノラルを左右に同じく鳴らしたときの統合ラウドネス(左右に複製した列を作らずに測る)
+/// モノラルを左右に同じく鳴らしたときの統合ラウドネス(左右は同じ値なので、フィルタは片方だけ通して 2 倍する)
 fn integrated_lufs_mono(mono: &[f32]) -> f64 {
-    integrated_lufs_of(mono.len(), |i| (mono[i], mono[i]))
+    let mut k = KWeight::new();
+    integrated_lufs_of(mono.len(), |i| 2.0 * k.power(mono[i]))
 }
 
-/// 統合ラウドネスの本体。`frame(i)` がフレーム i の (左, 右)。
+/// 統合ラウドネスの本体。`power(i)` がフレーム i の、重み付けした 2 乗のチャンネル合算(i の順に 1 回ずつ呼ぶ)。
 /// 重み付けした 2 乗は 100ms ごとの和だけを持つ(全長の列を作らない。ブロックは 400ms = 100ms × 4)
-fn integrated_lufs_of(frames: usize, frame: impl Fn(usize) -> (f32, f32)) -> f64 {
-    // K 特性: 高域シェルフ + ハイパス(チャンネルごと)
-    let mut filters: Vec<(Biquad, Biquad)> = (0..2)
-        .map(|_| {
-            (
-                Biquad::new(
-                    [1.53512485958697, -2.69169618940638, 1.19839281085285],
-                    [-1.69065929318241, 0.73248077421585],
-                ),
-                Biquad::new([1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621]),
-            )
-        })
-        .collect();
-
+fn integrated_lufs_of(frames: usize, mut power: impl FnMut(usize) -> f64) -> f64 {
     // 400ms ブロック、100ms ホップでゲーティング
     let block = (0.4 * SAMPLE_RATE) as usize;
     let hop = (0.1 * SAMPLE_RATE) as usize;
@@ -1442,13 +1502,7 @@ fn integrated_lufs_of(frames: usize, frame: impl Fn(usize) -> (f32, f32)) -> f64
     let mut total = 0.0f64;
     let mut acc = 0.0f64;
     for i in 0..frames {
-        let (l, r) = frame(i);
-        let mut sum = 0.0;
-        for ((shelf, hp), x) in filters.iter_mut().zip([l, r]) {
-            let v = hp.next(shelf.next(x as f64));
-            sum += v * v;
-        }
-        acc += sum;
+        acc += power(i);
         if (i + 1) % hop == 0 {
             hops.push(acc);
             total += acc;
@@ -1489,10 +1543,9 @@ fn integrated_lufs_of(frames: usize, frame: impl Fn(usize) -> (f32, f32)) -> f64
     block_lufs(rel_gated.iter().sum::<f64>() / rel_gated.len() as f64)
 }
 
-/// Welch 平均パワースペクトルから重心と帯域比を求める。
+/// Welch 平均パワースペクトル(4096 点)から重心と帯域比を求める。
 fn spectrum_stats(mono: &[f32]) -> (f64, BandEnergy) {
     const N: usize = 4096;
-    let power = welch_power(mono, N);
     if mono.len() < N {
         return (
             0.0,
@@ -1504,7 +1557,12 @@ fn spectrum_stats(mono: &[f32]) -> (f64, BandEnergy) {
         );
     }
 
-    let bin_hz = SAMPLE_RATE / N as f64;
+    spectrum_stats_of(&welch_power(mono, N), N)
+}
+
+/// [`welch_power`](長さ `n`)の結果から重心と帯域比
+fn spectrum_stats_of(power: &[f64], n: usize) -> (f64, BandEnergy) {
+    let bin_hz = SAMPLE_RATE / n as f64;
     let total: f64 = power.iter().sum::<f64>().max(1e-12);
     let centroid = power
         .iter()
@@ -1704,6 +1762,115 @@ mod tests {
                 (r as f32 / u32::MAX as f32 - 0.5) * 0.4
             })
             .collect()
+    }
+
+    /// 時間で音量・左右・逆相が変わる、解析の一致を確かめる用の音
+    fn varied(seconds: f64) -> Vec<f32> {
+        let n = (seconds * SAMPLE_RATE) as usize;
+        let (a, b) = (noise(11, n), noise(12, n));
+        (0..n)
+            .flat_map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let env = if (t * 0.4).fract() < 0.7 { 0.8 } else { 0.05 };
+                let low = (std::f32::consts::TAU * 70.0 * t).sin() * 0.5;
+                let hi = (std::f32::consts::TAU * 11_987.0 * t + 0.7).sin() * 0.4;
+                [
+                    (low + a[i] * 0.3 + hi) * env,
+                    (low * 0.8 - a[i] * 0.2 + b[i] * 0.2 + hi) * env,
+                ]
+            })
+            .collect()
+    }
+
+    /// 1 回の EBU R128 の測定でまとめて求めた値が、別々に測った値と合う
+    #[test]
+    fn single_pass_loudness_agrees_with_separate_measurements() {
+        for seconds in [0.2, 0.39, 0.41, 2.5, 9.3] {
+            let x = varied(seconds);
+            let r = r128_stats(&x);
+            let lufs = integrated_lufs(&x);
+            assert!(
+                (r.integrated - lufs).abs() < 0.02,
+                "{seconds} 秒: {} / {lufs}",
+                r.integrated
+            );
+            let tp = crate::loudness::true_peak_db(&x);
+            assert!(
+                (r.true_peak_db - tp).abs() < 0.5,
+                "{seconds} 秒: {} / {tp}",
+                r.true_peak_db
+            );
+        }
+        // PSR: 1 秒ごとの True Peak を別に測ったときと合う
+        let x = varied(9.3);
+        let r = r128_stats(&x);
+        let peaks: Vec<f64> = x
+            .chunks(96_000)
+            .map(|c| 10f64.powf(crate::loudness::true_peak_db(c) / 20.0))
+            .collect();
+        let want = crate::loudness::psr_min_db(&peaks, &r.short_term).unwrap();
+        let got = r.psr_min.unwrap();
+        assert!((got - want).abs() < 0.5, "{got} / {want}");
+        // 無音は -70、PSR は測れない
+        let silent = r128_stats(&vec![0.0; 96_000 * 2]);
+        assert_eq!(silent.integrated, -70.0);
+        assert_eq!(silent.psr_min, None);
+    }
+
+    /// フィルタを 1 チャンネルだけ通す測り方が、左右に複製して測ったときと同じ値になる
+    #[test]
+    fn mono_loudness_equals_duplicated_stereo() {
+        let mono = noise(5, 100_000);
+        let dup: Vec<f32> = mono.iter().flat_map(|v| [*v, *v]).collect();
+        assert_eq!(integrated_lufs_mono(&mono), integrated_lufs(&dup));
+        // 左右が同じ音なら、モノラルにしても変わらない(-0.0 とも出さない)
+        let a = analyze_stereo(&Project::new("t"), None, &dup).unwrap();
+        assert_eq!(a.stereo.mono_loudness_change_db.to_bits(), 0.0f64.to_bits());
+    }
+
+    /// 低域の相関は、帯域ごとの集計の低域(同じフィルタ)と同じもの
+    #[test]
+    fn low_correlation_equals_a_separate_lowpass() {
+        let x = varied(1.5);
+        let (mut fl, mut fr) = (lowpass(250.0), lowpass(250.0));
+        let (mut ll, mut rr, mut lr) = (0.0f64, 0.0f64, 0.0f64);
+        for c in x.as_chunks::<2>().0 {
+            let (a, b) = (fl.next(c[0] as f64), fr.next(c[1] as f64));
+            ll += a * a;
+            rr += b * b;
+            lr += a * b;
+        }
+        let want = ((lr / (ll * rr).sqrt()).clamp(-1.0, 1.0) * 1000.0).round() / 1000.0;
+        let s = stereo_info(&x);
+        assert_eq!(s.low_correlation, want);
+        assert_eq!(s.low_correlation, s.bands[0].correlation);
+    }
+
+    /// 音色の釣り合いと同じ 8192 点のスペクトルから求めた重心・帯域比が、4096 点のときとほぼ同じ
+    #[test]
+    fn shared_spectrum_gives_the_same_centroid_and_bands() {
+        let x = varied(4.0);
+        let mono: Vec<f32> = x.chunks(2).map(|c| (c[0] + c[1]) * 0.5).collect();
+        let (c0, b0) = spectrum_stats(&mono);
+        let a = analyze_stereo(&Project::new("t"), None, &x).unwrap();
+        assert!(
+            (a.spectral_centroid_hz / c0 - 1.0).abs() < 0.01,
+            "{} / {c0}",
+            a.spectral_centroid_hz
+        );
+        for (p, q) in [
+            (a.band_energy.low, b0.low),
+            (a.band_energy.mid, b0.mid),
+            (a.band_energy.high, b0.high),
+        ] {
+            assert!((p - q).abs() < 0.005, "{p} / {q}");
+        }
+        // 8192 点に足りない短い音は 4096 点で
+        let short = &x[..5000 * 2];
+        let mono: Vec<f32> = short.chunks(2).map(|c| (c[0] + c[1]) * 0.5).collect();
+        let a = analyze_stereo(&Project::new("t"), None, short).unwrap();
+        assert_eq!(a.spectral_centroid_hz, spectrum_stats(&mono).0);
+        assert!(a.spectral_centroid_hz > 0.0);
     }
 
     #[test]

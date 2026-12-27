@@ -567,7 +567,14 @@ pub fn render_subtractive(
     render_instrument("subtractive", params, pitch, hold, len, sr)
 }
 
+thread_local! {
+    /// [`apply_reverb`] の状態の使い回し(遅延線が約 320 KiB あり、自動合わせでは数千回通すため)
+    static REVERB_STATE: std::cell::RefCell<Option<glaux_dsp::EffectState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// 内蔵リバーブ(mix / size)を通す(モノラル → 左右の平均)。
+/// 状態はスレッドごとに 1 つを、鳴り残りを消して使い回す(毎回作り直したのと同じ音になる)
 pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
     let mut e = glaux_core::Effect::builtin(glaux_core::FxId::new(), "reverb");
     e.params.insert("mix".into(), ParamValue::Float(mix as f64));
@@ -576,11 +583,20 @@ pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
     let Some(p) = glaux_dsp::bake_effect(&e, sr, &|_| None) else {
         return;
     };
-    let mut st = glaux_dsp::EffectState::for_params(&p);
-    for v in x.iter_mut() {
-        let (l, r) = st.process(&p, *v, *v, 0.0);
-        *v = (l + r) * 0.5;
-    }
+    REVERB_STATE.with_borrow_mut(|cell| {
+        // 使い回しは消してから。最初の 1 回だけ作る
+        let st = match cell {
+            Some(st) => {
+                st.flush(&p);
+                st
+            }
+            None => cell.insert(glaux_dsp::EffectState::for_params(&p)),
+        };
+        for v in x.iter_mut() {
+            let (l, r) = st.process(&p, *v, *v, 0.0);
+            *v = (l + r) * 0.5;
+        }
+    });
 }
 
 /// 評価回数の目安: 1 秒あたりに鳴らせる目標の長さ(秒)。これと max_seconds・目標の長さから
@@ -976,6 +992,32 @@ mod tests {
     fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn reused_reverb_state_sounds_exactly_like_a_fresh_one() {
+        let sr = 48_000.0;
+        let input: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * 0.05).sin() * (-(i as f32) / 6000.0).exp())
+            .collect();
+        // 長い響き → 別の大きさ・別のサンプルレート → 最初と同じ設定、の順に同じスレッドで通す
+        for (mix, size, sr) in [
+            (0.9f32, 1.0f32, sr),
+            (0.3, 0.2, sr),
+            (0.5, 0.6, 44_100.0),
+            (0.7, 0.9, 96_000.0),
+            (0.9, 1.0, sr),
+        ] {
+            let mut reused = input.clone();
+            apply_reverb(&mut reused, mix, size, sr);
+            // 新しいスレッドなら状態も新しい
+            let mut fresh = input.clone();
+            std::thread::scope(|s| {
+                s.spawn(|| apply_reverb(&mut fresh, mix, size, sr));
+            });
+            assert!(reused == fresh, "mix {mix} size {size} {sr}Hz");
+            assert!(reused != input);
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!   テンポ区間表([`TempoSeg`])も焼き込んであり、レンダラは差し替え時に
 //!   音楽的位置(tick)を保ったままサンプル位置を換算し直す。
 
+use crate::note_key::TrackNotesKey;
 use glaux_core::{AssetId, ClipContent, Curve, Effect, ParamPath, Project, Tick};
 use glaux_dsp::{EffectParams, InstrumentParams, SampleData};
 use std::collections::HashMap;
@@ -2349,7 +2350,7 @@ fn build_notes(
 pub struct NoteCache {
     /// 全トラックの展開に効くもの(サンプルレート, ppq, テンポマップ)
     global: Option<(f64, u64, glaux_core::TempoMap)>,
-    /// トラック ID → (展開に効くもの, 展開)
+    /// トラック ID → (展開に効くものの鍵, 展開)。クリップそのものは持たない
     tracks: HashMap<glaux_core::TrackId, (TrackNotesKey, Arc<TrackNotes>)>,
     /// 最後に並べたもの(並べた元のトラックの展開, イベント, 表情, ハッシュ)
     merged: Option<MergedNotes>,
@@ -2361,9 +2362,6 @@ struct MergedNotes {
     exprs: Arc<Vec<NoteExpr>>,
     content: ContentHashers,
 }
-
-/// トラックの展開に効くもの(クリップ, つなぎ目の長さ, ポルタメントの長さ, ドラムか)
-type TrackNotesKey = (Vec<glaux_core::Clip>, Option<f32>, Option<f32>, bool);
 
 fn is_drum(m: &TrackMix) -> bool {
     matches!(m.instrument, glaux_dsp::InstrumentParams::Drum(_))
@@ -2390,19 +2388,14 @@ impl NoteCache {
             .zip(tracks)
             .map(|(t, m)| {
                 let drum = is_drum(m);
+                let key = TrackNotesKey::new(&t.clips, t.legato_ms, t.glide_ms, drum);
                 if let Some((k, notes)) = self.tracks.get(&t.id) {
-                    if k.0 == t.clips && k.1 == t.legato_ms && k.2 == t.glide_ms && k.3 == drum {
+                    if *k == key {
                         return notes.clone();
                     }
                 }
                 let notes = Arc::new(build_track_notes(project, sample_rate, t, drum));
-                self.tracks.insert(
-                    t.id.clone(),
-                    (
-                        (t.clips.clone(), t.legato_ms, t.glide_ms, drum),
-                        notes.clone(),
-                    ),
-                );
+                self.tracks.insert(t.id.clone(), (key, notes.clone()));
                 notes
             })
             .collect();
@@ -3503,6 +3496,68 @@ mod tests {
         // 表情を持つのはポルタメントの 1 音だけ(持たないノートは場所を取らない)
         assert_eq!(e.exprs.len(), 1);
         assert_eq!(e.events[0].expr, NO_EXPR);
+    }
+
+    /// 表情・条件・ループなど、音に効く欄を 1 つ変えるたびに、使い回さないときと同じ結果になる
+    #[test]
+    fn note_cache_follows_every_kind_of_note_edit() {
+        let mut project = project_with_notes(vec![
+            note(0, 480, 60, 100),
+            note(480, 480, 64, 100),
+            note(960, 480, 67, 100),
+        ]);
+        project.tracks[0].clips[0].length = Tick(3840);
+        let bank = SampleBank::default();
+        let mut cache = NoteCache::default();
+        let _ = build_playback_data_cached(&project, 48_000.0, &bank, &mut cache);
+        type Edit = fn(&mut glaux_core::Track);
+        fn n(t: &mut glaux_core::Track) -> &mut glaux_core::Note {
+            &mut t.clips[0].notes_mut().unwrap()[1]
+        }
+        let edits: Vec<Edit> = vec![
+            |t| n(t).id = NoteId::new(),
+            |t| n(t).vel = 40,
+            |t| n(t).dur = Tick(400),
+            |t| n(t).articulation = glaux_core::Articulation::Portamento,
+            |t| n(t).glide_ms = Some(80.0),
+            |t| t.glide_ms = Some(90.0),
+            |t| t.legato_ms = Some(60.0),
+            |t| n(t).pitch_curve = vec![glaux_core::PitchPoint::new(Tick(10), 50.0)],
+            |t| {
+                n(t).vibrato = Some(glaux_core::Vibrato {
+                    rate_hz: 5.0,
+                    depth_cents: 40.0,
+                    delay_ms: 0.0,
+                    fade_in_ms: 0.0,
+                    fade_out_ms: 0.0,
+                    rate_end_hz: None,
+                })
+            },
+            |t| {
+                if let ClipContent::Midi {
+                    looped, loop_len, ..
+                } = &mut t.clips[0].content
+                {
+                    *looped = true;
+                    *loop_len = Some(Tick(1440));
+                }
+            },
+            |t| {
+                n(t).condition = Some(glaux_core::NoteCondition {
+                    probability: 1.0,
+                    every: Some([2, 2]),
+                })
+            },
+            |t| t.clips[0].start = Tick(960),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut project.tracks[0]);
+            let got = build_playback_data_cached(&project, 48_000.0, &bank, &mut cache);
+            let fresh = build_playback_data(&project, 48_000.0, &bank);
+            assert_eq!(*got.events, *fresh.events, "編集 {i}");
+            assert_eq!(*got.exprs, *fresh.exprs, "編集 {i}");
+            assert_eq!(got.tracks[0].content, fresh.tracks[0].content, "編集 {i}");
+        }
     }
 
     #[test]

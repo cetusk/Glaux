@@ -6,8 +6,8 @@
 //! 長い音声は 1500 フレーム(30 秒)ずつ、両端 6 フレームを重ねて推論する(公式と同じ区切り方)。
 
 use crate::plans::PlanCache;
-use rustfft::{num_complex::Complex, FftPlanner};
-use std::sync::Arc;
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use std::sync::{Arc, OnceLock};
 use tract_onnx::prelude::*;
 
 static MODEL_BYTES: &[u8] = include_bytes!("../models/beat_this_small.onnx");
@@ -242,13 +242,10 @@ pub fn log_mel(audio: &[f32]) -> Vec<[f32; N_MELS]> {
         }
         audio[k as usize]
     };
-    let window: Vec<f32> = (0..N_FFT)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N_FFT as f32).cos())
-        .collect();
     // normalized="frame_length" は torch.stft の normalized=True と同じで √n_fft で割る
     let norm = (N_FFT as f32).sqrt();
-    let fb = mel_filterbank();
-    let fft = FftPlanner::new().plan_fft_forward(N_FFT);
+    let MelTables { window, bank, fft } = mel_tables();
+    let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
     let n_frames = 1 + audio.len() / HOP;
     let mut buf = vec![Complex::new(0.0f32, 0.0); N_FFT];
     let mut mag = vec![0.0f32; N_FFT / 2 + 1];
@@ -258,18 +255,36 @@ pub fn log_mel(audio: &[f32]) -> Vec<[f32; N_MELS]> {
             for (i, b) in buf.iter_mut().enumerate() {
                 *b = Complex::new(reflect(start + i as isize) * window[i], 0.0);
             }
-            fft.process(&mut buf);
+            fft.process_with_scratch(&mut buf, &mut scratch);
             for (m, c) in mag.iter_mut().zip(&buf) {
                 *m = c.norm() / norm;
             }
             let mut row = [0.0f32; N_MELS];
-            for (r, (lo, weights)) in row.iter_mut().zip(&fb) {
+            for (r, (lo, weights)) in row.iter_mut().zip(bank) {
                 let e: f32 = weights.iter().zip(&mag[*lo..]).map(|(w, m)| w * m).sum();
                 *r = (LOG_MULTIPLIER * e).ln_1p();
             }
             row
         })
         .collect()
+}
+
+/// 対数メルの計算で毎回同じもの(ハン窓・フィルタバンク・FFT の計画)。最初の 1 回だけ作って共有する
+struct MelTables {
+    window: Vec<f32>,
+    bank: Vec<(usize, Vec<f32>)>,
+    fft: Arc<dyn Fft<f32>>,
+}
+
+fn mel_tables() -> &'static MelTables {
+    static TABLES: OnceLock<MelTables> = OnceLock::new();
+    TABLES.get_or_init(|| MelTables {
+        window: (0..N_FFT)
+            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N_FFT as f32).cos())
+            .collect(),
+        bank: mel_filterbank(),
+        fft: FftPlanner::new().plan_fft_forward(N_FFT),
+    })
 }
 
 /// メルフィルタバンク(帯域ごとに、最初のビン番号と重みの列)。torchaudio の melscale_fbanks と同じ。
@@ -428,6 +443,41 @@ fn peaks(logits: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 窓・フィルタバンク・FFT の計画を使い回しても、毎回作り直したときと同じ値になる
+    #[test]
+    fn shared_mel_tables_give_the_same_result_as_fresh_ones() {
+        let audio: Vec<f32> = (0..20_000)
+            .map(|i| (i as f32 * 0.031).sin() * 0.4 + ((i * 7919) % 1000) as f32 * 1e-4)
+            .collect();
+        let first = log_mel(&audio);
+        // 別の長さの音を挟む(前の計算の途中の値が残らないこと)
+        log_mel(&audio[..20_000 / 3]);
+        assert!(first == log_mel(&audio));
+        // 端に掛からないフレームを、その場で作った窓・計画・フィルタバンクで求める
+        let t = 5;
+        let at = t * HOP - N_FFT / 2;
+        let mut buf: Vec<Complex<f32>> = (0..N_FFT)
+            .map(|i| {
+                let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N_FFT as f32).cos();
+                Complex::new(audio[at + i] * w, 0.0)
+            })
+            .collect();
+        FftPlanner::new().plan_fft_forward(N_FFT).process(&mut buf);
+        let norm = (N_FFT as f32).sqrt();
+        let want: Vec<f32> = mel_filterbank()
+            .iter()
+            .map(|(lo, weights)| {
+                let e: f32 = weights
+                    .iter()
+                    .zip(&buf[*lo..])
+                    .map(|(w, c)| w * (c.norm() / norm))
+                    .sum();
+                (LOG_MULTIPLIER * e).ln_1p()
+            })
+            .collect();
+        assert_eq!(first[t].as_slice(), want.as_slice());
+    }
 
     /// 120BPM・4/4 のドラム風の音(小節頭にキック、2・4 拍にスネア、8 分でハイハット)
     fn drum_loop(bpm: f32, bars: usize, sr: f32) -> Vec<f32> {
