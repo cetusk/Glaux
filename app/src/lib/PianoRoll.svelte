@@ -437,7 +437,10 @@
       let step = snapTicks;
       while (step * pxPerTick < 5 && step * 2 < 960) step *= 2;
       g.fillStyle = color("--roll-snap-line");
-      for (let t = 0; t <= lenOf(currentClip); t += step) {
+      // 描く窓の中だけ(1 本手前から)
+      const from = Math.max(0, Math.floor(win.x / pxPerTick / step) - 1) * step;
+      const to = Math.min(lenOf(currentClip), (win.x + win.w) / pxPerTick);
+      for (let t = from; t <= to; t += step) {
         if (t % 960 !== 0) g.fillRect(t * pxPerTick, 0, 1, contentH);
       }
     }
@@ -464,6 +467,8 @@
       const x = n.pos * pxPerTick;
       const y = (127 - n.pitch) * rowH;
       const w = Math.max(n.dur * pxPerTick, 4);
+      // 描く窓の外(縁取りの太さの分だけ余裕を見る)は飛ばす
+      if (x + w < win.x - 4 || x > win.x + win.w + 4) continue;
       const isSel = selected.has(n.id);
       const alpha = 0.45 + (n.vel / 127) * 0.55;
       g.fillStyle = isSel ? `rgba(${accentRgb()}, ${alpha})` : color("--note", alpha);

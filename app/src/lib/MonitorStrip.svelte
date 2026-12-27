@@ -6,6 +6,7 @@
   import * as api from "./api";
   import Icon from "./Icon.svelte";
   import { tr } from "./i18n.svelte";
+  import { soundEditorStore } from "./selection.svelte";
   import { pollTransport, transportStore } from "./transport.svelte";
   import type { MonitorMode, SpeakerSim } from "./types";
   import { color } from "./palette";
@@ -69,10 +70,13 @@
       .catch(() => {});
   }
   const corr = $derived(transportStore.state.levels?.correlation ?? null);
+  /// 音色エディタに覆われている間は、読みにも行かず描きもしない
+  const covered = $derived(soundEditorStore.trackId != null);
 
   // 相関は表示だけなめらかに(問い合わせの間隔ごとに跳ねないように)
   let shownCorr = $state<number | null>(null);
   $effect(() => {
+    if (covered) return;
     void transportStore.seq;
     const c = corr;
     // 前の値は読むだけ(依存にすると自分の書き込みで回り続ける)
@@ -141,6 +145,18 @@
   // ---- ゴニオメーター ----
   let canvas = $state<HTMLCanvasElement | undefined>(undefined);
   const SIZE = 116;
+  /** 止まっている輪をまた回す(輪ができるまでは何もしない) */
+  let wake: (() => void) | null = null;
+  // 再生・音の出始め(外の MIDI キーボードなど)・覆いが外れたときに動かし始める
+  // (真偽だけを見る。音量そのものに依存すると、問い合わせのたびに回し直してしまう)
+  const playing = $derived(transportStore.state.playing);
+  const audible = $derived((transportStore.state.levels?.master ?? -120) > -90);
+  const available = $derived(transportStore.state.available);
+  $effect(() => {
+    void playing;
+    void audible;
+    if (available && !covered) untrack(() => wake?.());
+  });
   $effect(() => {
     const c = canvas;
     if (!c) return;
@@ -189,28 +205,60 @@
       }
     };
     let last = performance.now();
+    let running = false;
+    /** 止まってから、音が消えたのを見届けるまでの期限 */
+    let until = 0;
     const loop = async () => {
+      timer = undefined;
+      // 覆われている・画面を隠している間は輪を止める(戻ったら wake で動かす)
+      if (stopped || covered || document.hidden || !available) {
+        running = false;
+        return;
+      }
+      let silent = false;
       try {
-        // 画面を隠している間は描かない(取りに行かない)
-        if (transportStore.state.available && !document.hidden) {
-          draw(await api.transportScope());
-          if (transportStore.state.playing) {
-            const sp = await api.transportSpectrum();
-            const now = performance.now();
-            drawSpectrum(sp.bands, sp.db, (now - last) / 1000);
-            last = now;
-          }
+        const pts = await api.transportScope();
+        if (stopped) return;
+        draw(pts);
+        silent = pts.every(([l, r]) => Math.abs(l) < 1e-4 && Math.abs(r) < 1e-4);
+        if (playing) {
+          const sp = await api.transportSpectrum();
+          const now = performance.now();
+          drawSpectrum(sp.bands, sp.db, (now - last) / 1000);
+          last = now;
         }
       } catch {
         // 起動直後など
       }
       if (stopped) return;
-      timer = setTimeout(loop, document.hidden ? 1000 : transportStore.state.playing ? 50 : 400);
+      const now = performance.now();
+      if (playing || audible) until = now + 3000;
+      // 止まっていて、もう何も鳴っていない: 最後の(空の)絵を残して輪を止める
+      else if (silent || now > until) {
+        running = false;
+        return;
+      }
+      timer = setTimeout(loop, playing ? 50 : 400);
     };
-    loop();
+    wake = () => {
+      if (stopped) return;
+      until = performance.now() + 3000;
+      // 停止中の間隔で待っているなら、待たずに回し直す
+      if (running && !timer) return;
+      clearTimeout(timer);
+      running = true;
+      void loop();
+    };
+    const onVisible = () => {
+      if (!document.hidden) wake?.();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    untrack(() => wake?.());
     return () => {
       stopped = true;
+      wake = null;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   });
 

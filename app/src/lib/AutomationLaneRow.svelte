@@ -10,6 +10,8 @@
   import { tr } from "./i18n.svelte";
   import { paramLabel, unitText } from "./paramText";
   import { MASTER_FOCUS_ID } from "./selection.svelte";
+  import { trackParamsKey } from "./paramsKey";
+  import { loadTrackParams } from "./trackParams";
   import type { AutomationPoint, Track } from "./types";
   import { color } from "./palette";
 
@@ -74,13 +76,13 @@
 
   let rawTargets = $state<RawTarget[]>([]);
   const paramTargets: Target[] = $derived(rawTargets.map((t) => ({ ...t, label: rawLabel(t) })));
+  // 音源・エフェクトの構成が変わったら一覧を取り直す(ノートや音量の変更では変わらない署名で見分ける)
+  const paramsKey = $derived(trackParamsKey(track));
+  const trackId = $derived(track.id);
   $effect(() => {
-    // 音源・エフェクトの構成が変わったら一覧を取り直す
-    void track.device;
-    void track.effects;
     // 取り直している間に構成やトラックが変わったら、前の要求の応答は捨てる(古い一覧で上書きしない)
     let stale = false;
-    (isMaster ? api.getMasterParams() : api.getTrackParams(track.id))
+    loadTrackParams(trackId, paramsKey)
       .then((info) => {
         if (stale) return;
         const out: RawTarget[] = [];
@@ -209,9 +211,7 @@
     }
 
     // カーブ(先頭より前・末尾より後は端の値を保持)
-    const accent = getComputedStyle(document.documentElement)
-      .getPropertyValue("--accent")
-      .trim();
+    const accent = color("--accent");
     g.strokeStyle = accent;
     g.lineWidth = 1.5;
     g.beginPath();

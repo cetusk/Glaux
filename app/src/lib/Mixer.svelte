@@ -13,7 +13,7 @@
   import FxPresetShelf from "./FxPresetShelf.svelte";
   import MonitorStrip from "./MonitorStrip.svelte";
   import { removeTracks } from "./trackActions";
-  import { instrumentPickerStore, MASTER_FOCUS_ID, soundDesignStore, viewStore } from "./selection.svelte";
+  import { instrumentPickerStore, MASTER_FOCUS_ID, soundDesignStore, soundEditorStore, viewStore } from "./selection.svelte";
   import { requestFastPolling, transportStore } from "./transport.svelte";
   import type { EffectView, FxLink, Project, ProjectEffect, Track } from "./types";
 
@@ -48,31 +48,51 @@
   });
 
   // ---- メーター(問い合わせは App。ここは読むだけ。下がるときはゆっくり) ----
-  $effect(() => requestFastPolling());
-  let meters = $state<Record<string, number>>({});
+  // 速い問い合わせを頼むのは、再生中・音が出ている間・メーターが下がりきるまでだけ。
+  // 音色エディタに覆われている間は、メーターも負荷の表示も動かさない(見えないので)
+  const covered = $derived(soundEditorStore.trackId != null);
+  /** メーターの下の端(これより下は空に見える) */
+  const METER_FLOOR = -60;
+  let meters = $state.raw<Record<string, number>>({});
+  const sounding = $derived((transportStore.state.levels?.master ?? -120) > METER_FLOOR);
+  const falling = $derived(Object.values(meters).some((v) => v > METER_FLOOR));
+  const lively = $derived(!covered && (transportStore.state.playing || sounding || falling));
   $effect(() => {
+    if (lively) return requestFastPolling();
+  });
+  /** 中身が同じなら前のものを返す(止まっている間、毎回新しい物に差し替えて描き直さないように) */
+  function keep(prev: Record<string, number>, next: Record<string, number>): Record<string, number> {
+    const ks = Object.keys(next);
+    return ks.length === Object.keys(prev).length && ks.every((k) => prev[k] === next[k]) ? prev : next;
+  }
+  $effect(() => {
+    if (covered) return;
     void transportStore.seq;
     const lv = transportStore.state.levels;
     const next: Record<string, number> = {};
     // 前の値は読むだけ(依存にすると自分の書き込みで回り続ける)
     const prev = untrack(() => meters);
-    const fall = (id: string, db: number) => Math.max(db, (prev[id] ?? -120) - 2.5);
+    const fall = (id: string, db: number) => {
+      const v = Math.max(db, (prev[id] ?? -120) - 2.5);
+      return v > METER_FLOOR ? v : -120;
+    };
     project.tracks.forEach((t, i) => (next[t.id] = fall(t.id, lv?.tracks[i] ?? -120)));
     next[MASTER_FOCUS_ID] = fall(MASTER_FOCUS_ID, lv?.master ?? -120);
-    meters = next;
+    meters = keep(prev, next);
   });
   const meterPct = (db: number) => Math.max(0, Math.min(100, ((db + 60) / 66) * 100));
 
   // ---- 処理の重さ(トラックごと。表示はなめらかに) ----
-  let loads = $state<Record<string, number>>({});
+  let loads = $state.raw<Record<string, number>>({});
   $effect(() => {
+    if (covered) return;
     void transportStore.seq;
     const lv = transportStore.state.levels;
+    const prev = untrack(() => loads);
     if (!transportStore.state.playing || !lv?.loads) {
-      untrack(() => (loads = {}));
+      loads = keep(prev, {});
       return;
     }
-    const prev = untrack(() => loads);
     const next: Record<string, number> = {};
     const ease = (id: string, v: number) => (prev[id] ?? v) * 0.6 + v * 0.4;
     project.tracks.forEach((t, i) => (next[t.id] = ease(t.id, lv.loads?.[i] ?? 0)));

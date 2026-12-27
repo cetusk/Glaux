@@ -59,13 +59,21 @@
   let refined = $state<Awaited<ReturnType<typeof api.refineClapParams>> | null>(null);
 
   let unlisten: (() => void) | null = null;
+  let destroyed = false;
   api
     .onPresetIndex((p) => {
       if (searching) progress = p;
     })
-    .then((u) => (unlisten = u))
+    .then((u) => {
+      // 購読が済む前に閉じられていたら、その場で外す
+      if (destroyed) u();
+      else unlisten = u;
+    })
     .catch(() => {});
-  onDestroy(() => unlisten?.());
+  onDestroy(() => {
+    destroyed = true;
+    unlisten?.();
+  });
 
   const busy = $derived(searching || refining || loadingId !== null);
 

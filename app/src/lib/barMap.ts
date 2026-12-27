@@ -61,6 +61,13 @@ export function groupHeads(bar: Bar, ppq: number): number[] {
   return out;
 }
 
+/** 位置の表示用の小節列をどこまで作るか。再生中に毎回作り直さないように、16 小節分(4/4 で)ごとに切り上げる
+ *  ($derived に入れると、切りをまたいだときだけ値が変わる) */
+export function coarseEnd(tick: number, ppq: number): number {
+  const step = ppq * 4 * 16;
+  return (Math.floor(Math.max(0, tick) / step) + 1) * step;
+}
+
 /** endTick を覆う小節列を作る(最低 minBars、末尾に extra 小節の余白)。 */
 export function buildBars(
   project: Project,

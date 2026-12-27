@@ -25,6 +25,13 @@ export const referenceStore = $state<{
 let matchedVersion = -1;
 /** 骨組みを解析中のクリップ */
 const analyzing = new Set<string>();
+/** 解析に失敗したクリップ(短すぎる・拍の無い音など)。編集のたびに解析し直さないように覚える */
+const failed = new Set<string>();
+
+/** 曲を切り替えたとき: 失敗の記録を忘れる(開き直せばもう一度だけ試す) */
+export function clearReferenceFailures() {
+  failed.clear();
+}
 
 /** 曲の参考曲のトラック(最初の 1 本) */
 export function referenceTrack(project: Project | null | undefined): Track | undefined {
@@ -55,21 +62,24 @@ export async function importReferenceFile() {
         "Reference loaded. Compare with “Reference” on the top bar (it isn't mixed into the song or exports)",
       ),
     );
-    void analyzeReference(r.clip_id);
+    void analyzeReference(r.clip_id, true);
   } catch (e) {
     showError(tr("参考曲を読み込めませんでした", "Couldn't load the reference"), e);
   }
 }
 
-/** 参考曲の骨組み(テンポ・拍子・調)を解析して要約を覚える(1 クリップ 1 回) */
-export async function analyzeReference(clipId: string) {
+/** 参考曲の骨組み(テンポ・拍子・調)を解析して要約を覚える(1 クリップ 1 回)。一度失敗したクリップは `retry` のときだけやり直す */
+export async function analyzeReference(clipId: string, retry = false) {
   if (referenceStore.summaries[clipId] || analyzing.has(clipId)) return;
+  if (failed.has(clipId) && !retry) return;
   analyzing.add(clipId);
   try {
     const sk = await api.referenceSkeleton(clipId);
     referenceStore.summaries[clipId] = sk.summary;
+    failed.delete(clipId);
   } catch {
     // 短すぎる・拍の無い音などは要約なし
+    failed.add(clipId);
   } finally {
     analyzing.delete(clipId);
   }

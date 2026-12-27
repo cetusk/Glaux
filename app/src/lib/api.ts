@@ -147,6 +147,20 @@ export function setProjectsDir(path: string): Promise<{ default_dir: string }> {
   return invoke("set_projects_dir", { path });
 }
 
+/** 別の曲を開いている途中か(変更の通知は「全体が変わった」としか言わないので、曲の移動・読み直しと見分ける) */
+let songSwitch = false;
+function switchingSong<T>(p: Promise<T>): Promise<T> {
+  songSwitch = true;
+  p.catch(() => (songSwitch = false));
+  return p;
+}
+/** 「全体が変わった」の通知が、別の曲を開いたことによるものか(1 回の切り替えにつき 1 度だけ true) */
+export function takeSongSwitch(): boolean {
+  const s = songSwitch;
+  songSwitch = false;
+  return s;
+}
+
 /** 現在のプロジェクトを移動 / 名前変更する(省略した方は現状維持)。 */
 export function moveProject(
   destParent: string | null,
@@ -160,7 +174,7 @@ export function openProject(
   path: string,
   create = false,
 ): Promise<{ title: string; path: string; project_version: number }> {
-  return invoke("open_project", { path, create });
+  return switchingSong(invoke("open_project", { path, create }));
 }
 
 /** フォルダの中の Glaux の曲を探す(フォルダ自体が曲ならそれ 1 つ。2 段下まで)。 */
@@ -184,7 +198,7 @@ export function createProject(
   parentDir: string,
   name: string,
 ): Promise<{ title: string; path: string; project_version: number }> {
-  return invoke("create_project", { parentDir, name });
+  return switchingSong(invoke("create_project", { parentDir, name }));
 }
 
 // ---- 音作りビュー ----
@@ -590,12 +604,12 @@ export function pluginStore(): Promise<{ entries: PluginStoreEntry[]; root: stri
 
 /** 公式の配布から取得して入れ、探し直す。進捗は onPluginDownload で届く */
 export function installPlugin(id: string): Promise<{ dir: string }> {
-  return invoke("install_plugin", { id });
+  return invoke<{ dir: string }>("install_plugin", { id }).finally(forgetClapPlugins);
 }
 
 /** Glaux が入れたプラグインを外す */
 export function removePlugin(id: string): Promise<void> {
-  return invoke("remove_plugin", { id });
+  return invoke<void>("remove_plugin", { id }).finally(forgetClapPlugins);
 }
 
 /** 配布ページを既定のブラウザで開く */
@@ -607,9 +621,25 @@ export function onPluginDownload(cb: (p: { id: string; got: number; total: numbe
   return listen<{ id: string; got: number; total: number }>("plugin-download", (e) => cb(e.payload));
 }
 
+type ClapPluginList = { plugins: ClapPluginInfo[]; dirs: string[] };
+/** プラグインの一覧の控え(画面のあちこちが同時に頼むので、問い合わせは 1 回にする) */
+let clapList: Promise<ClapPluginList> | null = null;
+
+/** 一覧の控えを捨てる(プラグインを入れた・外したとき) */
+function forgetClapPlugins(): void {
+  clapList = null;
+}
+
 /** インストール済みの CLAP プラグイン(rescan で探し直す)。dirs は探している場所 */
-export function clapPlugins(rescan = false): Promise<{ plugins: ClapPluginInfo[]; dirs: string[] }> {
-  return invoke("clap_plugins", { rescan });
+export function clapPlugins(rescan = false): Promise<ClapPluginList> {
+  if (clapList && !rescan) return clapList;
+  const p = invoke<ClapPluginList>("clap_plugins", { rescan });
+  clapList = p;
+  // 失敗したら次にまた取りにいく
+  p.catch(() => {
+    if (clapList === p) clapList = null;
+  });
+  return p;
 }
 
 /** CLAP プラグイン自身の画面を開く(開いていれば前面へ)。今は Windows のみ。
@@ -889,7 +919,7 @@ export function onSfzDownload(cb: (p: { id: string; got: number; total: number }
 
 /** 同梱のデモ曲を曲のフォルダに写して開く */
 export function openDemoSong(): Promise<{ title: string; project_version: number; path: string }> {
-  return invoke("open_demo_song");
+  return switchingSong(invoke("open_demo_song"));
 }
 
 /** .sf2 をライブラリフォルダへコピーして登録する。 */

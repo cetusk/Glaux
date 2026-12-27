@@ -160,14 +160,21 @@ export function rerender() {
     draw();
     alignPaneCanvases();
     draw();
+    renderListeners.forEach((f) => f());
   });
 }
-/** 後から届いた物(素材の波形・縮小図)で作り直す。ドラッグ中・押して鳴らしている間は、終わってから
- *  (作り直すと、つまんでいる部品が消えて確定されず、押している音も止まっていた) */
+/** 画面を作り直した(絵が新しくなった)ときの知らせ */
+export const renderListeners = new Set<() => void>();
+/** 後から届いた物(素材の波形)で作り直す。続けて届く分は 1 回にまとめる。ドラッグ中・押して鳴らしている間は、
+ *  終わってから(作り直すと、つまんでいる部品が消えて確定されず、押している音も止まっていた) */
 let rerenderPending = false;
+let rerenderTimer: ReturnType<typeof setTimeout> | undefined;
 export function rerenderWhenIdle() {
-  if (ui.drag || held.size) rerenderPending = true;
-  else rerender();
+  rerenderTimer ??= setTimeout(() => {
+    rerenderTimer = undefined;
+    if (ui.drag || held.size) rerenderPending = true;
+    else rerender();
+  }, 50);
 }
 function flushRerender() {
   if (!rerenderPending || ui.drag || held.size) return;
@@ -276,10 +283,13 @@ export function pushHist(label: string) {
   // 当てるとエンジンは曲の値に戻る(試聴の差は無くなる)
   lastPreview = "[]";
   const tid = state.track,
-    name = state.trackName;
+    name = state.trackName,
+    gen = songGen;
   queue = queue.then(async () => {
+    if (gen !== songGen) return;
     try {
       const r = custom ? await e.commit!(cmds, `${name}: ${label}`, next) : await api.applyEdit(cmds, `${name}: ${label}`);
+      if (gen !== songGen) return;
       const patch = (r as { patch?: Data }).patch;
       if (patch) {
         Object.assign(state.committed[tid] ?? {}, patch);
@@ -389,6 +399,14 @@ export function primeHistory(entries: EntrySummary[]) {
 
 /** 履歴に入った、このトラックの音色の変更(AI・ほかの画面)を取り消しの並びに積む */
 export function noteHistory(entries: EntrySummary[]) {
+  if (primeNext) {
+    // 曲を切り替えた直後の履歴は、開く前からあったもの
+    primeNext = false;
+    primeHistory(entries);
+    return refreshUndo();
+  }
+  trimIds(seenIds);
+  trimIds(ownIds);
   for (const e of entries) {
     if (seenIds.has(e.id)) continue;
     seenIds.add(e.id);
@@ -465,9 +483,10 @@ let lastExtraSig = "";
 let lastExtra: unknown[] = [];
 let extraBusy = false;
 let extraAgain = false;
-/** 曲が変わった後(エンジンが曲の値に戻った)に、試聴をもう一度当てる */
+/** 曲が変わった後(エンジンが曲の値に戻った)に、試聴をもう一度当てる。前に送った差が空なら、
+ *  今の差も空のときは送らない(曲が変わるたびに空の試聴を送っていた) */
 function resendPreview() {
-  lastPreview = "";
+  if (lastPreview !== "[]") lastPreview = "";
   syncPreview();
 }
 
@@ -494,6 +513,7 @@ export function stopHeld() {
 /** 音を鳴らす(離すまで)。和音のときは +4・+7 も */
 export function playNotes(notes: number[], vel = 100): Voice {
   const tid = state.track;
+  playListeners.forEach((f) => f());
   const ms = [...new Set(notes.map((m) => Math.max(0, Math.min(127, Math.round(m)))))];
   // 押す(async。曲の取り出しを待つ)より、離す(同期)が先に届くと、離した後に鳴り始めて止まらなかった
   const on = Promise.allSettled(ms.map((m) => api.liveNoteOn(tid, m, vel)));
@@ -517,6 +537,8 @@ export function playNotes(notes: number[], vel = 100): Voice {
     },
   };
 }
+/** 音を鳴らし始めたときの知らせ(「鳴っている音」の絵を動かし始める) */
+export const playListeners = new Set<() => void>();
 /** 押す要求の届き待ち(すべて止めるときも、届いてから止める) */
 const pendingOn = new Set<Promise<unknown>>();
 /** 高さごとに、いま鳴らしている数 */
@@ -565,6 +587,52 @@ async function loadTrack(): Promise<Data | null> {
 }
 let loadSeq = 0;
 
+// ---- 曲を切り替えたとき ----
+/** 曲の通し番号。前の曲で頼んだ物(波形など)が後から届いたら、これが変わっているので捨てる */
+export let songGen = 0;
+/** 楽器の画面ごとの、曲に結び付いた控え(素材の波形など)を捨てる処理 */
+const forgetters: (() => void)[] = [];
+export const onForgetSong = (f: () => void) => void forgetters.push(f);
+/** 曲を切り替えた直後に、開いているエディタを開き直すか・履歴を「見た」ことにするか */
+let reopen = false;
+let primeNext = false;
+
+/** 前の曲の控えをすべて捨てる(曲の写しはトラックの ID が同じことがあり、前の曲の音色・取り消しの並びが出てしまう) */
+export function forgetSong() {
+  stopAllSounds();
+  songGen++;
+  loadSeq++;
+  for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks]) for (const k of Object.keys(r)) delete r[k];
+  state.ab = view.ab = "now";
+  state.abStash = null;
+  ui.tool = {};
+  ui.drag = null;
+  ownIds.clear();
+  seenIds.clear();
+  lastExtraSig = "";
+  lastExtra = [];
+  forgetters.forEach((f) => f());
+  // 開いたままで、次の曲にも同じトラックがあれば開き直す(無ければ onProjectChanged が閉じる)
+  reopen = primeNext = view.open;
+}
+
+/** 覚えておくトラックの数の上限(作り込む前の音・画面の設定・取り消しの並び。古く開いた順に捨てる) */
+const MAX_TRACKS = 64;
+function trimTracks() {
+  const ids = Object.keys(state.initial);
+  for (const id of ids.slice(0, Math.max(0, ids.length - MAX_TRACKS))) {
+    if (id === state.track) continue;
+    for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks]) delete r[id];
+  }
+}
+/** 覚えた履歴の ID が増え続けないように、古いものから捨てる */
+function trimIds(s: Set<string>, max = 5000) {
+  for (const id of s) {
+    if (s.size <= max) break;
+    s.delete(id);
+  }
+}
+
 /** 音源の種類から、エディタの鍵(無ければ null) */
 export function editorKindOf(t: Track | undefined | null): string | null {
   const d = t?.device;
@@ -597,6 +665,7 @@ export async function openTrack(project: Project, trackId: string) {
     if (!state.initial[trackId]) {
       state.initial[trackId] = clone(d);
       state.initialDevice[trackId] = clone(t.device);
+      trimTracks();
     }
     state.data[trackId] = { ...(ed().uiInit?.() ?? {}), ...(state.data[trackId] ? uiOf(state.data[trackId]) : {}), ...d };
     state.committed[trackId] = clone(soundOf(state.data[trackId]));
@@ -608,7 +677,7 @@ export async function openTrack(project: Project, trackId: string) {
   if (seq !== loadSeq || state.track !== trackId || !view.open) return;
   refreshUndo();
   ed().reload?.();
-  lastPreview = "";
+  if (lastPreview !== "[]") lastPreview = "";
   rerender();
 }
 
@@ -622,6 +691,12 @@ export async function onProjectChanged(project: Project) {
   if (editorKindOf(t) !== state.inst) {
     // 音源を差し替えた: 開き直す(作り込む前は今の音)
     delete state.initial[state.track];
+    reopen = false;
+    return openTrack(project, state.track);
+  }
+  if (reopen) {
+    // 曲を切り替えたが、同じトラックがある(曲の写し): 新しい曲のトラックとして開き直す
+    reopen = false;
     return openTrack(project, state.track);
   }
   state.trackName = t.name;
@@ -676,6 +751,7 @@ export function close() {
   view.open = false;
   state.inst = "";
   state.track = "";
+  reopen = primeNext = false;
   loadSeq++;
   if (listen.solo || lastPreview !== "[]") api.previewEdit([]);
   listen.solo = false;
@@ -707,13 +783,16 @@ export function revertAll() {
   const dev = state.initialDevice[state.track];
   const label = tr("音色を作り込む前に戻す", "Revert the sound to before editing");
   const tid = state.track,
-    name = state.trackName;
+    name = state.trackName,
+    gen = songGen;
   state.data[state.track] = { ...clone(state.initial[state.track]), ...uiOf(cur()) };
   state.committed[state.track] = clone(soundOf(cur()));
   lastPreview = "[]";
   queue = queue.then(async () => {
+    if (gen !== songGen) return;
     try {
       const r = await api.applyEdit([{ op: "set_device", track: tid, device: dev }], `${name}: ${label}`);
+      if (gen !== songGen) return;
       ownIds.add(r.entry_id);
       seenIds.add(r.entry_id);
       const s = (stacks[tid] ??= { done: [], undone: [] });

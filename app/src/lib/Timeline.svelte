@@ -55,6 +55,7 @@
     MASTER_FOCUS_ID,
     midiArmStore,
     pianoRollStore,
+    soundEditorStore,
     selectionStore,
     soundDesignStore,
     saveTimelineLayout,
@@ -71,7 +72,7 @@
   import { importReferenceFile } from "./reference.svelte";
   import { flip } from "svelte/animate";
   import { deviceIcon, deviceName } from "./instruments";
-  import type { Clip, Project, Track } from "./types";
+  import type { AudioClip, Clip, Project, Track } from "./types";
   import { color } from "./palette";
 
   let {
@@ -132,6 +133,12 @@
     const left = start * pxPerTick;
     const width = Math.max(length * pxPerTick, 8);
     return `left:${left}px;width:${width}px`;
+  }
+
+  /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
+  const tempoSig = $derived(JSON.stringify(project.tempo_map));
+  function peakVariant(c: AudioClip): string {
+    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${followBpm(c) ?? tempoSig}`;
   }
 
   /** 見出しの音量(dB は title で。幅を取らないよう数字だけ) */
@@ -258,6 +265,8 @@
   let lastFollowPx: number | null = null;
 
   $effect(() => {
+    // ピアノロール・音色エディタに覆われている間は追わない(見えないスクロールで描き直しが走る)。閉じたら追いつく
+    if (pianoRollStore.focus || soundEditorStore.trackId) return;
     const px = playheadPx; // 依存として追跡
     void playing;
     // 位置が変わったときだけ追従(停止中のシークにも反応し、手動スクロールは邪魔しない)
@@ -1100,6 +1109,7 @@
     pan: 0,
     device: null,
     effects: project.master.effects,
+    fx_links: project.master.fx_links,
     clips: [],
     automation: project.master.automation ?? [],
   });
@@ -1742,8 +1752,7 @@
                 clipId={clip.id}
                 start={clip.start}
                 length={clip.length}
-                widthPx={clip.length * pxPerTick}
-                variant={`${clip.gain_db ?? 0}:${followBpm(clip) ?? ""}`}
+                variant={peakVariant(clip)}
               />
               <AudioClipHandles
                 {project}

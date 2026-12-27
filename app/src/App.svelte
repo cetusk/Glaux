@@ -25,7 +25,8 @@
   import Mixer from "./lib/Mixer.svelte";
   import DesignView from "./lib/DesignView.svelte";
   import PlanHistoryPanel from "./lib/PlanHistoryPanel.svelte";
-  import { designRedo, designUndo, designWatch, endProposalAb, proposalAb, refreshClipStates, refreshDesign } from "./lib/design.svelte";
+  import { designRedo, designUndo, endProposalAb, noteDesignChanged, noteDesignView, proposalAb } from "./lib/design.svelte";
+  import { clearSongCaches } from "./lib/songCaches";
   import TransportLcd from "./lib/TransportLcd.svelte";
   import { abLooping } from "./lib/abLoop";
   import StatusBar from "./lib/StatusBar.svelte";
@@ -173,19 +174,25 @@
   /// 取り直しの通し番号。後から始めた取り直しがあれば、先に始めた方の結果は捨てる
   /// (トラックだけの取り直しと全体の取り直しが追い越し合って、古い内容で上書きしないように)
   let syncSeq = 0;
+  /// 別の曲を開いた通知を受けてから、まだ曲を取り直していないか
+  let songSwitched = false;
 
+  /// 曲と履歴を丸ごと取り直す
   async function refresh() {
     const seq = ++syncSeq;
     try {
       const [p, h] = await Promise.all([api.getProject(), api.getHistory()]);
       if (seq !== syncSeq) return;
+      // 別の曲になったら、前の曲の波形・音色エディタの控えなどを捨てる(トラックの ID は曲の写しで同じことがある)
+      if (songSwitched || (project && project.meta.created !== p.project.meta.created)) clearSongCaches();
+      songSwitched = false;
       project = p.project;
       projectRev.value += 1;
       projectVersion = p.project_version;
       entries = h.entries;
       historyTotal = h.total;
-      refreshHarmony();
-      refreshClashes();
+      refreshHarmony(p.project);
+      refreshClashes(p.project);
       redoable = h.redoable ?? [];
       error = null;
       // プロジェクトの移動・切り替えでパスが変わることがあるのでフッターも更新
@@ -193,6 +200,24 @@
     } catch (e) {
       error = String(e);
     }
+  }
+
+  /// 保険: ウィンドウにフォーカスが戻ったとき、変更の通知を取りこぼしていないか確かめる。
+  /// 版と曲のフォルダが手元と同じなら何もしない(取り直すと全パネルが読み直し、聴き比べも終わってしまう)
+  async function checkFocus() {
+    const dir = info?.project_dir;
+    if (project && dir !== undefined) {
+      try {
+        const [t, i] = await Promise.all([api.getTracks([]), api.appInfo()]);
+        if (t.project_version === projectVersion && i.project_dir === dir) {
+          error = null;
+          return;
+        }
+      } catch {
+        // 確かめられなければ取り直す
+      }
+    }
+    refresh();
   }
 
   // ---- 変わったトラックだけの取り直し ----
@@ -272,14 +297,15 @@
         tracks[i] = nt;
       }
       // 変わらないトラックは同じオブジェクトのまま(描き直しの判定がそのまま効く)
-      project = { ...p, tracks };
+      const next = { ...p, tracks };
+      project = next;
       projectVersion = t.project_version;
       projectRev.value += 1;
       entries = h.entries;
       historyTotal = h.total;
       redoable = h.redoable ?? [];
-      refreshHarmony();
-      refreshClashes();
+      refreshHarmony(next);
+      refreshClashes(next);
       error = null;
     } catch {
       refresh();
@@ -291,21 +317,10 @@
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshPending = false;
 
-  // 設計画面の中身(開いているとき)と、タイムラインのクリップの印の読み直し。
-  // 設計画面の中身は盛り上がりなどを測るので重い。曲・計画が変わってから 300ms 落ち着いたら 1 回だけ
-  let designTimer: ReturnType<typeof setTimeout> | undefined;
-  function scheduleDesign(delay = 300) {
-    clearTimeout(designTimer);
-    designTimer = setTimeout(() => {
-      // 設計画面の外でも、チャットに案の一覧があれば読み直す(採用・取り消しで一覧の状態が変わる)
-      if (viewStore.main === "design" || designWatch.chat > 0) refreshDesign();
-      else refreshClipStates();
-    }, delay);
-  }
+  // 設計画面の中身と、タイムラインのクリップの印。画面を切り替えたら、前に読んでから変わっているものだけ読む
   $effect(() => {
-    // 画面を切り替えたら(設計画面を開いたら)すぐ読み直す
     void viewStore.main;
-    scheduleDesign(0);
+    untrack(noteDesignView);
   });
   /// 下の履歴の欄のタブ(設計画面では計画の履歴を先に出す)
   let historyTab = $state<"plan" | "song">("plan");
@@ -471,8 +486,11 @@
     const unlistenChanged = api.onProjectChanged((ev) => {
       // 計画だけの変更は曲の版が進まない。曲の再取得の判断(版の連続)を乱さないよう、曲は取り直さず、
       // 設計画面とクリップの印だけを読み直す
-      scheduleDesign();
-      if (ev?.plans_version != null) return;
+      const plans = ev?.plans_version != null;
+      const switched = !plans && !ev?.history_only && !ev?.changes?.length;
+      noteDesignChanged(plans || switched);
+      if (plans) return;
+      if (switched && api.takeSongSwitch()) songSwitched = true;
       // 保存の失敗は、次に保存が成功するまで出し続ける(再取得で消える error とは分ける)
       saveError = ev?.save_error ?? null;
       pendingChanges.push(ev);
@@ -497,8 +515,7 @@
         return undefined;
       });
 
-    // 保険: ウィンドウにフォーカスが戻ったら取得し直す
-    const onFocus = () => refresh();
+    const onFocus = () => void checkFocus();
     window.addEventListener("focus", onFocus);
 
     // 再生ヘッドのポーリング(再生中 100ms / 停止中は 400ms に間引く)
@@ -807,9 +824,13 @@
   let loopOn = $state(false);
 
   // 裏側(Rust)で作る、人に見せる文(履歴の名前・ずれの説明・エラー)の言語を、設定の「言語」に合わせる
+  let sentLang: string | null = null;
   $effect(() => {
-    void settings.lang;
+    const lang = settings.lang;
     syncBackendLanguage();
+    // 設計画面の「ずれ」の説明なども裏側で作るので、言語を変えたら読み直す
+    if (sentLang !== null && sentLang !== lang) untrack(() => noteDesignChanged(false));
+    sentLang = lang;
   });
 
   // エンジン側の実状態に追従(プロジェクト切り替えでの自動解除など)

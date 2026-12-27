@@ -5,7 +5,8 @@
 import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { instrumentPickerStore } from "../selection.svelte";
-import { draw as drawAll, playNotes, register, setSel, type Data, type Loaded } from "./core.svelte";
+import { LruMap } from "../fetchUtil";
+import { draw as drawAll, onForgetSong, playNotes, register, setSel, type Data, type Loaded } from "./core.svelte";
 import { byId, clamp, css, ctx2d, drawAudio, el, noteName, timeRuler, ecol } from "./dom";
 import { canEdit, cur, editHead, knob, knobLabel, legendRow, pane, pushHist, rerender, saveBox, shelfList, shown, specBox, state, toolSeg, ui } from "./parts";
 
@@ -54,11 +55,15 @@ type Part = { id: string; name: string; kind: string; keys: { key: number; art: 
 const IN = 7; // 1 インチの長さ(絵の単位)
 
 /** 楽器の中身(SFZ ごと) */
-const infos: Record<string, api.SfzInspect | { error: string }> = {};
+const infos = new LruMap<string, api.SfzInspect | { error: string }>(32);
 /** 鍵盤の録音の波形(SFZ・つまみ・鍵盤・強さの段ごと) */
-const waves = new Map<string, { peaks: number[]; seconds: number; sample: string } | "loading" | "error">();
+const waves = new LruMap<string, { peaks: number[]; seconds: number; sample: string } | "loading" | "error">(256);
 /** 置き場所(SFZ のフォルダ) */
 let sfzDir = "";
+onForgetSong(() => {
+  infos.clear();
+  waves.clear();
+});
 
 const ccOverrides = (d: Data): Record<string, number> => {
   const info = SFZ.info(d);
@@ -77,14 +82,14 @@ const SFZ: any = {
     const dv: any = track.device ?? {};
     const instrument: string = dv.instrument ?? "";
     // 調べられなかったときは覚えたままにせず、次に開いたときに調べ直す(音源パックを取り込んでいる最中など)
-    if (instrument && (!infos[instrument] || "error" in infos[instrument]))
-      infos[instrument] = await api.sfzInspect(instrument, {}).catch((e) => ({ error: String(e) }));
+    const known = infos.get(instrument);
+    if (instrument && (!known || "error" in known)) infos.set(instrument, await api.sfzInspect(instrument, {}).catch((e) => ({ error: String(e) })));
     if (!sfzDir)
       api
         .listSoundfonts()
         .then((r) => (sfzDir = r.sfz_dir ?? ""))
         .catch(() => undefined);
-    const info = infos[instrument];
+    const info = infos.get(instrument);
     const cc: Record<number, number> = {};
     if (info && "controls" in info) for (const c of info.controls) cc[c.cc] = c.default;
     for (const [k, v] of Object.entries(dv.cc ?? {})) if (typeof v === "number") cc[+k] = v;
@@ -121,7 +126,7 @@ const SFZ: any = {
     return [{ op: "set_device", track: trackId, device: { type: "sfz", instrument: next.instrument, ...(Object.keys(cc).length ? { cc } : {}), params: { ...(dv.params ?? {}), ...SFZ.params(next) } } }];
   },
   info(d: Data): api.SfzInspect | null {
-    const i = infos[d?.instrument];
+    const i = infos.get(d?.instrument);
     return i && "keys" in i ? i : null;
   },
   /** 鍵盤の多くがドラムの標準の並びにあればキットの絵、無ければ鍵盤の図 */
@@ -203,7 +208,7 @@ const SFZ: any = {
     body.innerHTML = "";
     const info = SFZ.info(d);
     if (!info) {
-      const e = infos[d.instrument];
+      const e = infos.get(d.instrument);
       body.append(
         el(
           "div",

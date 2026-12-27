@@ -7,6 +7,7 @@ import { claimAb, endAbLoop, ensureAbPlaying, releaseAb, restartAb, startAbLoop 
 import { addBars, defaultAbRange, rangeFromChanges } from "./abRange";
 import { showToast } from "./toast.svelte";
 import { tr } from "./i18n.svelte";
+import { viewStore } from "./selection.svelte";
 import type { Project } from "./types";
 
 export interface DesignSection {
@@ -212,43 +213,121 @@ export interface SectionDesign {
   note?: string;
 }
 
-/** 設計画面の外で設計データを見ている所の数(チャットの案の一覧)。0 でなければ、設計画面を開いていなくても
- *  曲・計画が変わるたびに読み直す(タイムラインで採用を Ctrl+Z しても、チャットの一覧が古いままだった) */
-export const designWatch = $state({ chat: 0 });
+/** 設計画面の外で設計データを見ている所(チャットの案の一覧)。`listed` = 並んでいる案の数、`live` = そのうち
+ *  まだ採用も破棄もしていない案の数。未決の案があれば曲・計画が変わるたびに、一覧があるだけなら計画が変わったときに
+ *  だけ、設計画面を開いていなくても読み直す(タイムラインで採用を Ctrl+Z したら、チャットの一覧も未決に戻す) */
+export const designWatch = $state({ listed: 0, live: 0 });
+
+// ---- 読み直しの管理 ----
+// 設計画面の中身は盛り上がりなどを測るので重い。読み直しの頼み(画面の切り替え・変更の通知・画面からの操作)は
+// すべてここを通し、前に読んでから何か変わったときだけ・まとめて 1 回だけ読む。
+
+/** 前に読んでから曲か計画が変わったか(設計画面の中身 / クリップの印) */
+let designDirty = true;
+let clipsDirty = true;
+/** 計画(か、曲そのもの)が変わったか。チャットに決着済みの案の一覧だけがあるときの判断に使う */
+let plansDirty = false;
 
 let seq = 0;
+let shownSeq = 0;
+let clipSeq = 0;
 
-/** 設計画面の中身を読み直す(設計画面を開いている間、曲・計画が変わるたびに呼ぶ) */
-export async function refreshDesign(): Promise<void> {
+/** 読んでいる途中の、いちばん新しい読み直し */
+let reading: Promise<void> | null = null;
+
+/** 設計画面の中身を今すぐ読み直す */
+function refreshDesign(): Promise<void> {
+  const p = readDesign().finally(() => {
+    if (reading === p) reading = null;
+  });
+  reading = p;
+  return p;
+}
+
+async function readDesign(): Promise<void> {
   const my = ++seq;
+  const myClips = ++clipSeq; // 中身にはクリップの印も入っている
+  designDirty = clipsDirty = plansDirty = false;
   designStore.loading = true;
   try {
     const d = await invoke<DesignData>("get_design", { limit: 100 });
-    if (my !== seq) return;
+    // 後から始めた読み直しの結果をもう出していたら、古い方は捨てる
+    if (my < shownSeq) return;
+    shownSeq = my;
     designStore.data = d;
     designStore.error = null;
-    designStore.clips = Object.fromEntries(d.clips.map((c) => [c.clip_id, c]));
-    designStore.sectionDesign = Object.fromEntries((d.section_design ?? []).map((s) => [s.section, s]));
+    if (myClips === clipSeq) {
+      designStore.clips = Object.fromEntries(d.clips.map((c) => [c.clip_id, c]));
+      designStore.sectionDesign = Object.fromEntries((d.section_design ?? []).map((s) => [s.section, s]));
+    }
   } catch (e) {
-    if (my === seq) designStore.error = String(e);
+    if (my === seq) {
+      designDirty = clipsDirty = plansDirty = true;
+      designStore.error = String(e);
+    }
   } finally {
     if (my === seq) designStore.loading = false;
   }
 }
 
-let clipSeq = 0;
-
 /** タイムラインのクリップの印だけを読み直す(軽い。盛り上がりなどは測らない) */
-export async function refreshClipStates(): Promise<void> {
+async function refreshClipStates(): Promise<void> {
   const my = ++clipSeq;
+  clipsDirty = false;
   try {
     const r = await invoke<{ clips: ClipState[]; section_design?: SectionDesign[] }>("clip_states");
     if (my !== clipSeq) return;
     designStore.clips = Object.fromEntries(r.clips.map((c) => [c.clip_id, c]));
     designStore.sectionDesign = Object.fromEntries((r.section_design ?? []).map((s) => [s.section, s]));
   } catch {
-    // 印が出ないだけで、編集には関係しない
+    // 印が出ないだけで、編集には関係しない(次の変更か画面の切り替えで読み直す)
+    if (my === clipSeq) clipsDirty = true;
   }
+}
+
+/** 今の画面に要るものだけを、変わっていれば読む。クリップの印を出すのはタイムラインだけ */
+function readIfNeeded(): void {
+  const watching = designWatch.live > 0 || (designWatch.listed > 0 && plansDirty);
+  if (designDirty && (viewStore.main === "design" || watching)) void refreshDesign();
+  else if (clipsDirty && viewStore.main === "timeline") void refreshClipStates();
+}
+
+let timer: ReturnType<typeof setTimeout> | undefined;
+let soon: Promise<void> | null = null;
+
+/** 変更の通知が来た。300ms 落ち着いたら 1 回だけ読み直す。`plans` は計画も変わったか(曲の切り替えを含む) */
+export function noteDesignChanged(plans: boolean): void {
+  designDirty = clipsDirty = true;
+  if (plans) plansDirty = true;
+  if (soon) return; // このあとすぐ始まる読み直しに、この変更も入る
+  clearTimeout(timer);
+  timer = setTimeout(readIfNeeded, 300);
+}
+
+/** 画面を切り替えた。変わっていなければ読まない */
+export function noteDesignView(): void {
+  if (!soon) readIfNeeded();
+}
+
+/** 画面からの操作で計画を変えたあとの読み直し。返事のすぐ後に来る変更の通知と合わせて 1 回にするため、少しだけ待つ。
+ *  読み終わったら解決する */
+export function refreshDesignSoon(): Promise<void> {
+  if (soon) return soon;
+  clearTimeout(timer);
+  soon = new Promise<void>((done) => {
+    setTimeout(() => {
+      soon = null;
+      void refreshDesign().then(done);
+    }, 40);
+  });
+  return soon;
+}
+
+/** 中身が無いか、前に読んでから変わっていれば読む(読む予定・読んでいる途中のものがあれば、それを待つ) */
+export function ensureDesign(): Promise<void> {
+  if (soon) return soon;
+  if (reading && !designDirty) return reading;
+  return designDirty || !designStore.data ? refreshDesign() : Promise.resolve();
 }
 
 /** 設計画面で選んでいる所(チャットの対象にもなる) */
@@ -481,7 +560,7 @@ export async function savePlan(
   try {
     const r = await invoke<{ plan_id: string; entry_id?: string }>("plan_save", { planId, name, kind, body, planState, label });
     noteEdit("plan", [r.entry_id]);
-    refreshDesign();
+    void refreshDesignSoon();
     return r.plan_id;
   } catch (e) {
     showToast("error", tr(`「${label}」を保存できませんでした: ${e}`, `Couldn't save "${label}": ${e}`));
@@ -524,7 +603,7 @@ export async function setTempo(bpm: number): Promise<void> {
 export async function ensureSectionIds(project: Project): Promise<boolean> {
   if ((project.sections ?? []).every((s) => s.id)) return false;
   await editSections(project, () => {}, tr("区間に ID を付ける", "Assign section IDs"));
-  await refreshDesign();
+  await refreshDesignSoon();
   return true;
 }
 
@@ -548,7 +627,7 @@ export async function estimatePlans(project: Project, auto = false): Promise<voi
       );
     else if (!auto)
       showToast("warn", tr("推定できる所がありませんでした(計画の無い、音のあるパートがありません)", "Nothing to estimate (no parts with notes but no plan)"));
-    refreshDesign();
+    void refreshDesignSoon();
   } catch (e) {
     if (!auto) showToast("error", tr(`推定できませんでした: ${e}`, `Couldn't estimate: ${e}`));
   }
@@ -639,15 +718,22 @@ export async function addMemo(target: string, text: string): Promise<void> {
   }, tr("メモを残す", "Add note"));
 }
 
+/** 推定した計画の採用・破棄の途中か(中身を読み直し終わるまで。その間の二重の頼みは受けない) */
+export const designSettle = $state({ busy: false });
+
 /** 推定した計画をまとめて採用する・捨てる */
 export async function settleEstimated(adopt: boolean): Promise<void> {
+  if (designSettle.busy) return;
+  designSettle.busy = true;
   try {
     const r = await invoke<{ entries: string[] }>("plan_settle_estimated", { adopt });
     noteEdit("plan", r.entries);
     showToast("ok", adopt ? tr("推定した計画を採用しました", "Adopted the estimated plans") : tr("推定した計画を捨てました", "Discarded the estimated plans"));
-    refreshDesign();
+    await refreshDesignSoon();
   } catch (e) {
     showToast("error", tr(`${adopt ? "採用" : "捨てる"}できませんでした: ${e}`, `Couldn't ${adopt ? "adopt" : "discard"}: ${e}`));
+  } finally {
+    designSettle.busy = false;
   }
 }
 
@@ -657,7 +743,7 @@ export async function restorePlan(planId: string, rev: number): Promise<void> {
     const r = await invoke<{ entry_id?: string }>("plan_restore", { planId, rev });
     noteEdit("plan", [r?.entry_id]);
     showToast("ok", tr(`版 ${rev} に戻しました(戻したことも新しい版として残ります)`, `Restored revision ${rev} (the restore is kept as a new revision)`));
-    refreshDesign();
+    void refreshDesignSoon();
   } catch (e) {
     showToast("error", tr(`戻せませんでした: ${e}`, `Couldn't restore: ${e}`));
   }
@@ -677,7 +763,7 @@ export async function revertPlanEntry(entryId: string): Promise<void> {
           )
         : tr("この変更だけ取り消しました", "Reverted just this change"),
     );
-    refreshDesign();
+    void refreshDesignSoon();
   } catch (e) {
     showToast("error", tr(`取り消せませんでした: ${e}`, `Couldn't undo: ${e}`));
   }
@@ -860,7 +946,7 @@ export async function adoptProposal(planId: string, name: string): Promise<void>
         ),
         { ms: 9000 },
       );
-    refreshDesign();
+    void refreshDesignSoon();
   } catch (e) {
     showToast("error", tr(`採用できませんでした: ${e}`, `Couldn't adopt: ${e}`));
   }
@@ -873,7 +959,7 @@ export async function discardProposal(planId: string, name: string): Promise<voi
     const r = await invoke<{ entry_id?: string }>("plan_delete", { planId, label: tr(`案「${name}」を捨てる`, `Discard proposal "${name}"`) });
     noteUnit({ song: 0, plan: 1, planEntries: r?.entry_id ? [r.entry_id] : undefined, label: tr(`案「${name}」を捨てたこと`, `discarding proposal "${name}"`) });
     showToast("ok", tr(`案「${name}」を捨てました`, `Discarded proposal "${name}"`));
-    refreshDesign();
+    void refreshDesignSoon();
   } catch (e) {
     showToast("error", tr(`捨てられませんでした: ${e}`, `Couldn't discard: ${e}`));
   }

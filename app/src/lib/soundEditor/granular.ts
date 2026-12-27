@@ -5,7 +5,8 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { showToast } from "../toast.svelte";
-import { draw as drawAll, register, type Data, type Loaded } from "./core.svelte";
+import { createLatest } from "../fetchUtil";
+import { draw as drawAll, onForgetSong, register, songGen, type Data, type Loaded } from "./core.svelte";
 import { axisRow, byId, clamp, css, ctx2d, drawAudio, el, ico, noteName, seeded, tag, timeRuler, ecol } from "./dom";
 import {
   canEdit,
@@ -46,7 +47,30 @@ const winAt = (k: string, t: number) =>
 const waves: Record<string, { x: number[]; secs: number } | "loading"> = {};
 /** 取り出す位置からの 0.5 秒の細かい波形(粒 1 つの絵) */
 let slice: { key: string; x: number[] } | null = null;
+/** 頼んである(か、いま出している)所 */
 let sliceKey = "";
+/** 取り出す位置を動かしている間は毎フレーム変わるので、まとめて 1 本ずつ取りに行く */
+const sliceLoader = createLatest(async ({ src, start, key }: { src: string; start: number; key: string }) => {
+  const gen = songGen;
+  try {
+    const r = await api.assetPeaks(src, 1000, [start, start + 0.5]);
+    if (gen !== songGen) return;
+    // 最小・最大の真ん中を、その所の値として描く
+    const x: number[] = [];
+    for (let i = 0; i + 1 < r.peaks.length; i += 2) x.push((r.peaks[i] + r.peaks[i + 1]) / 2);
+    slice = { key, x };
+    if (state.inst === "granular") GRAN.draw();
+  } catch {
+    if (sliceKey === key) sliceKey = "";
+  }
+}, 60);
+onForgetSong(() => {
+  for (const k of Object.keys(waves)) delete waves[k];
+  slice = null;
+  sliceKey = "";
+  sliceLoader.cancel();
+  GRAN.grains = [];
+});
 
 const GRAN: any = {
   kind: "granular",
@@ -125,13 +149,15 @@ const GRAN: any = {
     if (w && w !== "loading") return w.x;
     if (!w) {
       waves[id] = "loading";
+      const gen = songGen;
       api
         .assetPeaks(id, 1500)
         .then((r) => {
+          if (gen !== songGen) return;
           waves[id] = { x: r.peaks, secs: r.seconds };
           if (state.inst === "granular") rerenderWhenIdle();
         })
-        .catch(() => delete waves[id]);
+        .catch(() => gen === songGen && delete waves[id]);
     }
     return null;
   },
@@ -146,20 +172,14 @@ const GRAN: any = {
     if (!d.src) return null;
     const start = d.position * GRAN.len(d);
     const key = `${d.src}:${start.toFixed(3)}`;
-    if (slice?.key === key) return slice.x;
+    if (slice?.key === key) {
+      if (sliceKey !== key) sliceLoader.cancel(); // 元の所に戻った
+      sliceKey = key;
+      return slice.x;
+    }
     if (sliceKey !== key) {
       sliceKey = key;
-      api
-        .assetPeaks(d.src, 1000, [start, start + 0.5])
-        .then((r) => {
-          if (sliceKey !== key) return;
-          // 最小・最大の真ん中を、その所の値として描く
-          const x: number[] = [];
-          for (let i = 0; i + 1 < r.peaks.length; i += 2) x.push((r.peaks[i] + r.peaks[i + 1]) / 2);
-          slice = { key, x };
-          GRAN.draw();
-        })
-        .catch(() => (sliceKey = ""));
+      sliceLoader.request({ src: d.src, start, key });
     }
     return slice?.x ?? null;
   },
@@ -944,6 +964,8 @@ const GRAN: any = {
     if (on && GRAN.held === 1) {
       const d0 = cur();
       GRAN.scanPos = d0.position;
+      // 離してすぐ押し直したとき、前の描画の輪がまだ回っていれば、それを使う(2 本回さない)
+      if (GRAN.anim) return;
       let next = performance.now();
       const tick = () => {
         if (!GRAN.held || state.inst !== "granular") {
@@ -954,6 +976,8 @@ const GRAN: any = {
         const dd = cur(),
           len = GRAN.len(dd),
           now = performance.now();
+        // 裏に回っていて描画が止まっていた分の粒は、まとめて出さない
+        next = Math.max(next, now - 200);
         while (next <= now) {
           GRAN.scanPos = (((GRAN.scanPos + dd.scan / dd.density / len) % 1) + 1) % 1;
           const off = clamp(GRAN.scanPos * len + (Math.random() * 2 - 1) * (dd.spray / 1000), 0, len);

@@ -79,8 +79,10 @@
       g.fillRect((b.tick - currentClip.start) * pxPerTick, 0, 1, VEL_H);
     }
     for (const n of currentClip.notes) {
-      const v = shownVel(n);
       const { x, w } = velBarRect(n);
+      // 描く窓の外(頭の丸の分だけ余裕を見る)は飛ばす
+      if (x + w < win.x - 4 || x > win.x + win.w + 4) continue;
+      const v = shownVel(n);
       const bh = (v / 127) * (VEL_H - VEL_PAD * 2);
       const isSel = selected.has(n.id);
       g.fillStyle = isSel ? `rgba(${accentRgb()}, 0.95)` : color("--note", 0.9);

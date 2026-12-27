@@ -36,7 +36,9 @@
   import { deviceName } from "./instruments";
   import { focusNow, keepInView } from "./menu";
   import { fmtValue, fromPos, SLIDER_MAX, toPos } from "./params";
-  import { MASTER_FOCUS_ID, projectRev, viewStore } from "./selection.svelte";
+  import { MASTER_FOCUS_ID, viewStore } from "./selection.svelte";
+  import { masterParamsKey, trackParamsKey } from "./paramsKey";
+  import { followTrackParams } from "./trackParams";
   import { showError } from "./toast.svelte";
   import { newFxId } from "./ids";
   import type { EffectView, FxLink, ParamView, Project, TrackParams } from "./types";
@@ -52,25 +54,24 @@
   const track = $derived(isMaster ? null : (project.tracks.find((t) => t.id === targetId) ?? null));
   const targetName = $derived(isMaster ? tr("マスター", "Master") : (track?.name ?? ""));
 
-  // ---- つまみの一覧(インスペクターと同じ取り方。どの編集でも取り直す = AI の編集も反映) ----
+  // ---- つまみの一覧(インスペクターと同じ取り方。音源・エフェクト・つながりが変わったら取り直す = AI の編集も反映) ----
   let info = $state<TrackParams | null>(null);
+  const paramsKey = $derived(isMaster ? masterParamsKey(project) : track ? trackParamsKey(track) : null);
   $effect(() => {
-    const id = targetId;
-    void projectRev.value;
+    if (paramsKey === null) {
+      info = null;
+      return;
+    }
     // 取り直している間に次の編集・対象の切り替えがあったら、前の要求の応答は捨てる(古い値で上書きしない)
-    let stale = false;
-    (id === MASTER_FOCUS_ID ? api.getMasterParams() : api.getTrackParams(id))
-      .then((r) => {
-        if (stale) return;
+    return followTrackParams(
+      targetId,
+      paramsKey,
+      (r) => {
         info = r;
         localPos = {};
-      })
-      .catch(() => {
-        if (!stale) info = null;
-      });
-    return () => {
-      stale = true;
-    };
+      },
+      () => (info = null),
+    );
   });
 
   let clapEffects = $state<api.ClapPluginInfo[]>([]);
@@ -232,6 +233,7 @@
     try {
       await api.applyEdit(commands, label);
     } catch (err) {
+      localPos = {}; // 保存できなかった位置は、保存してある所に戻す
       showError(tr("変更できませんでした", "Couldn't apply the change"), err);
     }
   }

@@ -5,7 +5,8 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { showToast } from "../toast.svelte";
-import { draw as drawAll, holdVoice, playNotes, register, releaseVoice, setSel, toast, type Data, type Loaded, type Voice } from "./core.svelte";
+import { createLatest, LruMap } from "../fetchUtil";
+import { draw as drawAll, holdVoice, onForgetSong, playNotes, register, releaseVoice, setSel, songGen, toast, type Data, type Loaded, type Voice } from "./core.svelte";
 import { byId, clamp, css, ctx2d, drawAudio, el, noteName, tag, timeRuler, ecol } from "./dom";
 import {
   canEdit,
@@ -37,8 +38,30 @@ import {
 const r4 = (v: number) => Math.round(v * 1e4) / 1e4;
 /** 素材の波形(最小・最大を交互に)と長さ。素材の ID ごと */
 const waves: Record<string, { x: number[]; secs: number } | "loading"> = {};
-/** 音の頭で自動に引く線(素材・使う所ごと) */
-const autos = new Map<string, number[] | "loading">();
+/** 音の頭で自動に引く線(素材・使う所ごと。使う所を動かすと増えるので上限を付ける) */
+const autos = new LruMap<string, number[]>(64);
+/** 頼んである線 */
+let autoWant = "";
+/** 使う所を動かしている間は毎フレーム変わるので、まとめて 1 本ずつ頼む */
+const autoLoader = createLatest(async ({ src, start, end, key }: { src: string; start: number; end: number; key: string }) => {
+  const gen = songGen;
+  try {
+    const r = await api.samplerAutoCuts(src, start, end);
+    if (gen !== songGen) return;
+    autos.set(key, r);
+    if (state.inst === "sampler") SMP.draw();
+  } catch {
+    // 次に描くときに頼み直す
+  } finally {
+    if (autoWant === key) autoWant = "";
+  }
+}, 80);
+onForgetSong(() => {
+  for (const k of Object.keys(waves)) delete waves[k];
+  autos.clear();
+  autoWant = "";
+  autoLoader.cancel();
+});
 
 const SMP: any = {
   kind: "sampler",
@@ -149,13 +172,15 @@ const SMP: any = {
     if (w && w !== "loading") return w.x;
     if (!w) {
       waves[id] = "loading";
+      const gen = songGen;
       api
         .assetPeaks(id, 2400)
         .then((r) => {
+          if (gen !== songGen) return;
           waves[id] = { x: r.peaks, secs: r.seconds };
           if (state.inst === "sampler") rerenderWhenIdle();
         })
-        .catch(() => delete waves[id]);
+        .catch(() => gen === songGen && delete waves[id]);
     }
     return null;
   },
@@ -176,16 +201,11 @@ const SMP: any = {
     if (!d.src) return [];
     const key = JSON.stringify([d.src, r4(d.start), r4(d.end)]);
     const a = autos.get(key);
-    if (a === "loading") return null;
     if (a) return a;
-    autos.set(key, "loading");
-    api
-      .samplerAutoCuts(d.src, d.start, d.end)
-      .then((r) => {
-        autos.set(key, r);
-        if (state.inst === "sampler") SMP.draw();
-      })
-      .catch(() => autos.delete(key));
+    if (autoWant !== key) {
+      autoWant = key;
+      autoLoader.request({ src: d.src, start: d.start, end: d.end, key });
+    }
     return null;
   },
   /** 選んだ切れ目を消す(右クリック・Delete キー) */

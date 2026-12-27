@@ -6,7 +6,7 @@
   import "./soundEditor/editors";
   import { onDestroy, onMount, untrack } from "svelte";
   import * as api from "./api";
-  import { buildBars, formatPosition } from "./barMap";
+  import { buildBars, coarseEnd, formatPosition } from "./barMap";
   import { tr } from "./i18n.svelte";
   import { soundDesignStore, soundEditorStore } from "./selection.svelte";
   import { transportStore } from "./transport.svelte";
@@ -20,6 +20,7 @@
     ed,
     editorKindOf,
     endDrag,
+    isSounding,
     keyListeners,
     listen,
     mountBody,
@@ -29,7 +30,9 @@
     noteOn,
     onProjectChanged,
     openTrack,
+    playListeners,
     redo,
+    renderListeners,
     revertAll,
     stopAllSounds,
     setAB,
@@ -153,6 +156,7 @@
   }
   const onVisibility = () => {
     if (document.hidden) releaseAll();
+    else wakeSpec();
   };
 
   // ---- キー操作(テキスト入力・選択欄の中では無視) ----
@@ -209,7 +213,9 @@
 
   // ---- 曲の再生(アプリの再生と同じ。区間のループ・このトラックだけ) ----
   const transport = $derived(transportStore.state);
-  const bars = $derived(buildBars(project, Math.max(transport.tick + 1, 1), 1, 2));
+  // 小節列は 16 小節分ずつ先まで作って使い回す(再生位置が届くたびに作り直さない)
+  const barsEnd = $derived(coarseEnd(transport.tick, project.ppq));
+  const bars = $derived(buildBars(project, barsEnd, 1, 2));
   const pos = $derived(formatPosition(bars, transport.tick, project.ppq));
   const sections = $derived([...(project.sections ?? [])].sort((a, b) => a.tick - b.tick));
   let secIdx = $state(-1);
@@ -241,8 +247,43 @@
   }
 
   // ---- 鳴っている音(エンジンの出口の周波数。曲を流していれば曲全体) ----
-  let specTimer = 0;
+  // 再生中・鳴らしている間・余韻が消えるまでだけ 70ms ごとに読み、静かになったら止める。
+  // 再生・鍵盤(playListeners)・外の MIDI キーボード(出口の音量)で動き始める
+  const SPEC_MS = 70;
+  /** これより小さければ無音(drawSpectrum が案内の文を出す大きさと同じ) */
+  const SILENT_DB = -90;
+  let specTimer: ReturnType<typeof setTimeout> | undefined;
   let specBusy = false;
+  let specUntil = 0;
+  let mounted = false;
+  function wakeSpec() {
+    specUntil = performance.now() + 1500;
+    if (mounted && !specTimer && !specBusy) void specTick();
+  }
+  async function specTick() {
+    specTimer = undefined;
+    if (!view.open || document.hidden) return;
+    specBusy = true;
+    const t0 = performance.now();
+    try {
+      const s = await api.transportSpectrum();
+      drawSpectrum(s.bands, s.db);
+      if (s.db.some((v) => v >= SILENT_DB)) specUntil = Math.max(specUntil, performance.now() + 1000);
+    } catch {
+      drawSpectrum([], null);
+    } finally {
+      specBusy = false;
+    }
+    const now = performance.now();
+    if (mounted && (transportStore.state.playing || isSounding() || now < specUntil)) specTimer = setTimeout(specTick, Math.max(10, SPEC_MS - (now - t0)));
+  }
+  /** 止まっている間に絵が作り直された・大きさが変わったら、案内の文を描いておく */
+  const drawIdleSpec = () => {
+    if (!specTimer && !specBusy) drawSpectrum([], null);
+  };
+  $effect(() => {
+    if (transport.playing || (transport.levels?.master ?? -120) > SILENT_DB) wakeSpec();
+  });
   onMount(() => {
     window.addEventListener("keydown", onKeydown, true);
     window.addEventListener("keyup", onKeyup, true);
@@ -256,22 +297,15 @@
     const onResize = () => {
       alignPaneCanvases();
       draw();
+      drawIdleSpec();
     };
     window.addEventListener("resize", onResize);
     const ro = new ResizeObserver(onResize);
     if (root) ro.observe(root);
-    specTimer = window.setInterval(async () => {
-      if (specBusy || !view.open) return;
-      specBusy = true;
-      try {
-        const s = await api.transportSpectrum();
-        drawSpectrum(s.bands, s.db);
-      } catch {
-        drawSpectrum([], null);
-      } finally {
-        specBusy = false;
-      }
-    }, 70);
+    mounted = true;
+    playListeners.add(wakeSpec);
+    renderListeners.add(drawIdleSpec);
+    wakeSpec();
     return () => {
       window.removeEventListener("keydown", onKeydown, true);
       window.removeEventListener("keyup", onKeyup, true);
@@ -284,7 +318,10 @@
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("resize", onResize);
       ro.disconnect();
-      clearInterval(specTimer);
+      mounted = false;
+      clearTimeout(specTimer);
+      playListeners.delete(wakeSpec);
+      renderListeners.delete(drawIdleSpec);
     };
   });
   onDestroy(() => {

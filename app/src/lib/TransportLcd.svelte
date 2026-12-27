@@ -2,7 +2,7 @@
   // ヘッダーの表示窓: 位置・時間・録音中の入力レベル・テンポ・拍子・キー(推定)。
   // 押せるのはテンポと拍子だけ(▾ の付いた欄。先頭のテンポ・拍子をその場で書き換える)
   import * as api from "./api";
-  import { buildBars, fmtBpm, formatPosition, formatSeconds, tickToSeconds } from "./barMap";
+  import { buildBars, coarseEnd, fmtBpm, formatPosition, formatSeconds, tickToSeconds } from "./barMap";
   import { harmonyStore } from "./harmony.svelte";
   import { tr } from "./i18n.svelte";
   import { transportStore } from "./transport.svelte";
@@ -121,10 +121,9 @@
   }
 
   // ---- 表示(位置・時間) ----
-  const posBars = $derived.by(() => {
-    if (!project) return [];
-    return buildBars(project, Math.max(contentEndTick, transport.tick) + 1, 1, 2);
-  });
+  // 小節列は曲の終わりまでを 1 度作って使い回す(終わりを越えて再生しているときだけ、まとめて先へ伸ばす)
+  const posEnd = $derived(!project || transport.tick <= contentEndTick ? contentEndTick + 1 : coarseEnd(transport.tick, project.ppq));
+  const posBars = $derived(project ? buildBars(project, posEnd, 1, 2) : []);
   const posText = $derived(project ? formatPosition(posBars, transport.tick, project.ppq) : "1.1.1");
   const timeText = $derived(
     project ? formatSeconds(tickToSeconds(project.tempo_map, transport.tick, project.ppq)) : "0:00.0",

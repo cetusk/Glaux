@@ -29,12 +29,13 @@
   } from "./fx";
   import { loadIrFromFile } from "./ir";
   import { keepInView } from "./menu";
+  import { masterParamsKey, trackParamsKey } from "./paramsKey";
+  import { followTrackParams } from "./trackParams";
   import { PHRASE_LEN, PHRASE_NAME, phraseNotes } from "./phrase";
   import {
     inspectorStore,
     instrumentPickerStore,
     MASTER_FOCUS_ID,
-    projectRev,
     saveInspectorWidth,
     soundDesignStore,
     soundEditorStore,
@@ -127,33 +128,30 @@
     soundDesignStore.focus = null;
   }
 
-  // ---- spec + 現在値の取得(プロジェクトが変わるたびに再取得 = AI の編集も反映) ----
+  // ---- spec + 現在値の取得(音源・エフェクトが変わったら再取得 = AI の編集も反映) ----
 
   let info = $state<TrackParams | null>(null);
   let loadError = $state<string | null>(null);
 
+  /// 音源・エフェクト・つながりの署名。同じ間は取り直さない(ほかのトラックの編集や、音量・ノートの変更では変わらない)
+  const paramsKey = $derived(isMaster ? masterParamsKey(project) : track ? trackParamsKey(track) : null);
+  const paramsId = $derived(isMaster ? MASTER_FOCUS_ID : (track?.id ?? null));
+
   $effect(() => {
-    const t = track;
-    const master = isMaster;
-    void projectRev.value; // 依存: どの編集でも現在値を取り直す
-    if (!t && !master) {
+    if (paramsKey === null || paramsId === null) {
       info = null;
       return;
     }
     // 取り直している間に次の編集・トラックの切り替えがあったら、前の要求の応答は捨てる(古い値で上書きしない)
-    let stale = false;
-    (master ? api.getMasterParams() : api.getTrackParams(t!.id))
-      .then((r) => {
-        if (stale) return;
+    return followTrackParams(
+      paramsId,
+      paramsKey,
+      (r) => {
         info = r;
         loadError = null;
-      })
-      .catch((e) => {
-        if (!stale) loadError = String(e);
-      });
-    return () => {
-      stale = true;
-    };
+      },
+      (e) => (loadError = String(e)),
+    );
   });
 
   function setLegato(name: "glide_ms" | "legato_ms", value: number) {

@@ -1,5 +1,8 @@
 // 曲のキーと小節ごとのコード(ノートからの推定)。ヘッダーのキー、ルーラーのコード、ピアノロールのスケール外の行に使う。
 import * as api from "./api";
+import { createSigFetcher } from "./fetchUtil";
+import { harmonySig } from "./musicSig";
+import type { Project } from "./types";
 
 export interface HarmonyView {
   key: { name: string; tonic: number; mode: string; confidence: number } | null;
@@ -10,20 +13,15 @@ export interface HarmonyView {
 
 export const harmonyStore = $state<{ view: HarmonyView | null }>({ view: null });
 
-let timer: ReturnType<typeof setTimeout> | undefined;
-let seq = 0;
+// 音符・拍子・ドラムかどうかが変わったときだけ取り直す(音量・ミュート・音色の変更では取り直さない)。
+// 編集が続くときは 400ms まとめる。取れなくても表示だけなので何もしない(次の編集で取り直す)
+const fetcher = createSigFetcher<HarmonyView>({
+  fetch: () => api.harmony(),
+  apply: (v) => (harmonyStore.view = v),
+  delay: 400,
+});
 
-/** 取り直す(編集が続くときは 400ms まとめる。後から届いた古い応答では上書きしない) */
-export function refreshHarmony() {
-  if (timer) clearTimeout(timer);
-  timer = setTimeout(async () => {
-    timer = undefined;
-    const my = ++seq;
-    try {
-      const view = await api.harmony();
-      if (my === seq) harmonyStore.view = view;
-    } catch {
-      // 表示だけなので、取れなくても何もしない
-    }
-  }, 400);
+/** 曲が変わったときに呼ぶ(和音に関わる所が同じなら何もしない) */
+export function refreshHarmony(project: Project) {
+  fetcher.request(harmonySig(project));
 }

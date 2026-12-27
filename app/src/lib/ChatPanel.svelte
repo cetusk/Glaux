@@ -96,9 +96,10 @@
     designWatch,
     designTargetLabel,
     endProposalAb,
+    ensureDesign,
     proposalAb,
     proposalsRange,
-    refreshDesign,
+    refreshDesignSoon,
     restartProposalAb,
     setProposalSide,
   } from "./design.svelte";
@@ -139,6 +140,8 @@
     login?: { provider: "claude" | "codex"; command: string };
     retry?: Pending;
   }
+
+  let messages = $state<Msg[]>([]);
 
   /// 送信待ちの指示(実行中に書いたもの)。会話の下に並べ、前のターンが終わったら順に送る
   interface Pending {
@@ -181,7 +184,7 @@
     if (turnProposed) {
       turnProposed = false;
       try {
-        await refreshDesign();
+        await refreshDesignSoon();
         const d = designStore.data;
         const live = new Set((d?.plans ?? []).filter((p) => p.state === "proposal").map((p) => p.plan_id));
         // 計画の履歴は新しい順。このターンで作られた案を、出した順に
@@ -287,10 +290,16 @@
 
   // ---- このターンで AI が出した案の選択肢 ----
   // 一覧があれば、設計画面の外でも設計データ(案が残っているか)を読み直してもらう
+  // (採用・破棄が済んだ案の一覧も会話に残り続けるので、未決の案の数を別に伝える)
+  const listedIds = $derived(messages.flatMap((m) => (m.role === "choices" ? (m.planIds ?? []) : [])).join(" "));
   $effect(() => {
-    const n = messages.filter((m) => m.role === "choices").length;
-    designWatch.chat = n;
-    if (n > 0 && !untrack(() => designStore.data)) refreshDesign();
+    // 案の並びが変わったとき(案が出た・会話のログを読み込んだ)だけ、手元の設計データが古ければ読む
+    const n = listedIds ? listedIds.split(" ").length : 0;
+    designWatch.listed = n;
+    if (n > 0) untrack(() => void ensureDesign());
+  });
+  $effect(() => {
+    designWatch.live = listedIds ? liveProposals(listedIds.split(" ")).length : 0;
   });
   const liveProposals = (ids: string[] | undefined) =>
     (ids ?? []).filter((id) => designStore.data?.plans.some((p) => p.plan_id === id && p.state === "proposal"));
@@ -298,7 +307,7 @@
   const comparing = (ids: string[]) => ids.length > 0 && proposalAb.planIds.length > 0 && proposalAb.planIds.every((id) => ids.includes(id));
 
   async function listenProposals(ids: string[]) {
-    if (!designStore.data) await refreshDesign();
+    await ensureDesign();
     const use = ids.slice(0, MAX_PROPOSALS_AB);
     const r = project ? proposalsRange(project, designStore.data, use) : { ...defaultAbRange(null), section: null };
     await abProposals(use, r.start, r.end, r.section);
@@ -336,7 +345,6 @@
   }
 
 
-  let messages = $state<Msg[]>([]);
   /** ターンの途中に出た答えていない質問を、ターンの終わりに会話の最後へ移す(入力欄の近くで答えられるように) */
   function questionsToEnd() {
     const open = messages.filter((m) => m.role === "question" && qOpen(m));

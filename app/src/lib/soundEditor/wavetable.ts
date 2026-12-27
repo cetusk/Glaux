@@ -6,10 +6,11 @@ import { save as pickSave } from "@tauri-apps/plugin-dialog";
 import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { showToast } from "../toast.svelte";
-import { draw as drawAll, register, setSel, toast, type Data, type Loaded } from "./core.svelte";
+import { createLatest, LruMap } from "../fetchUtil";
+import { draw as drawAll, onForgetSong, register, setSel, toast, type Data, type Loaded } from "./core.svelte";
 import { axisRow, byId, clamp, css, ctx2d, el, hzRange, ico, midiHz, noteSpan, stripe, ecol } from "./dom";
-import { canEdit, cur, knob, legendRow, pitchPick, pushHist, rangeOf, rerender, rerenderWhenIdle, shown, specBox, state, ui } from "./parts";
-import { listen } from "./core.svelte";
+import { canEdit, cur, knob, legendRow, pitchPick, pushHist, rangeOf, rerender, shown, specBox, state, ui } from "./parts";
+import { listen, songGen } from "./core.svelte";
 
 /** 倍音を描く欄の棒の数 */
 const HB = 96;
@@ -298,10 +299,59 @@ const keyLeft = (pos: number) => `calc(10px + ${pos} * (100% - 20px))`;
 // ---- エンジンから受け取る絵の材料 ----
 let viewVal: api.WtView | null = null;
 let viewKey = "";
+/** 頼んである(か、いま出している)絵の材料 */
 let viewWant = "";
-let viewBusy = false;
-/** 左の列の小さな絵(元ごと) */
-const thumbs = new Map<string, number[][] | "loading" | null>();
+/** 描いている・つまんでいる間は毎フレーム変わるので、まとめて 1 本ずつ頼む */
+const viewLoader = createLatest(async ({ key, track, recipe, pos, sp }: { key: string; track: string; recipe: Data; pos: number; sp: number }) => {
+  const gen = songGen;
+  const v = await api.wavetableView(track, recipe, pos, sp).catch(() => null);
+  if (gen !== songGen) return;
+  if (v) viewVal = v;
+  viewKey = key; // 作れない手順でも、同じ物を頼み続けない
+  if (state.inst === "wavetable") WT.draw();
+}, 30, 90);
+
+/** 左の列の小さな絵(元ごと)。1 画面に並ぶ数より十分多く */
+const thumbs = new LruMap<string, number[][] | null>(512);
+/** まだ頼んでいない・頼んでいる途中の小さな絵と、届いたら描く canvas */
+const thumbWant = new Map<string, Data>();
+const thumbBusy = new Set<string>();
+const thumbPaint = new Map<string, Set<() => void>>();
+let thumbTimer: ReturnType<typeof setTimeout> | undefined;
+/** 1 回の頼みでまとめて作る数(多すぎると、最初の絵が出るまで待たされる) */
+const THUMB_BATCH = 12;
+
+/** 並んだ小さな絵をまとめて頼む。届いた絵は、その canvas だけを描く(画面は作り直さない) */
+async function loadThumbs() {
+  while (thumbWant.size) {
+    const gen = songGen;
+    const batch = [...thumbWant].slice(0, THUMB_BATCH);
+    batch.forEach(([k]) => {
+      thumbWant.delete(k);
+      thumbBusy.add(k);
+    });
+    const r = await api.wavetableThumbs(state.track, batch.map(([, s]) => sourceOf(s))).catch(() => null);
+    if (gen !== songGen) continue; // 前の曲の絵
+    batch.forEach(([k], i) => {
+      thumbBusy.delete(k);
+      const paint = thumbPaint.get(k);
+      thumbPaint.delete(k);
+      if (!r) return; // 頼みそのものの失敗(次に画面を作るときに頼み直す)
+      thumbs.set(k, r[i] ?? null);
+      paint?.forEach((f) => f());
+    });
+  }
+  thumbTimer = undefined; // ここまでは次の頼みもこの繰り返しが拾う(同時に 1 本だけ)
+}
+onForgetSong(() => {
+  viewVal = null;
+  viewKey = viewWant = "";
+  viewLoader.cancel();
+  thumbs.clear();
+  thumbWant.clear();
+  thumbBusy.clear();
+  thumbPaint.clear();
+});
 let shelfNames: { name: string; frames?: number }[] | null = null;
 
 const WT: any = {
@@ -355,33 +405,22 @@ const WT: any = {
   hiStep: null as number | null,
   drawnLive: null as Float32Array | null,
   reload() {
-    viewKey = "";
+    viewKey = viewWant = "";
     viewVal = null;
   },
   /** 絵の材料(無ければ取りに行き、届いたら描き直す。届くまでは前の材料) */
   view(d: Data): api.WtView | null {
     const sp = wtSrcPos(d, d.pos);
-    const key = JSON.stringify([recipeOf(d), d.pos, sp]);
-    if (key === viewKey) return viewVal;
-    viewWant = key;
-    if (!viewBusy) {
-      viewBusy = true;
-      const want = key,
-        recipe = recipeOf(d),
-        pos = d.pos;
-      api
-        .wavetableView(state.track, recipe, pos, sp)
-        .then((v) => {
-          viewVal = v;
-          viewKey = want;
-        })
-        .catch(() => {
-          viewKey = want;
-        })
-        .finally(() => {
-          viewBusy = false;
-          if (state.inst === "wavetable") WT.draw();
-        });
+    const recipe = recipeOf(d);
+    const key = JSON.stringify([recipe, d.pos, sp]);
+    if (key === viewKey) {
+      if (viewWant !== key) viewLoader.cancel(); // 元の値に戻った
+      viewWant = key;
+      return viewVal;
+    }
+    if (viewWant !== key) {
+      viewWant = key;
+      viewLoader.request({ key, track: state.track, recipe, pos: d.pos, sp });
     }
     return viewVal;
   },
@@ -391,19 +430,15 @@ const WT: any = {
     if (!v) return null;
     return { x: Float32Array.from(v.pre.wave), amps: v.pre.amps, ph: v.pre.phases };
   },
-  thumb(src: Data): number[][] | null {
+  /** 小さな絵の材料。無ければ頼んで null を返し、届いたら paint を呼ぶ */
+  thumb(src: Data, paint: () => void): number[][] | null {
     const key = JSON.stringify(src);
     const t = thumbs.get(key);
-    if (t === "loading") return null;
     if (t !== undefined) return t;
-    thumbs.set(key, "loading");
-    api
-      .wavetableThumbs(state.track, [sourceOf(src)])
-      .then((r) => {
-        thumbs.set(key, r[0]);
-        if (state.inst === "wavetable") rerenderWhenIdle();
-      })
-      .catch(() => thumbs.set(key, null));
+    if (!thumbPaint.has(key)) thumbPaint.set(key, new Set());
+    thumbPaint.get(key)!.add(paint);
+    if (!thumbBusy.has(key)) thumbWant.set(key, src);
+    if (thumbWant.size) thumbTimer ??= setTimeout(loadThumbs, 0);
     return null;
   },
   /** 素材の候補(曲の中の音声クリップ) */
@@ -469,9 +504,11 @@ const WT: any = {
     const srcBox = el("div", { class: "box" }, el("h3", {}, tr("作り方", "How it's made"), el("span", { class: "spacer" }), el("span", { class: "hint" }, tr("どこから作るか", "Where it starts from"))), srcSeg);
     const thumbCanvas = (src: Data, audio = false) => {
       const c = el("canvas");
-      requestAnimationFrame(() => {
-        const th = WT.thumb(src);
-        if (!th || !c.isConnected) return;
+      const paint = () => {
+        // 画面を作り直して外れた canvas は描かない(新しい canvas が頼み直している)
+        if (!c.isConnected) return;
+        const th = WT.thumb(src, paint);
+        if (!th) return;
         const { g, w, h } = ctx2d(c);
         g.strokeStyle = ecol("--se-wave");
         g.lineWidth = 1;
@@ -487,7 +524,8 @@ const WT: any = {
           });
           g.stroke();
         }
-      });
+      };
+      requestAnimationFrame(paint);
       return c;
     };
     if (d.src.kind === "builtin" || d.src.kind === "asset" || d.src.kind === "library") {

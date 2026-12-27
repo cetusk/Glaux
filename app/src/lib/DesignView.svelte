@@ -3,7 +3,7 @@
   // 測った値・ずれ、選んだ所の詳しい情報。画面で直す(段階 2): 盛り上がりの点・区間の平行移動・境目、音域の帯、
   // 役割のマス(選択肢・数字キー・塗り)、曲全体の項目、メモ、推定した計画の採用。区間とテンポは曲の履歴、ほかは計画の履歴に残る。
   // 見た目と操作は docs/SONG_DESIGN_DATA.md §5(触れる試作で決めたもの)に沿う。
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import DesignProposals from "./DesignProposals.svelte";
   import DesignDetail from "./DesignDetail.svelte";
@@ -27,6 +27,7 @@
     partCell,
     sectionCurve,
     setTempo,
+    designSettle,
     settleEstimated,
     type DesignCell,
     type DesignData,
@@ -698,9 +699,13 @@
     maybeAutoEstimate(project, d);
   });
 
-  // 推定した計画: 「次から確認せずに採用する」なら、出てきたらすぐ採用する
+  // 推定した計画: 「次から確認せずに採用する」なら、出てきたらすぐ採用する。
+  // 読み直した中身 1 つにつき 1 回だけ試す(採用の結果を読み直すまでの間・失敗したあとに、繰り返し頼まない)
+  let triedFor: typeof d = null;
   $effect(() => {
-    if (settings.autoAdoptEstimated && estimated) settleEstimated(true);
+    if (!settings.autoAdoptEstimated || !estimated || designSettle.busy || d === triedFor) return;
+    triedFor = d;
+    untrack(() => void settleEstimated(true));
   });
 
   let lanesEl = $state<HTMLDivElement>();

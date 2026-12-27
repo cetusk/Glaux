@@ -31,7 +31,8 @@
     }
   }
 
-  // 一覧(AI が保存した分も拾えるよう、プロジェクトが変わるたびに読み直す。ファイルを並べるだけなので軽い)
+  // 一覧。棚を開いている間は、AI が保存した分も拾えるよう、プロジェクトが変わるたびに読み直す。
+  // たたんでいる間は、数を出すために最初の 1 回だけ読む(開いたときに最新を読む)
   let presets = $state<api.FxPresetInfo[]>([]);
   function reload() {
     api
@@ -39,8 +40,11 @@
       .then((r) => (presets = r.presets))
       .catch(() => {});
   }
+  let loadedOnce = false;
   $effect(() => {
-    void projectRev.value;
+    if (!open && loadedOnce) return;
+    if (open) void projectRev.value;
+    loadedOnce = true;
     reload();
   });
 
