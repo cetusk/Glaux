@@ -112,7 +112,8 @@ fn song() -> Project {
         ]))
         .unwrap(),
     );
-    let drums = playing("Drums", "drum", &[36, 42, 38, 42], &["transient", "phaser"]);
+    let dynamics = ["transient", "phaser", "gate", "sidechain"];
+    let drums = playing("Drums", "drum", &[36, 42, 38, 42], &dynamics);
     let pluck = playing("Pluck", "pluck", &[52, 55, 59], &["flanger", "amp"]);
     p.tracks = vec![lead, bass, drums, pluck, bus, space];
     p.master.effects = ["multiband", "limiter"]

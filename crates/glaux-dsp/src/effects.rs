@@ -420,6 +420,54 @@ impl Smoothed {
     }
 }
 
+/// 前に読んでからの、いちばん大きいゲインリダクション(メーター用。音には関わらない)。
+/// 減衰を dB で持つもの(コンプ・ゲート)と倍率で持つもの(サイドチェイン・リミッター)があり、
+/// 1 サンプルごとに対数を取らないように、それぞれのまま覚えて、読むときに dB へそろえる
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GrPeak {
+    /// 減衰の最大(dB、0 以上)
+    db: f32,
+    /// 倍率の最小(1 以下)
+    gain: f32,
+}
+
+impl Default for GrPeak {
+    fn default() -> Self {
+        GrPeak { db: 0.0, gain: 1.0 }
+    }
+}
+
+impl GrPeak {
+    /// 倍率 0(無音)のときに返す減衰(dB)
+    const MAX_DB: f32 = 120.0;
+
+    #[inline(always)]
+    pub(crate) fn note_db(&mut self, db: f32) {
+        // NaN は無視する(比べて偽になる)
+        if db > self.db {
+            self.db = db;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_gain(&mut self, gain: f32) {
+        if gain < self.gain {
+            self.gain = gain;
+        }
+    }
+
+    /// 読んで(dB、0 以上)、測り直す
+    pub(crate) fn take(&mut self) -> f32 {
+        let p = std::mem::take(self);
+        let from_gain = if p.gain >= 1.0 {
+            0.0
+        } else {
+            -20.0 * p.gain.max(1e-6).log10()
+        };
+        p.db.max(from_gain).min(Self::MAX_DB)
+    }
+}
+
 /// EQ のバンド数(ハイパス・低域・中域・高域・ローパス)
 const EQ_BANDS: usize = 5;
 
@@ -965,6 +1013,8 @@ pub struct EffectState {
     bbd: (f32, f32),
     /// コンプ: ゆっくり戻る追従(vca / opto)
     comp_y2: f32,
+    /// コンプ・サイドチェインのゲインリダクション(リミッター・ゲートはそれぞれの状態が持つ)
+    gr: GrPeak,
 }
 
 const RNG_SEED: u32 = 0x9E37_79B9;
@@ -1125,6 +1175,7 @@ impl EffectState {
             dly_lp2: [0.0; 2],
             bbd: (f32::NAN, 0.0),
             comp_y2: 0.0,
+            gr: GrPeak::default(),
         }
     }
 
@@ -1132,6 +1183,18 @@ impl EffectState {
     pub fn set_clock(&mut self, tick: f64, ticks_per_sample: f64) {
         self.modfx.set_clock(tick, ticks_per_sample);
         self.clock_tps = ticks_per_sample;
+    }
+
+    /// 前に読んでからの、いちばん大きいゲインリダクション(dB、0 以上)。読むと測り直す。
+    /// 音量を抑えるエフェクト([`EffectParams::has_gain_reduction`])だけが値を返す(確保・ロックなし)
+    pub fn take_gain_reduction(&mut self, p: &EffectParams) -> Option<f32> {
+        use crate::studio::StudioParams;
+        match p {
+            EffectParams::Compressor(_) | EffectParams::Sidechain(_) => Some(self.gr.take()),
+            EffectParams::Limiter(_) => self.limiter.as_mut().map(|s| s.take_gain_reduction()),
+            EffectParams::Studio(StudioParams::Gate(_)) => Some(self.studio.take_gate_reduction()),
+            _ => None,
+        }
     }
 
     /// 0..1 の一様乱数(xorshift32)
@@ -1200,6 +1263,7 @@ impl EffectState {
             self.dly_idx = 0;
             self.buf_user = false;
             self.comp_y2 = 0.0;
+            self.gr = GrPeak::default();
             self.sm = Default::default();
             self.dly_time = Smoothed::default();
             self.sync_time = 0.0;
@@ -1467,6 +1531,7 @@ impl EffectState {
             self.comp_y1
         };
         self.envelope = c.attack_coef * self.envelope + (1.0 - c.attack_coef) * y;
+        self.gr.note_db(self.envelope);
         let makeup = self.sm[0].next(c.makeup, c.ext.smooth);
         // 減衰がほぼ 0(-100dB 未満の差)なら累乗を省く
         let gain = if self.envelope < 1e-5 {
@@ -1575,6 +1640,7 @@ impl EffectState {
                 }
             };
             self.duck_pos += 1.0;
+            self.gr.note_gain(g);
             g
         } else {
             1.0
@@ -3427,6 +3493,17 @@ fn get(map: &ParamMap, specs: &[ParamSpec], name: &str) -> f32 {
 }
 
 impl EffectParams {
+    /// 音量を抑える量(ゲインリダクション)を測れる種類(compressor / sidechain / limiter / gate)
+    pub fn has_gain_reduction(&self) -> bool {
+        matches!(
+            self,
+            EffectParams::Compressor(_)
+                | EffectParams::Sidechain(_)
+                | EffectParams::Limiter(_)
+                | EffectParams::Studio(crate::studio::StudioParams::Gate(_))
+        )
+    }
+
     /// 検出に別トラックの音を使うエフェクト(サイドチェイン・ダイナミック EQ)の、そのトラックの index
     pub fn key_source(&self) -> Option<u32> {
         match self {
@@ -4258,6 +4335,66 @@ mod tests {
         let soft = [("threshold_db", -20.0), ("ratio", 4.0), ("knee_db", 12.0)];
         assert!(settle(&soft, -20.0) < -20.5);
         assert!((settle(&hard, -20.0) + 20.0).abs() < 0.05);
+    }
+
+    /// ゲインリダクションの読み取りは、実際に下がった量と合い、読むと測り直しになる
+    #[test]
+    fn gain_reduction_reading_matches_the_level_drop() {
+        // (種類, つまみ, 入力, 検出信号, 期待する減衰 dB, 許す誤差)
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, &[(&str, f64)], f32, f32, f32, f32); 4] = [
+            // -8dB の入力 = 12dB 超え → 4:1 で 9dB 下がる
+            (
+                "compressor",
+                &[("threshold_db", -20.0), ("ratio", 4.0), ("knee_db", 0.0)],
+                0.398_107,
+                0.0,
+                9.0,
+                0.1,
+            ),
+            ("sidechain", &[("duck_db", 10.0)], 0.5, 0.9, 10.0, 0.1),
+            // 0dB の入力を 12dB 持ち上げ、上限 -1dB まで 13dB 下げる
+            (
+                "limiter",
+                &[("input_db", 12.0), ("ceiling_db", -1.0)],
+                1.0,
+                0.0,
+                13.0,
+                0.2,
+            ),
+            // しきい値(-40dB)より小さいので閉じたまま
+            ("gate", &[("range_db", 30.0)], 1e-3, 0.0, 30.0, 0.01),
+        ];
+        for (name, params, x, key, want, tol) in cases {
+            let p = bake_effect(&effect(name, params), 48_000.0, &|_| Some(0)).unwrap();
+            assert!(p.has_gain_reduction(), "{name}");
+            let mut st = EffectState::default();
+            st.ensure_kind(&p);
+            assert_eq!(st.take_gain_reduction(&p), Some(0.0), "{name}: 初めは 0");
+            let keys = [key; 512];
+            for k in 0..100 {
+                let (mut l, mut r) = ([x; 512], [x; 512]);
+                st.process_block(&p, &mut l, &mut r, Some(&keys));
+                // 鳴り始めの段差では、補間した山(True Peak)が 1dB ほど高く出る。落ち着いてから測る
+                if name == "limiter" && k == 50 {
+                    st.take_gain_reduction(&p);
+                }
+            }
+            let got = st.take_gain_reduction(&p).unwrap();
+            assert!((got - want).abs() <= tol, "{name}: {got} / {want}");
+            assert_eq!(
+                st.take_gain_reduction(&p),
+                Some(0.0),
+                "{name}: 読むと測り直す"
+            );
+            // 種類が変わったら、前の値は残らない
+            st.process(&p, x, x, key);
+            st.flush(&p);
+            assert_eq!(st.take_gain_reduction(&p), Some(0.0), "{name}: 消した後");
+        }
+        let eq = bake(&effect("eq", &[])).unwrap();
+        assert!(!eq.has_gain_reduction());
+        assert_eq!(EffectState::default().take_gain_reduction(&eq), None);
     }
 
     #[test]

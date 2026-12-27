@@ -196,6 +196,8 @@ pub struct LimiterState {
     gain: f32,
     /// 窓の幅が変わったら履歴を入れ直す
     window: usize,
+    /// ゲインリダクション(メーター用)
+    gr: crate::effects::GrPeak,
 }
 
 impl Default for LimiterState {
@@ -213,6 +215,7 @@ impl Default for LimiterState {
             mins_sum: 0.0,
             gain: 1.0,
             window: 0,
+            gr: Default::default(),
         }
     }
 }
@@ -225,6 +228,11 @@ const LANES: usize = 8;
 const EXT: usize = TAPS + CHUNK + 1;
 
 impl LimiterState {
+    /// 前に読んでからの、いちばん大きいゲインリダクション(dB、0 以上)。読むと測り直す
+    pub fn take_gain_reduction(&mut self) -> f32 {
+        self.gr.take()
+    }
+
     /// 先読みの幅が変わったら、減衰の履歴を入れ直す
     #[inline]
     fn set_window(&mut self, w: usize) {
@@ -328,6 +336,7 @@ impl LimiterState {
         } else {
             self.gain + (smooth - self.gain) * p.release
         };
+        self.gr.note_gain(self.gain);
         // 音を遅らせて掛ける。減衰は m − (w − 1) 番目のサンプルの分(m は HALF サンプル前)なので、
         // 遅れは HALF + w − 1
         self.delay[0][self.delay_pos] = x[0];

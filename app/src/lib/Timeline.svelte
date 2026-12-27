@@ -9,6 +9,7 @@
   import { showError, showToast } from "./toast.svelte";
   import { plural, tr } from "./i18n.svelte";
   import AutomationLaneRow from "./AutomationLaneRow.svelte";
+  import { addAutomationLane, automationLanes, closeAutomationLane, retargetAutomationLane, toggleAutomationLanes } from "./automationLanes.svelte";
   import { barAtTick, barsEndTick, buildBars, fmtBpm, meterLabel } from "./barMap";
   import AudioClipPreview from "./AudioClipPreview.svelte";
   import ClipPreview from "./ClipPreview.svelte";
@@ -1079,23 +1080,14 @@
 
   // ---- オートメーションレーンの開閉 ----
 
-  /// 開いているオートメーションレーン(トラック ID → 表示中のパラメータのパス)
-  let autoLanes = $state<Record<string, string>>({});
+  /// 開いているオートメーションレーン(トラック ID → 開いているつまみのパスの並び)
+  const autoLanes: Record<string, string[]> = $derived(automationLanes.open);
 
-  function toggleAutoLane(trackId: string) {
-    if (autoLanes[trackId]) {
-      const next = { ...autoLanes };
-      delete next[trackId];
-      autoLanes = next;
-    } else {
-      // 描かれているレーンがあればそれを、無ければ音量を開く
-      const lanes =
-        trackId === MASTER_FOCUS_ID
-          ? (project.master.automation ?? [])
-          : (project.tracks.find((t) => t.id === trackId)?.automation ?? []);
-      const existing = lanes.find((l) => l.points.length > 0)?.target;
-      autoLanes = { ...autoLanes, [trackId]: existing ?? "track/volume_db" };
-    }
+  function toggleAutoLanes(trackId: string) {
+    toggleAutomationLanes(
+      trackId,
+      trackId === MASTER_FOCUS_ID ? (project.master.automation ?? []) : (project.tracks.find((t) => t.id === trackId)?.automation ?? []),
+    );
   }
 
   /// マスターのオートメーションレーン用の擬似トラック(AutomationLaneRow に渡す)
@@ -1387,6 +1379,25 @@
   }
 </script>
 
+<!-- 開いているオートメーションのレーン(トラック・マスター共通)。対象を変えても部品を作り直さないよう、番号で見分ける -->
+{#snippet laneRows(t: Track)}
+  {@const open = autoLanes[t.id] ?? []}
+  {#each open as target, i (i)}
+    <AutomationLaneRow
+      track={t}
+      {target}
+      {pxPerTick}
+      {totalPx}
+      {barList}
+      ppq={project.ppq}
+      {open}
+      onTarget={(to) => retargetAutomationLane(t.id, target, to)}
+      onAdd={(path) => addAutomationLane(t.id, path)}
+      onClose={() => closeAutomationLane(t.id, target)}
+    />
+  {/each}
+{/snippet}
+
 <div class="timeline" class:w-hot={wGripHot} bind:this={root} style="--head-w:{HEAD_W}px;--track-h:{defaultTrackH}px;--grid:{gridImage};--grid-w:{Math.max(1, Math.ceil(totalPx))}px">
   <!-- 再生ヘッド -->
   <div class="playhead" class:under-head={playheadPx < scrollX + HEAD_W} style="left:{playheadPx}px"></div>
@@ -1469,7 +1480,7 @@
         <button
           class="btn sm icon"
           class:on={autoLanes[MASTER_FOCUS_ID] !== undefined}
-          onclick={() => toggleAutoLane(MASTER_FOCUS_ID)}
+          onclick={() => toggleAutoLanes(MASTER_FOCUS_ID)}
           title={tr(
             `マスターのオートメーション(フェードアウト、マスターのエフェクトの時間変化)${masterLaneCount > 0 ? `。描いてあるレーン ${masterLaneCount} 本` : ""}`,
             `Master automation (fade-outs, master effect changes over time)${masterLaneCount > 0 ? `. ${masterLaneCount} lanes drawn` : ""}`,
@@ -1511,16 +1522,7 @@
     </div>
     <div class="lane" style="width:{totalPx}px"></div>
   </div>
-  {#if autoLanes[MASTER_FOCUS_ID]}
-    <AutomationLaneRow
-      track={masterTrack}
-      target={autoLanes[MASTER_FOCUS_ID]}
-      {pxPerTick}
-      {totalPx}
-      onTarget={(t) => (autoLanes = { ...autoLanes, [MASTER_FOCUS_ID]: t })}
-      onClose={() => toggleAutoLane(MASTER_FOCUS_ID)}
-    />
-  {/if}
+  {@render laneRows(masterTrack)}
 
   {#if project.tracks.length > 0}
     <!-- すべてのトラックをまとめて(M・S・入れ替え・削除。見出しの右クリックのメニューと同じ)。トラックの並びの一番上 -->
@@ -1661,7 +1663,7 @@
           <button
             class="btn sm icon"
             class:on={autoLanes[track.id] !== undefined}
-            onclick={() => toggleAutoLane(track.id)}
+            onclick={() => toggleAutoLanes(track.id)}
             title={tr("オートメーション(音量・パン・つまみを時間で動かす)", "Automation (move volume, pan and knobs over time)")}
             aria-label={tr("オートメーション", "Automation")}
             aria-pressed={autoLanes[track.id] !== undefined}><Icon name="spline" /></button
@@ -1774,16 +1776,7 @@
         {/each}
       </div>
     </div>
-    {#if autoLanes[track.id]}
-      <AutomationLaneRow
-        {track}
-        target={autoLanes[track.id]}
-        {pxPerTick}
-        {totalPx}
-        onTarget={(t) => (autoLanes = { ...autoLanes, [track.id]: t })}
-        onClose={() => toggleAutoLane(track.id)}
-      />
-    {/if}
+    {@render laneRows(track)}
     </div>
   {/each}
 

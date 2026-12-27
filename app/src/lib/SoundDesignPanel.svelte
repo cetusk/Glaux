@@ -3,10 +3,16 @@
   // 見出しに名前・種類・M/S を固定し、中身は折りたたみ式のセクション(畳むと要約を出す)。
   // 開いている間、タイムラインとピアノロールはこの幅だけ押し縮められる(App)。幅は左端をドラッグで変える。
   // すべての編集は Command API(apply_edit)経由なので履歴に載り undo できる。
+  import { onDestroy, untrack } from "svelte";
   import { showError } from "./toast.svelte";
   import { plural, tr } from "./i18n.svelte";
   import { paramDesc, paramLabel } from "./paramText";
   import * as api from "./api";
+  import { openAutomationLane } from "./automationLanes.svelte";
+  import { isDynKind } from "./dynCurve";
+  import FxDynamicsGraph from "./FxDynamicsGraph.svelte";
+  import FxEqGraph from "./FxEqGraph.svelte";
+  import { GraphEdit } from "./graphEdit.svelte";
   import Icon from "./Icon.svelte";
   import { flip } from "svelte/animate";
   import { newClipId, newFxId } from "./ids";
@@ -31,6 +37,7 @@
   import { keepInView } from "./menu";
   import { masterParamsKey, trackParamsKey } from "./paramsKey";
   import { followTrackParams } from "./trackParams";
+  import { transportStore } from "./transport.svelte";
   import { PHRASE_LEN, PHRASE_NAME, phraseNotes } from "./phrase";
   import {
     inspectorStore,
@@ -149,6 +156,7 @@
       (r) => {
         info = r;
         loadError = null;
+        graphEdit.settled();
       },
       (e) => (loadError = String(e)),
     );
@@ -232,6 +240,21 @@
     delete dragValues[p.path];
     commitParam(p, v, kind);
   }
+
+  // ---- エフェクトの絵(EQ のグラフ・コンプなどの曲線)での編集 ----
+  const graphEdit = new GraphEdit(paramCommand);
+  onDestroy(() => graphEdit.flush());
+  /** つまみの今の表示の値(絵やスライダーで動かしている間はその値) */
+  const shownValue = (p: ParamView): number => graphEdit.live[p.path] ?? dragValues[p.path] ?? Number(p.current);
+  const hasGraph = (fx: EffectView) => fx.name === "eq" || fx.name === "eq8" || isDynKind(fx.name);
+  /** 絵の下のつまみの一覧を開いているか(エフェクト ID → 開閉)。eq8 は 67 個あるので、初めは畳む */
+  let fxDetail = $state<Record<string, boolean>>({});
+  const detailOpen = (fx: EffectView) => !hasGraph(fx) || (fxDetail[fx.id] ?? fx.name !== "eq8");
+
+  // ---- つまみの自動化(レーンが描いてあるつまみは印を点ける) ----
+  const automated = $derived(
+    new Set(((isMaster ? project.master.automation : track?.automation) ?? []).filter((l) => l.points.length > 0).map((l) => l.target)),
+  );
 
   // ---- つまみのグループ(名前で分ける。知らない名前は「その他」) ----
   const GROUPS: [string, string, string[]][] = [
@@ -524,6 +547,41 @@
     if (order && soundingIds.join() === order.join()) fxOrder = null;
   });
 
+  // ---- ゲインリダクションのメーター ----
+  // 聞くのは、再生中で、測れるエフェクトのカードが開いて見えている間だけ。間隔は再生状態の問い合わせに合わせる
+  const metersWanted = $derived(
+    transportStore.state.playing && !closed.fx && shownEffects.some((f) => isDynKind(f.name) && !f.bypass && !fxFolded[f.id]),
+  );
+  /** エフェクト ID → 下げている量(dB)。聞いていない間は null */
+  let reductions = $state.raw<Record<string, number> | null>(null);
+  $effect(() => {
+    if (!metersWanted) return;
+    // 値は「前に読んでから」の最大なので、聞き始めの 1 回目(聞いていない間の分)は捨てる
+    let first = true;
+    let busy = false;
+    let stopped = false;
+    const poll = () => {
+      if (busy) return;
+      busy = true;
+      api
+        .fxMeters()
+        .then((r) => {
+          if (!stopped && !first) reductions = r;
+          first = false;
+        })
+        .catch(() => {})
+        .finally(() => (busy = false));
+    };
+    $effect(() => {
+      void transportStore.seq;
+      untrack(poll);
+    });
+    return () => {
+      stopped = true;
+      reductions = null;
+    };
+  });
+
   function onFxGripDown(e: PointerEvent, fx: EffectView, index: number) {
     if (e.button !== 0 || !fxList || !serial) return;
     e.preventDefault();
@@ -668,7 +726,19 @@
   <div class="pm" title={pDesc(p, kind)}>
     <div class="pm-top">
       <span class="pm-name">{pLabel(p, kind)}</span>
-      {#if p.range.kind === "float" || p.range.kind === "int"}<span class="pm-val">{fmtValue(p, dragValues[p.path])}</span>{/if}
+      {#if p.range.kind === "float" || p.range.kind === "int"}
+        {@const auto = automated.has(p.path)}
+        <span class="pm-val">{fmtValue(p, dragValues[p.path] ?? graphEdit.live[p.path])}</span>
+        <button
+          class="pm-auto"
+          class:on={auto}
+          onclick={() => openAutomationLane(isMaster ? MASTER_FOCUS_ID : track!.id, p.path)}
+          title={auto
+            ? tr("時間で動かしている(レーンがつまみより優先)。クリックでタイムラインのレーンを開く", "Automated (the lane overrides this knob). Click to open its lane in the timeline")
+            : tr("時間で動かす: タイムラインにこのつまみのレーンを開く", "Automate: open a lane for this knob in the timeline")}
+          aria-label={tr(`${pLabel(p, kind)} のオートメーション`, `Automate ${pLabel(p, kind)}`)}><Icon name="spline" size={11} /></button
+        >
+      {/if}
     </div>
     {#if p.range.kind === "float" || p.range.kind === "int"}
       <input
@@ -676,7 +746,7 @@
         min="0"
         max={SLIDER_MAX}
         step="1"
-        value={toPos(p, Number(p.current))}
+        value={toPos(p, graphEdit.live[p.path] ?? Number(p.current))}
         oninput={(e) => onSliderInput(p, e)}
         onchange={(e) => onSliderChange(p, e, kind)}
         aria-label={pLabel(p, kind)}
@@ -996,11 +1066,26 @@
                             )}
                           </div>
                         {/if}
-                        <div class="params">
-                          {#each fx.params as p (p.path)}
-                            {@render paramCell(p, fx.name)}
-                          {/each}
-                        </div>
+                        {#if fx.name === "eq" || fx.name === "eq8"}
+                          <FxEqGraph {fx} target={targetName} edit={graphEdit} valueOf={shownValue} onSet={(p, v) => commitParam(p, v, fx.name)} />
+                        {:else if isDynKind(fx.name)}
+                          <FxDynamicsGraph {fx} kind={fx.name} target={targetName} edit={graphEdit} valueOf={shownValue} reduction={reductions?.[fx.id] ?? null} />
+                        {/if}
+                        {#if hasGraph(fx)}
+                          <button class="detail-t" onclick={() => (fxDetail[fx.id] = !detailOpen(fx))} aria-expanded={detailOpen(fx)}>
+                            <span class="chev" class:shut={!detailOpen(fx)}><Icon name="chevron-down" size={12} /></span>{tr(
+                              `つまみ(${fx.params.length})`,
+                              `Knobs (${fx.params.length})`,
+                            )}
+                          </button>
+                        {/if}
+                        {#if detailOpen(fx)}
+                          <div class="params">
+                            {#each fx.params as p (p.path)}
+                              {@render paramCell(p, fx.name)}
+                            {/each}
+                          </div>
+                        {/if}
                         {#if fx.name === "clap" && (fx.param_total ?? 0) > fx.params.length}
                           <div class="hint">
                             {tr(
@@ -1465,6 +1550,8 @@
   }
 
   .pm-name {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1475,6 +1562,46 @@
     color: var(--text-dim);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* つまみのオートメーション: 普段は隠し、載せたとき・入力先が来たときに出す。レーンがあれば点けたまま */
+  .pm-auto {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 1px;
+    border: 0;
+    background: none;
+    color: var(--text-dim);
+    opacity: 0;
+  }
+
+  .pm:hover .pm-auto,
+  .pm-auto:focus-visible,
+  .pm-auto.on {
+    opacity: 1;
+  }
+
+  .pm-auto.on,
+  .pm-auto:hover:not(:disabled) {
+    border: 0;
+    color: var(--accent);
+  }
+
+  .detail-t {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    align-self: flex-start;
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+
+  .detail-t:hover:not(:disabled) {
+    border: 0;
+    color: var(--text);
   }
 
   .pm-bool {

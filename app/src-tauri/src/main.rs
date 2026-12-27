@@ -3536,12 +3536,20 @@ fn transport_state(state: State<'_, AppState>) -> Value {
             },
             "loudness": e.loudness(),
             "tick": e.playhead_tick(),
+            "sample_rate": e.sample_rate(),
             "loop": e.loop_region().map(|(s, gl_end)| json!([s, gl_end])),
         }),
         None => {
             json!({ "available": false, "playing": false, "recording": false, "metronome": false, "tick": 0, "loop": null })
         }
     }
+}
+
+/// 音量を抑えるエフェクトの直近のゲインリダクション(エフェクト ID → dB、0 以上)。読むとリセットされる。
+/// 画面は、再生中で、コンプなどのカードを開いている間だけ聞く
+#[tauri::command]
+fn fx_meters(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(json!(state.engine()?.take_fx_reductions()))
 }
 
 /// ループ区間を設定する(tick)。再生位置が終端に達すると区間頭へ戻る。
@@ -5028,6 +5036,7 @@ fn main() -> Result<()> {
             transport_set_monitor,
             transport_scope,
             transport_spectrum,
+            fx_meters,
             transport_set_speaker,
             transport_set_output_volume,
             transport_set_speed,

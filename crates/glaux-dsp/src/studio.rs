@@ -11,7 +11,7 @@
 //! 状態は固定長で、オーディオスレッドでは確保しない。
 
 use crate::effects::{
-    each, each_keyed, run_svf_chain, smooth_coef, time_coef, Smoothed, SvfCoeffs, SvfLanes,
+    each, each_keyed, run_svf_chain, smooth_coef, time_coef, GrPeak, Smoothed, SvfCoeffs, SvfLanes,
     SvfState,
 };
 use crate::modfx::{choice, e, f, get};
@@ -761,6 +761,8 @@ pub struct GateState {
     gain_db: f32,
     gain: f32,
     primed: bool,
+    /// ゲインリダクション(メーター用)
+    gr: GrPeak,
 }
 
 impl GateState {
@@ -803,6 +805,7 @@ impl GateState {
                 10.0_f32.powf(self.gain_db / 20.0)
             };
         }
+        self.gr.note_db(-self.gain_db);
         (l * self.gain, r * self.gain)
     }
 }
@@ -849,6 +852,11 @@ pub struct StudioState {
 impl StudioState {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// ゲートの、前に読んでからのいちばん大きいゲインリダクション(dB、0 以上)。読むと測り直す
+    pub fn take_gate_reduction(&mut self) -> f32 {
+        self.gate.gr.take()
     }
 
     #[inline]

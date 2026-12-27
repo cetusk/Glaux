@@ -428,6 +428,9 @@ pub struct PlaybackData {
     /// 参考曲の音(`start` 昇順)。曲の音には混ぜず、聴き比べ([`crate::render::RefMode`])のときだけ鳴る。
     /// 書き出し・解析は聴き比べをしないので入らない。マスターのエフェクトも通さない
     pub reference: Vec<RefClip>,
+    /// ゲインリダクションを測れるエフェクト(コンプ・サイドチェイン・リミッター・ゲート)の、スロットと ID。
+    /// 画面が値([`crate::render::FxReductions`])をエフェクトに対応付けるのに使う(オーディオスレッドは読まない)
+    pub gr_effects: Vec<(u32, glaux_core::FxId)>,
 }
 
 /// 参考曲のトラックの音声クリップ 1 つ
@@ -2538,6 +2541,7 @@ fn build_inner(
     };
 
     let mut next_slot: u32 = 0;
+    let mut gr_effects = Vec::new();
     let conv = ConvBuild {
         bank,
         out: std::cell::RefCell::new(Vec::new()),
@@ -2642,6 +2646,7 @@ fn build_inner(
                 &bank.plugin_slots,
                 &conv,
             );
+            note_gr_effects(&mut gr_effects, &chain);
             let fx_auto = bake_fx_lanes(&t.automation, &chain);
             let plugin_mods = plugin_mods(t, project, &to_sample, &|id| {
                 chain
@@ -2741,6 +2746,7 @@ fn build_inner(
         &bank.plugin_slots,
         &conv,
     );
+    note_gr_effects(&mut gr_effects, &master_chain);
     let master_fx_auto = bake_fx_lanes(&project.master.automation, &master_chain);
     let master_vol_auto: Vec<AutoPoint> = {
         let mut points: Vec<AutoPoint> = project
@@ -2921,7 +2927,21 @@ fn build_inner(
         order: routing_order(&tracks),
         tracks,
         reference,
+        gr_effects,
     }
+}
+
+/// ゲインリダクションを測れるエフェクトのスロットと ID を控える
+fn note_gr_effects(
+    out: &mut Vec<(u32, glaux_core::FxId)>,
+    chain: &[(glaux_core::FxId, BakedEffect)],
+) {
+    out.extend(
+        chain
+            .iter()
+            .filter(|(_, b)| b.params.has_gain_reduction())
+            .map(|(id, b)| (b.slot, id.clone())),
+    );
 }
 
 /// トラックを処理する順を決める(先頭 [`MAX_TRACKS`] 本)。出力先・送り先のバスは送る側より後、

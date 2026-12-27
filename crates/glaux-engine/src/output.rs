@@ -760,6 +760,13 @@ impl EngineHandle {
         self.shared.levels.take(n)
     }
 
+    /// 音量を抑えるエフェクト(コンプ・サイドチェイン・リミッター・ゲート)ごとの、前回からのいちばん大きい
+    /// ゲインリダクション(エフェクト ID → dB、0 以上)。読むとリセットされる。切ってあるものは入らない
+    pub fn take_fx_reductions(&self) -> std::collections::BTreeMap<String, f32> {
+        let data = self.shared.data.load();
+        self.shared.reductions.take(&data.gr_effects)
+    }
+
     /// トラック(プロジェクトの並び)とマスターの、前回からの処理の重さ(%)。読むとリセットされる
     pub fn take_loads(&self) -> (Vec<f32>, f32) {
         let n = self.shared.data.load().tracks.len();

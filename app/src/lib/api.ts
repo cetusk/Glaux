@@ -722,6 +722,12 @@ export function transportSpectrum(): Promise<{ bands: number[]; db: number[] }> 
   return invoke("transport_spectrum");
 }
 
+/** 音量を抑えるエフェクトの、前回からのいちばん大きいゲインリダクション(エフェクト ID → dB、0 以上)。
+ *  読むとリセットされるので、聞くのはインスペクターの 1 か所だけ */
+export function fxMeters(): Promise<Record<string, number>> {
+  return invoke("fx_meters");
+}
+
 /** ラウドネスメーターの統合値と True Peak の最大を測り直す */
 export function transportResetLoudness(): Promise<void> {
   return invoke("transport_reset_loudness");

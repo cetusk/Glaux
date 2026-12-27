@@ -1,15 +1,19 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  // トラック下に開くオートメーションレーン。対象は音量・パン・音源のつまみ
+  // トラック下に開くオートメーションレーン(1 本のトラックに何本でも開ける)。対象は音量・パン・音源のつまみ
   // (device/<名前>)・エフェクトのつまみ(fx/<id>/<名前>)。
-  // ダブルクリックで点追加、ドラッグで移動、右クリックで削除。
+  // ダブルクリックで点追加、ドラッグで移動、右クリックで削除。つなぎ方(直線・指数・階段)は、点を選んで
+  // 見出しのボタンで選ぶか、点の Shift+クリック・区間の真ん中のひし形のクリックで順に切り替える。
   // すべて set_automation_points(レーン全置換)として Command API に流す。
   // マスター(track.id が MASTER_FOCUS_ID の擬似トラック)では音量とマスターのエフェクトが対象で、
   // set_master_automation_points を使う。
   import * as api from "./api";
   import { tr } from "./i18n.svelte";
   import { paramLabel, unitText } from "./paramText";
+  import { automationLanes } from "./automationLanes.svelte";
+  import { barAtTick, type Bar } from "./barMap";
   import { MASTER_FOCUS_ID } from "./selection.svelte";
+  import { settings } from "./settings.svelte";
   import { trackParamsKey } from "./paramsKey";
   import { loadTrackParams } from "./trackParams";
   import type { AutomationPoint, Track } from "./types";
@@ -20,7 +24,11 @@
     target,
     pxPerTick,
     totalPx,
+    barList,
+    ppq,
+    open,
     onTarget,
+    onAdd,
     onClose,
   }: {
     track: Track;
@@ -28,11 +36,18 @@
     target: string;
     pxPerTick: number;
     totalPx: number;
+    /** 位置を「小節:拍」で出すための小節列 */
+    barList: Bar[];
+    ppq: number;
+    /** このトラックで開いているレーンの対象(自分も含む) */
+    open: string[];
     onTarget: (t: string) => void;
+    /** もう 1 本開く */
+    onAdd: (t: string) => void;
     onClose: () => void;
   } = $props();
 
-  const LANE_H = 64;
+  const LANE_H = 72;
   const PAD = 5;
   const SNAP = 240; // 1/16 音符
 
@@ -138,11 +153,44 @@
   const range = $derived({ min: cur.min, max: cur.max });
 
   const lane = $derived(track.automation.find((l) => l.target === target));
-  const points = $derived(lane?.points ?? []);
+  const stored = $derived(lane?.points ?? []);
+  /// 確定したばかりの点(曲の取り直しが届くまで、元の形に戻って見えないように)
+  let pending = $state.raw<AutomationPoint[] | null>(null);
+  $effect(() => {
+    void stored;
+    void target;
+    pending = null;
+  });
+  const points = $derived(pending ?? stored);
+  type CurveKind = NonNullable<AutomationPoint["curve"]>;
+  const CURVES: { id: CurveKind; name: () => string; desc: () => string; d: string }[] = [
+    { id: "linear", name: () => tr("直線", "Linear"), desc: () => tr("次の点までまっすぐ", "Straight to the next point"), d: "M1 9L15 1" },
+    {
+      id: "exponential",
+      name: () => tr("指数", "Exponential"),
+      desc: () => tr("ゆっくり動き出して、次の点へ向けて急に", "Starts slowly, then speeds up toward the next point"),
+      d: "M1 9Q9 9 15 1",
+    },
+    { id: "hold", name: () => tr("階段", "Hold"), desc: () => tr("次の点まで値を保って、そこで切り替わる", "Holds the value, then jumps at the next point"), d: "M1 9H11V1H15" },
+  ];
+  const curveOf = (p: AutomationPoint): CurveKind => p.curve ?? "linear";
+  const curveName = (c: CurveKind) => CURVES.find((x) => x.id === c)?.name() ?? c;
+  /// 選んでいる点(tick で覚える。並びの番号は点を足すとずれる)
+  let selTick = $state<number | null>(null);
+  const selIndex = $derived(selTick === null ? -1 : points.findIndex((p) => p.tick === selTick));
+  /// 点を選んでいないときに見出しで選んだ、これから足す点のつなぎ方
+  let newCurve = $state<CurveKind>("linear");
+  const shownCurve = $derived(selIndex >= 0 ? curveOf(points[selIndex]) : newCurve);
   /// レーンが描かれているパラメータ(一覧で目印を付ける)
   const lanePaths = $derived(
     new Set(track.automation.filter((l) => l.points.length > 0).map((l) => l.target)),
   );
+
+  /// 「+」で開くもの: 描かれているのにまだ開いていないレーン → 音量 → パン → 音源・エフェクトの最初のつまみ
+  const nextTarget = $derived(
+    [...lanePaths, ...allTargets.map((t) => t.path)].find((p) => !open.includes(p) && allTargets.some((t) => t.path === p)) ?? null,
+  );
+  const openElsewhere = (path: string) => path !== target && open.includes(path);
 
   /// レーンが無いときに表示する基準値(フェーダー・つまみの現在値)
   const faderValue = $derived(cur.current);
@@ -169,7 +217,23 @@
   }
 
   let canvas: HTMLCanvasElement | undefined = $state();
-  let drag = $state<{ index: number; tick: number; value: number } | null>(null);
+  let drag = $state<{ index: number; tick: number; value: number; moved: boolean } | null>(null);
+  /// カーソルの所の位置と値(吹き出し)。`near` は載っている点・ひし形
+  let hover = $state.raw<{ x: number; y: number; right: boolean; tick: number; value: number; near: Hit | null } | null>(null);
+
+  // ---- 区間の形(裏側の AutomationLane::value_at と同じ) ----
+  function valueBetween(a: AutomationPoint, b: AutomationPoint, t: number): number {
+    if (a.curve === "hold") return a.value;
+    return a.value + (b.value - a.value) * (a.curve === "exponential" ? t * t : t);
+  }
+
+  /** 区間の真ん中のひし形(つなぎ方の切り替え)の位置。短い区間・値の動かない区間には出さない */
+  function midOf(pts: AutomationPoint[], i: number): { x: number; y: number } | null {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (!b || a.value === b.value || (b.tick - a.tick) * pxPerTick < 36) return null;
+    return { x: ((a.tick + b.tick) / 2) * pxPerTick, y: yOf(valueBetween(a, b, 0.5)) };
+  }
 
   function draw() {
     const c = canvas;
@@ -229,10 +293,12 @@
       if (a.curve === "hold") {
         g.lineTo(bx, yOf(a.value));
         g.lineTo(bx, yOf(b.value));
-      } else if (a.curve === "exponential") {
-        for (let k = 1; k <= 12; k++) {
-          const t = k / 12;
-          g.lineTo(ax + (bx - ax) * t, yOf(a.value + (b.value - a.value) * t * t));
+      } else if (a.curve === "exponential" || cur.log) {
+        // 対数の目盛りでは、値がまっすぐ動いても線は曲がる(聞こえるとおりの形を描く)
+        const n = Math.min(64, Math.max(12, Math.ceil((bx - ax) / 6)));
+        for (let k = 1; k <= n; k++) {
+          const t = k / n;
+          g.lineTo(ax + (bx - ax) * t, yOf(valueBetween(a, b, t)));
         }
       } else {
         g.lineTo(bx, yOf(b.value));
@@ -240,12 +306,41 @@
     }
     g.stroke();
 
-    // 点
+    // 区間の真ん中のひし形(つなぎ方の切り替え)
+    const onMid = hover?.near?.kind === "mid" ? hover.near.index : -1;
+    for (let i = 0; i < pts.length; i++) {
+      const m = midOf(pts, i);
+      if (!m) continue;
+      const r = i === onMid ? 5 : 3.5;
+      g.beginPath();
+      g.moveTo(m.x, m.y - r);
+      g.lineTo(m.x + r, m.y);
+      g.lineTo(m.x, m.y + r);
+      g.lineTo(m.x - r, m.y);
+      g.closePath();
+      g.fillStyle = i === onMid ? accent : color("--bg-panel");
+      g.fill();
+      g.lineWidth = 1;
+      g.strokeStyle = accent;
+      g.stroke();
+    }
+
+    // 点(選んでいる点は輪を付ける)
+    const picked = drag ? drag.tick : selTick;
     for (const p of pts) {
+      const x = p.tick * pxPerTick;
+      const y = yOf(p.value);
       g.fillStyle = accent;
       g.beginPath();
-      g.arc(p.tick * pxPerTick, yOf(p.value), 3.5, 0, Math.PI * 2);
+      g.arc(x, y, 3.5, 0, Math.PI * 2);
       g.fill();
+      if (p.tick === picked) {
+        g.beginPath();
+        g.arc(x, y, 6, 0, Math.PI * 2);
+        g.lineWidth = 1.5;
+        g.strokeStyle = color("--text");
+        g.stroke();
+      }
     }
   }
 
@@ -256,37 +351,47 @@
     void pxPerTick;
     void target;
     void faderValue;
+    void selTick;
+    void hover?.near;
+    // テーマカラーを変えたら描き直す(色の読み直し〈applyTheme〉の後になるよう、少し遅らせて)
+    void settings.accent;
     draw();
+    const raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
   });
 
   // ---- 編集 ----
 
-  function commit(next: AutomationPoint[], label: string) {
+  function command(next: AutomationPoint[]): unknown {
     const sorted = [...next].sort((a, b) => a.tick - b.tick);
-    api
-      .applyEdit(
-        [
-          isMaster
-            ? { op: "set_master_automation_points", target, points: sorted }
-            : {
-                op: "set_automation_points",
-                track: track.id,
-                target,
-                points: sorted,
-              },
-        ],
-        label,
-      )
-      .catch(() => {});
+    return isMaster
+      ? { op: "set_master_automation_points", target, points: sorted }
+      : { op: "set_automation_points", track: track.id, target, points: sorted };
   }
 
-  function hitPoint(x: number, y: number): number {
-    for (let i = 0; i < points.length; i++) {
-      const px = points[i].tick * pxPerTick;
-      const py = yOf(points[i].value);
-      if (Math.abs(px - x) < 7 && Math.abs(py - y) < 7) return i;
+  function commit(next: AutomationPoint[], label: string) {
+    pending = [...next].sort((a, b) => a.tick - b.tick);
+    const mine = pending;
+    api.applyEdit([command(next)], label).catch(() => {
+      if (pending === mine) pending = null;
+      // 試し聴きの音も元に戻す
+      api.previewEdit([]);
+    });
+  }
+
+  type Hit = { kind: "point" | "mid"; index: number };
+
+  function hit(x: number, y: number): Hit | null {
+    const close = (px: number, py: number) => Math.abs(px - x) < 7 && Math.abs(py - y) < 7;
+    // 重なっているときは、後に描いた(上に見える)方
+    for (let i = points.length - 1; i >= 0; i--) {
+      if (close(points[i].tick * pxPerTick, yOf(points[i].value))) return { kind: "point", index: i };
     }
-    return -1;
+    for (let i = 0; i < points.length; i++) {
+      const m = midOf(points, i);
+      if (m && close(m.x, m.y)) return { kind: "mid", index: i };
+    }
+    return null;
   }
 
   function roundValue(v: number): number {
@@ -294,79 +399,199 @@
     // 範囲に応じた有効桁(範囲の 1/1000 程度)に丸める
     const span = Math.abs(v) > 0 && cur.log ? Math.abs(v) : range.max - range.min;
     const step = Math.pow(10, Math.floor(Math.log10(Math.max(span, 1e-6))) - 2);
-    return Math.round(v / step) * step;
+    // 掛け戻しで出る端数(-41.900000000000006 など)を保存しない
+    return Number((Math.round(v / step) * step).toPrecision(12));
   }
 
   function fmt(v: number): string {
     const digits = cur.int || Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2;
-    return `${v.toFixed(digits)}${cur.unit}`;
+    return `${v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}${cur.unit}`;
+  }
+
+  /** 「小節:拍」(拍の途中なら 16 分の番号も。どれも 1 始まり) */
+  function fmtPos(tick: number): string {
+    const bar = barAtTick(barList, tick);
+    if (!bar) return "1:1";
+    const beatLen = (ppq * 4) / bar.den;
+    const inBar = Math.max(0, tick - bar.tick);
+    const beat = Math.floor(inBar / beatLen);
+    const sixteenth = Math.floor((inBar - beat * beatLen) / (ppq / 4));
+    return `${bar.index + 1}:${beat + 1}${sixteenth > 0 ? `.${sixteenth + 1}` : ""}`;
+  }
+
+  const snapTick = (x: number) => Math.max(0, Math.round(x / pxPerTick / SNAP) * SNAP);
+
+  /** 点 `i` から次の点までのつなぎ方を変える */
+  function setCurve(i: number, curve: CurveKind) {
+    const p = points[i];
+    if (!p || curveOf(p) === curve) return;
+    commit(
+      points.map((q, k) => (k === i ? { ...q, curve } : q)),
+      tr(
+        `${track.name} の「${cur.label}」のつなぎ方を${curveName(curve)}に`,
+        `Set "${cur.label}" curve on ${track.name} to ${curveName(curve).toLowerCase()}`,
+      ),
+    );
+  }
+
+  function cycleCurve(i: number) {
+    const k = CURVES.findIndex((c) => c.id === curveOf(points[i]));
+    setCurve(i, CURVES[(k + 1) % CURVES.length].id);
+  }
+
+  function pickCurve(c: CurveKind) {
+    if (selIndex >= 0) setCurve(selIndex, c);
+    else newCurve = c;
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (e.button === 2) return;
-    const i = hitPoint(e.offsetX, e.offsetY);
-    if (i >= 0) {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-      drag = { index: i, tick: points[i].tick, value: points[i].value };
+    if (e.button !== 0) return;
+    const h = hit(e.offsetX, e.offsetY);
+    if (!h) {
+      selTick = null;
+      return;
     }
+    if (h.kind === "mid" || e.shiftKey) {
+      cycleCurve(h.index);
+      return;
+    }
+    const p = points[h.index];
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    selTick = p.tick;
+    drag = { index: h.index, tick: p.tick, value: p.value, moved: false };
+  }
+
+  /** ドラッグ中の点を織り込んだ点列 */
+  function dragged(d: { index: number; tick: number; value: number }): AutomationPoint[] {
+    return points.map((p, i) => (i === d.index ? { ...p, tick: d.tick, value: d.value } : p));
   }
 
   function onPointerMove(e: PointerEvent) {
     const el = e.currentTarget as HTMLElement;
+    const x = e.offsetX;
+    const y = e.offsetY;
+    // 吹き出しは、画面の右端では左側に出す
+    const right = e.clientX > window.innerWidth - 220;
     if (!drag) {
-      el.style.cursor = hitPoint(e.offsetX, e.offsetY) >= 0 ? "grab" : "crosshair";
+      const near = hit(x, y);
+      el.style.cursor = near ? (near.kind === "mid" ? "pointer" : "grab") : "crosshair";
+      const p = near?.kind === "point" ? points[near.index] : null;
+      hover = { x, y, right, near, tick: p?.tick ?? snapTick(x), value: p?.value ?? roundValue(valueOf(y)) };
       return;
     }
-    const tick = Math.max(0, Math.round(e.offsetX / pxPerTick / SNAP) * SNAP);
-    drag = { ...drag, tick, value: roundValue(valueOf(e.offsetY)) };
+    const tick = snapTick(x);
+    const value = roundValue(valueOf(y));
+    // 押しただけ(選ぶだけ)では動かさない: 1/16 の目に合っていない点が、選んだだけでずれないように
+    const from = points[drag.index];
+    if (!drag.moved && from && Math.hypot(x - from.tick * pxPerTick, y - yOf(from.value)) < 4) return;
+    hover = { x, y, right, near: { kind: "point", index: drag.index }, tick, value };
+    if (drag.moved && drag.tick === tick && drag.value === value) return;
+    drag = { ...drag, tick, value, moved: true };
+    // 動かしている間も音に反映する(履歴には載せない)
+    api.previewEdit([command(dragged(drag))]);
   }
 
   function onPointerUp() {
-    if (!drag) return;
     const d = drag;
     drag = null;
-    const next = points.map((p, i) =>
-      i === d.index ? { ...p, tick: d.tick, value: d.value } : p,
-    );
-    commit(next, tr(`${track.name} の「${label(target)}」オートメーションを編集`, `Edit "${label(target)}" automation on ${track.name}`));
+    if (!d?.moved) return;
+    selTick = d.tick;
+    commit(dragged(d), tr(`${track.name} の「${cur.label}」オートメーションを編集`, `Edit "${cur.label}" automation on ${track.name}`));
+  }
+
+  function onPointerCancel() {
+    if (drag?.moved) api.previewEdit([]);
+    drag = null;
+    hover = null;
   }
 
   function onDblClick(e: MouseEvent) {
-    if (hitPoint(e.offsetX, e.offsetY) >= 0) return;
-    const tick = Math.max(0, Math.round(e.offsetX / pxPerTick / SNAP) * SNAP);
+    if (hit(e.offsetX, e.offsetY)) return;
+    const tick = snapTick(e.offsetX);
     const value = roundValue(valueOf(e.offsetY));
-    commit([...points, { tick, value }], tr(`${track.name} の「${label(target)}」に点を追加`, `Add point to "${label(target)}" on ${track.name}`));
+    const p: AutomationPoint = newCurve === "linear" ? { tick, value } : { tick, value, curve: newCurve };
+    commit([...points, p], tr(`${track.name} の「${cur.label}」に点を追加`, `Add point to "${cur.label}" on ${track.name}`));
+    selTick = tick;
   }
 
   function onContextMenu(e: MouseEvent) {
     e.preventDefault();
-    const i = hitPoint(e.offsetX, e.offsetY);
-    if (i < 0) return;
-    const next = points.filter((_, k) => k !== i);
+    const h = hit(e.offsetX, e.offsetY);
+    if (h?.kind !== "point") return;
+    const next = points.filter((_, k) => k !== h.index);
+    if (points[h.index].tick === selTick) selTick = null;
+    hover = null;
     commit(
       next,
       next.length === 0
-        ? tr(`${track.name} の「${label(target)}」オートメーションを削除`, `Delete "${label(target)}" automation on ${track.name}`)
-        : tr(`${track.name} の「${label(target)}」の点を削除`, `Delete point on "${label(target)}" on ${track.name}`),
+        ? tr(`${track.name} の「${cur.label}」オートメーションを削除`, `Delete "${cur.label}" automation on ${track.name}`)
+        : tr(`${track.name} の「${cur.label}」の点を削除`, `Delete point on "${cur.label}" on ${track.name}`),
     );
   }
 
-  function label(_t: string): string {
-    return cur.label;
-  }
+  const tipText = $derived.by(() => {
+    const h = hover;
+    if (!h) return "";
+    if (h.near?.kind === "mid") {
+      const p = points[h.near.index];
+      return p ? tr(`${curveName(curveOf(p))}(クリックで切り替え)`, `${curveName(curveOf(p))} (click to change)`) : "";
+    }
+    return `${fmtPos(h.tick)} · ${fmt(h.value)}`;
+  });
+
+  // 対象が変わったら、前の対象の選択・吹き出しを残さない
+  $effect(() => {
+    void target;
+    selTick = null;
+    hover = null;
+    drag = null;
+  });
+
+  // ---- インスペクターのつまみから開いたとき: 見える所まで送って、しばらく光らせる ----
+  let head: HTMLElement | undefined = $state();
+  let flash = $state(false);
+  $effect(() => {
+    const r = automationLanes.reveal;
+    if (!r || !head || r.trackId !== track.id || r.path !== target) return;
+    automationLanes.reveal = null;
+    head.scrollIntoView({ block: "nearest", inline: "nearest" });
+    flash = true;
+  });
+  $effect(() => {
+    if (!flash) return;
+    const t = setTimeout(() => (flash = false), 1200);
+    return () => clearTimeout(t);
+  });
 </script>
 
-<div class="auto-row">
-  <div class="auto-head">
+<div class="auto-row" class:flash>
+  <div class="auto-head" bind:this={head}>
     <div class="tabs">
-      <button class:active={target === "track/volume_db"} onclick={() => onTarget("track/volume_db")}>
+      <button
+        class:active={target === "track/volume_db"}
+        disabled={openElsewhere("track/volume_db")}
+        onclick={() => onTarget("track/volume_db")}
+        title={openElsewhere("track/volume_db") ? tr("別のレーンで開いています", "Already open in another lane") : undefined}
+      >
         {tr("音量", "Volume")}{#if lanePaths.has("track/volume_db")}<span class="dot" title={tr("描いてある", "Has automation")}></span>{/if}
       </button>
       {#if !isMaster}
-        <button class:active={target === "track/pan"} onclick={() => onTarget("track/pan")}>
+        <button
+          class:active={target === "track/pan"}
+          disabled={openElsewhere("track/pan")}
+          onclick={() => onTarget("track/pan")}
+          title={openElsewhere("track/pan") ? tr("別のレーンで開いています", "Already open in another lane") : undefined}
+        >
           {tr("パン", "Pan")}{#if lanePaths.has("track/pan")}<span class="dot" title={tr("描いてある", "Has automation")}></span>{/if}
         </button>
       {/if}
+      <button
+        class="btn sm icon ghost add"
+        disabled={nextTarget === null}
+        onclick={() => nextTarget && onAdd(nextTarget)}
+        title={tr("レーンを追加(もう 1 本並べて開く)", "Add a lane (open another one alongside)")}
+        aria-label={tr("レーンを追加", "Add lane")}><Icon name="plus" /></button
+      >
       <button class="btn sm icon ghost close" onclick={onClose} title={tr("レーンを閉じる", "Close lane")} aria-label={tr("レーンを閉じる", "Close lane")}><Icon name="x" /></button>
     </div>
     {#if paramTargets.length > 0}
@@ -381,7 +606,7 @@
       >
         <option value="">{isMaster ? tr("マスターのエフェクトのつまみ…", "Master effect parameters…") : tr("音色・エフェクトのつまみ…", "Sound/effect parameters…")}</option>
         {#each shownTargets.slice(0, 300) as t (t.path)}
-          <option value={t.path}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
+          <option value={t.path} disabled={openElsewhere(t.path)}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
         {/each}
         {#if shownTargets.length > 300}
           <option value="" disabled
@@ -401,28 +626,55 @@
         />
       {/if}
     {/if}
-    <div class="hint">
-      {#if points.length === 0}
-        {tr("ダブルクリックで点を追加(破線 = 今の値)", "Double-click to add a point (dashed = current value)")}
-      {:else}
-        {tr("ドラッグ: 移動 / 右クリック: 削除 / レーンがつまみより優先", "Drag: move / right-click: delete / lane overrides the knob")}
-      {/if}
+    <div class="foot">
+      <div class="curves" role="group" aria-label={tr("つなぎ方", "Curve")}>
+        {#each CURVES as c (c.id)}
+          <button
+            class:active={shownCurve === c.id}
+            onclick={() => pickCurve(c.id)}
+            aria-pressed={shownCurve === c.id}
+            aria-label={c.name()}
+            title={`${c.name()}: ${c.desc()}\n${selIndex >= 0 ? tr("選んでいる点から次の点まで", "From the selected point to the next") : tr("これから足す点に使う(点を選ぶと、その点を変える)", "Used for new points (select a point to change it)")}`}
+            ><svg viewBox="0 0 16 10" aria-hidden="true"><path d={c.d} /></svg></button
+          >
+        {/each}
+      </div>
+      <div
+        class="hint"
+        title={tr(
+          "ダブルクリック: 点を追加 / ドラッグ: 移動 / 右クリック: 削除\nShift+クリック・区間のひし形: つなぎ方を切り替え\nレーンがつまみより優先されます",
+          "Double-click: add a point / drag: move / right-click: delete\nShift+click or the diamond between points: change the curve\nThe lane overrides the knob",
+        )}
+      >
+        {#if points.length === 0}
+          {tr("ダブルクリックで点を追加", "Double-click to add a point")}
+        {:else}
+          {tr("右クリック: 削除 / Shift+クリック: 形", "Right-click: delete / Shift+click: curve")}
+        {/if}
+      </div>
     </div>
     <div class="range-label">
       <span>{fmt(range.max)}</span>
       <span>{fmt(range.min)}</span>
     </div>
   </div>
-  <div class="lane" style="width:{totalPx}px;height:{LANE_H}px">
+  <div class="lane" style="width:{totalPx}px;min-height:{LANE_H}px">
     <canvas
       bind:this={canvas}
       style="width:{totalPx}px;height:{LANE_H}px"
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
+      onpointercancel={onPointerCancel}
+      onpointerleave={() => {
+        if (!drag) hover = null;
+      }}
       ondblclick={onDblClick}
       oncontextmenu={onContextMenu}
     ></canvas>
+    {#if hover && tipText}
+      <div class="tip" class:right={hover.right} style="left:{hover.x}px;top:{hover.y > 34 ? hover.y - 28 : hover.y + 12}px">{tipText}</div>
+    {/if}
   </div>
 </div>
 
@@ -448,6 +700,8 @@
     position: sticky;
     left: 0;
     z-index: 5;
+    /* 見える所まで送るとき、上に固定した小節のルーラーに隠れないように */
+    scroll-margin: 60px 0 8px;
   }
 
   .tabs {
@@ -466,8 +720,95 @@
     color: var(--accent);
   }
 
-  .tabs .close {
+  .tabs .add {
     margin-left: auto;
+  }
+
+  .tabs .add,
+  .tabs .close {
+    padding: 0;
+  }
+
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    padding-right: 30px;
+  }
+
+  .curves {
+    display: flex;
+    flex-shrink: 0;
+  }
+
+  .curves button {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 4px;
+    border-radius: 0;
+    color: var(--text-dim);
+  }
+
+  .curves button:first-child {
+    border-radius: var(--r-sm) 0 0 var(--r-sm);
+  }
+
+  .curves button:last-child {
+    border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  }
+
+  .curves button + button {
+    margin-left: -1px;
+  }
+
+  .curves button.active {
+    position: relative;
+    border-color: var(--accent-dim);
+    color: var(--accent);
+  }
+
+  .curves svg {
+    width: 14px;
+    height: 9px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  /* カーソルの所の位置と値 */
+  .tip {
+    position: absolute;
+    z-index: 4;
+    margin-left: 12px;
+    padding: 1px 6px;
+    background: var(--bg-panel);
+    border: 1px solid var(--accent-dim);
+    border-radius: var(--r-sm);
+    color: var(--text);
+    font-size: 10px;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .tip.right {
+    transform: translateX(calc(-100% - 24px));
+  }
+
+  .auto-row .auto-head,
+  .auto-row .lane {
+    transition: background 0.6s;
+  }
+
+  .auto-row.flash .auto-head,
+  .auto-row.flash .lane {
+    background: color-mix(in srgb, var(--bg-panel) 65%, var(--accent) 35%);
+    transition: none;
   }
 
   .dot {
@@ -487,10 +828,14 @@
   }
 
   .hint {
+    flex: 1;
+    min-width: 0;
     font-size: 9px;
     color: var(--text-dim);
-    margin-top: 4px;
     line-height: 1.4;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .range-label {

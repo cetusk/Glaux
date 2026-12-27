@@ -353,6 +353,8 @@ export interface TransportState {
     audio_panicked?: boolean;
   };
   tick: number;
+  /** 再生のサンプルレート(Hz) */
+  sample_rate?: number;
   /** ループ区間 [開始tick, 終了tick]。null ならループなし */
   loop?: [number, number] | null;
   /** ミキサーのメーター: トラック(プロジェクトの並び)とマスターの直近のピーク(dBFS、無音は -120)。

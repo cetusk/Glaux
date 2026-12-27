@@ -174,6 +174,8 @@ pub struct Shared {
     pub plugin_slots: Arc<[PluginSlot; MAX_PLUGINS]>,
     /// トラック・マスターの直近のピーク(ミキサーのメーター用)。[`Levels`] 参照
     pub levels: Levels,
+    /// エフェクトごとの直近のゲインリダクション(コンプなどのメーター用)。[`FxReductions`] 参照
+    pub reductions: FxReductions,
     /// 聴き方の切り替えと、相関・ゴニオメーター([`crate::monitor`])
     pub monitor: crate::monitor::MonitorShared,
 }
@@ -271,6 +273,42 @@ impl Levels {
             .map(db)
             .collect();
         (tracks, db(&self.master))
+    }
+}
+
+/// エフェクト(状態プールのスロット)ごとの、直近のゲインリダクションの最大(dB、0 以上の f32 のビット)。
+/// 書き方・読み方は [`Levels`] と同じ(オーディオスレッドが `fetch_max` で書き、UI が読んでリセットする)
+pub struct FxReductions {
+    slots: [AtomicU32; MAX_EFFECT_SLOTS],
+}
+
+impl Default for FxReductions {
+    fn default() -> Self {
+        FxReductions {
+            slots: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+}
+
+impl FxReductions {
+    fn note(&self, slot: usize, db: f32) {
+        if let Some(s) = self.slots.get(slot) {
+            Levels::note(s, db);
+        }
+    }
+
+    /// `effects`(スロットと ID。[`PlaybackData::gr_effects`])の値を読み出してリセットする
+    pub fn take(
+        &self,
+        effects: &[(u32, glaux_core::FxId)],
+    ) -> std::collections::BTreeMap<String, f32> {
+        effects
+            .iter()
+            .filter_map(|(slot, id)| {
+                let bits = self.slots.get(*slot as usize)?.swap(0, Ordering::Relaxed);
+                Some((id.to_string(), f32::from_bits(bits)))
+            })
+            .collect()
     }
 }
 
@@ -495,6 +533,7 @@ impl Shared {
             pos_nanos: AtomicU64::new(0),
             plugin_slots,
             levels: Levels::default(),
+            reductions: FxReductions::default(),
             monitor,
         }
     }
@@ -3489,6 +3528,12 @@ impl Renderer {
             let state = &mut self.effect_states[slot];
             state.set_clock(self.blk_tick, self.blk_tps);
             state.process_block(&params, &mut fl[..frames], &mut fr[..frames], key);
+            // 書き出し・解析用のレンダラはメーターを測らない
+            if self.shared.monitor.metering() {
+                if let Some(db) = state.take_gain_reduction(&params) {
+                    self.shared.reductions.note(slot, db);
+                }
+            }
         }
     }
 
@@ -5109,6 +5154,7 @@ mod tests {
             sigs: vec![],
             conv: vec![],
             reference: vec![],
+            gr_effects: vec![],
             order: vec![],
         }
     }
@@ -5556,6 +5602,52 @@ mod tests {
         assert!(master > -30.0 && master <= 6.0, "マスター {master}");
         let (again, m2) = shared.levels.take(2);
         assert!(again[0] <= -100.0 && m2 <= -100.0, "読むとリセットされる");
+    }
+
+    /// ゲインリダクションのメーター: トラックとマスターのエフェクトごとに値が出て、読むと 0 に戻る。
+    /// 書き出し用のレンダラは測らない
+    #[test]
+    fn gain_reduction_is_reported_per_effect_and_resets_when_read() {
+        use glaux_core::{Effect, FxId};
+        let mut p = two_pads();
+        let fx = |name: &str, params: &[(&str, f64)]| {
+            let mut e = Effect::builtin(FxId::new(), name);
+            for (k, v) in params {
+                e.params.insert((*k).into(), (*v).into());
+            }
+            e
+        };
+        // 測れないもの(eq)・効くもの・効かないもの・切ってあるもの
+        let eq = fx("eq", &[]);
+        let hard = fx("compressor", &[("threshold_db", -40.0), ("ratio", 20.0)]);
+        let mut off = fx("compressor", &[("threshold_db", -40.0)]);
+        off.bypass = true;
+        let idle = fx("compressor", &[("threshold_db", 0.0), ("ratio", 1.0)]);
+        let limiter = fx("limiter", &[("input_db", 24.0)]);
+        let ids = [&eq, &hard, &off, &idle, &limiter].map(|e| e.id.to_string());
+        p.tracks[0].effects = vec![eq, hard, off];
+        p.tracks[1].effects = vec![idle];
+        p.master.effects = vec![limiter];
+        let data = build(&p);
+        let live = Arc::new(Shared::new((*data).clone()));
+        live.playing.store(true, Ordering::Release);
+        let mut r = Renderer::new(live.clone());
+        let _ = render_block(&mut r, 4800);
+        let got = live.reductions.take(&data.gr_effects);
+        assert_eq!(got.len(), 3, "eq と切ってあるものは出ない: {got:?}");
+        assert!(got[&ids[1]] > 3.0, "トラックのコンプ {got:?}");
+        assert!(got[&ids[3]] < 0.01, "効いていないコンプ {got:?}");
+        assert!(got[&ids[4]] > 3.0, "マスターのリミッター {got:?}");
+        let again = live.reductions.take(&data.gr_effects);
+        assert!(again.values().all(|v| *v == 0.0), "読むと 0: {again:?}");
+
+        let slots = crate::plugins::no_slots().clone();
+        let off = Arc::new(Shared::new_offline((*data).clone(), slots));
+        off.playing.store(true, Ordering::Release);
+        let mut r = Renderer::new_offline(off.clone());
+        let _ = render_block(&mut r, 4800);
+        let none = off.reductions.take(&data.gr_effects);
+        assert!(none.values().all(|v| *v == 0.0), "書き出しでは測らない");
     }
 
     #[test]
