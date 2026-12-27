@@ -286,7 +286,7 @@ pub fn findings(
                     low,
                     if low < lo { "低音が足りず軽い" } else { "低音が多くこもる・ほかが埋もれる" }
                 ),
-                "fix": { "hint": if low < lo { "キック・ベースを上げるか、ベースに倍音(saturator)を足す" } else { "ベース以外にハイパス、ベースとキックの重なりを sidechain で" } },
+                "fix": { "hint": if low < lo { "キック・ベースを上げるか、ベースに倍音(saturation)を足す" } else { "ベース以外にハイパス、ベースとキックの重なりを sidechain で" } },
             }));
         }
     }

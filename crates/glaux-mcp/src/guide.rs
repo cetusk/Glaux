@@ -8,19 +8,15 @@
 /// 共通の指示(MCP サーバーの instructions。アプリ内チャットのシステムプロンプトにも同じ骨子を入れる)
 pub const CORE: &str = "Glaux(AI と共同作業できる DAW)の編集サーバー。\
 進め方: get_project(include_notes: false)で構造 → 必要なクリップだけ clip_ids と note_format: \"compact\" で読む → \
-apply_commands で編集。\
-相対編集: transpose_notes・shift_notes・quantize_notes・swing_notes・scale_velocity・transform_notes。構成: duplicate_clips・insert_bars・delete_bars。\
-曲作りは topic workflow の工程(set_song_plan で区間 → save_plan で曲全体とパートの計画 → 骨格 = suggest_progression・\
-write_drums・write_chords・write_bassline・write_transition → 旋律(critique_melody で点検)→ 表情 → 点検)に沿う。\
-感覚: analyze_harmony・analyze_rhythm・analyze_audio・analyze_sound。\
+apply_commands か専用の道具で編集(どの編集も 1 回の呼び出しが 1 回の undo で戻る。大きな試行の前は checkpoint)。\
 人も並行して編集する。project_version が進んだら get_changes {since: entry_id}。\
-定石は get_guide {topic}(commands・workflow・revise・melody・groove・arrangement・instruments・sound_design・genres・expression・mix・mastering・\
-audio・reference・sound_match・clap。user: はユーザーの定石で、先に読む)。\
-仕上げは master_mix。\
+作業の前に get_guide {topic} で定石を読む(commands・workflow・revise・melody・groove・arrangement・instruments・sound_design・\
+genres・expression・mix・mastering・audio・reference・sound_match・clap。user: はユーザーの定石で、先に読む)。\
+曲作りは workflow の工程: set_song_plan で区間 → save_plan で曲全体とパートの計画 → 骨格(suggest_progression・write_drums・\
+write_chords・write_bassline・write_transition)→ 旋律(critique_melody で点検)→ 表情 → 音作り・ミックス → master_mix → 点検。\
+直すときは revise: 応答の aftercare の warn を直し、報告前に review_edits。\
+音・ミックスを変えたら critique_mix の warn を直し compare_mix。音は単体と全体で聴く。\
 報告前は critique_arrangement と check_clashes の warn を直し、analyze_harmony・analyze_audio の結果を添える。\
-音は単体と全体で聴く。\
-修正は topic revise: 応答の aftercare の warn を直し、報告前に review_edits。\
-音・ミックスを変えたら critique_mix の warn を直し compare_mix。大きな試行の前は checkpoint。\
 案・候補を頼まれたら(音色・型・ミックスも)曲は変えずに propose_design を案ごとに呼ぶ(ミュートのトラックや複製で代用しない)。";
 
 /// (トピック名, 見出し, 本文)
@@ -40,7 +36,6 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   ±2400 まで、最大 16 点。shape は linear(既定)/ ease_in / ease_out / ease_in_out / hold、両端は保持)。自由なベンド・うねりに。\n\
   例: 1 拍かけてチョーキング = [{tick:0,cents:-200},{tick:960,cents:0}]、ダイブ = [{tick:0,cents:0},{tick:1920,cents:-1200}]。\n\
   update_notes の pitch_curve で差し替え、[] で削除。しゃくり・フォールなどの定番は pitch_gesture、ビブラートの細かい指定はノートの vibrato か set_vibrato。\n\
-- メタルの「ズクズク」した刻み: pluck + amp(gain_db 40 以上)+ 低音 + palm_mute のノート。\n\
 - バス(リターン): add_track の kind: \"bus\"(クリップは置けない。エフェクトを挿して共有のリバーブ・ディレイに。リバーブは mix: 1.0 = ウェットのみが基本)。\n\
   set_send {track, target, level_db, pre_fader?} でトラックからバスへ送る(level_db -60〜12。省略でセンドを外す。pre_fader: true でフェーダーの前 =\n\
   トラックの音量に追従しない)。送り先はバスだけで、バスからほかのバスへも送れる(輪になる送りは失敗)。バスはソロの影響を受けない。\n\
@@ -66,12 +61,17 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   フェードイン・ビルドアップの音量・左右の揺れ・フィルタのスイープに。レーンがあるとフェーダー・つまみの値より優先。空の配列でレーンを消す。\n\
   マスターは set_master_automation_points {target, points}(\"track/volume_db\" で曲全体のフェードアウト、\"fx/<マスターのエフェクト ID>/<名前>\")。\n\
 - set_clip_plan {clip, plan: {id, rev, digest} | null}: クリップがどの旋律の計画の版から作られたか(get_plan の plan_id・rev・digest)。\n\
-  計画が先に進むと get_plan で plan_ahead と出る。",
+  計画が先に進むと get_plan で plan_ahead と出る。\n\
+- set_sections {sections: [{tick, name}]}: 区間のマーカー。早めに打つと「サビだけ」のような指示を範囲に解決できる(曲を作るときは set_song_plan が置く)。\n\
+- set_device {track, device: {type: \"builtin\" | \"clap\", name | plugin_id}} / add_effect {track, effect: {type, name | plugin_id}, index?}。\n\
+  ID を省略したトラック・クリップ・エフェクトは、応答の assigned_ids で受け取る。音源を差し替えるとき、CLAP の state は付けない。",
     ),
     (
         "workflow",
         "曲を作る工程と点検表",
         "打ち込みの機械っぽさ・平板さは、AI が作った曲で実際に多かった弱点。次の工程で作る。\n\
+0. 決め手(ジャンル・雰囲気・長さ・テンポ・編成・主役のパート・参考曲)が指示から読み取れなければ、作る前に ask_user で尋ねる\n\
+   (原則 1 回・4 問まで・選択肢は 2〜4 個。推測できるおすすめを先頭に。指示から分かることは尋ねない)。\n\
 1. 計画: set_song_plan で計画書を書く。区間の名前・小節数・盛り上がり(energy 0〜10)・鳴らすトラックの名前・役割\n\
    (動かすもの = ビルドのフィルタ等も note に)。マーカーが置かれ、曲の長さ(秒)が返るので依頼の長さに合わせる。\n\
    critique_arrangement が計画と実際(盛り上がりの上がり下がり・鳴らすトラック)を突き合わせる。フレーズは 4 / 8 / 16 小節単位。山(サビ・ドロップ)の前に静かな区間を置くと山が立つ。\n\
@@ -87,7 +87,7 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
    生楽器のパート(ピアノ・ストリングス・ブラス・ギター・生ベースなど)は、内蔵シンセで真似るより、SoundFont・SFZ・CLAP の\n\
    良い音源があればそれを使う(list_soundfonts・list_plugins で確かめる。既にシンセで置いた生楽器のパートも差し替えを検討する。topic instruments)。\n\
    パートを足したら check_clashes で、ほかのパートとぶつかる音(伴奏の和音の外で長く重なる音)を直す。\n\
-   コード進行は suggest_progression で定番から選ぶ(区間ごとに変える)。\n\
+   コード進行は suggest_progression で定番から選ぶ(区間ごとに変える。サビは王道進行、A メロは I–vi–IV–V など)。\n\
    ドラムは write_drums(ジャンルの型・区間ごとに intensity を変える・区切りのフィル・ビルドのロールと gap_beats)。\n\
    キック・スネア・ハットを別トラックにするなら parts(kick / snare / hat / tom / cymbal / perc)で呼び分ける(同じ style・seed)。\n\
    コード楽器は write_chords で置く(和音の積み方と声部のつながりを計算する。暗算で MIDI 番号を書かない)。\n\
@@ -155,7 +155,8 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   計画を見ずに作るときだけ follow_plan: false。\n\
 - 案(枝): 好みが分かれる・大きく変える直しは、曲を直接変えずに propose_design で案として出す(元の計画と、案の音になる編集の列)。\n\
   人が設計画面で聴き比べて「採用」すると曲に当たる。出したら「案を出したので聴き比べて」と伝えて待つ。\n\
-  別々の案を並べて比べてもらうときは、案ごとに propose_design を呼ぶ。案が 2 つ以上あると、人は「まとめて聴き比べる」で\n\
+  音色・エフェクト・ミックスの案も同じ(ミュートしたトラックや複製したクリップで代用すると、聴き比べの切り替えに出ず採用もできない)。\n\
+  別々の案(低域・中域・高域を目立たせる 3 案 など)を並べて比べてもらうときは、案ごとに propose_design を呼ぶ。案が 2 つ以上あると、人は「まとめて聴き比べる」で\n\
   今(A)と案(B・C … 4 つまで)を同じ範囲で切り替えて聴ける。別々の問いに案を並べるときは group に問いの名前を付ける\n\
   (採用すると同じ問いの案だけ捨て、別の問いの案は残る)。\n\
 - 人のメモ: get_design の song.memos は、人が設計画面で所(区間・パート・マス・段の全体)に付けた言葉の意図。その所を作る・直すときは\n\
@@ -211,7 +212,25 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
 スタブ、問いと答え)、音域は狭くても跳躍で形を作る(Levels は 8 半音) / トラップ = 短音階・\n\
 和声的短音階・フリギアの短いループ、休符多め / ローファイ = ペンタトニック + 7 度・9 度、少ない音 /\n\
 ジャズ = 強拍に 3 度・7 度、半音で近づく・上下から挟む / ファンクのホーン = 16 分の短いキメ、休符が多い。\n\
-トランスのフックはブレイクの前に単純化した形で予告する。",
+トランスのフックはブレイクの前に単純化した形で予告する。\n\
+critique_melody が測るもの: 5 半音以上の跳躍の割合・跳躍の後に戻るか・区間の中の音域・最高音が山の区間で初めて出るか・強拍が\n\
+和音の音か・リズムの単調さと小節の型の使い回し・動機の反復率・食い・句と息継ぎ・句の終わりが伸びるか・音ごとの驚き(Temperley の式)。\n\
+少なすぎも見る: 休みの割合・2 小節ごとの音域・隣の音の往復・向きの転換・跳躍が無いこと・変えない 4 小節の型・移調しただけの繰り返し。\n\
+score は良さ 1 つにつき +6 で、警告があると割り引く。genre でしきい値が変わる。\n\
+analyze_melody の層: 骨格(還元して残る 2 拍ごとの 1 音)→ 句(始まり・長さ・音域・輪郭・終わりの音度と伸び。高さの形とリズムの似かたで\n\
+A・A′・B と名付ける)→ 区間(2 小節ごとの音域の中心・幅・密度の曲線、山の位置、新しい素材の割合)→ 曲(句の終わりで伸びる割合・主音で終わる割合)。\n\
+[表情] は強さの散らばり・切り方の種類・格子どおりの割合・ビブラートが長い音だけかを見る。\n\
+旋律の計画の形(save_plan の body): key・chords・genre・role・track・intent(作曲者の言葉)・expression(amount 0〜1・feel tight / laid_back /\n\
+push・vibrato・glide・velocity)・sections。区間は name・start_bar・bars・energy・register(小節位置 at・中心の音 center・幅 span の点列)・\n\
+density・rhythm_family(sustain / pulse / syncopated / sparse)・phrases・handoff・like。句は label・bars・offset_beats(負で弱起)・like・\n\
+transform・cadence(open / closed)・ending_degree・contour・density・skeleton(\"E5:h\" の列)。\n\
+plan_melody の style: riff は 1〜2 小節のリフ(16 分の格子・ペンタトニックと和音の音)を繰り返して 4 小節目だけ変え、8 小節目で埋める。\n\
+ブレイクは前半休みで予告だけ、ドロップ直前の 1 拍は止め、2 回目のドロップは後半を新しいリフ B に。riffs の rhythm(x X - .)と shape(梯子の段)は\n\
+edit_plan で直せる。line は骨格を経過音でつなぐ。\n\
+realize_melody の作り方: 骨格は句ごとにおおむね 2 拍に 1 音。A′ は A の骨格とリズムを写し、終わりを作り直す。骨格の間を句の密度と\n\
+リズムの系統で埋め、句の終わりは伸ばし、句の間で息継ぎ。expression は省略で量 0.6・tight(順次進行はレガート、連打と跳躍の前は短く、\n\
+1 拍以上の音だけ遅らせたビブラート、裏拍だけノリでずらす)。\n\
+revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総数 → 点数」の順に比べる。seed を変える手は tries 案から最も良いものを選ぶ。",
     ),
     (
         "groove",
@@ -242,6 +261,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   生演奏らしさが要るジャンル(funk / soul / jazz / hiphop・ローファイ)で humanize_ms を使うなら unroll_loop: true。\n\
 - 楽器ごとの前ノリ・後ノリ: pocket_ms。レイドバック(ヒップホップ・ネオソウル)は {snare: 6〜10, hat: -3}、前のめり(パンク)は {snare: -5}。\n\
 - 小さな揺れ: humanize_ms 3〜8(1/f の相関がある揺れ。小節の頭は揺らさない)。電子音楽のドラムは 0〜3。\n\
+- 型の出典: Groove MIDI Dataset(Google Magenta、CC BY 4.0)を集計して改変。\n\
 - スウィング: swing_notes(0.54 = ストレートのまま硬さが取れる、0.58 = 軽く、0.62 = はっきり、0.667 = 3 連)を先に掛け、\n\
   apply_groove は quantize 0 のまま重ねる(ハネだけで終えない。ヒップホップ・ローファイは hiphop、ジャズは jazz の型)。\n\
 - ゴーストノート: add_ghost_notes(ファンク・ソウル・R&B・ヒップホップ。density 0.3〜0.7)。足した後に apply_groove。\n\
@@ -291,14 +311,18 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   amp でトレモロ、pan でオートパン、position は wavetable)。プリセット「ワイドなスーパーソー」「アナログベース」「プラック」\n\
   「ビンテージ・パッド」「ビブラートのリード」「動くウェーブテーブル・パッド」が手本。\n\
 - **言葉から音色を作るなら design_sound**(「暗くて太いベース、少し揺れる」→ 内蔵音源のパッチ。新しいトラックか track_id で置き換え)。\n\
+  読み取るのは役割(ベース・リード・パッド・プラック・エレピ・ベル・オルガン・ストリングス・ブラス・スーパーソー・ウォブル・母音)と、\n\
+  明るさ・太さ・動き・広がり・空間・アタック・歪み・ローファイ・8bit・息っぽさ。CLAP のモデルがあれば、言葉との近さを測って少し追い込む。\n\
 - **迷ったら mutate_sound**: 今の音色から互いに違う変種を言葉付きで出し、人に選んでもらう(apply で当てる。当ててから呼ぶと次の世代)。\n\
 - **言葉の指示は set_character**: 「もう少し明るく・太く・遠く・柔らかく」は、どの音色でも共通の大きなつまみ\n\
   (brightness・body・motion・width・space・attack・grit、0〜100、50 = 作ったときの音)で 1〜2 個動かす。細かいつまみを探す前に使う。\n\
 - fm: エレピ・ベル・マレット・FM ベースなど金属的・打鍵的な音。\n\
 - 音を重ねるなら set_layer(本体 + 3 層。キックにサブ〈key_range 35-36〉、リード・コードに 1 オクターブ下のサイン、\n\
-  強く弾いたときだけ鳴る層〈vel_range〉)。意味の取っ手は set_macro(「明るさ」= cutoff と reverb.mix など。値は macro/N)。\n\
+  強く弾いたときだけ鳴る層〈vel_range 90-127〉、ピアノに弦のパッドを薄く)。意味の取っ手は set_macro(「明るさ」= cutoff と\n\
+  reverb.mix、「迫力」= drive と volume など。値は macro/N)。\n\
 - 動きのある音色は modulate(トラックの LFO。音源・エフェクトのつまみをテンポに合わせて揺らす): ワブルベース = wavetable の\n\
-  position か subtractive の cutoff を 1/8〜1/16 の sine、うねるパッド = cutoff を 2/1 の triangle、ランダムに動く音色 = random。\n\
+  position か subtractive の cutoff を 1/8〜1/16 の sine、うねるパッド = cutoff を 2/1 の triangle、ランダムに動く音色 = random。プラグインのつまみは、受けるものなら画面の値を書き換えずに揺らす\n\
+  (per_note: true で音ごとに頭から)。\n\
 - wavetable: position を LFO やオートメーションで動かすウォブルベース・うねるパッド・母音のような音・sync のギラついたリード。\n\
 - ワブル(subtractive・wavetable): 声ごとのモジュレーター mod1 / mod2 を使う。速さはテンポに合う拍あたりの回数(mod1_rate: 1/4 = 1、\n\
   1/8 = 2、1/8t = 3、1/16 = 4、1/16t = 6)、形 mod1_shape(wub・yoi・saw_down_curve・stairs・custom = mod1_points で描く)、\n\
@@ -333,9 +357,10 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   orig_bpm にループ素材の元のテンポを入れると曲のテンポに合わせて伸縮。\n\
 - 音声からウェーブテーブル: import_wavetable で声・楽器の 1 音・シンセの音を 2048 点 × N 枚のテーブルにして wavetable の table に\n\
   (時間変化を position で行き来する。pos_env・LFO で動かすとしゃべる・うねる音。配布形式のテーブル WAV もそのまま読める)。\n\
-- ウェーブテーブルを作り込む: make_wavetable で 元(shape = 定番の変化 / harmonics = 倍音の設計図 / audio / library / current)→\n\
+- ウェーブテーブルを作り込む: make_wavetable で 元(shape = 定番の変化 / harmonics = 倍音の設計図 / expr = 数式 / audio / library)→\n\
   edits(tilt・odd_even・band・saturate・fold・phase align・smooth・resize・mix など)。結果の summary(明るさの幅・急に変わる所・\n\
-  直流)を見て、source: current でさらに直す。describe_wavetable で中身の要約、wavetable_library で棚(save / load / export)。\n\
+  直流)を見て、source: recipe でさらに直す(描いた形と加工の並びを残して足す。current は焼き込んで消すので、人が作り込んだテーブルには使わない)。\n\
+  describe_wavetable で中身の要約、wavetable_library で棚(save / load / export。置き場に 2048 点の倍数の WAV を置けば一覧に並ぶ)。\n\
   鳴らすときの変形は wavetable の warp(bend / squeeze / sync / mirror / quantize / fm)と warp_amount(modulate で動かすと\n\
   position とは別の軸でうねる)。グロウル = growl か fold を position と warp_amount の 2 本の LFO で、\n\
   リース = analog の saw 寄り + unison 2〜3・detune 10〜20 + 低めの cutoff。\n\
@@ -356,20 +381,19 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   低域・中域・高域で分ける。同じ帯域に同じ役割の層を重ねると濁るだけ。\n\
 - 動き: 止まった音はプロっぽく聞こえない。analog 0.2〜0.4、ゆっくりした LFO(cutoff・position・pan)、modulate でテンポに合わせた揺れ、\n\
   ノートの強さで明るさ(vel_cutoff)。長い音はオートメーションで区間ごとに開閉する。\n\
-- 歪みの使い分け: saturator(テープ・真空管の温かい偶数倍音。ベース・ボーカル・バスに薄く)/ distortion・clipper(硬い奇数倍音。\n\
+- 歪みの使い分け: saturation(テープ・真空管の温かい偶数倍音。ベース・ボーカル・バスに薄く)/ distortion・clipper(硬い奇数倍音。\n\
   ロック・ダブステップのベース、ドラムバスの音圧)/ bitcrush(ローファイ・ゲーム機)/ amp(ギター)。歪ませる前に低域を\n\
   ハイパスで分け(低域は歪ませず中域だけ)、歪みの後に EQ で 3〜5 kHz の耳に痛い所と 8 kHz 以上のざらつきを整える。\n\
   和音・ベースと重なるパートを強く歪ませると相互変調で濁る(単音のリード・ベースの上の帯域に使う)。\n\
-- 歪み・コンプ・リミッタの確かめ方: 掛けたら check_distortion。impact の crest_change_db・attack_change_db が −3 dB より下なら潰しすぎ\n\
-  (打楽器は芯が無くなり、ベースは平たくなる)、high_change_db が +3 dB を超えたらざらつき、probe で入力の大きさごとの歪み率・\n\
-  相互変調・押さえ込みを見て、トラックの実際のピーク(analyze_audio)の所で歪みすぎていないか。critique_mix の squashed_drums も見る。\n\
+- 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
+  ベースは平たくなる。critique_mix の squashed_drums も見る。\n\
 - 言葉の調整: 「明るく・太く・遠く・柔らかく」は set_character、細かい追い込みは refine_by_words(聴き比べながらつまみを決める)。\n\
   音色を数で確かめるなら analyze_sound、2 つの音を比べるなら compare_sounds、参考の音に寄せるなら match_sound。\n\
 - 音色は単体だけで決めない: analyze_sound(1 音)・analyze_audio の track_ids(曲の中のそのトラック単体)で作り、\n\
   最後に全体(analyze_audio、compare_mix)で、ほかのパートの中で聞こえるか・かぶらないかを確かめる。単体で太く良い音ほど全体では邪魔になりやすい。\n\
 - 音色エディタ(人が開く画面)で作り込まれた音は、つまみ・手で描いた形(ウェーブテーブルの作り方・加算合成の partial_edits・\n\
   サンプラーの slice_points・SFZ の key_adjust)を壊さないよう、変えるつまみだけ set_param で動かす。\n\
-  ウェーブテーブルを直すときは make_wavetable の source: recipe(描いた形と加工の並びを残して足す。current は焼き込んで消す)。",
+  ウェーブテーブルを直すときは make_wavetable の source: recipe。",
     ),
     (
         "genres",
@@ -389,7 +413,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   ドロップの前に 1 拍〜1 小節の無音。J-POP = A メロ 8 → B メロ 8 → サビ 8〜16(頭サビ・落ちサビ・ラスサビ)。サビは高い音・伸ばす音・リフレイン。\n\
 - EDM の音作り: スーパーソウは subtractive の unison 5〜7 + detune。ポンピングは sidechain エフェクト(source にキックのトラック ID。\n\
   CLAP 音源のトラックや、ドラムをまとめたバスもキーにできる。release_ms = 60000/BPM/2)か shape_automation の pump。ダブステップのウォブルは write_wobble(声ごとのモジュレーターの速さを拍ごとに切り替える)。\n\
-- メタル: pluck + amp(gain_db 40 以上)+ palm_mute の刻み。Lo-fi・ヴィンテージ: tape エフェクト(wow / flutter・hiss・crackle・bits)。\n\
+- メタル: pluck + amp + palm_mute の刻み(topic instruments)。Lo-fi・ヴィンテージ: tape エフェクト(wow / flutter・hiss・crackle・bits)。\n\
 - 繰り返し: ドラムやリフは 1〜2 小節を書き、add_clip の clip に \"loop\": true, \"loop_len\"(既存のクリップなら set_clip_loop)。\n\
   区間ごとの変化(フィル・抜き差し)は別のクリップで。\n\
 - 数値の多くは経験則。critique_arrangement と analyze_audio で確かめる。",
@@ -397,14 +421,11 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
     (
         "expression",
         "奏法と表情",
-        "- ノートの articulation: palm_mute(ブリッジミュート)/ staccato / accent / vibrato(ロングトーンの表情)/\n\
-  bend(チョーキング。全音下から滑り上がる)/ legato(弾き直さずにつなぐ)/ portamento(直前の音から滑る。フレーズの頭なら全音下から)。\n\
-  楽器ごとに効くものが違う(list_params の articulations)。\n\
+        "- ノートの奏法(articulation)・pitch_curve・glide の書き方は topic commands。楽器ごとに効くものが違う(list_params の articulations)。\n\
 - ストリングス・管・歌・シンセリードのつながったフレーズは、2 音目以降に legato、音程を滑らせたい所に portamento を付けると打ち込みっぽさが減る。\n\
 - 滑る時間はトラック全体なら set_param track/glide_ms(ゆったりした弦 250〜400、速いリード 50〜80)、1 音だけならノートの glide_ms。\n\
   つなぎ目の長さは track/legato_ms(既定 30、パッド的にふんわりなら 80〜150)。\n\
-- 自由なピッチの動き(ゆっくりしたチョーキング・ダイブ・うねり)はノートの pitch_curve([{tick, cents, shape?}]。tick はノート先頭からの相対、\n\
-  100 cents = 半音、最大 16 点、shape は次の点までの曲がり方 linear / ease_in / ease_out / ease_in_out / hold)。\n\
+- 自由なピッチの動き(ゆっくりしたチョーキング・ダイブ・うねり)はノートの pitch_curve。\n\
 - 定番の音程の表情は pitch_gesture: 歌メロ = 上への跳躍に shakuri(しゃくり)、伸ばしに kobushi を少し、句の終わりに fall を少し /\n\
   ジャズの管 = 句の頭に scoop・plop、句の終わりに fall・doit、伸ばしに shake / ギター = bend・prebend_release・slide_in。\n\
   全部の音に付けるとくどいので、規則(target)と probability(既定 0.7)で選ぶ。\n\
@@ -412,6 +433,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   歌は 250ms ほど後から揺らし始め、サビの最後の伸ばしは vocal_strong や rate_end_hz で終わりを速めると盛り上がる。\n\
 - 装飾音は add_ornament(acciaccatura・appoggiatura・mordent・turn・trill・schleifer)。クラシック・バロックは trill と turn、\n\
   ケルト・和風の笛は acciaccatura と schleifer、ジャズは acciaccatura を半音で(interval 1)。付けすぎない(probability 0.3〜0.5)。\n\
+  装飾の音は 8 分の 20%(45〜125ms)、トリルは 1 秒 10 音が研究の目安(既定)。\n\
 - ピアノや伴奏と重なる旋律は melody_lead で 20〜30ms 先に鳴らすと浮き上がる(和音はいちばん上の音だけ動く)。\n\
 - ピアノの分散和音・バラードは sustain_pedal(和音が変わる所で踏み替えて響きをつなぐ)。\n\
 - 1 音の中の強弱・明るさは note_dynamics: 弦・管・パッドの伸ばしに swell、ブラスのキメに sfz・fp、長い音の終わりに fade、\n\
@@ -428,7 +450,20 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
     (
         "mix",
         "ミックスとエフェクト",
-        "- analyze_audio の読み方: streaming = Spotify / Apple Music / YouTube / AES77 で再生されたときの音量の調整の予測(gain_db が\n\
+        "- analyze_audio の目安: loudness_lufs = 統合ラウドネス(配信は -14 前後、-30 以下はかなり小さい)。true_peak_dbtp は -1 以下。\n\
+  crest_factor_db = 山と平均の差(6 以下は潰れ気味、12 以上はスカスカかも)。plr_db = True Peak − 統合ラウドネス(小さいほど潰れている)、\n\
+  psr_min_db = いちばん詰まった所のピークと短期ラウドネスの差(どちらも 8 以上が目安)。loudness_range_lu = 曲中の起伏(小さいと平板)、\n\
+  short_term_lufs = 1 秒ごとの推移、onsets_ticks = 発音の位置、spectral_centroid_hz = 明るさの重心。\n\
+  band_energy = low(<250Hz)/ mid / high(>4kHz)の割合。おおむね low 0.3〜0.5・mid 0.3〜0.5・high 0.05〜0.25\n\
+  (low > 0.6 はこもり気味、high > 0.5 は刺さり気味)。clipped = マスターの最後のクリップ防止の前で 0 dBFS を超えた(押さえ込まれていても\n\
+  潰れているのでゲインを下げる)。master_clip = 防止の前のピーク pre_clip_peak_db・効いた割合 engaged_ratio・最大の押さえ込み\n\
+  max_reduction_db(1 dB を超えると潰れが聞こえやすい)。\n\
+- per_track と masking: 各トラックは曲の中で聞こえるとおりにソロで鳴らす(出力先のバス・センドの響き込み、サイドチェインの元はキーとしてだけ、\n\
+  マスターのエフェクトは外す)。クレスト・PLR は打楽器 15 以上・持続音 8〜12 がふつうで、6 以下は潰れ気味。sections は区間ごとの rms_db と\n\
+  クレスト。masking は track が masked_by に band_hz の帯域で time_ratio の時間覆われて聞こえないこと。band_share はその帯域が track の音に\n\
+  占める割合、suggest_cut_db は masked_by をその帯域でどれだけ下げれば聞こえてくるか。EQ か dynamic_eq(source に track を入れると、\n\
+  track が鳴る間だけ masked_by を下げる)で削る・パンで分ける・sidechain で空ける。\n\
+- streaming = Spotify / Apple Music / YouTube / AES77 で再生されたときの音量の調整の予測(gain_db が\n\
   マイナスなら下げられる。大きく下げられるなら音圧を上げすぎ。正規化される配信では、潰して大きくしても得をしない)。\n\
   stereo: correlation = 左右の相関(1 = モノラル、負 = 逆相で危険)、low_correlation = 250Hz 以下の相関(低域は 1 近くが望ましい)、\n\
   side_to_mid_db = 広がり、balance_db = 左右の偏り、bands = 低・中・高の帯域ごとの相関と広がり(低いほど中央、高いほど広いのがふつう)、\n\
@@ -436,6 +471,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   それより大きく下がるならモノラルで音が消えている)。tonal_balance: third_octave = 1/3 オクターブごとの量、slope_db_per_oct = 傾き\n\
   (0 = ピンクノイズと同じ・マイナスほど暗い)、deviations = 傾きの直線から ±3dB 以上ずれた帯域(プラスはこもり・刺さりの候補。EQ で直す場所の目星に)。\n\
 - 定番の手順は apply_recipe(send_reverb・send_delay・kick_bass・vocal_chain・supersaw・parallel_drums)で 1 回で組む。\n\
+  リバーブの返りは 300Hz〜8kHz、ディレイの返りは 400Hz〜6kHz に絞る。kick_bass は mode: duck(ベース全体が沈む)か dynamic_eq(60Hz だけ沈む)。\n\
 - 仕上げの前に critique_mix(低域の広がり・クリック・キックとベース・True Peak・モノ・刺さり・こもり・かぶり・止まった音)。\n\
   warn は fix の道具で直し、もう一度呼んで確かめる。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
@@ -457,9 +493,11 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   オートメーション、LFO は depth)、ファンクのオートワウは auto_filter bandpass + env_amount 2〜3、エレピの揺れは tremolo\n\
   (stereo 1 でオートパン)・phaser。質感: 音圧は clipper(ドラムバス・マスターの前に drive 2〜6)、ローファイ・ゲーム機は bitcrush、\n\
   80 年代のスネアは reverb の gate_ms 150〜300。\n\
-- 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(エフェクトを外した音と比べたクレスト・音の頭・4 kHz 以上・\n\
-  雑音っぽさの変化と、入力の大きさごとの歪み率・相互変調・押さえ込み)。crest_change_db が −3 dB より下・attack_change_db が\n\
-  −3 dB より下なら潰しすぎ。和音のパート・ベースと重なるパートは imd_pct を低く(歪みは単音のリード・ベースの上の帯域に)。\n\
+- 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる。impact(エフェクトを全部外した音との差): crest_change_db・\n\
+  attack_change_db が −3 dB より下なら潰しすぎ、high_change_db(4 kHz 以上)が +3 dB を超えたらざらつく・刺さる、flatness_change が\n\
+  +0.05 を超えたら濁っている。probe(-30〜0 dBFS の試験音): thd_pct = 1 音の歪み率、imd_pct = 2 音の相互変調(高いと和音が濁る)、\n\
+  compression_db = 小さい音に対する押さえ込み、even_minus_odd_db = プラスは温かい・マイナスは硬い。トラックの実際のピークの所の値を見る。\n\
+  和音のパート・ベースと重なるパートは imd_pct を低く(歪みは単音のリード・ベースの上の帯域に)。\n\
 - エフェクトのつながり(ノード表示の線): 並列(原音 + リバーブ、パラレル・コンプ)にしたいときは set_fx_links で\n\
   [in→eq, eq→out, eq→rev(gain_db で混ぜる量), rev→out] のように分けて合流させる。鳴るのは入力から出口までたどれるものだけ\n\
   (list_params の sounding)。ユーザーがつないだ表は読んでから、必要な線だけを足し引きする。\n\
@@ -481,11 +519,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   アタックを 10〜30ms にすると打点の抜けが残る。バス・マスターは sc_hpf_hz 80〜150 で低音によるポンピングを防ぐ。\n\
 - 言葉で追い込む: 「もっと暖かく・刺さらないように」のような注文は、必要なエフェクト(eq など)を足してから\n\
   refine_by_words {toward: [\"warm\"], away: [\"harsh\"], params: [動かすつまみ]} で、音を聴き比べながらつまみを決められる。\n\
-- 仕上げ(マスタリング): master_mix で、マスターの最後に EQ → コンプ → リミッタを足して音量と釣り合いを整える\n\
-  (reference_file に参照曲を渡すと、その音色の釣り合い・広がり・音量に寄せる)。足した後は compare_mix で前後を確かめる。\n\
-- 音量の仕上げ: 配信は正規化される(Spotify・YouTube -14 LUFS、Apple Music -16)。-14 より大きいマスターは下げて再生されるだけで、\n\
-  潰した分ダイナミクスを失う(analyze_audio の streaming で予測が見られる)。True Peak は -1 dBTP 以下\n\
-  (export_audio のリミッタが保証する)。plr_db・psr_min_db はおおむね 8 以上を保つ(下回ると潰しすぎの目安。規格ではない)。",
+- 音量の仕上げの目安(LUFS・True Peak・PLR)は topic mastering。",
     ),
     (
         "mastering",
@@ -498,7 +532,7 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
 - ピーク: True Peak -1 dBTP 以下(export_audio のリミッタが保証)。analyze_audio の master_clip が出たら(マスターの最後のクリップ防止が\n\
   1 dB 以上押さえ込んでいる)、音量を下げるかリミッタで扱う。クリップ防止に頼ると歪む。\n\
 - 潰し具合: plr_db・psr_min_db はおおむね 8 以上(ジャンルの目安は critique_mix の genre)。リミッタのゲインリダクションは 3〜4 dB まで、\n\
-  それ以上要るならミックスの段でピークの元(キック・スネアの頭、ベースの低域)を整える。check_distortion をマスターに近いバスで使い、\n\
+  それ以上要るならミックスの段でピークの元(キック・スネアの頭、ベースの低域)を整える。export_audio の limiter_db は 1 dB 程度まで。check_distortion をマスターに近いバスで使い、\n\
   クレストと音の頭の変化を見る。\n\
 - 釣り合い: tonal_balance の slope_db_per_oct(ポップ・EDM はおおむね -4.5〜-3、アコースティックはもう少し暗い)と deviations\n\
   (±3 dB の出っ張り)。EQ は ±1〜2 dB の広い山で。低域は stereo.low_correlation が 1 近く(150 Hz 以下はモノ)。\n\
@@ -508,14 +542,22 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
     ),
     (
         "audio",
-        "音声素材",
-        "- 録音や音声ファイル(WAV / MP3 / FLAC / OGG / M4A)は音声トラック(kind: audio)のクリップ。置くのは import_audio_clip。\n\
+        "音声・MIDI・譜面の取り込みと書き出し",
+        "- 録音や音声ファイル(WAV / MP3 / FLAC / OGG / M4A)は音声トラック(kind: audio)のクリップ。置くのは import_audio_clip\n\
+  (鍵盤で弾くなら import_sample、響きの IR なら import_ir)。\n\
   get_project で見え、analyze_audio で聴ける。\n\
 - パート分離: separate_audio(builtin = 打楽器 / 音程楽器、demucs = ボーカル / ドラム / ベース / その他)。\n\
 - 譜起こし: transcribe_audio(鼻歌・単旋律。ピアノ・ギターの和音や伴奏入りは mode: \"poly\")。MIDI 化したら analyze_harmony で\n\
   キーを確認し、前後と 12 半音ずれた短い音(オクターブ誤検出)や外れた音を整えてから報告する。ベースだけなら分離 → 譜起こし。\n\
 - テンポを変えるときは、音声クリップに set_clip_stretch(follow、original_bpm = 録音時のテンポ)を付けると拍がずれない。\n\
-  元のテンポが分からなければ analyze_beats(bpm・拍子・最初の小節頭)。",
+  元のテンポが分からなければ analyze_beats(bpm・拍子・最初の小節頭)。\n\
+- MIDI の読み込み(import_midi)・譜面の読み込み(import_musicxml): 音色は GM の分類で内蔵の楽器を選ぶ(soundfont を渡すとその SoundFont)。\n\
+  テンポと拍子は、set_tempo を省略すると、プロジェクトにクリップが無いときだけ使う。\n\
+  MusicXML(partwise・timewise、圧縮の .mxl、UTF-8 / UTF-16)で移るもの: 強弱記号・松葉 → 強さ、スタッカート・アクセント → 奏法、\n\
+  スラー → レガート、移調楽器 → 実音、リハーサルマーク → 区間、拍子のまとまり、和音・タイ・複数の声部(split_voices でトラックに分ける)。\n\
+  1 番 2 番括弧・D.C. / D.S. / Coda も演奏の順に展開、装飾音符は主音符の頭に短く(前打音 1 つは半分)、打楽器は GM のドラムへ。キュー音符は飛ばす。\n\
+- 書き出し: export_audio(WAV / FLAC、ステムも)、export_midi(ピッチカーブ・奏法・オートメーションは移らない)、export_musicxml(譜面。\n\
+  拍のまとまりも残る)。CLAP の音源はゲーム(Godot)で鳴らないので、ゲームに使う曲は bounce_track で音声にしておく。",
     ),
     (
         "reference",
@@ -564,11 +606,18 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
   (2) 複雑な音・生楽器寄りなら CLAP のトラックで find_similar_presets → load_plugin_preset → refine_plugin_params、\n\
   仕上げは compare_sounds(a = 目標、b = トラックの音)の differences を見てつまみ・エフェクトで詰める。\n\
 - distance が 0.35 未満なら「よく似ている」、0.7 以上は別物。結果は数値で報告し、最後は人間の耳で確かめてもらう。\n\
-- 人間が自分で試すなら、音声クリップの右クリック →「この音に似せた内蔵シンセのトラックを作る」「この音に近い CLAP 音源のプリセットを探す」と案内できる。",
+- 人間が自分で試すなら、音声クリップの右クリック →「この音に似せた内蔵シンセのトラックを作る」「この音に近い CLAP 音源のプリセットを探す」と案内できる。\n\
+- analyze_sound の値: envelope = attack_ms(10→90%)・decay_ms・sustain_db・release_ms・decays_continuously・curve_db(音量の推移)。\n\
+  pitch = f0・ずれのセント・しゃくり glide_cents・ビブラートの速さと深さ(音程の無い音は null)。spectrum = centroid(明るさ)・flatness\n\
+  (ノイズっぽさ)・flux(変化の激しさ)・centroid_curve_hz(明るさの推移 → フィルタの開閉)。harmonics = 16 次までの倍音・odd_even_db(奇数倍音の\n\
+  多さ)・slope_db_per_octave(倍音の減り方)・inharmonicity(金属っぽさ)・hnr_db(倍音とノイズの比)・waveform_guess。\n\
+  words は各 3 語で、z が 2 以上ならかなり当てはまり、1 未満なら弱い(モデル未取得なら null)。\n\
+- distance は total のほかに spectral(音色)と envelope(音量の時間変化)。0.15 未満ならほぼ同じ。clap_similarity(-1〜1)は聴いた印象の近さ。\n\
+- match_sound が使い分ける音源: subtractive(ふつうのシンセ音)/ fm(エレピ・ベル・金属的な音)/ wavetable(母音のような音・シンクのギラつき・パルス)。",
     ),
     (
         "clap",
-        "CLAP プラグイン",
+        "CLAP / VST3 プラグイン",
         "- list_plugins で一覧(Surge XT などの音源、effect: true はエフェクト)。音源は set_device {type: \"clap\", plugin_id}。\n\
 - 入っていなければ、ユーザーに「音源を選ぶ → CLAP →『無料のプラグインを入手』」を案内する(Surge XT・Dexed・OB-Xf・Six Sines・\n\
   Dragonfly Reverb は作者の公式の配布から取得して入れられる。Vital・OTT・Valhalla Supermassive・Kontakt Player などは配布ページを開く)。\n\
@@ -577,7 +626,9 @@ EDM のリード = 1〜2 小節の動機を繰り返し最後だけ変える、1
 - 音色の土台は list_plugin_presets(filter・category で絞る)→ load_plugin_preset。プリセットにはつまみで触れない設定\n\
   (LFO のテンポ同期・モジュレーション)も入っているので、動きのある音はまずプリセットから探す。\n\
 - CLAP のエフェクトも add_effect / add_master_effect に {type: \"clap\", plugin_id} で挿せる。つまみは list_params の effects\n\
-  (path fx/<id>/clap:<番号>)。\n\
+  (path fx/<id>/clap:<番号>。最大 64 個なので filter で絞る)。プリセットの道具には fx_id を渡す。内蔵のエフェクトと混ぜてよく、チェーンの順に通る。\n\
+- VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値、\n\
+  プリセットの一覧・読み込みは未対応。get_project ではプラグインの状態(state)は省略表示になる。\n\
 - ピアノロールのピッチカーブもプラグインに届く。",
     ),
 ];

@@ -738,30 +738,130 @@ async fn critique_mix_finds_problems_and_recipes_fix_them() {
     assert!(!k.contains(&"no_space".to_owned()), "{k:?}");
 }
 
-/// 道具の説明は毎回 AI に送るので長さを見張る(apply_commands は以前 5,180 字あった。細かい書き方は get_guide の commands へ)
+/// 道具の説明は毎回 AI に送るので長さを見張る(apply_commands は以前 5,180 字、合計は 45,000 字あった)。
+/// 基準: 説明は「何をするか・いつ使うか・最小限の制約」だけ(ふつう 200 字、長くても 600 字)。値の目安・返り値の
+/// 読み方・ジャンルの定石は get_guide に置く。1 つの道具に収まらないときは、上限を上げる前に定石集へ移す。
+/// 合計の上限は、見直したとき(2026-12-28)の 124 個・24,388 字に、これから足す道具の余白を見込んだ値
 #[tokio::test]
 async fn tool_descriptions_stay_short() {
     let fx = setup().await;
     let tools = fx.client.list_all_tools().await.unwrap();
-    let len = |name: &str| {
-        tools
-            .iter()
-            .find(|t| t.name == name)
-            .and_then(|t| t.description.as_ref())
-            .map_or(0, |d| d.chars().count())
-    };
-    assert!(len("apply_commands") > 0);
-    assert!(
-        len("apply_commands") <= 2_000,
-        "apply_commands: {}",
-        len("apply_commands")
-    );
-    let total: usize = tools
+    let mut total = 0;
+    for t in &tools {
+        let n = t.description.as_ref().map_or(0, |d| d.chars().count());
+        let max = if t.name == "apply_commands" {
+            1_700
+        } else {
+            600
+        };
+        assert!(n > 0, "{} に説明が無い", t.name);
+        assert!(n <= max, "{} の説明が長い: {n} 字(上限 {max})", t.name);
+        total += n;
+    }
+    assert!(total <= 30_000, "道具の説明の合計: {total}");
+    // 引数の説明と型も含めた定義の全体(実際に送る量。見直したときは約 137,000 字)
+    let defs: usize = tools
         .iter()
-        .filter_map(|t| t.description.as_ref())
-        .map(|d| d.chars().count())
+        .map(|t| {
+            let v = json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema });
+            v.to_string().chars().count()
+        })
         .sum();
-    assert!(total <= 45_000, "道具の説明の合計: {total}");
+    assert!(defs <= 155_000, "道具の定義の合計: {defs}");
+}
+
+/// 説明から案内する get_guide のトピックが、どれも実際にある
+#[tokio::test]
+async fn tool_descriptions_point_to_existing_guides() {
+    let fx = setup().await;
+    let mut found = 0;
+    for t in fx.client.list_all_tools().await.unwrap() {
+        let d = t.description.as_deref().unwrap_or_default();
+        for rest in d.split("get_guide ").skip(1) {
+            let topic: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect();
+            assert!(
+                glaux_mcp::guide::guide(&topic).is_some(),
+                "{}: get_guide {topic} が無い",
+                t.name
+            );
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+}
+
+/// 画面の表示名(toolLabels.ts の日英)と README の一覧に、すべての道具がある
+#[tokio::test]
+async fn every_tool_is_labeled_and_listed() {
+    let fx = setup().await;
+    let tools = fx.client.list_all_tools().await.unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let labels = std::fs::read_to_string(root.join("app/src/lib/toolLabels.ts")).unwrap();
+    let (ja, en) = labels.split_once("const LABELS_EN").expect("LABELS_EN");
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let readme_en = std::fs::read_to_string(root.join("README.en.md")).unwrap();
+    for t in &tools {
+        let key = format!("\n  {}: {{", t.name);
+        assert!(ja.contains(&key), "toolLabels の日本語に {} が無い", t.name);
+        assert!(en.contains(&key), "toolLabels の英語に {} が無い", t.name);
+        assert!(
+            [&readme, &readme_en]
+                .iter()
+                .all(|r| r.contains(&format!("`{}`", t.name))),
+            "README(日英)の一覧に {} が無い",
+            t.name
+        );
+    }
+    assert!(
+        readme.contains(&format!("ツールの一覧({} 個)", tools.len()))
+            && readme_en.contains(&format!("Tools ({})", tools.len())),
+        "README(日英)の件数が {} 個ではない",
+        tools.len()
+    );
+}
+
+/// 道具の定義の大きさを測る(毎ターン AI に送る量。説明を見直すときに手で動かす)。
+/// `GLAUX_DUMP_TOOLS=<書き出し先.json> cargo test -p glaux-mcp --test mcp dump_tool_definitions -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "計測用"]
+async fn dump_tool_definitions() {
+    let fx = setup().await;
+    let tools = fx.client.list_all_tools().await.unwrap();
+    let mut rows: Vec<(usize, String)> = tools
+        .iter()
+        .map(|t| {
+            let n = t.description.as_ref().map_or(0, |d| d.chars().count());
+            (n, t.name.to_string())
+        })
+        .collect();
+    rows.sort_by(|a, b| b.cmp(a));
+    let defs: Vec<Value> = tools
+        .iter()
+        .map(
+            |t| json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema }),
+        )
+        .collect();
+    let text = serde_json::to_string(&defs).unwrap();
+    println!("ツール数: {}", tools.len());
+    println!(
+        "説明の合計: {} 字",
+        rows.iter().map(|(n, _)| n).sum::<usize>()
+    );
+    println!(
+        "定義全体の JSON: {} 字 / {} バイト",
+        text.chars().count(),
+        text.len()
+    );
+    println!("CORE: {} 字", glaux_mcp::guide::CORE.chars().count());
+    for (n, name) in rows.iter().take(15) {
+        println!("{n:>6} {name}");
+    }
+    if let Some(path) = std::env::var_os("GLAUX_DUMP_TOOLS") {
+        std::fs::write(path, text).unwrap();
+    }
 }
 
 /// 簡潔なノートの書き方("小節:拍 長さ 音 v強さ 奏法")が、クリップの頭からの tick のノートになる

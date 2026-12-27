@@ -24,8 +24,7 @@ pub struct ExportRequest {
     /// "wav"(既定)か "flac"(可逆圧縮。WAV の半分前後の大きさ)。省略時は path の拡張子が .flac なら FLAC
     #[serde(default)]
     pub format: Option<String>,
-    /// 16bit のとき、量子化の雑音を耳につきにくい高域へ寄せる(ノイズシェーピング)。既定 true。
-    /// 書き出した後でさらに加工・変換するなら false(TPDF ディザだけ)がよい
+    /// 16bit のときノイズシェーピングを掛ける(既定 true)。書き出した後でさらに加工・変換するなら false
     #[serde(default)]
     pub noise_shaping: Option<bool>,
     /// 範囲(tick)。両方省略で曲全体
@@ -33,10 +32,10 @@ pub struct ExportRequest {
     pub start_tick: Option<u64>,
     #[serde(default)]
     pub end_tick: Option<u64>,
-    /// 音量の目標(統合ラウドネス LUFS。例: 配信 -14、放送 -23)。省略でそのまま。ステムでは使わない
+    /// 音量の目標(統合ラウドネス LUFS。例: 配信 -14)。省略でそのまま。ステムでは使わない
     #[serde(default)]
     pub loudness_lufs: Option<f64>,
-    /// true でトラックごと(ステム)に書き出す(マスターのエフェクトは通さない。センド先のバスの響きは含む)
+    /// true でトラックごと(ステム)に書き出す
     #[serde(default)]
     pub stems: Option<bool>,
 }

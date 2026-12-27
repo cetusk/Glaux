@@ -1,7 +1,8 @@
 import { isEn } from "./i18n.svelte";
 
 // AI(MCP)のツール名の日本語表示(英語は LABELS_EN)。ヘッダーの作業中表示とチャットの ⚙ 表示で共通。
-// 以前は 36 個のうち 7〜9 個にしか訳が無く(今は 41 個)、2 か所に別々に書かれていた。
+// ツールを足したら、ここの日英と README.md / README.en.md の一覧にも足す(抜けは glaux-mcp のテスト
+// every_tool_is_labeled_and_listed が見つける)。
 
 interface ToolLabel {
   /** チャットの ⚙ 表示(名詞) */

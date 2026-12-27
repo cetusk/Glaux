@@ -40,8 +40,7 @@ pub struct GetProjectParams {
     /// 指定したトラック ID(`trk_xxxxxx`)だけを返す。省略で全トラック。
     #[serde(default)]
     pub track_ids: Option<Vec<String>>,
-    /// false にすると MIDI クリップの `notes` を空にし、代わりに `note_count` を付ける。
-    /// ノートが多いプロジェクトではまず false で構造を把握することを推奨。既定 true。
+    /// false で MIDI クリップの `notes` を空にし、代わりに `note_count` を付ける(まず構造を把握するとき)。既定 true。
     #[serde(default)]
     pub include_notes: Option<bool>,
     /// false にするとトラックの `automation` を省く。既定 true。
@@ -50,15 +49,13 @@ pub struct GetProjectParams {
     /// 指定したクリップ ID(`clp_xxxxxx`)だけを返す(それを含むトラックだけ残る)。
     #[serde(default)]
     pub clip_ids: Option<Vec<String>>,
-    /// この tick 範囲 [start_tick, end_tick) に掛かるクリップだけを返し、MIDI クリップのノートも
-    /// 範囲に掛かるものだけにする(そのクリップには `notes_in_range: true` と全体の `note_count` が付く)。
+    /// [start_tick, end_tick) に掛かるクリップとノートだけを返す(そのクリップには `notes_in_range: true` と全体の `note_count` が付く)。
     #[serde(default)]
     pub start_tick: Option<u64>,
     #[serde(default)]
     pub end_tick: Option<u64>,
-    /// "compact" にするとノートを配列 `[id, pos, dur, pitch, vel]` で返す(量が約半分)。
-    /// 奏法・ピッチカーブ・glide_ms・ビブラート・音量と明るさの曲線があるノートだけ 6 番目にそれらをまとめたオブジェクトが付く。
-    /// 既定 "full"(オブジェクト)。
+    /// "compact" でノートを配列 `[id, pos, dur, pitch, vel]` にする(量が約半分。奏法・ピッチカーブなどがあるノートだけ
+    /// 6 番目にそれらのオブジェクトが付く)。既定 "full"(オブジェクト)。
     #[serde(default)]
     pub note_format: Option<String>,
 }
@@ -99,11 +96,10 @@ pub struct RevertEntryParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ListParamsParams {
-    /// 対象トラック ID(`trk_xxxxxx`)。省略すると内蔵楽器のカタログ
-    /// (利用できる楽器名と全パラメータ仕様)を返す。
+    /// 対象トラック ID(`trk_xxxxxx`)。省略で内蔵楽器・エフェクトのカタログ。
     #[serde(default)]
     pub track_id: Option<String>,
-    /// CLAP プラグインのトラックで、つまみを名前・所属の部分一致で絞り込む(例 "cutoff"、"filter"、"reverb")。
+    /// プラグインのつまみを名前・所属の部分一致で絞り込む(例 "cutoff"、"filter"、"attack")。
     #[serde(default)]
     pub filter: Option<String>,
     /// CLAP プラグインのつまみを最大何個返すか(既定 80)。
@@ -113,8 +109,7 @@ pub struct ListParamsParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct AnalyzeAudioParams {
-    /// 解析対象のトラック ID の配列。省略で全トラックのミックス。
-    /// 1 つだけ渡せばそのトラック単体を「聴く」ことになる。
+    /// 解析対象のトラック ID の配列。省略で全トラックのミックス、1 つだけならそのトラックの単体。
     #[serde(default)]
     pub track_ids: Option<Vec<String>>,
     /// 解析範囲の開始 tick。省略で曲頭から。
@@ -123,11 +118,10 @@ pub struct AnalyzeAudioParams {
     /// 解析範囲の終了 tick。省略で曲末まで。
     #[serde(default)]
     pub end_tick: Option<u64>,
-    /// true にすると各トラックをソロでレンダした要約(loudness / band_energy 等)を
-    /// tracks 配列として追加で返す。ミックスバランスの診断はこれを使う。
+    /// true で各トラックをソロで描き出した要約(tracks)と masking も返す。
     #[serde(default)]
     pub per_track: Option<bool>,
-    /// track_ids を渡したとき、マスターのエフェクト(曲全体に合わせたリミッタなど)も通すか。既定 false(外す)
+    /// track_ids を渡したとき、マスターのエフェクトも通すか。既定 false
     #[serde(default)]
     pub master_fx: Option<bool>,
 }
@@ -146,7 +140,7 @@ pub struct CheckDistortionParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ImportIrParams {
-    /// インパルス応答(IR)の音声ファイルの絶対パス(WAV / MP3 / FLAC など。部屋・ホール・機材の響きを録ったもの)
+    /// インパルス応答(IR)の音声ファイルの絶対パス
     pub path: String,
     /// 畳み込みリバーブを挿すトラックの ID。省略でマスター
     #[serde(default)]
@@ -179,28 +173,26 @@ pub struct RefineByWordsParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MasterMixParams {
-    /// 参照曲の音声ファイルの絶対パス(WAV / MP3 / FLAC / OGG / M4A)。あれば、その音色の釣り合い・広がり・音量に寄せる
+    /// 参照曲の音声ファイルの絶対パス
     #[serde(default)]
     pub reference_file: Option<String>,
-    /// 目標の音量: "spotify"(-14 LUFS)/ "youtube"(-14)/ "apple"(-16)/ "loud"(-9、クラブ・EDM 向け)/
-    /// "reference"(参照曲と同じ。参照曲があるときの既定)。参照曲が無いときの既定は "spotify"
+    /// 目標の音量: "spotify"(-14 LUFS。既定)/ "youtube"(-14)/ "apple"(-16)/ "loud"(-9)/ "reference"(参照曲と同じ。参照曲があるときの既定)
     #[serde(default)]
     pub target: Option<String>,
     /// 目標の統合ラウドネス(LUFS)を数値で(target より優先)
     #[serde(default)]
     pub target_lufs: Option<f64>,
-    /// false なら案を返すだけ(プロジェクトは変えない)。既定は true(マスターに足す。1 回の undo で戻せる)
+    /// false なら案を返すだけ。既定は true
     #[serde(default)]
     pub apply: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CompareMixParams {
-    /// 「前」にするチェックポイントの名前(checkpoint で付けたもの)。
-    /// checkpoint / before_entry / back のどれか 1 つを指定する(どれも無ければ直前の 1 編集の前)
+    /// 「前」にするチェックポイントの名前。checkpoint / before_entry / back のどれか 1 つ(無ければ直前の 1 編集の前)
     #[serde(default)]
     pub checkpoint: Option<String>,
-    /// 「前」にする履歴エントリ ID(そのエントリを適用する直前と比べる)
+    /// 「前」にする履歴エントリ ID(そのエントリを適用する直前)
     #[serde(default)]
     pub before_entry: Option<String>,
     /// 最新から n 個の編集を戻した所を「前」にする
@@ -219,17 +211,16 @@ pub struct CompareMixParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ReviewEditsParams {
-    /// 「前」にするチェックポイントの名前。checkpoint / before_entry / back のどれか 1 つ
-    /// (どれも無ければ直前の 1 編集の前)
+    /// 「前」にするチェックポイントの名前。checkpoint / before_entry / back のどれか 1 つ(無ければ直前の 1 編集の前)
     #[serde(default)]
     pub checkpoint: Option<String>,
-    /// 「前」にする履歴エントリ ID(そのエントリを適用する直前から今までをまとめて振り返る)
+    /// 「前」にする履歴エントリ ID(そのエントリを適用する直前)
     #[serde(default)]
     pub before_entry: Option<String>,
     /// 最新から n 個の編集を戻した所を「前」にする
     #[serde(default)]
     pub back: Option<usize>,
-    /// true で、変わった範囲を前後で描き出してミックスも比べる(compare_mix と同じ指標。数十秒かかることがある)
+    /// true で、変わった範囲を描き出してミックスも比べる(compare_mix と同じ指標。数十秒かかることがある)
     #[serde(default)]
     pub render: Option<bool>,
 }
@@ -281,11 +272,10 @@ pub struct GetHistoryParams {
     /// 作者で絞り込む: "human" | "ai" | "system"。省略で全部。
     #[serde(default)]
     pub author: Option<String>,
-    /// この履歴エントリ ID(`hst_xxxxxx`)より後のエントリだけを返す(当該エントリは含まない)。
+    /// この履歴エントリ ID(`hst_xxxxxx`)より後だけを返す。
     #[serde(default)]
     pub since: Option<String>,
-    /// 返す最大件数。最新側から数える(返却順は古い→新しい)。
-    /// 省略時は、since があれば全件、なければ最新 50 件(total に全件数が入る)。
+    /// 返す最大件数(最新側から数える)。省略時は、since があれば全件、なければ最新 50 件(total に全件数)。
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -311,12 +301,10 @@ pub struct SetSoundfontParams {
     /// プリセット(プログラム)番号。
     #[serde(default)]
     pub preset: Option<u16>,
-    /// SoundFont の代わりに SFZ の楽器を使う: SFZ ライブラリフォルダからの相対パス
-    /// (list_soundfonts の `sfz` にある名前。例 "Piano/piano.sfz")。
+    /// SFZ の楽器(list_soundfonts の `sfz` にある相対パス。例 "Piano/piano.sfz")。soundfont の代わりに渡す
     #[serde(default)]
     pub sfz: Option<String>,
-    /// SFZ の調整つまみの上書き(CC 番号 → 0〜127。例 {"83": 64, "81": 100})。
-    /// 返り値の controls で番号と名前を確かめる。空の {} で音源の既定に戻す
+    /// SFZ の調整つまみの上書き(CC 番号 → 0〜127。例 {"83": 64, "81": 100})。番号は返り値の controls。空の {} で既定に戻す
     #[serde(default)]
     pub sfz_cc: Option<std::collections::BTreeMap<String, u8>>,
 }
@@ -325,63 +313,52 @@ pub struct SetSoundfontParams {
 pub struct ImportSampleParams {
     /// 音源を設定するトラック ID(`trk_xxxxxx`)。
     pub track_id: String,
-    /// 音声ファイルの絶対パス(ユーザーのマシン上のファイル)。WAV / MP3 / FLAC / OGG / M4A に対応
-    /// (WAV 以外は取り込み時に WAV へ変換される)。
+    /// 音声ファイルの絶対パス(WAV / MP3 / FLAC / OGG / M4A)。
     pub path: String,
-    /// サンプル自身の音程(MIDI ノート番号。60 = C4)。この音で等速再生になる。
-    /// 省略時 60。音程のない素材(ドラムワンショット等)は 60 のままでよい。
+    /// サンプル自身の音程(MIDI ノート番号。省略時 60 = C4)。この音で等速再生になる。音程のない素材は 60 のままでよい。
     #[serde(default)]
     pub root: Option<u8>,
-    /// 鳴らす音源: "sampler"(既定。そのまま再生)/ "granular"(粒を切り出して重ねるグラニュラー。
-    /// 素材から持続音・パッド・きらめきを作る。音源がすでに granular ならほかのつまみは残して素材だけ差し替える)
+    /// 鳴らす音源: "sampler"(既定)/ "granular"(音源がすでに granular なら、ほかのつまみは残して素材だけ差し替える)
     #[serde(default)]
     pub instrument: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ImportWavetableParams {
-    /// 音源を設定するトラック ID(`trk_xxxxxx`)。音源が wavetable ならテーブルだけ差し替え、
-    /// それ以外なら wavetable にする
+    /// トラック ID(`trk_xxxxxx`)。音源が wavetable ならテーブルだけ差し替え、それ以外なら wavetable にする
     pub track_id: String,
-    /// 音声ファイルの絶対パス(WAV / MP3 / FLAC / OGG / M4A)。声・楽器の 1 音、シンセの音、
-    /// または配布されているウェーブテーブル(1 周期 2048 点を並べた WAV)
+    /// 音声ファイルの絶対パス(WAV / MP3 / FLAC / OGG / M4A)。1 周期 2048 点を並べた配布形式のテーブルでもよい
     pub path: String,
-    /// 切り出す枚数(2〜256)。省略時 16。多いほど position の変化が細かい。
-    /// 長さが 2048 の倍数の素材(配布形式のテーブル)はそのまま使うので効かない
+    /// 切り出す枚数(2〜256。省略時 16)。多いほど position の変化が細かい。配布形式のテーブルでは効かない
     #[serde(default)]
     pub frames: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MakeWavetableParams {
-    /// 音源を設定するトラック ID(`trk_xxxxxx`)。音源が wavetable ならテーブルだけ差し替え、それ以外なら wavetable にする
+    /// トラック ID(`trk_xxxxxx`)。音源が wavetable ならテーブルだけ差し替え、それ以外なら wavetable にする
     pub track_id: String,
-    /// 元。{kind: "recipe"}(今のテーブルの作り方から続けて直す。音色エディタで描いた形・加工の並びを残したまま、keys・edits を足す。
-    /// 人が作り込んだテーブルを直すときはこれ)、{kind: "expr", formula}(数式。x = 1 周期の中の位置 0〜1、t = テーブルの位置 0〜1。
-    /// 例「sin(2*pi*x) + t*0.5*saw(3*x)」。関数 sin cos tan abs sqrt exp log tanh floor sign saw tri sqr min max pow clamp mix)、
-    /// {kind: "shape", name}(定番の変化: sine_to_saw / sine_to_square / analog / pwm / sync / fm / fm_octave /
-    /// vowels / growl / fold / harmonic_sweep / digital / organ)、{kind: "harmonics", keys: [{pos, amps, phases?}]}
-    /// (位置 pos 0〜1 ごとの倍音の振幅。amps[0] が基音。phases は回転数 0〜1。位置の間は補間)、
-    /// {kind: "audio", path}(声・楽器の 1 音を切り出す)、{kind: "library", name}(棚)、{kind: "current"}(トラックの今のテーブル。
-    /// 直すとき)、{kind: "asset", id}
+    /// 元。{kind: "recipe"}(今の作り方から続ける。描いた形・加工の並びを残して keys・edits を足す)/
+    /// {kind: "shape", name}(sine_to_saw / sine_to_square / analog / pwm / sync / fm / fm_octave / vowels / growl / fold /
+    /// harmonic_sweep / digital / organ)/ {kind: "harmonics", keys: [{pos, amps, phases?}]}(位置 0〜1 ごとの倍音の振幅。
+    /// amps[0] が基音、phases は回転数 0〜1。間は補間)/ {kind: "expr", formula}(x = 1 周期の中の位置、t = テーブルの位置、どちらも 0〜1。
+    /// 例「sin(2*pi*x) + t*0.5*saw(3*x)」。関数 sin cos tan abs sqrt exp log tanh floor sign saw tri sqr min max pow clamp mix)/
+    /// {kind: "audio", path}(声・楽器の 1 音)/ {kind: "library", name}(棚)/ {kind: "current"}(今のテーブルを焼き込んで使う)/ {kind: "asset", id}
     pub source: Value,
-    /// 作る枚数(2〜256。省略時 64。current / library / asset では元の枚数のまま。変えるなら edits の resize)
+    /// 作る枚数(2〜256。省略時 64。current / library / asset では元のまま。変えるなら edits の resize)
     #[serde(default)]
     pub frames: Option<u32>,
     /// 加工の手順(順に当てる)。{op: "normalize", per_frame?} / {op: "remove_dc"} / {op: "tilt", db_per_octave} /
     /// {op: "odd_even", odd, even} / {op: "band", from, to, gain_db} / {op: "lowpass", max} /
-    /// {op: "phase", mode: zero | align | random, seed?} / {op: "smooth", amount} / {op: "reverse"} /
-    /// {op: "resize", frames} / {op: "select", from, to} / {op: "saturate", drive} / {op: "fold", gain} /
-    /// {op: "formant_shift", semitones}(倍音の山だけを上下。声・胴の響き)/ {op: "spectral_blur", amount}(倍音をぼかす)/
-    /// {op: "phase_distort", amount}(位相歪み。CZ のような明るさ)/ {op: "sync", ratio}(ハードシンク 1〜8)/
+    /// {op: "phase", mode: zero | align | random, seed?} / {op: "smooth", amount} / {op: "reverse"} / {op: "resize", frames} /
+    /// {op: "select", from, to} / {op: "saturate", drive} / {op: "fold", gain} / {op: "formant_shift", semitones} /
+    /// {op: "spectral_blur", amount} / {op: "phase_distort", amount} / {op: "sync", ratio}(1〜8)/
     /// {op: "mix", with: <元>, amount?} / {op: "concat", with: <元>}。
-    /// どの加工にも fade: [a, b] を付けると、位置 0 で a・位置 1 で b の効き方(0〜1)になる(例: 後半ほど強く歪ませる)。
-    /// source が recipe なら、今の加工の並びの後ろに足す
+    /// fade: [a, b] を付けると、位置 0 で a・位置 1 で b の効き方(0〜1)になる。source が recipe なら今の加工の後ろに足す
     #[serde(default)]
     pub edits: Option<Vec<Value>>,
-    /// 手で描く波形(音色エディタの「描いた形」と同じ)。{pos, points: [[x, y], …]}(1 周期を点の並びで。x 0〜1・y −1〜1。
-    /// 間は直線、終わりから頭へつなぐ)か {pos, amps, phases?}(倍音)。元の並びの、その位置に重ねる(前後は blend でなじませる)。
-    /// source が recipe なら、同じ位置の描いた形は置き換え、無ければ足す
+    /// 手で描く波形。{pos, points: [[x, y], …]}(1 周期の点の並び。x 0〜1・y −1〜1、間は直線)か {pos, amps, phases?}(倍音)。
+    /// 元の並びのその位置に重ねる(前後は blend でなじませる)。source が recipe なら、同じ位置の形は置き換える
     #[serde(default)]
     pub keys: Option<Vec<Value>>,
     /// 描いた形を前後になじませる幅(位置の割合 0〜0.5。省略時 0.15)
@@ -430,8 +407,7 @@ pub struct WavetableLibraryParams {
 pub struct ImportAudioClipParams {
     /// 置き先の音声トラック ID(`trk_xxxxxx`、kind: "audio")。
     pub track_id: String,
-    /// 音声ファイルの絶対パス(ユーザーのマシン上のファイル)。WAV / MP3 / FLAC / OGG / M4A に対応
-    /// (WAV 以外は取り込み時に WAV へ変換される)。
+    /// 音声ファイルの絶対パス(WAV / MP3 / FLAC / OGG / M4A)。
     pub path: String,
     /// クリップの開始位置(tick)。省略で曲頭(0)。
     #[serde(default)]
@@ -454,8 +430,7 @@ pub struct TranscribeAudioParams {
     /// これより短いノートは捨てる(ms)。既定 80(poly は 128)。
     #[serde(default)]
     pub min_note_ms: Option<f32>,
-    /// 方式: "melody"(既定。鼻歌・歌・単音。音程の揺れやしゃくれに強い)/
-    /// "poly"(和音。ピアノ・ギターのコード、伴奏入りの素材。basic-pitch)。
+    /// 方式: "melody"(既定。鼻歌・歌・単音)/ "poly"(和音・伴奏入りの素材)。
     #[serde(default)]
     pub mode: Option<String>,
 }
@@ -537,18 +512,18 @@ pub struct MatchSoundParams {
     /// 目標の音: 音声ファイルのパス。
     #[serde(default)]
     pub file: Option<String>,
-    /// 音色を合わせる MIDI トラック ID。音源は内蔵 subtractive か fm になる。
+    /// 音色を合わせる MIDI トラック ID。
     pub track_id: String,
-    /// 合わせる音源: "auto"(既定。subtractive / fm / wavetable を探して最も近いもの)/ "subtractive" / "fm" / "wavetable"。
+    /// 合わせる音源: "auto"(既定)/ "subtractive" / "fm" / "wavetable"。
     #[serde(default)]
     pub instrument: Option<String>,
-    /// リバーブの量と広さも一緒に探し、効きがあればトラックの最後にリバーブを足す(既定 false)。
+    /// リバーブの量と広さも探し、効きがあれば足す(既定 false)。
     #[serde(default)]
     pub reverb: Option<bool>,
     /// 探す時間の上限(秒。既定は instrument が auto なら 30、それ以外 20。最大 120)。長いほど近づく。
     #[serde(default)]
     pub max_seconds: Option<f32>,
-    /// トラックの音源が内蔵の subtractive / fm / wavetable 以外(CLAP・SoundFont 等)でも置き換える(既定 false = エラーにする)。
+    /// 音源が内蔵の subtractive / fm / wavetable 以外でも置き換える(既定 false = エラーにする)。
     #[serde(default)]
     pub replace_device: Option<bool>,
 }
@@ -561,7 +536,7 @@ pub struct FindSimilarPresetsParams {
     /// 目標の音: 音声ファイルのパス。
     #[serde(default)]
     pub file: Option<String>,
-    /// CLAP プラグイン(例 Surge XT)を音源にしたトラック ID。そのプラグインのプリセットから探す。
+    /// CLAP プラグインを音源にしたトラック ID。
     pub track_id: String,
     /// カテゴリ(フォルダ名)の前方一致で絞る(例 "Pads"、"Leads"、"Basses")。絞ると索引作りも速い。
     #[serde(default)]
@@ -569,7 +544,7 @@ pub struct FindSimilarPresetsParams {
     /// 何件返すか(既定 5)。
     #[serde(default)]
     pub limit: Option<usize>,
-    /// 索引(プリセットを 1 音ずつ鳴らした記録)を作り足す時間の上限(秒。既定 60、0 で作らない)。
+    /// 索引を作り足す時間の上限(秒。既定 60、0 で作らない)。
     #[serde(default)]
     pub index_seconds: Option<u64>,
 }
@@ -582,10 +557,9 @@ pub struct RefinePluginParamsParams {
     /// 目標の音: 音声ファイルのパス。
     #[serde(default)]
     pub file: Option<String>,
-    /// CLAP 音源(例 Surge XT)のトラック ID。今の音色(プリセット + 上書き値)から出発する。
+    /// CLAP 音源のトラック ID。
     pub track_id: String,
-    /// 動かすつまみの名前の部分一致の並び(例 ["cutoff", "resonance", "amp eg release"])。
-    /// 省略でフィルターのカットオフ・レゾナンス・エンベロープ量、アンプの ADSR、フィルターのディケイ、デチューンを自動で選ぶ。
+    /// 動かすつまみの名前の部分一致の並び(例 ["cutoff", "resonance", "amp eg release"])。省略で主なつまみを自動で選ぶ。
     #[serde(default)]
     pub params: Option<Vec<String>>,
     /// 探す時間の上限(秒。既定 20)。
@@ -607,9 +581,8 @@ pub struct AnalyzeBeatsParams {
 pub struct TranscribeReferenceParams {
     /// 参考曲の音声クリップ ID(参考曲のトラックのクリップ)
     pub clip_id: String,
-    /// 起こすパート。name(トラックの名前)・kind("melody" / "bass" / "poly" / "drums")・program(GM の音色の番号、省略可。
-    /// drums は GM のドラムの番号 36/38/42/46/49 で書く)・source(そのパートだけを分けた音のファイルのパス。省略で参考曲そのもの)。
-    /// 省略で歌・ベース・ピアノ(和音から組み立てる)・ドラム
+    /// 起こすパート。name・kind("melody" / "bass" / "poly" / "drums")・program(GM の音色の番号。省略可)・source(そのパートだけを
+    /// 分けた音のファイル。省略で参考曲そのもの)。省略で歌・ベース・ピアノ(和音から組み立てる)・ドラム
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub parts: Option<Vec<crate::recon::PartRequest>>,
@@ -631,8 +604,8 @@ pub struct TranscribeReferenceParams {
     /// 区間の印(イントロ・サビなど)も置く(既定 true)
     #[serde(default)]
     pub sections: Option<bool>,
-    /// 今の曲に取り込む(曲のテンポ・拍子は変えず、拍の位置で写す): from_bar・to_bar(参考曲の小節、両端を含む)・
-    /// at_bar(今の曲の置き始めの小節)・transpose(半音。省略で今の曲の調へ)・track_id(パートが 1 つのときの置き先。省略で新しいトラック)
+    /// 今の曲に取り込む(テンポ・拍子は変えず、拍の位置で写す): from_bar・to_bar(参考曲の小節、両端を含む)・at_bar(今の曲の置き始め)・
+    /// transpose(半音。省略で今の曲の調へ)・track_id(パートが 1 つのときの置き先。省略で新しいトラック)
     #[serde(default)]
     #[schemars(with = "Option<serde_json::Value>")]
     pub into_song: Option<crate::recon::ImportOptions>,
@@ -705,9 +678,7 @@ pub struct ListPluginsParams {
 pub struct SeparateAudioParams {
     /// 分離する音声クリップ ID(`clp_xxxxxx`、kind: "audio")。
     pub clip_id: String,
-    /// 方式: "builtin"(既定。内蔵の信号処理で「打楽器」「音程楽器」の 2 パート。速い)/
-    /// "demucs"(外部の Demucs がインストールされていれば「ボーカル」「ドラム」「ベース」「その他」の
-    /// 4 パート。高品質だが数十秒〜数分かかる)。
+    /// 方式: "builtin"(既定。打楽器・音程楽器の 2 つ。速い)/ "demucs"(外部ツール。4 つ。高品質だが数十秒〜数分かかる)。
     #[serde(default)]
     pub method: Option<String>,
 }
@@ -844,36 +815,33 @@ pub struct ShapeAutomationParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ApplyGrooveParams {
-    /// 対象クリップ ID(`clp_xxxxxx`)。1 つなら clip_id、まとめて当てるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     /// 対象クリップ ID の配列(ドラム・ベース・コードなど、トラックをまたいでよい)。
     #[serde(default)]
     pub clip_ids: Option<Vec<String>>,
-    /// true でループのクリップの繰り返しを書き出してから当てる(繰り返しごとに違う揺れになる)。
-    /// 既定 false(ループの中身に当てるので、揺れも毎回同じ)。生演奏らしさが要るジャンルで humanize_ms と一緒に。
+    /// true でループの繰り返しを書き出してから当てる(繰り返しごとに違う揺れになる)。既定 false(揺れも毎回同じ)。
     #[serde(default)]
     pub unroll_loop: Option<bool>,
-    /// 型: funk / hiphop / soul / rock / pop / jazz / latin / neworleans / afrobeat(人間のドラマーの演奏から集計)、
-    /// house / techno / trap(電子音楽の手作り。タイミングはほぼ格子どおりで強弱の型)。
+    /// 型: funk / hiphop / soul / rock / pop / jazz / latin / neworleans / afrobeat / house / techno / trap。
     pub style: String,
     /// 先に 16 分の格子へ寄せる量 0〜1(既定 0 = 今の位置にずれを足す。スウィング済みのノートにも使える)。
     #[serde(default)]
     pub quantize: Option<f64>,
-    /// 型のずれの効き 0〜1.5(既定 1.0。誇張は評価が下がるので 1 を超えるのは控えめに)。
+    /// 型のずれの効き 0〜1.5(既定 1.0。1 を超えるのは控えめに)。
     #[serde(default)]
     pub timing: Option<f64>,
-    /// 型の強弱の効き 0〜1(既定 0.7)。拍の位置ごとのアクセント(表が強く、16 分の裏が弱い、など)。
+    /// 型の強弱の効き 0〜1(既定 0.7)。
     #[serde(default)]
     pub velocity: Option<f64>,
-    /// 小さな揺れ(1/f の相関がある揺れ)の標準偏差(ms。既定 0、目安 3〜8、上限 20)。小節の頭は揺らさない。
+    /// 小さな揺れの標準偏差(ms。既定 0、目安 3〜8、上限 20)。
     #[serde(default)]
     pub humanize_ms: Option<f64>,
     /// 楽器ごとの前ノリ(負)・後ノリ(正)(ms、-30〜30)。例 {"snare": 8, "hat": -4}(レイドバック)。
     #[serde(default)]
     pub pocket_ms: Option<std::collections::HashMap<String, f64>>,
-    /// ドラム以外のトラックで使う型の楽器: kick(ベースをキックに合わせる)/ snare / hat(コードの刻み・アルペジオ)/ ride。
-    /// 省略時、ドラムのトラックは音程で楽器を分け、それ以外は hat。
+    /// ドラム以外のトラックで使う型の楽器: kick(ベース)/ snare / hat(コードの刻み・アルペジオ。省略時)/ ride。
     #[serde(default)]
     pub as_part: Option<String>,
     /// 揺れの乱数の種(既定 1。同じ値なら同じ結果)。
@@ -888,7 +856,7 @@ pub struct ApplyGrooveParams {
 pub struct AddGhostNotesParams {
     /// 対象クリップ ID(ドラムのクリップ)。
     pub clip_id: String,
-    /// どの型のゴーストの置き方に倣うか(既定 funk。ゴーストが多い順に neworleans / latin / funk / jazz / afrobeat / soul / rock / hiphop / pop)。
+    /// どの型に倣うか(既定 funk。多い順に neworleans / latin / funk / jazz / afrobeat / soul / rock / hiphop / pop)。
     #[serde(default)]
     pub style: Option<String>,
     /// 型の出現率に掛ける量 0〜2(既定 0.5。1 で型どおり)。
@@ -935,7 +903,7 @@ pub struct WriteChordsParams {
     /// 一番上の声部を寄せる高さ("E5" など)。旋律の線をそろえたいとき。
     #[serde(default)]
     pub top: Option<String>,
-    /// true で低音(根音か分数コードの最低音)を C2〜E3 に足す(ピアノの左手)。ベースのトラックが別にあるなら false(既定)。
+    /// true で低音を C2〜E3 に足す(ピアノの左手)。既定 false。ベースのトラックが別にあるなら false。
     #[serde(default)]
     pub bass: Option<bool>,
     /// リズム: sustain(和音ごとに伸ばす。既定)/ whole / half / quarter / eighth / offbeat(ハウスのスタブ)/
@@ -954,12 +922,11 @@ pub struct WriteChordsParams {
     /// クリップの名前(既定 "Chords")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 和音の音すべてに付ける奏法: palm_mute(ブリッジミュートの刻み)/ staccato(歯切れよく。カッティング)/ accent /
-    /// legato / portamento / vibrato / bend。省略で通常。SoundFont のギター・ベースの奏法の音色もこれで切り替わる。
+    /// 和音の音すべてに付ける奏法: palm_mute(刻み)/ staccato(カッティング)/ accent / legato / portamento / vibrato / bend。省略で通常。
     #[serde(default)]
     pub articulation: Option<String>,
-    /// パートの計画を目安にする(既定 true)。トラックに採用済みのパートの計画があれば、鳴らさない区間・固定の区間には書かず、
-    /// 区間ごとに音域の帯へ寄せる(range を省くと帯を作る音域に使う)。合わせた所は応答の plan。false で計画を見ない
+    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
+    /// false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1022,8 +989,8 @@ pub struct WriteArpeggioParams {
     /// クリップの名前(既定 "Arp")。
     #[serde(default)]
     pub name: Option<String>,
-    /// パートの計画を目安にする(既定 true)。トラックに採用済みのパートの計画があれば、鳴らさない区間・固定の区間には書かず、
-    /// 区間ごとに音域の帯へ寄せる(range を省くと帯を作る音域に使う)。合わせた所は応答の plan。false で計画を見ない
+    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
+    /// false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1054,7 +1021,7 @@ pub struct WriteBasslineParams {
     /// 次の和音へ近づく経過音: none(既定)/ chromatic(半音)/ scale(音階。key が要る)。walking は既定で chromatic。
     #[serde(default)]
     pub approach: Option<String>,
-    /// キックのクリップ ID。渡すとキックと同じ位置で根音を鳴らす(ベースとキックをかみ合わせる。pattern より優先)。
+    /// キックのクリップ ID。渡すとキックと同じ位置で根音を鳴らす(pattern より優先)。
     #[serde(default)]
     pub follow_kick: Option<String>,
     /// 808 の滑る時間(ms、既定 60)。
@@ -1069,8 +1036,8 @@ pub struct WriteBasslineParams {
     /// クリップの名前(既定 "Bass")。
     #[serde(default)]
     pub name: Option<String>,
-    /// パートの計画を目安にする(既定 true)。トラックに採用済みのパートの計画があれば、鳴らさない区間・固定の区間には書かず、
-    /// 区間ごとに音域の帯へ寄せる(range を省くと帯を作る音域に使う)。合わせた所は応答の plan。false で計画を見ない
+    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
+    /// false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1086,10 +1053,10 @@ pub struct WriteDrumsParams {
     pub bar: Option<u32>,
     /// 型: house / techno / trap / hiphop / lofi / funk / rock / pop / dnb / disco / reggaeton / halftime / 2step。
     pub style: String,
-    /// 音の多さ 0〜1(既定 0.6)。ハットの細かさ(4 分 → 8 分 → 16 分)とオープンハット。静かな区間は 0.3、山は 0.8〜1。
+    /// 音の多さ 0〜1(既定 0.6。ハットの細かさとオープンハット)。静かな区間は 0.3、山は 0.8〜1。
     #[serde(default)]
     pub intensity: Option<f64>,
-    /// 小節ごとの変化 0〜1(既定 0.3)。キックの型を入れ替える割合と、裏のオープンハット。
+    /// 小節ごとの変化 0〜1(既定 0.3)。
     #[serde(default)]
     pub variation: Option<f64>,
     /// フィル: snare(既定)/ toms / none。fill_every 小節ごとの最後の小節の 3・4 拍目に入れる。
@@ -1101,7 +1068,7 @@ pub struct WriteDrumsParams {
     /// 最初の小節の頭と、フィルの次の小節の頭にクラッシュ(既定 true)。
     #[serde(default)]
     pub crash: Option<bool>,
-    /// 最後の何小節をスネアのロールのビルド(4 分 → 8 分 → 16 分 → 32 分でだんだん強く)にするか(既定 0)。
+    /// 最後の何小節をスネアのロールのビルドにするか(既定 0)。
     #[serde(default)]
     pub build_bars: Option<u32>,
     /// 最後の何拍を無音にするか(ドロップ・サビの直前の無音。既定 0)。
@@ -1110,21 +1077,19 @@ pub struct WriteDrumsParams {
     /// 乱数の種(既定 1。同じ値なら同じ結果)。
     #[serde(default)]
     pub seed: Option<u64>,
-    /// 置く楽器(省略で全部): kick / snare(スネア・クラップ・リム)/ hat(クローズ・ペダル・オープン)/ tom /
-    /// cymbal(クラッシュ・ライド)/ perc(それ以外)。ドラムを楽器ごとの別トラックにした曲では、トラックごとに
-    /// parts を変えて同じ style・seed で呼ぶ(型がそろう)。
+    /// 置く楽器(省略で全部): kick / snare / hat / tom / cymbal / perc。楽器ごとに別トラックの曲では、トラックごとに parts を変えて
+    /// 同じ style・seed で呼ぶ(型がそろう)。
     #[serde(default)]
     pub parts: Option<Vec<String>>,
-    /// 4/4 以外の小節の組み立て方: auto(既定。7/8・6/8 など分母 8 以上は group、3/4・5/4 など分母 4 以下は cut)/
-    /// group(拍のまとまりの頭にキックとスネアを交互、ハットはまとまりごとに刻み直す)/
-    /// cut(4/4 の型を 16 分の格子で切るか延ばす。7/8 = 4/4 から最後の 8 分を抜く)/ stretch(1 小節を 16 等分。以前の動き)。
+    /// 4/4 以外の小節の組み立て方: auto(既定)/ group(拍のまとまりの頭にキックとスネアを交互)/ cut(4/4 の型を切るか延ばす)/
+    /// stretch(1 小節を 16 等分)。
     #[serde(default)]
     pub odd_meter: Option<String>,
     /// クリップの名前(既定 "Drums")。
     #[serde(default)]
     pub name: Option<String>,
-    /// パートの計画を目安にする(既定 true)。トラックに採用済みのパートの計画があれば、鳴らさない区間・固定の区間には書かず、
-    /// 区間ごとに音域の帯へ寄せる(range を省くと帯を作る音域に使う)。合わせた所は応答の plan。false で計画を見ない
+    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
+    /// false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1133,17 +1098,16 @@ pub struct WriteDrumsParams {
 pub struct WriteTransitionParams {
     /// つなぐ先: 区間の名前("ドロップ1" など。set_song_plan の名前)か小節番号("25")。その小節の頭が区切り。
     pub to: String,
-    /// 区切りの直前の何拍を全トラック無音にするか(ドロップ・サビの前の「溜め」。0.5〜4。既定 0)。
-    /// その範囲で始まる音は消し、かかる音は手前で切る(ループのクリップは書き出してから)。
+    /// 区切りの直前の何拍を全トラック無音にするか(0.5〜4。既定 0)。その範囲で始まる音は消し、かかる音は手前で切る。
     #[serde(default)]
     pub gap_beats: Option<f64>,
     /// 無音にしないトラックの名前(ライザー・FX など)。
     #[serde(default)]
     pub keep_tracks: Option<Vec<String>>,
-    /// ドラムのトラック ID。渡すと、区切りに向けたリバースクラッシュ・スネアのロール・区切りのクラッシュを置く。
+    /// ドラムのトラック ID。
     #[serde(default)]
     pub drum_track_id: Option<String>,
-    /// リバースクラッシュ(55)を、区切り(無音があればその手前)でちょうど鳴り終わるように置く(既定 true)。
+    /// リバースクラッシュを、区切りでちょうど鳴り終わるように置く(既定 true)。
     #[serde(default)]
     pub reverse_crash: Option<bool>,
     /// 区切りの頭にクラッシュとキック(既定 true)。
@@ -1223,11 +1187,10 @@ pub struct SavePlanParams {
     /// 計画の種類: melody(既定)/ song(曲全体。1 曲に 1 つ)/ part(パート。トラック 1 本に 1 つ)。
     #[serde(default)]
     pub kind: Option<String>,
-    /// 計画の中身(種類の形。melody は analyze_melody の plan をそのまま渡せる。song・part の形は get_design の vocab)。
+    /// 計画の中身(種類ごとの形は説明のとおり)。
     pub body: Value,
-    /// estimated(今の音から推定した、まだ人が確かめていない計画)/ adopted(採用済み)。省略で、新しい計画は
-    /// adopted、置き換えは今の状態のまま。推定した計画を adopted にするのは人(画面の「採用」)か、人に
-    /// 「推定して採用まで」と頼まれたときだけ。
+    /// estimated(推定した、まだ人が確かめていない計画)/ adopted(採用済み)。省略で、新しい計画は adopted、置き換えは今のまま。
+    /// 推定した計画を adopted にするのは人か、人に「推定して採用まで」と頼まれたときだけ。
     #[serde(default)]
     pub state: Option<String>,
     /// 別案として派生する元の計画の ID(その計画の今の版を派生元として記録する)。
@@ -1384,14 +1347,14 @@ pub struct RealizeMelodyParams {
     /// リズムと表面の選び方(省略で計画の seed か 1)。骨格が計画にあれば骨格は変わらない。
     #[serde(default)]
     pub seed: Option<u64>,
-    /// 手直しも含めて上書きする(既定 false: 人が手で直した小節は残し、応答の protected に小節を書く)。
-    /// 人が「手直しも含めて作り直して」と言ったときだけ true。固定の音はどちらでも残る。
+    /// 人が手で直した小節も上書きする(既定 false = 残して応答の protected に書く)。人が「手直しも含めて」と言ったときだけ true。
+    /// 固定の音はどちらでも残る。
     #[serde(default)]
     pub overwrite_edits: Option<bool>,
     /// 計画に骨格があっても作り直す(既定 false)。
     #[serde(default)]
     pub regenerate_skeleton: Option<bool>,
-    /// 作った骨格を計画に書き戻す(既定 true。次に作るとき同じ骨格から始まり、骨格だけを edit_plan で直せる)。
+    /// 作った骨格を計画に書き戻す(既定 true)。
     #[serde(default)]
     pub keep_skeleton: Option<bool>,
     /// 強さ(既定 92)。
@@ -1422,8 +1385,8 @@ pub struct ReviseMelodyParams {
     /// improve(既定。良くなった・悪くならなかったときだけ採用)/ always。
     #[serde(default)]
     pub accept: Option<String>,
-    /// 手直しも含めて上書きする(既定 false: 人が手で直した小節は残し、応答の protected に小節を書く)。
-    /// 人が「手直しも含めて作り直して」と言ったときだけ true。固定の音はどちらでも残る。
+    /// 人が手で直した小節も上書きする(既定 false = 残して応答の protected に書く)。人が「手直しも含めて」と言ったときだけ true。
+    /// 固定の音はどちらでも残る。
     #[serde(default)]
     pub overwrite_edits: Option<bool>,
     /// auto の最大の手数(既定 3、最大 8)。
@@ -1467,7 +1430,7 @@ pub struct DevelopMotifParams {
     /// 最高音の高さ("A5" など)。省略で展開したままの高さ。
     #[serde(default)]
     pub peak: Option<String>,
-    /// 強拍の音を 8 分前へ食わせる割合 0〜1(既定 0.2。ロックの歌の実測 約 0.23 に合わせた値。EDM は 0.3〜0.5)。
+    /// 強拍の音を 8 分前へ食わせる割合 0〜1(既定 0.2。EDM は 0.3〜0.5)。
     #[serde(default)]
     pub anticipate: Option<f64>,
     /// 音域(既定は動機の中心から ±10 半音くらい。例 "C4-G5")。
@@ -1491,8 +1454,8 @@ pub struct DevelopMotifParams {
 pub struct WriteMelodyParams {
     /// 置く MIDI トラックの ID。新しいクリップを作る。
     pub track_id: String,
-    /// 役割: verse(A メロ。低く・少なく・問い → 答え)/ pre(B メロ。上がって溜める)/ chorus(既定。サビ。高く・伸ばし・フック)/
-    /// hook(短い動機の繰り返し)/ lead(シンセのリード。高め)。形式・輪郭・音域・音数の既定が変わる。
+    /// 役割: verse(A メロ)/ pre(B メロ)/ chorus(サビ。既定)/ hook(短い動機の繰り返し)/ lead(シンセのリード)。
+    /// 形式・輪郭・音域・音数の既定が変わる。
     #[serde(default)]
     pub role: Option<String>,
     /// ジャンル(リズムの型と点検のしきい値): pop(既定)/ edm / trap / lofi / jazz / funk(critique_melody と同じ)。
@@ -1515,9 +1478,8 @@ pub struct WriteMelodyParams {
     /// 動機の輪郭: arch(弧)/ rise / fall / valley / flat_hook(同じ音を叩く)。省略で役割から(案ごとに変える)。
     #[serde(default)]
     pub contour: Option<String>,
-    /// 動機のリズムを固定する(16 分 1 つが 1 文字: x 音の頭 / - 伸ばす / . 休み。| は読み飛ばす。1〜2 小節。
-    /// 7/8 なら 1 小節 14 文字)。
-    /// 例 "x-x-x-x-x---x---|x-------x-------"。省略でジャンルのリズムの型から選ぶ(1 小節目は動く型、2 小節目は伸ばす型)。
+    /// 動機のリズムを固定する(16 分 1 つが 1 文字: x 音の頭 / - 伸ばす / . 休み。| は読み飛ばす。1〜2 小節)。
+    /// 例 "x-x-x-x-x---x---|x-------x-------"。省略でジャンルの型から選ぶ。
     #[serde(default)]
     pub rhythm: Option<String>,
     /// 動機の小節数 1〜2(既定 2。4 小節以下の区間と、EDM・トラップの loop は 1)。
@@ -1537,18 +1499,16 @@ pub struct WriteMelodyParams {
     /// 作る案の数(既定 4、最大 12)。
     #[serde(default)]
     pub candidates: Option<usize>,
-    /// 置く案の数 1〜3(既定 1)。2 以上なら 2 番目からの案を、同じ音色のトラックを複製して(ミュートで)置き、
-    /// 聴き比べられるようにする。
+    /// 置く案の数 1〜3(既定 1)。2 番目からは複製したトラックにミュートで置く。
     #[serde(default)]
     pub place: Option<usize>,
-    /// 足切りの点数(既定 60)。点数は足切りにだけ使い、通った案は互いに違う順に並べて先頭から置く。
+    /// 足切りの点数(既定 60)。
     #[serde(default)]
     pub gate: Option<u32>,
-    /// 選び方: diverse(既定。足切りに通った案から、形式・輪郭・リズム・動きの違う順)/ best(点数の最大の案から)。
+    /// 選び方: diverse(既定。足切りに通った案を違う順に)/ best(点数の最大から)。
     #[serde(default)]
     pub pick: Option<String>,
-    /// 乱数の種(既定は始まりの小節番号。区間ごとに違う案になる)。案 k は seed + k で作るので、返った seed を
-    /// candidates: 1 で渡すとその案だけを作り直せる。
+    /// 乱数の種(既定は始まりの小節番号)。案 k は seed + k なので、返った seed を candidates: 1 で渡すとその案だけを作り直せる。
     #[serde(default)]
     pub seed: Option<u64>,
     /// 強さ(既定 92)。
@@ -1557,8 +1517,8 @@ pub struct WriteMelodyParams {
     /// クリップの名前(既定 "Melody")。
     #[serde(default)]
     pub name: Option<String>,
-    /// パートの計画を目安にする(既定 true)。トラックに採用済みのパートの計画があれば、鳴らさない区間・固定の区間には書かず、
-    /// 区間ごとに音域の帯へ寄せる(range を省くと帯を作る音域に使う)。合わせた所は応答の plan。false で計画を見ない
+    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
+    /// false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1582,7 +1542,7 @@ pub struct ChangeMeterParams {
 pub struct WritePolyrhythmParams {
     /// 置く MIDI トラックの ID。新しいクリップを作る。
     pub track_id: String,
-    /// "a:b" = 4 分 b 個の長さに a 個を等間隔に(3:2 = 2 拍に 3 つ = 3 連の 4 分、4:3 = 3 拍に 4 つ、5:4 = 1 小節に 5 つ)。
+    /// "a:b" = 4 分 b 個の長さに a 個を等間隔に(3:2 = 2 拍に 3 つ、4:3 = 3 拍に 4 つ、5:4 = 1 小節に 5 つ)。
     pub ratio: String,
     /// 始まりの小節(既定 1)と小節数(既定 1)。この範囲に a:b の組を並べる(小節線にはそろえない)。
     #[serde(default)]
@@ -1610,8 +1570,7 @@ pub struct WritePolyrhythmParams {
 pub struct WritePolymeterParams {
     /// 置く MIDI トラックの ID。新しいクリップを作る。
     pub track_id: String,
-    /// 周期の型: X = 強く、x = 普通、. = 休み(1〜64 文字)。またはユークリッドリズム "E(5,16)" / "E(3,8,2)"(2 = 回す数)。
-    /// 小節線を無視して周期のまま並べるので、小節と長さが違うとずれていき、最小公倍数で元に戻る。
+    /// 周期の型: X = 強く、x = 普通、. = 休み(1〜64 文字)。または "E(5,16)" / "E(3,8,2)"(2 = 回す数)。
     pub pattern: String,
     /// 1 文字の長さ: 16th(既定)/ 8th / quarter / 8t(3 連の 8 分)/ 16t、または tick の数。
     #[serde(default)]
@@ -1640,23 +1599,22 @@ pub struct WritePolymeterParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SetMeterFeelParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
     pub clip_ids: Option<Vec<String>>,
-    /// 長い拍(3 のまとまり)の長さ ÷ 短い拍(2 のまとまり)の長さ 1.2〜1.8(既定 1.5 = 変えない)。
-    /// 実測は 1.43〜1.54 くらい(遅いトランシルヴァニアの舞曲で平均 1.52 = S:L 0.656)。1.4 で長い拍が詰まり、前へ転がる感じ。
+    /// 長い拍(3 のまとまり)÷ 短い拍(2 のまとまり)の長さの比 1.2〜1.8(既定 1.5 = 変えない)。
     #[serde(default)]
     pub long_ratio: Option<f64>,
-    /// 小節の 2 つ目以降の短い拍 ÷ 最初の短い拍 0.85〜1.0(既定 1.0。バルカンの打楽器の実測は約 0.92)。
+    /// 小節の 2 つ目以降の短い拍 ÷ 最初の短い拍 0.85〜1.0(既定 1.0。バルカンの実測は約 0.92)。
     #[serde(default)]
     pub short_skew: Option<f64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct PitchGestureParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1672,7 +1630,7 @@ pub struct PitchGestureParams {
     /// 省略で表情ごとの既定(しゃくり・スクープ・ベンド = leap_up、フォール・ドイト = phrase_end、こぶし・シェイク = long)。
     #[serde(default)]
     pub target: Option<String>,
-    /// 規則で選んだ音のうち付ける割合 0〜1(既定 0.7。全部に付けるとくどい)。note_ids を渡したときは全部。
+    /// 規則で選んだ音のうち付ける割合 0〜1(既定 0.7)。
     #[serde(default)]
     pub probability: Option<f64>,
     /// 深さ(セント。100 = 半音)。省略で表情ごとの既定(しゃくり 150、フォール 700、こぶし 80 など)。
@@ -1681,7 +1639,7 @@ pub struct PitchGestureParams {
     /// 長さ(ms)。省略で表情ごとの既定(しゃくり 120、フォール 250 など)。音の長さの半分までに縮める。
     #[serde(default)]
     pub time_ms: Option<f32>,
-    /// fall・doit で音量も下げるか(既定 true。音の終わりで −18 dB。音量の曲線がある音はそのまま)。
+    /// fall・doit で音量も下げるか(既定 true)。
     #[serde(default)]
     pub fade_volume: Option<bool>,
     /// 乱数の種(既定 1)。
@@ -1691,7 +1649,7 @@ pub struct PitchGestureParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SetVibratoParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1731,7 +1689,7 @@ pub struct SetVibratoParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct AddOrnamentParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1747,7 +1705,7 @@ pub struct AddOrnamentParams {
     /// 省略で装飾ごとの既定(前打音・シュライファー = leap_up、長前打音 = phrase_end、モルデント・ターン・トリル = long)。
     #[serde(default)]
     pub target: Option<String>,
-    /// 規則で選んだ音のうち付ける割合 0〜1(既定 0.5)。note_ids を渡したときは全部。
+    /// 規則で選んだ音のうち付ける割合 0〜1(既定 0.5)。
     #[serde(default)]
     pub probability: Option<f64>,
     /// キー("D minor" など。隣の音を音階で選ぶ)。省略でクリップの音から推定。
@@ -1778,7 +1736,7 @@ pub struct AddOrnamentParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MelodyLeadParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1793,7 +1751,7 @@ pub struct MelodyLeadParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct NoteDynamicsParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1826,7 +1784,7 @@ pub struct NoteDynamicsParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct StrumChordParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1911,7 +1869,7 @@ pub struct DrumRudimentParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ArticulateNotesParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -1996,10 +1954,10 @@ pub struct ShapePhraseParams {
     pub ritard_beats: Option<f64>,
     #[serde(default)]
     pub final_tempo: Option<f64>,
-    /// 緩み方の形 q(0.5〜5、既定 2。Friberg らの式 v(x) = [1 + (w^q − 1)x]^(1/q)。大きいほど最後に急に緩む)。
+    /// 緩み方の形 0.5〜5(既定 2。大きいほど最後に急に緩む)。
     #[serde(default)]
     pub curve: Option<f64>,
-    /// 強さもテンポに連動させる(速い所は強く、緩む所は弱く。既定 true。ドラムのトラックも含む)。
+    /// 強さもテンポに連動させる(既定 true。ドラムのトラックも含む)。
     #[serde(default)]
     pub couple_dynamics: Option<bool>,
 }
@@ -2008,8 +1966,8 @@ pub struct ShapePhraseParams {
 pub struct MetricModulationParams {
     /// 切り替える小節(曲の小節番号)。その小節の頭から新しいテンポ。
     pub bar: u32,
-    /// 前のテンポの音価(from)= 新しいテンポの音価(to)。quarter / 8th / 16th / half / whole、dotted_ と triplet_ を前に付けられる
-    /// (例 from triplet_8th・to 8th で 1.5 倍、from dotted_quarter・to quarter で 2/3 倍)。ratio とどちらか。
+    /// 前のテンポの音価(from)= 新しいテンポの音価(to)。quarter / 8th / 16th / half / whole、dotted_ と triplet_ を前に付けられる。
+    /// ratio とどちらか。
     #[serde(default)]
     pub from: Option<String>,
     #[serde(default)]
@@ -2032,7 +1990,7 @@ pub struct HemiolaParams {
     /// アクセントの強さ 0〜0.5(既定 0.25。2 拍ごとの頭を強く、元の 2 小節目の頭を弱く)。
     #[serde(default)]
     pub accent: Option<f64>,
-    /// true で拍子も 2 小節ぶんを 1 小節の 6/4(2+2+2)に書き換える(譜面・ルーラーの見た目もヘミオラに。音の位置は同じ)。
+    /// true で拍子も 1 小節の 6/4(2+2+2)に書き換える。
     #[serde(default)]
     pub rebar: Option<bool>,
 }
@@ -2162,7 +2120,7 @@ pub struct MutateSoundParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DesignSoundParams {
-    /// どんな音か(日本語か英語)。例「暗くて太いベース、少し揺れる」「明るくて広いパッド」「リバーブなしの鋭いリード」
+    /// どんな音か(日本語か英語)。例「明るくて広いパッド」「リバーブなしの鋭いリード」
     pub text: String,
     /// 音色を置き換えるトラック。省略すると新しいトラックを末尾に作る
     #[serde(default)]
@@ -2170,7 +2128,7 @@ pub struct DesignSoundParams {
     /// 新しいトラックの名前(省略で役割の名前)
     #[serde(default)]
     pub name: Option<String>,
-    /// CLAP で言葉との近さを測って追い込むか(省略で、モデルがあれば行う。1 回 3〜5 秒)
+    /// CLAP のモデルで言葉との近さを測って追い込むか(省略で、モデルがあれば行う。3〜5 秒)
     #[serde(default)]
     pub refine: Option<bool>,
 }
@@ -2267,7 +2225,7 @@ pub struct ModulateParams {
     /// 始まりの位相 0〜1(0.25 で頂点から)。
     #[serde(default)]
     pub phase: Option<f32>,
-    /// true で音ごとに頭から揺らす(ポリフォニック。CLAP 音源で 1 音ごとの変調を受けるつまみだけ。ほかはトラック全体)。
+    /// true で音ごとに頭から揺らす(CLAP 音源の、受けるつまみだけ)。
     #[serde(default)]
     pub per_note: Option<bool>,
     /// true で外す。
@@ -2277,12 +2235,12 @@ pub struct ModulateParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SustainPedalParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
     pub clip_ids: Option<Vec<String>>,
-    /// 踏み替えの位置: chord(既定。和音が変わる所 = 小節の半分ずつで新しい音名が 2 つ以上)/ bar(小節の頭)/ half_bar。
+    /// 踏み替えの位置: chord(既定。和音が変わる所)/ bar(小節の頭)/ half_bar。
     #[serde(default)]
     pub mode: Option<String>,
     /// 踏み替えで離しておく長さ(ms、既定 60。短いほど前の響きが次に残る)。
@@ -2292,7 +2250,7 @@ pub struct SustainPedalParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SetNoteConditionParams {
-    /// 対象クリップ ID。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     #[serde(default)]
@@ -2303,10 +2261,10 @@ pub struct SetNoteConditionParams {
     /// 対象の音程(ドラムの 42 = ハットなど)。
     #[serde(default)]
     pub pitch: Option<u8>,
-    /// 鳴る確率 0〜1(既定 1)。ノートとループの回から決まるので、何度鳴らしても・書き出しても同じ。
+    /// 鳴る確率 0〜1(既定 1)。
     #[serde(default)]
     pub probability: Option<f32>,
-    /// "a:b" = b 回の繰り返しのうち a 回目だけ鳴る("4:4" = 4 回に 1 回・最後だけ、"2:2" = 1 回おき)。
+    /// "a:b" = b 回の繰り返しのうち a 回目だけ鳴る("4:4" = 最後だけ、"2:2" = 1 回おき)。
     #[serde(default)]
     pub every: Option<String>,
     /// true で条件を外す(いつも鳴る)。
@@ -4153,17 +4111,17 @@ pub struct SongPlanSection {
     pub name: String,
     /// 小節数(4 / 8 / 16 が基本)。
     pub bars: u32,
-    /// 盛り上がり 0〜10(critique_arrangement の区間の energy と同じ目盛り。山は 8〜10、静かな区間は 2〜5)。
+    /// 盛り上がり 0〜10(山は 8〜10、静かな区間は 2〜5)。
     #[serde(default)]
     pub energy: Option<f32>,
-    /// この区間で鳴らすトラックの名前(トラックを作る前でもよい。critique が実際と突き合わせる)。
+    /// この区間で鳴らすトラックの名前(トラックを作る前でもよい)。
     #[serde(default)]
     pub tracks: Option<Vec<String>>,
-    /// 役割・意図(例「キックとベースを抜いてパッドと旋律だけ」「フィルタを開いて次のドロップを予告」)。
+    /// 役割・意図(例「キックとベースを抜いてパッドと旋律だけ」)。
     #[serde(default)]
     pub note: Option<String>,
-    /// 区間の ID(`sec_xxxxxx`。get_design の sections の id)。省略すると、今の区間に同じ名前があればその ID を引き継ぎ、
-    /// 無ければ新しい ID を振る。パートの計画は区間をこの ID で指すので、名前を変える区間は ID を渡す。
+    /// 区間の ID(`sec_xxxxxx`。get_design の sections)。省略すると、同じ名前の区間の ID を引き継ぐか新しく振る。
+    /// パートの計画は区間をこの ID で指すので、名前を変える区間は ID を渡す。
     #[serde(default)]
     pub id: Option<String>,
     /// 区間の中の盛り上がりの形: [位置 0〜1, 値 0〜10] の点の列(位置の昇順、32 点まで)。省略で energy の平ら。
@@ -4218,8 +4176,7 @@ pub struct ProposeDesignParams {
     pub why: String,
     #[serde(default)]
     pub trigger: Option<PlanTriggerParam>,
-    /// 元にする計画の ID(pln_…。曲全体・パート・旋律の計画)。採用すると、その計画の中身が案の body になる。
-    /// 省略すると元の無い案(採用すると新しい計画になる)。
+    /// 元にする計画の ID(pln_…)。採用すると、その計画の中身が案の body になる。省略で元の無い案(採用で新しい計画になる)。
     #[serde(default)]
     pub base_plan_id: Option<String>,
     /// 計画の種類(元の計画が無いときは必須: song / part / melody)。
@@ -4228,12 +4185,10 @@ pub struct ProposeDesignParams {
     /// 案の計画の中身(省略で元の計画の中身のまま = 音だけの案)。
     #[serde(default)]
     pub body: Option<Value>,
-    /// 案の音: 今の曲に当てると案の音になる編集の列(apply_commands と同じ書き方)。今の曲は変えない。
-    /// 人が聴き比べて採用したときだけ曲に当たる。固定の音への編集は外す。
+    /// 案の音: 今の曲に当てると案の音になる編集の列(apply_commands と同じ書き方)。人が採用したときだけ曲に当たる。
     #[serde(default)]
     pub commands: Option<Vec<Value>>,
-    /// どの問いへの案か(短い名前。例「サビのベース」)。1 つの頼みで別々の問いに案を並べるときは、同じ問いの別案に
-    /// 同じ名前を付ける。採用すると同じ問いの案は捨て、別の問いの案は残す(触る所が重なる案は問いに関係なく捨てる)。
+    /// どの問いへの案か(短い名前。例「サビのベース」)。同じ問いの別案には同じ名前を付ける(採用すると同じ問いの案だけ捨てる)。
     /// 1 つの問いへの案だけなら省略してよい
     #[serde(default)]
     pub group: Option<String>,
@@ -4363,8 +4318,7 @@ fn find_param_range(v: &Value, path: &str) -> Option<(f64, f64)> {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct GetGuideParams {
-    /// workflow / melody / groove / arrangement / instruments / sound_design / genres / expression / mix / mastering /
-    /// audio / sound_match / clap、またはユーザーの定石 user:<名前>。省略で一覧。
+    /// トピック名(commands / workflow / revise など。ユーザーの定石は user:<名前>)。省略で一覧。
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -4375,7 +4329,7 @@ pub struct GetChangesParams {
     /// 省略で最新 20 件。
     #[serde(default)]
     pub since: Option<String>,
-    /// 作者で絞り込む: "human" | "ai" | "system"(人間が何を変えたかを知るなら "human")。
+    /// 作者で絞り込む: "human" | "ai" | "system"。
     #[serde(default)]
     pub author: Option<String>,
 }
@@ -4387,8 +4341,7 @@ pub struct DuplicateClipsParams {
     /// 置く位置(tick)。複数なら最初のクリップがここに来て、互いの間隔は保つ。
     #[serde(default)]
     pub to_tick: Option<u64>,
-    /// または、元の位置からのずらし量(tick。3840 = 4/4 の 1 小節)。to_tick と両方省略すると、
-    /// 選んだクリップの範囲の直後に続けて置く(「サビをもう 1 回」)。
+    /// 元の位置からのずらし量(tick。3840 = 4/4 の 1 小節)。to_tick と両方省略すると、選んだ範囲の直後に続けて置く。
     #[serde(default)]
     pub offset_ticks: Option<i64>,
     /// 置くトラック ID。省略で元と同じトラック。
@@ -4404,8 +4357,7 @@ pub struct BounceTrackParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ResampleParams {
-    /// 描き出すトラック ID(`trk_xxxxxx`)。MIDI・音声トラック(バスは不可)。自分のエフェクト・
-    /// オートメーション・センド先のバスの響きまで込みで描き出す(マスターのエフェクトは通さない)
+    /// 描き出すトラック ID(`trk_xxxxxx`)。MIDI・音声トラック(バスは不可)。
     pub track_id: String,
     /// 範囲の頭(tick)。省略時 0。ここがサンプルの頭になる
     #[serde(default)]
@@ -4429,14 +4381,14 @@ pub struct ResampleParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ExportMidiParams {
-    /// 書き出す .mid ファイルの絶対パス。省略でプロジェクトの export/ に日時付きの名前
+    /// 書き出すファイルの絶対パス(MIDI は .mid、譜面は .musicxml)。省略でプロジェクトの export/ に日時付きの名前
     #[serde(default)]
     pub path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct BarsParams {
-    /// 小節番号(1 始まり)。insert_bars はこの小節の頭に挿入、delete_bars はこの小節から削除。
+    /// 小節番号(1 始まり)。この小節の頭に挿入 / この小節から削除。
     pub bar: u32,
     /// 小節数。
     pub count: u32,
@@ -4462,8 +4414,7 @@ pub struct ShiftNotesParams {
     /// 対象ノート ID の配列。省略でクリップ内の全ノート。
     #[serde(default)]
     pub note_ids: Option<Vec<String>>,
-    /// true で小節の中で回す(拍の置き換え。小節の後ろにはみ出した音は同じ小節の頭へ)。リフを 8 分ずらして
-    /// 裏から聞かせる、など。
+    /// true で小節の中で回す(はみ出した音は同じ小節の頭へ。リフを 8 分ずらして裏から聞かせる、など)。
     #[serde(default)]
     pub wrap_in_bar: Option<bool>,
 }
@@ -4474,8 +4425,7 @@ pub struct QuantizeNotesParams {
     pub clip_id: String,
     /// グリッド間隔(tick)。240 = 1/16、480 = 1/8、960 = 1/4。
     pub grid_ticks: u64,
-    /// 掛かり具合 0.0〜1.0。1.0 でグリッドに完全一致、0.5 で半分だけ寄せる
-    /// (人間味を残すなら 0.5〜0.8)。省略時 1.0。
+    /// 掛かり具合 0.0〜1.0(省略時 1.0 = 完全一致)。
     #[serde(default)]
     pub strength: Option<f64>,
     /// 対象ノート ID の配列。省略でクリップ内の全ノート。
@@ -4485,7 +4435,7 @@ pub struct QuantizeNotesParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct SwingNotesParams {
-    /// 対象クリップ ID(`clp_xxxxxx`)。1 つなら clip_id、まとめて掛けるなら clip_ids(1 回の undo で戻る)。
+    /// 対象クリップ ID。まとめて掛けるなら clip_ids。
     #[serde(default)]
     pub clip_id: Option<String>,
     /// 対象クリップ ID の配列(トラックをまたいでよい)。
@@ -4494,12 +4444,10 @@ pub struct SwingNotesParams {
     /// 裏拍の単位(tick)。480 = 8 分(既定)、240 = 16 分。
     #[serde(default)]
     pub grid_ticks: Option<u64>,
-    /// スウィング率 0.5〜0.8。0.5 = ストレート、0.58 ≈ 軽め、0.667 ≈ 3 連(シャッフル)、0.75 = 付点(ハネ強め)。
-    /// mode: jazz_tempo のときは省略できる。
+    /// スウィング率 0.5〜0.8。0.5 = ストレート、0.58 ≈ 軽め、0.667 ≈ 3 連、0.75 = 付点。mode: jazz_tempo のときは省略できる。
     #[serde(default)]
     pub swing: Option<f64>,
-    /// jazz_tempo: テンポから量を決める(短い方の音 = max(100ms, 3 連の 8 分)。遅い曲は 3 連、速い曲ほどまっすぐ。
-    /// Friberg & Sundström の実測)。
+    /// jazz_tempo: テンポから量を決める(遅い曲は 3 連、速い曲ほどまっすぐ)。
     #[serde(default)]
     pub mode: Option<String>,
     /// 掛かり具合 0.0〜1.0(省略時 1.0)。
@@ -5245,10 +5193,10 @@ pub(crate) const ELIDED_CLAP_STATE: &str = "(省略: CLAP プラグインの状�
 #[tool_router]
 impl GlauxServer {
     #[tool(
-        description = "プロジェクト全体(トラック・クリップ・パラメータ・テンポ)を JSON で取得する。\
-        ノートが多いと巨大になるので、まず include_notes: false で構造を把握し、必要なクリップ(clip_ids)や\
-        範囲(start_tick / end_tick)だけを note_format: \"compact\"(ノートを [id, pos, dur, pitch, vel] の配列にする。量が約半分)で取得するとよい。\
-        返り値の project_version は版数(編集・undo・redo のたびに増え、戻らない)。自分が最後に見た値より大きければ、その間に誰かが変更している。"
+        description = "プロジェクト(トラック・クリップ・パラメータ・テンポ)を JSON で取得する。ノートが多いと巨大になるので、まず \
+        include_notes: false で構造を把握し、必要なクリップ(clip_ids)や範囲(start_tick / end_tick)だけを \
+        note_format: \"compact\" で読む。返り値の project_version は編集・undo・redo のたびに増える版数。\
+        最後に見た値より大きければ、その間に誰かが変更している。"
     )]
     async fn get_project(&self, params: Parameters<GetProjectParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_project");
@@ -5259,27 +5207,25 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "コマンドを適用してプロジェクトを編集する。唯一の編集手段。\
-        commands に Command JSON({\"op\": ...})を並べる。複数渡すと 1 つの Batch になり、1 回の undo で戻る。\
-        新規 ID(trk_ / clp_ / nt_ / fx_ + 英数 6 桁。例 trk_a1b2c3)は省略するとサーバーが振り、ノート以外は assigned_ids で返す\
-        (同じ呼び出しの中で後から参照するトラック・クリップは自分で付ける)。\
-        値は絶対値で送る(現在値を読んで計算する)。相対の編集は transpose_notes / shift_notes / quantize_notes / scale_velocity、\
-        構成は duplicate_clips / insert_bars / delete_bars の方が速くて確実。\
-        ノートは {pos, dur, pitch, vel, articulation?}(pos はクリップの頭からの tick、4 分 = 960)か、簡潔な書き方の文字列\
-        \"小節:拍 長さ 音 [v強さ] [奏法]\"(例 \"5:1 1/8 E4 v96\"、\"5:2.5 1/16 C4+E4+G4 staccato\"、\"@480 1/4. 60\"。\
-        小節・拍は曲の 1 始まりで、拍は拍子の分母の音符(小数可)、@ はクリップの頭からの tick。長さは 1/8・1/4.(付点)・1/8t(3 連)か tick。\
-        + で和音、強さの省略は 100)。notes は文字列の配列か ; 区切りの 1 本でもよく、オブジェクトと混ぜてよい。長い旋律は文字列の方が短く確実。\
-        主な op: add_track {track, index?}(kind: midi / audio / bus)/ remove_track / move_track / set_track_prop {id, prop, value} / \
-        add_clip {track, clip} / move_clip / resize_clip / split_clip / remove_clip / add_notes {clip, notes} / \
-        update_notes {clip, changes} / remove_notes / set_param {track, path, value} / unset_param / set_device / \
-        add_effect / remove_effect / move_effect / set_effect_bypass / set_effect_prop / set_fx_links / set_send / \
-        add_master_effect / set_master_param / set_master_volume / set_clip_loop / set_clip_stretch / \
-        set_automation_points / set_master_automation_points / set_tempo {events} / set_time_sig / set_title / \
-        set_sections {sections: [{tick, name}]}(構成のマーカー。早めに打つと「サビだけ」を範囲に解決できる)/ set_clip_plan。\
-        各 op の引数、奏法(palm_mute・staccato・accent・vibrato・bend・legato・portamento)、glide・pitch_curve、\
-        バスとセンド・グループ(出力先)、エフェクトのつながり(fx_links・parked)、クリップのループ・テンポ追従、オートメーションの書き方は\
-        get_guide {topic: \"commands\"} を読む。\
-        失敗時はどのコマンドで失敗したかがエラーに入る(batch failed at command #N)。何も変わらない。"
+        description = "コマンドを適用してプロジェクトを編集する(基本の編集手段)。commands に Command JSON({\"op\": ...})を並べる。\
+        複数渡すと 1 つの Batch になり、1 回の undo で戻る。失敗すると何も変わらず、\
+        どのコマンドで失敗したかがエラーに入る(batch failed at command #N)。新規 ID(trk_ / clp_ / nt_ / fx_ + 英数 6 桁。\
+        例 trk_a1b2c3)は省略するとサーバーが振り、ノート以外は assigned_ids \
+        で返す(同じ呼び出しの中で後から参照するトラック・クリップは自分で付ける)。\
+        値は絶対値で送る(現在値を読んで計算する)。相対の編集は transpose_notes / shift_notes / quantize_notes / \
+        scale_velocity、構成は duplicate_clips / insert_bars / delete_bars が確実。ノートは {pos, dur, pitch, vel, \
+        articulation?}(pos はクリップの頭からの tick、4 分 = 960)か、簡潔な書き方の文字列\"小節:拍 長さ 音 [v強さ] \
+        [奏法]\"(例 \"5:1 1/8 E4 v96\"、\"5:2.5 1/16 C4+E4+G4 staccato\"、\"@480 1/4. 60\"。小節・拍は曲の 1 始まりで、\
+        拍は拍子の分母の音符(小数可)、@ はクリップの頭からの tick。長さは 1/8・1/4.(付点)・1/8t(3 連)か tick。+ で和音、\
+        強さの省略は 100)。notes は文字列の配列か ; 区切りの 1 本で、オブジェクトと混ぜてもよい。\
+        長い旋律は文字列が短く確実。主な op: add_track {track, index?}(kind: midi / audio / bus)/ remove_track / \
+        move_track / set_track_prop {id, prop, value} / add_clip {track, clip} / move_clip / resize_clip / split_clip / \
+        remove_clip / add_notes {clip, notes} / update_notes {clip, changes} / remove_notes / set_param {track, path, \
+        value} / unset_param / set_device / add_effect / remove_effect / move_effect / set_effect_bypass / \
+        set_effect_prop / set_fx_links / set_send / add_master_effect / set_master_param / set_master_volume / \
+        set_clip_loop / set_clip_stretch / set_automation_points / set_master_automation_points / set_tempo {events} / \
+        set_time_sig / set_title / set_sections {sections: [{tick, name}]} / set_clip_plan。各 op の引数と、奏法・\
+        ピッチカーブ・バスとセンド・fx_links・ループ・オートメーションの書き方は get_guide commands。"
     )]
     async fn apply_commands(
         &self,
@@ -5357,8 +5303,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "直前の編集を取り消す(n 回分。既定 1)。apply_commands の 1 呼び出し(Batch)が 1 回分。\
-        返り値 undone が実際に取り消せた回数(履歴の先頭に達すると少なくなる)。"
+        description = "直前の編集を取り消す(n 回分。既定 1)。apply_commands の 1 呼び出し(Batch)が 1 回分。返り値 undone \
+        が実際に取り消せた回数。"
     )]
     async fn undo(&self, params: Parameters<UndoRedoParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("undo");
@@ -5381,9 +5327,10 @@ impl GlauxServer {
         Ok(JsonText(v))
     }
 
-    #[tool(description = "現在の状態にチェックポイント名を付ける(git tag 相当)。\
-        試行錯誤の前に打っておき、気に入らなければ revert_to で一括で戻る、という使い方を推奨。\
-        同名で打ち直すと上書き。新しい編集をすると、それより先にあったチェックポイントは消える。")]
+    #[tool(
+        description = "現在の状態に名前を付ける(git tag 相当)。試行錯誤の前に打っておくと revert_to で一括で戻れる。同名は上書き。\
+        新しい編集をすると、それより先(undo した側)にあったチェックポイントは消える。"
+    )]
     async fn checkpoint(&self, params: Parameters<CheckpointParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("checkpoint");
         let label = params.0.label;
@@ -5394,8 +5341,7 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "チェックポイントまで編集を巻き戻す(undo の繰り返し)。巻き戻した分は redo でやり直せる。\
-        チェックポイント名が存在しないとエラー。"
+        description = "チェックポイントまで編集を巻き戻す(undo の繰り返し)。巻き戻した分は redo でやり直せる。"
     )]
     async fn revert_to(&self, params: Parameters<RevertToParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("revert_to");
@@ -5404,12 +5350,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "履歴の途中のエントリを 1 件だけ取り消す(git revert 相当)。\
-        逆コマンドが新しいエントリとして積まれるので、取り消した事実も履歴に残り、それ自体も undo できる。\
-        undo と違い、そのエントリより後の編集は保持される。\
-        「さっきの AI のあの編集だけ戻して」に使う。entry_id は get_history で確認。\
-        返り値の conflicts に ID が入っている場合、後続の編集が同じ対象を触っており\
-        意図しない結果になっている可能性があるので、get_project で結果を確認すること。"
+        description = "履歴の途中のエントリを 1 件だけ取り消す(git revert 相当)。undo と違い、それより後の編集は保たれ、取り消し自体も \
+        undo できる。「さっきのあの編集だけ戻して」に。返り値の conflicts に ID があれば、\
+        後の編集が同じ対象を触っているので get_project で結果を確かめる。"
     )]
     async fn revert(
         &self,
@@ -5427,17 +5370,15 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "楽器・エフェクトのパラメータ仕様と現在値を返す。つまみを理解する唯一の情報源。\
-        track_id を省略するとカタログ: 内蔵楽器(subtractive / drum / pluck / fm / wavetable 等)と内蔵エフェクト(eq / dynamic_eq / resonance / compressor / multiband / transient / limiter / width / virtual_bass / reverb / delay / chorus / tape 等)の\
-        全パラメータ仕様(範囲と聴感上の効果)と、今のマスターのエフェクトチェーン(master_effects)を返す。\
-        track_id を指定するとそのトラックの現在のデバイスとエフェクトチェーン(spec + current)を返す。\
-        音源の設定は set_device(例: {\"op\":\"set_device\",\"track\":\"trk_x\",\"device\":{\"type\":\"builtin\",\"name\":\"drum\"}})、\
-        エフェクト追加は add_effect(例: {\"op\":\"add_effect\",\"track\":\"trk_x\",\"effect\":{\"id\":\"fx_a1b2c3\",\"type\":\"builtin\",\"name\":\"reverb\"}})。\
-        つまみは set_param で、path は楽器 \"device/<名前>\"、エフェクト \"fx/<fx_id>/<名前>\"。\
-        CLAP プラグインのトラックではプラグインのつまみ(path \"device/clap:<id>\"、値はプラグインの単位)が返る。\
-        CLAP エフェクトは effects の中に name: \"clap\"、plugin_name、つまみ(path \"fx/<fx_id>/clap:<id>\"、最大 64 個)で返る。\
-        数百個あるので filter(例 \"cutoff\"、\"filter\"、\"attack\")で絞り込み、current_text で画面上の表示を確認すること。\
-        ドラムトラックには必ず drum を設定すること(未設定は subtractive で鳴る)。"
+        description = "楽器・エフェクトのつまみの仕様(範囲と聴感上の効果)と現在値を返す。つまみを理解する唯一の情報源。track_id \
+        を省略すると、内蔵の楽器・エフェクトのカタログと今のマスターのエフェクト(master_effects)。track_id を渡すと、\
+        そのトラックの音源とエフェクトの spec + current。path は楽器 \"device/<名前>\"、\
+        エフェクト \"fx/<fx_id>/<名前>\" で、set_param で動かす。音源は set_device(例 \
+        {\"op\":\"set_device\",\"track\":\"trk_x\",\"device\":{\"type\":\"builtin\",\"name\":\"drum\"}})、エフェクトは \
+        add_effect(例 {\"op\":\"add_effect\",\"track\":\"trk_x\",\"effect\":\
+        {\"type\":\"builtin\",\"name\":\"reverb\"}})。ドラムのトラックには必ず drum を設定する(未設定は subtractive \
+        で鳴る)。プラグインのつまみは path \"device/clap:<id>\"・\"fx/<fx_id>/clap:<id>\"(値はプラグインの単位、\
+        current_text が画面の表示)。数百個あるので filter で絞る。"
     )]
     async fn list_params(&self, params: Parameters<ListParamsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_params");
@@ -5479,31 +5420,14 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「耳」。プロジェクトをオフラインレンダして音響指標を返す(音声そのものは返らない)。\
-        編集 → analyze_audio → 微調整のループでミックスの質を上げるのに使う。指標の読み方: \
-        loudness_lufs=統合ラウドネス(配信の目安 -14 前後。-30 以下はかなり小さい)、\
-        clipped=true なら振り切れている(マスターの最後のクリップ防止の前で 0 dBFS を超えた。防止で押さえ込まれていても潰れている)のでゲインを下げる。\
-        master_clip(pre_clip_peak_db=防止の前のピーク / engaged_ratio=防止が効いたサンプルの割合 / max_reduction_db=いちばん押さえ込んだ量。\
-        1 dB を超えるとピークの潰れが聞こえやすい)で潰れの量が分かる。\
-        crest_factor_db=ダイナミクス(6 以下は潰れ気味、12 以上はスカスカかも)、\
-        band_energy=low(<250Hz)/mid/high(>4kHz) の比率(low>0.6 はこもり気味、high>0.5 は刺さり気味。\
-        バランスの取れた曲はおおむね low 0.3-0.5 / mid 0.3-0.5 / high 0.05-0.25)、\
-        spectral_centroid_hz=明るさの重心、onsets_ticks=発音タイミング(リズムの確認用)。\
-        track_ids に 1 トラックだけ渡せば単体を聴ける(曲の中で聞こえるとおりにソロで鳴らす: 出力先のバス・センドの響きは入り、\
-        サイドチェインの元はキーとしてだけ鳴る。マスターのエフェクトは master_fx: true のときだけ通す)。start/end_tick で範囲を絞れる(範囲指定の指示と併用推奨)。\
-        loudness_range_lu=曲中の音量の起伏(小さいと平板)、true_peak_dbtp=サンプル間のピーク(配信は -1 以下が目安)、\
-        short_term_lufs=1 秒ごとの短期ラウドネスの推移(展開・盛り上がりの確認)、\
-        plr_db=True Peak − 統合ラウドネス(小さいほど潰れている)、psr_min_db=いちばん詰まった所のピークと短期ラウドネスの差(実務の目安は 8 以上)、\
-        streaming(配信での音量の調整の予測)・stereo(広がり・相関・逆相)・tonal_balance(1/3 オクターブの釣り合い)の読み方は get_guide mix。\
-        【ミックスバランスの診断】per_track: true で各トラック(曲の中で聞こえるとおりにソロで鳴らす。マスターのエフェクトは外す)の loudness/band_energy/crest_factor_db/plr_db\
-        (クレスト・PLR が小さいほど潰れている。打楽器 15 以上・持続音 8〜12 がふつう、6 以下は潰れ気味)/sections(区間ごとの rms_db とクレスト)の一覧と、\
-        masking(トラック間の周波数のかぶり。心理音響モデル(広がり・純音か雑音か・聞こえる最小の音・直後の残り)で、\
-        track が masked_by に band_hz の帯域で time_ratio の時間覆われて聞こえない。band_share はその帯域が track の音に占める割合、\
-        suggest_cut_db は masked_by をその帯域でどれだけ下げれば聞こえてくるかの目安)が返る。\
-        かぶりは EQ・dynamic_eq(source に track を入れると、track が鳴る間だけ masked_by を下げる)で削る・パンで分ける・sidechain で解消する。\
-        目立たせたいトラック(リード/ボーカル的存在)は伴奏より 2〜4dB 上、\
-        同じ帯域に重心が密集していたら EQ で住み分け(片方の被り帯域を削る)か\
-        sidechain で空間を空ける。「あるトラックが埋もれる」相談ではまず per_track で全体像を見ること。"
+        description = "あなたの「耳」。曲を描き出して音響指標を返す(音声そのものは返らない)。編集 → analyze_audio → \
+        微調整のループで使う。返る主なもの: loudness_lufs・true_peak_dbtp、crest_factor_db・plr_db・\
+        psr_min_db(潰れ具合)、clipped・master_clip(振り切れ)、band_energy・tonal_balance・\
+        spectral_centroid_hz(音色の釣り合い)、stereo、short_term_lufs(盛り上がりの推移)、streaming(配信での音量の予測)。\
+        track_ids に 1 つだけ渡すと、そのトラックを単体で聴ける(曲の中で聞こえるとおり。マスターのエフェクトは \
+        master_fx: true のときだけ通す)。範囲は start_tick / end_tick。per_track: true で各トラックの要約と \
+        masking(どのトラックがどの帯域で覆われて聞こえないか)も返る。バランスの相談・「埋もれる」相談ではまずこれを見る。\
+        目安の値と直し方は get_guide mix。"
     )]
     async fn analyze_audio(&self, params: Parameters<AnalyzeAudioParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_audio");
@@ -5584,15 +5508,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "歪み・押さえ込みを数で確かめる(歪み系・コンプ・リミッタを掛けたあとに使う)。2 つを返す。\
-        impact: トラックをソロで、エフェクトありと全部外したものを描き出して比べる(loudness_change_db / crest_change_db=クレストの変化。\
-        −3 dB より下がるとピークが潰れている / attack_change_db=音の頭の強さの変化。−3 dB より下がると立ち上がりが丸く平ら / \
-        high_change_db=4 kHz 以上の量の変化。+3 dB を超えると歪みの倍音でざらつく・刺さる / flatness_change=雑音っぽさの変化。\
-        +0.05 を超えると濁っている / notes=分かったことの短い文)。\
-        probe: トラックのエフェクトの列(内蔵のもの)に試験の音を -30〜0 dBFS で通す(points: thd_pct=1 音の歪み率 / \
-        imd_pct=2 音〈440+554 Hz〉の相互変調。高いと和音・ベースの重なりが濁る / compression_db=小さい音に対する押さえ込み / \
-        even_minus_odd_db=偶数倍音−奇数倍音。プラスは温かい、マイナスは硬い)。どの大きさから歪む・潰れるかが分かるので、\
-        drive やゲインを決めるときに、トラックの実際のピーク(analyze_audio)と突き合わせる。和音のパートは imd_pct を低く保つ。"
+        description = "歪み・押さえ込みを数で確かめる(歪み系・コンプ・リミッタを掛けたあとに使う)。impact = \
+        エフェクトありと全部外した音の比較(crest_change_db・attack_change_db が −3 dB より下なら潰しすぎ、\
+        high_change_db が +3 dB を超えたらざらつき)。probe = 内蔵エフェクトの列に試験音を -30〜0 dBFS で通した歪み率・\
+        相互変調・押さえ込み。drive やゲインを決めるときに、トラックの実際のピークと突き合わせる。読み方は get_guide \
+        mix。"
     )]
     async fn check_distortion(&self, params: Parameters<CheckDistortionParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("check_distortion");
@@ -5637,10 +5557,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "畳み込みリバーブを足す。インパルス応答(IR: 実在の部屋・ホール・教会・スプリング・プレートなどの響きを録った音声)を\
-        プロジェクトに取り込み、トラック(省略でマスター)に convolution エフェクトを挿す(1 回の undo で戻せる)。\
-        本物の空間の質感が欲しいときに。複数のトラックで同じ響きを使うなら、バスに mix 1 で挿して set_send で送るのが軽い。\
-        つまみ(mix / wet_db / length)は set_param で変えられる。約 11ms 遅れる(エンジンが遅延補正する)。"
+        description = "インパルス応答(部屋・ホール・機材の響きを録った音声)を取り込み、トラック(省略でマスター)に畳み込みリバーブ \
+        convolution を挿す。本物の空間の質感が欲しいときに。複数のトラックで使うなら、バスに mix 1 で挿して set_send \
+        で送るのが軽い。つまみ(mix / wet_db / length)は set_param で変えられる。"
     )]
     async fn import_ir(
         &self,
@@ -5714,13 +5633,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "言葉で音を追い込む。トラックの内蔵エフェクトのつまみを、音色語(CLAP の辞書の語。英語か日本語)に\
-        近づく方へ自動で動かす(CMA-ES。音を実際に鳴らして CLAP で聴き比べる。音量はそろえて比べるので、大きくするだけでは近づかない)。\
-        使い方: 人間の「もっと暖かく・刺さらないように」を toward: [\"warm\"], away: [\"harsh\"] のような語に置き換え、\
-        先に必要なエフェクト(eq・compressor・reverb・width など)を add_effect で足してから呼ぶ。params で動かすつまみを絞ると速く確実。\
-        元のつまみから離れすぎないようにしてある。良くならなければ変えない。\
-        返り値: changes(変えたつまみの前後)、score_before / score_after(近づけたい語 − 遠ざけたい語の近さ。z 値)、\
-        toward / away(語ごとの前後)。分岐・合流のあるトラックと、音色語のモデル(CLAP)が無い環境では使えない。"
+        description = "言葉で音を追い込む。内蔵エフェクトのつまみを、音色語(CLAP の辞書の語)に近づく方へ、\
+        音量をそろえて聴き比べながら自動で動かす。「もっと暖かく・刺さらないように」なら toward: [\"warm\"], away: \
+        [\"harsh\"]。先に必要なエフェクト(eq など)を add_effect で足してから呼び、params で動かすつまみを絞ると速く確実。\
+        良くならなければ変えない。返り値: changes、score_before / score_after。エフェクトに分岐・合流のあるトラックと、\
+        音色語のモデル(CLAP)が無い環境では使えない。"
     )]
     async fn refine_by_words(
         &self,
@@ -5805,14 +5722,12 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "マスタリングの助手・参照曲に寄せる。曲を描き出して、マスターの最後に足す EQ → コンプ → (幅)→ リミッタ\
-        のつまみを決め、既定ではそのまま足す(1 回の undo で戻せる。apply: false なら案だけ)。\
-        reference_file があれば、その曲の音色の釣り合い(1/3 オクターブ)・左右の広がり・音量に寄せる。\
-        無ければ曲自身の出っ張り・へこみだけを均し、target(spotify -14 / youtube -14 / apple -16 / loud -9)の音量にする。\
-        True Peak は -1 dBTP 以下に保つ。曲が目標より大きければマスター音量で下げる。\
-        返り値: effects(足したエフェクトとつまみ)、master_volume_db、before / after / reference(ラウドネス・True Peak・PLR・\
-        傾き・広がり)、tonal_error_db(釣り合いの目標とのずれ。EQ の前と後)、notes(潰しすぎなどの注意)。\
-        仕上げの確認は compare_mix(checkpoint)で。音を大きくしすぎない(配信は正規化される)。"
+        description = "マスタリングする。曲を描き出して、マスターの最後に足す EQ → コンプ →(幅)→ リミッタのつまみを決め、\
+        既定ではそのまま足す(apply: false なら案だけ)。reference_file があれば、その曲の音色の釣り合い・広がり・\
+        音量に寄せる。無ければ曲自身の出っ張り・へこみだけを均し、target の音量にする。True Peak は -1 dBTP 以下に保つ。\
+        返り値: effects、master_volume_db、before / after / reference、tonal_error_db(釣り合いの目標とのずれ)、\
+        notes(潰しすぎなどの注意)。大きくしすぎない(配信は正規化される)。確認は compare_mix。詳しくは get_guide \
+        mastering。"
     )]
     async fn master_mix(
         &self,
@@ -5927,12 +5842,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ある時点からの修正をまとめて振り返る(直した後の確認)。「前」は checkpoint・before_entry・back で指定\
-        (省略で直前の 1 編集の前)。変わった範囲(トラック・小節)と、その周りの点検をまとめて返す: ほかのパートとの半音のぶつかり・\
-        調の外の音・前後の小節とのつなぎ目(跳躍・強さの段差)・直す前と同じ中身だった繰り返し(クリップ・同じ名前の区間)が古いまま・\
-        クリップからのはみ出し・音の数の増減(issues。warn は直す)。変わった範囲の和音(chords)と曲の調、\
-        構成の点検(critique_arrangement の warn のうち変わったトラックと曲全体のもの)。render: true で、変わった範囲を\
-        描き出してミックスも比べる(compare_mix と同じ指標)。修正の報告の前に呼び、checked と結果を添える。今のプロジェクトは変えない。"
+        description = "ある時点からの修正をまとめて振り返る(直した後、報告の前に呼ぶ。今のプロジェクトは変えない)。「前」は checkpoint・\
+        before_entry・back のどれか(省略で直前の 1 編集の前)。変わった範囲と、その周りの点検 issues(半音のぶつかり・\
+        調の外の音・前後とのつなぎ目・古いままの繰り返し・クリップからのはみ出し・音の数の増減。warn は直す)、\
+        範囲の和音と調、構成の点検を返す。render: true でミックスも比べる。checked と結果を報告に添える。"
     )]
     async fn review_edits(&self, params: Parameters<ReviewEditsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("review_edits");
@@ -6032,17 +5945,12 @@ impl GlauxServer {
         Ok(JsonText(v))
     }
 
-    #[tool(
-        description = "編集の前と後を、同じ条件でレンダして比べる(聴き比べ)。ミックスの編集が本当に良くなったかの確認に使う。\
-        「前」は checkpoint(名前)・before_entry(履歴エントリ ID の直前)・back(最新から n 個戻した所)のどれかで指定\
-        (省略で直前の 1 編集の前)。今のプロジェクトは変えない。\
-        【大事】人の耳は 0.5〜1dB 大きいだけで「良くなった」と感じる。loudness_diff_db が 0 でなければ、\
-        その差で良し悪しを決めないこと。tonal_balance(オクターブ帯域ごとの、それぞれ全体に対する dB。音量差の影響を受けない)・\
-        stereo・plr_db / psr_min_db(ダイナミクス)・loudness_range_lu で比べる。match_gain_db は後の方に掛けると前と同じ音量になる量。\
-        notes に目立つ違いの要約が入る。編集で音量まで変えたくなければ、音量(フェーダー・makeup)を match_gain_db の分だけ戻して\
-        もう一度比べるとよい。track_ids・start/end_tick は analyze_audio と同じ。\
-        単体と全体の両方を返す(in_mix / solo)。"
-    )]
+    #[tool(description = "編集の前と後を同じ条件で描き出して比べる。\
+        ミックスの編集が本当に良くなったかの確認に使う(今のプロジェクトは変えない)。「前」は checkpoint・before_entry・\
+        back のどれか(省略で直前の 1 編集の前)。【大事】人の耳は 0.5〜1dB 大きいだけで良く感じるので、loudness_diff_db \
+        ではなく tonal_balance・stereo・plr_db / psr_min_db・loudness_range_lu で良し悪しを決める。match_gain_db \
+        は後の音量を前とそろえる量。notes に目立つ違いの要約。全体(in_mix)と、変わったトラックの単体(solo)\
+        の両方を返す。")]
     async fn compare_mix(&self, params: Parameters<CompareMixParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("compare_mix");
         let p = params.0;
@@ -6174,13 +6082,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「音楽理論の目」。ノートデータからキーと小節ごとのコード進行を推定する\
-        (オーディオではなく記号的分析。ドラムトラックは自動で除外)。\
-        作曲・アレンジの前にまずこれで現状の調性を把握するとよい: \
-        メロディを足すときはキーのスケール音を基本に、ハモリ・ベースはその小節のコードトーンから選ぶ。\
-        confidence が低い小節は経過音が多いか複合和音なので鵜呑みにしない。\
-        out_of_key_ratio が高い(> 0.15)場合は転調や借用和音を含む可能性がある。\
-        すべて推定値であり、意図的な不協和・転調を「修正」しないこと。"
+        description = "ノートからキーと小節ごとのコード進行を推定する(ドラムは自動で除外)。作曲・アレンジの前に今の調を確かめ、\
+        足す音をキーの音階・その小節の和音から選ぶのに使う。confidence が低い小節は鵜呑みにしない。out_of_key_ratio が \
+        0.15 を超えるなら転調・借用和音かもしれない。推定なので、意図的な不協和・転調を「修正」しない。"
     )]
     async fn analyze_harmony(&self, params: Parameters<AnalyzeHarmonyParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_harmony");
@@ -6210,8 +6114,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「和声の耳」。パートどうしの音のぶつかりと耳ざわりな所を曲全体から探す(ドラム・ミュートは除く)。\
-        warn は直す(読み方は get_guide revise)。"
+        description = "パートどうしの音のぶつかりと耳ざわりな所を曲全体から探す(ドラム・ミュートは除く)。パートを足した・\
+        直した後に呼び、warn は直す。読み方は get_guide revise。"
     )]
     async fn check_clashes(&self, params: Parameters<CheckClashesParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("check_clashes");
@@ -6248,13 +6152,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「リズム感」。ノートの発音位置からグルーヴを推定する: \
-        swing_ratio(1.0=ストレート、1.33≈3 連シャッフル)/ grid(straight | triplet)/ \
-        syncopation(裏に乗る発音の割合)/ avg_deviation_ticks(グリッドからのずれ。\
-        0=機械的、15〜40≈ヒューマナイズ)/ density_per_bar。\
-        既存の曲にフレーズを足すときは、まずこれで「ノリ」を測り、\
-        同じスウィング・同じグリッドで書くこと(ストレートな曲に 3 連を混ぜない、逆も同様)。\
-        ドラムだけの track_ids 指定でビートのノリ、メロディだけ指定でフレージングのノリを個別に見られる。"
+        description = "ノートの位置からノリを推定する: swing_ratio(1.0 = ストレート、1.33 ≈ 3 連のハネ)/ grid(straight | triplet)/ \
+        syncopation(裏に乗る割合)/ avg_deviation_ticks(格子からのずれ。0 = 機械的、15〜40 ≈ 人らしい)/ density_per_bar。\
+        既存の曲にフレーズを足す前に測り、同じハネ・同じ格子で書く。track_ids でドラムだけ・旋律だけを個別に見られる。"
     )]
     async fn analyze_rhythm(&self, params: Parameters<AnalyzeRhythmParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_rhythm");
@@ -6283,9 +6183,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "編集履歴の一覧を返す(古い→新しい)。各エントリはコマンド本体を含まない軽量ビュー。\
-        author: \"ai\" で自分(AI)の過去の作業だけを振り返れる。前回確認済みの位置からは since に最後に見たエントリ ID を渡す。\
-        セッションをまたいでも履歴はプロジェクトに保存されている。"
+        description = "編集履歴の一覧を返す(古い→新しい。コマンド本体は含まない)。author: \"ai\" で自分の過去の作業だけ、since \
+        で前に見たエントリより後だけ。履歴はセッションをまたいで残る。"
     )]
     async fn get_history(&self, params: Parameters<GetHistoryParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_history");
@@ -6314,19 +6213,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "インストール済みの CLAP と VST3 のプラグイン(外部の音源・エフェクト)を一覧する。\
-        VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま。つまみの値は 0〜1 の正規化値。\
-        プリセットの一覧・読み込みは未対応)。\
-        音源(instrument: true)は set_device {track, device: {type: \"clap\", plugin_id}} でトラックの音源にできる\
-        (Surge XT・Vital・TAL-NoiseMaker などの本格的なシンセ)。音色の大枠はプラグイン自身の画面で人間が作るが、\
-        つまみは list_params {track_id, filter} で探して set_param {path: \"device/clap:<id>\"} で動かせ、\
-        set_automation_points の target にもできる(フィルタスイープ等)。\
-        エフェクト(effect: true。リバーブ・ディレイ・コーラス・マスタリング系など)は add_effect / add_master_effect の\
-        effect に {id, type: \"clap\", plugin_id} を渡してトラック・マスターのチェーンに挿せる(内蔵エフェクトと混ぜてよい。\
-        チェーンの順に通る)。つまみは list_params {track_id} の effects(path \"fx/<fx_id>/clap:<id>\")で見て set_param /\
-        set_master_param / set_automation_points で動かす。プリセットは list_plugin_presets / load_plugin_preset に fx_id。\
-        get_project では CLAP の状態(state)は省略表示になる。音源を差し替えるときは state を付けないこと。\
-        rescan: true でインストールし直したプラグインを探し直す。"
+        description = "インストール済みの CLAP / VST3 プラグインを一覧する(VST3 は plugin_id が \"vst3:<クラス ID>\"。使い方は CLAP \
+        と同じで type も \"clap\"。値は 0〜1 の正規化値で、プリセットは未対応)。音源(instrument: true)は set_device \
+        {track, device: {type: \"clap\", plugin_id}}、エフェクト(effect: true)は add_effect / add_master_effect の \
+        effect に {type: \"clap\", plugin_id}。音源を差し替えるときは state を付けない。つまみは list_params、使い方は \
+        get_guide clap。"
     )]
     async fn list_plugins(&self, params: Parameters<ListPluginsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_plugins");
@@ -6357,20 +6248,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「音色を聴き分ける耳」。1 つの音(単音のサンプル・音声クリップ・トラックの音源で鳴らした 1 音)を\
-        細かく数値化して返す。analyze_audio が曲全体の要約なのに対し、こちらは音色そのもの:\
-        envelope(attack_ms=立ち上がり 10→90%、decay_ms、sustain_db=持続レベル、release_ms、decays_continuously=減衰し続けるか、\
-        curve_db=音量の推移 20 点)/ pitch(f0・MIDI・ずれのセント・しゃくり glide_cents・ビブラートの速さと深さ・安定度。\
-        音程の無い音では null)/ spectrum(centroid=明るさ、flatness=ノイズっぽさ、rolloff、flux=変化の激しさ、\
-        centroid_start/mid/end と centroid_curve_hz=明るさの推移 → フィルタの開閉)/ harmonics(16 次までの倍音の振幅、\
-        odd_even_db=奇数倍音の多さ、slope_db_per_octave=倍音の減り方、inharmonicity=金属っぽさ、hnr_db=倍音とノイズの比、\
-        waveform_guess=sine/saw/square/triangle/noise/complex)/ labels(数値からの言葉の要約)/ \
-        words(音と言葉を結びつける学習済みモデル CLAP で「聴いた」印象。instrument=何の音らしいか、tone=明るさ・太さ、\
-        texture=質感、envelope=時間変化、movement=揺れ・動き、space=空間、mood=雰囲気。各 3 語、z は「その語としては\
-        珍しく当てはまる度合い」で 2 以上ならかなり、1 未満なら弱い。モデル未取得なら null)。\
-        対象は clip_id(音声クリップ)/ file(音声ファイルのパス)/ track_id(+ pitch / velocity / duration_ms。\
-        そのトラックの音源とエフェクトで 1 音鳴らす)のどれか 1 つ。\
-        使いどころ: 取り込んだサンプルがどんな音かを把握する、自分が作った音色と比べる(数値の差を見てつまみを直す)。"
+        description = "1 つの音(clip_id = 音声クリップ / file / track_id = そのトラックの音源とエフェクトで鳴らした 1 音、のどれか 1 \
+        つ)の音色を数値と言葉で返す: envelope(立ち上がり・減衰・持続)/ pitch / spectrum(明るさと時間変化)/ \
+        harmonics(倍音・波形の推定)/ labels / words(CLAP で聴いた印象)。サンプルがどんな音かを知る、\
+        作った音色を確かめるのに使う(曲全体は analyze_audio)。読み方は get_guide sound_match。"
     )]
     async fn analyze_sound(&self, params: Parameters<AnalyzeSoundParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_sound");
@@ -6397,13 +6278,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "2 つの音を比べる(A を基準に B がどう違うか)。distance(total / spectral=音色 / envelope=音量の時間変化。\
-        0.15 未満 ほぼ同じ、0.35 未満 よく似ている、0.7 未満 似ている部分がある、それ以上 かなり違う)、verdict、\
-        differences(明るさ・立ち上がり・減衰・長さ・ノイズっぽさ・倍音・音程・ビブラートの違いと、B を A に寄せる手がかり)、\
-        clap_similarity(CLAP で聴いた印象の近さ -1〜1。モデル取得済みのときだけ)。\
-        a / b はそれぞれ {clip_id} / {file} / {track_id, pitch, velocity, duration_ms} のどれか。\
-        使いどころ: サンプルに似せて音作りするとき、a = 目標のサンプル、b = 自分のトラックの音 にして、\
-        つまみを変えるたびに比べて distance が下がるか確かめる。"
+        description = "2 つの音を比べる(A を基準に B がどう違うか)。a / b はそれぞれ {clip_id} / {file} / {track_id, pitch, velocity, \
+        duration_ms} のどれか。distance.total は 0.15 未満 = ほぼ同じ、0.35 未満 = よく似ている、0.7 以上 = かなり違う。\
+        differences に違いと B を A に寄せる手がかり。似せる音作りでは a = 目標、b = 自分のトラックにし、\
+        つまみを変えるたびに distance が下がるか確かめる。"
     )]
     async fn compare_sounds(&self, params: Parameters<CompareSoundsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("compare_sounds");
@@ -6423,18 +6301,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "目標の音(音声クリップ・音声ファイル)に似せて、MIDI トラックの内蔵シンセのつまみを自動で合わせる\
-        (CMA-ES という進化的な探索で数百〜数千通り試す。既定 20 秒以内)。instrument: auto(既定)は subtractive(減算式:\
-        波形・カットオフ・レゾナンス・ADSR・フィルターエンベロープ・ユニゾン等)と fm(FM: 周波数比・変調の深さとその減衰・\
-        フィードバック・ADSR。エレピ・ベル・金属的な音)と wavetable(テーブル 5 種・position とその掃引・カットオフ・ADSR・\
-        ユニゾン。母音のような音・シンクのギラつき・パルス)を探して最も近いものを採る。reverb: true でリバーブの量と広さも探し、\
-        効きがあればトラックにリバーブを足す。結果は 1 回の履歴として残る(undo で戻せる)。\
-        返り値: instrument(採った音源)、params(合わせたつまみ)、reverb(mix / size)、pitch(目標の音の高さ)、\
-        distance(0.15 未満 ほぼ同じ … 0.7 以上 かなり違う)、initial_distance(探索前)、variants_tried(試した候補と距離)、\
-        verified_distance(トラックのエフェクトも通して鳴らした音と目標の距離)。\
-        内蔵シンセで作れない音(生楽器・サンプル特有の質感)は近づくが一致はしない。そのときは\
-        compare_sounds の differences を見てエフェクトを足すか、CLAP プラグインで find_similar_presets → refine_plugin_params。\
-        トラックの音源が内蔵の subtractive / fm / wavetable 以外なら replace_device: true が必要。"
+        description = "目標の音(音声クリップ・音声ファイル)に似せて、MIDI トラックの内蔵シンセ(subtractive / fm / wavetable。auto \
+        は最も近いものを採る)のつまみを自動で合わせる(20〜30 秒)。reverb: true でリバーブも探す。返り値: instrument・\
+        params・distance(compare_sounds と同じ目安)・verified_distance(トラックのエフェクトも通した距離)・\
+        variants_tried。生楽器・サンプル特有の質感は近づくが一致しない(続け方は get_guide sound_match)。音源がこの 3 \
+        つ以外のトラックでは replace_device: true が必要。"
     )]
     async fn match_sound(
         &self,
@@ -6561,13 +6432,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "目標の音(音声クリップ・音声ファイル)に近い CLAP プラグイン(例 Surge XT)のプリセットを探す。\
-        プリセットを 1 音ずつ鳴らした索引(設定フォルダにキャッシュ。初回は数千個で数分かかるので index_seconds で区切って\
-        作り足し、続きは次の呼び出しで)から、音色の要約と CLAP の印象の近さで候補を絞り、目標と同じ高さ・長さで鳴らし直して\
-        距離で並べる。返り値: results(id・name・category・distance(0.15 未満 ほぼ同じ … 0.7 以上 かなり違う)・\
-        clap_similarity)、index(total / indexed。indexed < total なら未索引のプリセットはまだ探していない)。\
-        category で絞ると速い。気に入った候補は load_plugin_preset(id)で読み込み、list_params のつまみや\
-        compare_sounds で詰める。内蔵シンセで作れる音なら match_sound の方が速い。"
+        description = "目標の音(音声クリップ・音声ファイル)に近い CLAP プラグインのプリセットを探す。プリセットを 1 \
+        音ずつ鳴らした索引を使う(初回は数分かかるので index_seconds で区切って作り足す。indexed < total なら、\
+        まだ探していないプリセットがある)。category で絞ると速い。候補は load_plugin_preset(id)で読み込み、\
+        refine_plugin_params・compare_sounds で詰める。内蔵シンセで作れる音なら match_sound が速い。"
     )]
     async fn find_similar_presets(
         &self,
@@ -6607,12 +6475,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "CLAP 音源(例 Surge XT)のつまみを目標の音(音声クリップ・音声ファイル)に自動で合わせる(CMA-ES、既定 20 秒)。\
-        今の音色(読み込んだプリセットと上書き値)から出発して、params(名前の部分一致)か自動で選んだ主要なつまみ\
-        (フィルターのカットオフ・レゾナンス・エンベロープ量、アンプの ADSR 等)を動かし、変わったつまみを set_param の\
-        まとめ 1 回として書く(undo で戻せる)。返り値: changed(つまみごとの before / after)、initial_distance → distance、\
-        verdict。使い方: find_similar_presets で近いプリセットを探して load_plugin_preset → これで詰める。\
-        LFO のテンポ同期・モジュレーションの割り当てなど、つまみとして公開されていない部分は変えられない。"
+        description = "CLAP 音源のつまみを目標の音に自動で合わせる(既定 20 秒)。今の音色から出発して、params(名前の部分一致)\
+        か自動で選んだ主なつまみを動かす。find_similar_presets → load_plugin_preset の後に詰めるのに使う。返り値: \
+        changed・initial_distance → distance・verdict。つまみとして公開されていない設定(LFO のテンポ同期・\
+        モジュレーションの割り当て)は変えられない。"
     )]
     async fn refine_plugin_params(
         &self,
@@ -6673,9 +6539,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "あなたの「拍を感じる耳」。音声(音声クリップ・音声ファイル)のビート・小節頭・テンポを学習済みモデル(Beat This!)で\
-        推定する(bpm・半分 / 倍の候補・テンポの揺れ・拍子・最初の小節頭・beats / downbeats)。対象は clip_id か file。\
-        取り込んだ音声を曲のテンポに合わせる・ループの頭をそろえるのに使う(読み方は get_guide reference)。"
+        description = "音声(clip_id か file)のテンポ・拍・小節頭・拍子を推定する(半分 / 倍の候補とテンポの揺れも)。\
+        取り込んだ音声を曲のテンポに合わせる・ループの頭をそろえるのに使う。読み方は get_guide reference。"
     )]
     async fn analyze_beats(&self, params: Parameters<AnalyzeBeatsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_beats");
@@ -6700,9 +6565,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "参考曲(音声ファイル・音声クリップ)の構成を解析する: 小節に区切り、似かたから区間の境目と繰り返し(A・B・C…)、\
-        役割(イントロ・A メロ・サビなど)、区間ごとの音量・明るさ・和音の目安、テンポ・拍子・調。対象は clip_id か file。\
-        構成と起伏だけを写し、メロディや音は写さない。読み方は get_guide reference。"
+        description = "参考曲(clip_id か file)の構成を解析する: 区間の境目と繰り返し(A・B・C…)、役割(イントロ・サビなど)、\
+        区間ごとの音量・明るさ・和音の目安、テンポ・拍子・調。構成と起伏だけを写し、メロディや音は写さない。読み方は \
+        get_guide reference。"
     )]
     async fn analyze_reference(&self, params: Parameters<AnalyzeBeatsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("analyze_reference");
@@ -6726,9 +6591,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "参考曲(音声ファイル・音声クリップ)の骨組みを読む: テンポの変化(tempo_map)・拍子・最初の小節頭・\
-        チューニングのずれ・調・小節ごとの和音(転回形まで)・ノリ(groove: ハネ・揺れ・細かさ・密度)。対象は clip_id か file。\
-        言葉で伝えきれない感じを数で読む。読み方と使い方は get_guide reference(旋律や和音の並びはそのまま写さない)。"
+        description = "参考曲(clip_id か file)の骨組みを数で読む: テンポの変化・拍子・最初の小節頭・チューニングのずれ・調・\
+        小節ごとの和音・ノリ(groove: ハネ・揺れ・密度)。旋律や和音の並びはそのまま写さない。読み方と使い方は get_guide \
+        reference。"
     )]
     async fn analyze_reference_skeleton(
         &self,
@@ -6760,8 +6625,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "参考曲(参考曲のトラックの音声クリップ)からパートを音符に起こしてトラックにする。曲のテンポ・拍子を参考曲の格子にして\
-        区間の印も置く(履歴 1 件、取り消し可)。人が起こすよう頼んだときだけ使う。使い方は get_guide reference。\
+        description = "参考曲(参考曲のトラックの音声クリップ)からパートを音符に起こしてトラックにする。曲のテンポ・\
+        拍子を参考曲の格子にして区間の印も置く。人が起こすよう頼んだときだけ使う。使い方は get_guide reference。\
         開発中の実験的な機能で、テンポ・和音・音符に間違いが多い(結果を伝えるときはそう添える)。"
     )]
     async fn transcribe_reference(
@@ -6863,9 +6728,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "自分の曲を参考曲(音声ファイル・音声クリップ)と同じ条件で測って比べる: 音量・音色の釣り合い(音量をそろえて)・\
-        広がり・ダイナミクス・ノリ。before = 参考曲、after = 自分の曲。範囲は ref_start_sec / ref_end_sec と start_tick / end_tick。\
-        読み方は get_guide reference。"
+        description = "自分の曲を参考曲(clip_id か file)と同じ条件で測って比べる: 音量・音色の釣り合い・広がり・ダイナミクス・ノリ。\
+        before = 参考曲、after = 自分の曲。サビどうしなど同じ役割の区間を ref_start_sec / ref_end_sec と start_tick / \
+        end_tick で選ぶと確か。読み方は get_guide reference。"
     )]
     async fn compare_with_reference(
         &self,
@@ -6933,14 +6798,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "CLAP プラグイン(例 Surge XT。音源なら track_id、エフェクトなら fx_id)のプリセット(作り込まれた音色)を一覧する。\
-        プリセットを公開していないプラグインもある(例 Surge XT Effects は 0 件)。そのときは人間にプラグインの画面の\
-        プリセットメニューから選んでもらうか、list_params のつまみで作る。\
-        filter(名前・カテゴリ・作者の部分一致、例 \"pad\" / \"bass\")や category(フォルダ名、例 \"Pads\")で絞り込む。\
-        返り値の categories でどんな系統があるか分かる。current_preset は今読み込まれているプリセット名。\
-        プリセットにはつまみとして公開されていない設定(LFO のテンポ同期、モジュレーションの割り当て、\
-        内蔵エフェクト)も入っているので、ポンピングやゲートのような動きのある音は、まずそれらしい\
-        プリセットを探して load_plugin_preset で読み込み、list_params のつまみで微調整するのが近道。"
+        description = "CLAP プラグイン(音源なら track_id、エフェクトなら fx_id)のプリセットを一覧する。filter・category(返り値の \
+        categories から)で絞る。つまみに出ない設定(LFO のテンポ同期・モジュレーション)も入っているので、\
+        動きのある音はまずここから探して load_plugin_preset で読み込む。0 件(公開していないプラグイン)なら、\
+        人にプラグインの画面で選んでもらうか、つまみで作る。"
     )]
     async fn list_plugin_presets(&self, params: Parameters<ListPluginPresetsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_plugin_presets");
@@ -6963,9 +6824,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "CLAP プラグイン(音源なら track_id、エフェクトなら fx_id)にプリセットを読み込む(音色が丸ごと入れ替わる。履歴 1 件、取り消し可)。\
-        preset は list_plugin_presets の id。set_param で上書きしていたつまみの値は消える(プリセットの値になる)。\
-        読み込み後は list_params で主なつまみ(cutoff・attack など)を確認し、必要なら微調整すること。"
+        description = "CLAP プラグイン(音源なら track_id、エフェクトなら fx_id)にプリセットを読み込む。音色が丸ごと入れ替わり、\
+        set_param で上書きしていた値は消える。読み込み後は list_params で主なつまみを確かめ、必要なら微調整する。"
     )]
     async fn load_plugin_preset(
         &self,
@@ -6990,13 +6850,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "SoundFont ライブラリを一覧する。引数なしで .sf2 ファイル一覧、\
-        file を指定するとそのフォントのプリセット一覧(bank / preset / 名前)。\
-        ピアノ・ストリングス・ブラスなど本物っぽい楽器一式が欲しいときは、まずここを確認して\
-        set_soundfont_instrument で設定する。ライブラリフォルダに .sf2 が無い場合は、\
-        ユーザーに、アプリの設定 → 表示 →「はじめの確認」の「GM 音源を取得」(GeneralUser GS)で入れられることを案内する。        引数なしの結果には SFZ の楽器(`sfz`。SFZ ライブラリフォルダ内の .sfz。サブフォルダ込みの相対パス)と、\
-        取得できる無料の SFZ 音源(`packs`。ピアノ・エレピ・ドラム・ベース・ギター・チェロ・サックス・フルート)も入る。\
-        installed が false の音源が欲しいときは、ユーザーに「音源を選ぶ →『SoundFont・SFZ』の無料の音源から取得」を案内する(AI からは取得しない)。"
+        description = "SoundFont ライブラリを一覧する。引数なしで .sf2 の一覧と SFZ の楽器(sfz)・取得できる無料の SFZ 音源(packs)、\
+        file を渡すとそのプリセット一覧(bank / preset / 名前)。ピアノ・ストリングス・\
+        ブラスなど本物っぽい楽器が欲しいときは、まずここを見て set_soundfont_instrument で設定する。.sf2 が無い・packs \
+        が installed: false のときは、AI からは取得せず、ユーザーに画面での入れ方を案内する(get_guide instruments)。"
     )]
     async fn list_soundfonts(&self, params: Parameters<ListSoundfontsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_soundfonts");
@@ -7031,14 +6888,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックの音源を SoundFont のプリセットにする(sf2 マルチサンプラー)。\
-        soundfont / bank / preset は list_soundfonts で確認したものを渡す。\
-        GM 配列の目安: 0=ピアノ, 24=ギター(ナイロン), 25(スチール), 30(歪みギター), \
-        32〜39=ベース, 40=バイオリン, 48=ストリングス, 56=トランペット, 73=フルート。\
-        ドラムは bank 128。SFZ の楽器にするときは soundfont / bank / preset の代わりに sfz を渡す\
-        (ラウンドロビン・ハイハットのチョークも鳴る)。SFZ の音源の調整つまみ(マイクの混ぜ方・スネアの snap など。\
-        返り値の controls に CC 番号・名前・既定値)は sfz_cc で上書きする(sfz を省くと今の SFZ のつまみだけ変える)。\
-        設定は undo で戻せる。"
+        description = "トラックの音源を SoundFont のプリセットか SFZ の楽器にする(list_soundfonts で確かめたものを渡す)。GM の目安: 0 \
+        = ピアノ、24 / 25 = ギター(ナイロン / スチール)、30 = 歪みギター、32〜39 = ベース、40 = バイオリン、48 = \
+        ストリングス、56 = トランペット、73 = フルート。ドラムは bank 128。SFZ は soundfont / bank / preset の代わりに \
+        sfz を渡し、返り値の controls(調整つまみ)を sfz_cc で上書きする(sfz を省くと今の SFZ のつまみだけ変える)。"
     )]
     async fn set_soundfont_instrument(
         &self,
@@ -7183,13 +7036,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "WAV ファイルをプロジェクトに取り込み、トラックの音源を sampler にする。\
-        サンプルは内容ハッシュ名で <プロジェクト>/audio/ にコピーされ、ノートは root からの\
-        ピッチ変換で再生される(実録の質感が欲しいときに使う)。\
-        音程のある素材は root にサンプルの実音を指定すること(例: A3 の単音ギターなら 57)。\
-        instrument: \"granular\" にすると、素材から粒を切り出して重ねるグラニュラー音源にする(声・環境音から\
-        パッド・きらめき・時間を止めた音。つまみは position・grain_ms・density・spray_ms・scan など)。\
-        取り込み + 音源設定は 1 Batch = 1 回の undo で戻せる。"
+        description = "音声ファイルを取り込み、トラックの音源を sampler にする(ノートは root からのピッチ変換で鳴る。\
+        実録の質感が欲しいときに)。音程のある素材は root にサンプルの実音を指定する(例: A3 の単音ギターなら 57)。\
+        instrument: \"granular\" で、素材から粒を切り出して重ねるグラニュラー音源にする(声・環境音からパッド・きらめき)。\
+        そのまま鳴らす音声は import_audio_clip。"
     )]
     async fn import_sample(
         &self,
@@ -7280,12 +7130,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音声ファイルからウェーブテーブルを作り、トラックの音源(内蔵 wavetable)の table にする。\
-        声・楽器の 1 音・シンセの音なら、音の高さを見つけて頭から終わりまで frames 箇所(既定 16)で 1 周期ずつ切り出す\
-        (時間とともに変わる音色を position で行き来できる。position 0 が頭、1 が終わり。pos_env・LFO で動かすと\
-        しゃべる・うねる音)。長さが 2048 の倍数の WAV は配布形式のテーブル(1 周期 2048 点の並び)としてそのまま使う。\
-        どの高さで弾いても折り返さない(倍音を間引いた版を作る)。音源がすでに wavetable なら他のつまみはそのまま。\
-        取り込み + 音源設定は 1 回の undo で戻せる。打楽器・雑音のように高さの無い素材は 2048 点ずつ切るだけ(ざらついた音)。"
+        description = "音声ファイルからウェーブテーブルを作り、トラックの内蔵 wavetable 音源の table にする。声・楽器の 1 音・\
+        シンセの音から frames 枚を切り出し、時間とともに変わる音色を position(0 = 頭、1 = 終わり)で行き来できる。1 周期 \
+        2048 点の配布形式の WAV はそのまま使う。高さの無い素材(打楽器・雑音)はざらついた音になる。加工するなら \
+        make_wavetable。"
     )]
     async fn import_wavetable(
         &self,
@@ -7366,18 +7214,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ウェーブテーブルを作り込んで、トラックの音源(内蔵 wavetable)の table にする。source(元)から作り、\
-        edits(加工の手順)を順に当てる。元: 定番の変化 {kind: \"shape\", name}(sine_to_saw・pwm・sync・fm・vowels・growl・fold・\
-        harmonic_sweep・digital など)、倍音の設計図 {kind: \"harmonics\", keys: [{pos, amps}]}(位置ごとの倍音の振幅。間は補間)、\
-        数式 {kind: \"expr\", formula}、音声 {kind: \"audio\", path}、棚 {kind: \"library\", name}、\
-        今の作り方から続ける {kind: \"recipe\"}(人が音色エディタで描いた形・加工を残して足す。人が作り込んだテーブルはこれで直す)。\
-        keys で波形を点の並びか倍音で描ける。\
-        加工: tilt・odd_even・band / lowpass(倍音の帯)・saturate / fold・formant_shift・spectral_blur・phase_distort・sync・\
-        phase(align で枚数の間をそろえる)・smooth・resize / select / reverse・mix / concat・normalize / remove_dc。\
-        fade: [a, b] で位置ごとの効き方。\
-        結果の summary(位置ごとの明るさ・倍音の数・変わり方・注意)で仕上がりを確かめ、気になれば source: recipe でさらに直す。\
-        作り方の手順は素材の隣に残り、save_as で全プロジェクト共通の棚にも置ける。1 回の undo で戻る。\
-        鳴らすときの変形(warp: bend / squeeze / sync / mirror / quantize / fm と warp_amount)は set_param で別に。"
+        description = "ウェーブテーブルを作り込み、トラックの内蔵 wavetable 音源の table にする。source(元: 定番の変化・倍音の設計図・\
+        数式・音声・棚・今の作り方)に、keys(手で描く波形)と edits(加工の手順)を順に当てる。結果の \
+        summary(位置ごとの明るさ・倍音の数・注意)で仕上がりを確かめる。直すとき・人が作り込んだテーブルを変えるときは \
+        source: {kind: \"recipe\"}(描いた形と加工を残して足す)。save_as で棚にも置く。作り方の例は get_guide \
+        instruments。"
     )]
     async fn make_wavetable(
         &self,
@@ -7503,10 +7344,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ウェーブテーブルの中身を数値で要約する(耳の代わりに仕上がりを確かめる): 位置ごとの音量・明るさ(倍音の重心)・\
-        倍音の数・奇数倍音の割合・前の枚からの変わり方、明るさの幅、急に変わる所、直流、言葉の注意(notes)。\
-        track_id でその音源の今のテーブル、library で棚のもの。作り方の手順が残っていれば recipe も返す。\
-        定番の変化の一覧(shapes)も返す。"
+        description = "ウェーブテーブルの中身を数値で要約する(耳の代わりに仕上がりを確かめる): 位置ごとの音量・明るさ・倍音の数・\
+        前の枚からの変わり方、急に変わる所、注意(notes)、作り方の手順(recipe)。track_id でその音源の今のテーブル、\
+        library で棚のもの。定番の変化の一覧(shapes)も返す。"
     )]
     async fn describe_wavetable(&self, params: Parameters<DescribeWavetableParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("describe_wavetable");
@@ -7553,10 +7393,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ウェーブテーブルの棚(全プロジェクト共通): action = list(一覧)/ save(track_id の今のテーブルを name で置く)/ \
-        load(name をトラックの音源のテーブルにする。1 回の undo で戻る)/ delete(name を消す)/ \
-        export(track_id の今のテーブルか name の棚のものを path に WAV で書き出す。1 周期 2048 点の配布形式で Serum などでも読める)。\
-        棚の置き場に配布のテーブル(2048 点の倍数の WAV)を置けば、そのまま一覧に並ぶ。"
+        description = "ウェーブテーブルの棚(全プロジェクト共通): list / save(track_id の今のテーブルを name で置く)/ load(name \
+        をトラックの音源のテーブルにする)/ delete / export(WAV に書き出す。配布形式なので Serum などでも読める)。"
     )]
     async fn wavetable_library(
         &self,
@@ -7665,12 +7503,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音声ファイル(WAV / MP3 / FLAC / OGG / M4A)を音声クリップとして音声トラック(kind: \"audio\")に置く。\
-        ボーカル・実録ギター・ループ素材など「そのまま鳴らす」音声はこれ(音程を付けて\
-        鳴らしたいワンショットは import_sample でサンプラー音源にする)。\
-        クリップ長は WAV の秒数をその位置のテンポで tick に換算。元の速度で再生される\
-        (テンポ追従ストレッチは未対応)。ファイルはプロジェクトの audio/ にコピーされる。\
-        音声トラックがなければ先に apply_commands の add_track(kind: \"audio\")で作る。"
+        description = "音声ファイル(WAV / MP3 / FLAC / OGG / M4A)を音声クリップとして音声トラック(kind: \"audio\")に置く。ボーカル・\
+        実録ギター・ループ素材など「そのまま鳴らす」音声はこれ(鍵盤で弾くワンショットは import_sample)。\
+        元の速度で鳴る(曲のテンポに合わせるなら、置いた後に set_clip_stretch)。音声トラックがなければ先に \
+        apply_commands の add_track で作る。"
     )]
     async fn import_audio_clip(
         &self,
@@ -7718,13 +7554,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音声クリップを譜起こしして、同じ位置・長さの MIDI クリップを作る(履歴 1 件)。\
-        mode: \"melody\"(既定)は鼻歌・歌・単音のギター等の**単旋律**向け、\
-        mode: \"poly\" はピアノ・ギターの**和音**や伴奏入りの素材向け(学習済みモデル basic-pitch。\
-        倍音を別の音と取り違えることがあるので、結果は analyze_harmony と照らして整える)。ドラムは対象外。\
-        人間が ⏺ で鼻歌を録音したら、これで MIDI にしてから analyze_harmony でキーを確認し、\
-        オクターブ誤検出(前後と 12 半音ずれた短い音)や外れた音を update_notes で整える、が定石。\
-        結果には note_count と、新設した場合の track_id が入る。"
+        description = "音声クリップを譜起こしして、同じ位置・長さの MIDI クリップを作る。mode: \"melody\"(既定。鼻歌・歌・単音)\
+        / \"poly\"(ピアノ・ギターの和音や伴奏入り)。ドラムは対象外。起こした後は analyze_harmony でキーを確かめ、\
+        オクターブの誤検出や外れた音を整える(get_guide audio)。"
     )]
     async fn transcribe_audio(
         &self,
@@ -7778,12 +7610,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音声クリップをパート(ステム)に分離し、パートごとの音声トラック(元トラックの直後)に \
-        同じ位置・長さで置く。元のトラックはミュートする(履歴 1 件、取り消しで全部戻る)。\
-        method: \"builtin\"(既定)= 打楽器 / 音程楽器 の 2 つ、\"demucs\" = ボーカル / ドラム / ベース / その他 \
-        の 4 つ(外部ツール Demucs が必要。無ければエラーで案内が返る)。\
-        使いどころ: 取り込んだ曲のベースだけ聴いて譜起こしする(分離 → transcribe_audio)、\
-        ドラムだけ差し替える、ボーカルを抜いてオケにする、など。結果には作ったトラックの一覧が入る。"
+        description = "音声クリップをパートに分け、パートごとの音声トラックを同じ位置・長さで直後に置く(元のトラックはミュート)。\
+        method: \"builtin\"(既定。打楽器 / 音程楽器)/ \"demucs\"(ボーカル / ドラム / ベース / その他。\
+        外部ツールが必要で、無ければエラーで案内が返る)。ベースだけ分けて譜起こし、ボーカルを抜いてオケにする、などに。"
     )]
     async fn separate_audio(
         &self,
@@ -7830,9 +7659,8 @@ impl GlauxServer {
     // 曲プロジェクトをまたいで再利用する。
 
     #[tool(
-        description = "保存済みの音色プリセット一覧を返す(名前・説明・音源・エフェクト構成)。\
-        プリセットは全プロジェクト共通のライブラリ。音作りを頼まれたら、まずここに\
-        使える音がないか確認するとよい。"
+        description = "保存済みの音色プリセット(音源 + エフェクト一式。全プロジェクト共通)を一覧する。音作りを頼まれたら、\
+        まず使える音がないかここを見る。"
     )]
     async fn list_presets(&self) -> ToolResult {
         let _activity = self.handle.begin_activity("list_presets");
@@ -7844,10 +7672,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックの現在の音(音源のパラメータ + エフェクトチェーン + 重ねた層 + マクロ)を\
-        名前を付けてプリセット保存する。良い音ができたら保存しておくと、別の曲でも\
-        load_preset で呼び出せる。description には用途と音の特徴を書くこと\
-        (後で一覧から選ぶときの手掛かりになる)。"
+        description = "トラックの今の音(音源 + エフェクト + 層 + マクロ)を名前を付けてプリセットに保存する。別の曲でも load_preset \
+        で呼び出せる。description に用途と音の特徴を書く(後で選ぶ手掛かりになる)。"
     )]
     async fn save_preset(&self, params: Parameters<SavePresetParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("save_preset");
@@ -7876,9 +7702,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "プリセットをトラックに適用する。音源を差し替え、既存のエフェクト\
-        チェーンをプリセットの内容で置き換える(1 回の undo でまとめて戻せる)。\
-        適用後に微調整するときは list_params で現在値を確認してから set_param。"
+        description = "プリセットをトラックに適用する(音源を差し替え、エフェクトチェーンもプリセットの内容で置き換える)。微調整は \
+        list_params で現在値を見てから set_param。"
     )]
     async fn load_preset(
         &self,
@@ -7910,8 +7735,7 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "プリセットをライブラリから削除する(元に戻せない。undo の対象外)。\
-        ユーザーに頼まれたときだけ使うこと。"
+        description = "プリセットをライブラリから削除する(undo できない)。ユーザーに頼まれたときだけ使う。"
     )]
     async fn delete_preset(&self, params: Parameters<DeletePresetParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("delete_preset");
@@ -7924,9 +7748,8 @@ impl GlauxServer {
     // エフェクト 1 つ分(種類 + パラメータ + メモ)を曲をまたいで使い回す。
 
     #[tool(
-        description = "保存済みのエフェクトのプリセット一覧を返す(名前・種類・メモ・保存元のトラック名)。\
-        音色のプリセット(list_presets。音源 + エフェクト一式)とは別の、エフェクト 1 つ分のライブラリ。\
-        エフェクトを足す前に、使える設定がないかここを確認するとよい。"
+        description = "保存済みのエフェクトのプリセット(エフェクト 1 つ分。音色のプリセットとは別)を一覧する。エフェクトを足す前に、\
+        使える設定がないかここを見る。"
     )]
     async fn list_effect_presets(&self) -> ToolResult {
         let _activity = self.handle.begin_activity("list_effect_presets");
@@ -7936,8 +7759,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラック(またはマスター)のエフェクト 1 つを、名前を付けてエフェクトのプリセットに保存する。\
-        別のトラックや曲でも load_effect_preset で呼び出せる。note には音の特徴と用途を書くこと。"
+        description = "トラック(またはマスター)のエフェクト 1 つを、名前を付けてプリセットに保存する。別の曲でも load_effect_preset \
+        で呼び出せる。note に音の特徴と用途を書く。"
     )]
     async fn save_effect_preset(&self, params: Parameters<SaveEffectPresetParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("save_effect_preset");
@@ -7961,9 +7784,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "エフェクトのプリセットをトラック(またはマスター)に足す。表示名はプリセット名になる。\
-        parked: true なら鳴らさずに「外してある」状態で置く。足した後に微調整するときは list_params で\
-        現在値を確認してから set_param。"
+        description = "エフェクトのプリセットをトラック(またはマスター)に足す。parked: true なら鳴らさずに「外してある」状態で置く。\
+        微調整は list_params で現在値を見てから set_param。"
     )]
     async fn load_effect_preset(
         &self,
@@ -7997,8 +7819,7 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "エフェクトのプリセットをライブラリから削除する(元に戻せない。undo の対象外)。\
-        ユーザーに頼まれたときだけ使うこと。"
+        description = "エフェクトのプリセットをライブラリから削除する(undo できない)。ユーザーに頼まれたときだけ使う。"
     )]
     async fn delete_effect_preset(&self, params: Parameters<DeletePresetParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("delete_effect_preset");
@@ -8008,16 +7829,13 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲の作り方の工程・旋律・グルーブ・構成・音作り・ジャンル・奏法・ミックス・マスタリング・音声素材・似た音作り・CLAP の定石を読む。\
-        topic: workflow(曲を作る工程と点検表。曲を作るときは最初に読む)/ melody(旋律の工程・良い旋律の性質・ジャンルの語法)/ groove(グルーブの型・前ノリ後ノリ・ゴースト・オートメーションの形)/\
-        arrangement(区間の役割・対比・密度の階段・周波数の席・緊張と解放・変わり目)/\
-        instruments(音源の選び方・エレキギター・SoundFont)/ sound_design(役割ごとの作り方・重ね方・歪みの使い分けと確かめ方)/\
-        genres(テンポ・ドラムの型・進行・ベース・構成・EDM の音作り)/\
-        expression(奏法・レガート・ポルタメント・ピッチカーブ)/ mix(エフェクト・バス・バランス・オートメーション)/\
-        mastering(音量・ピーク・潰し具合・釣り合いの仕上げ)/\
-        audio(音声素材・分離・譜起こし・テンポ追従)/ reference(参考曲を読む・近づける)/ sound_match(似た音を作る)/ clap(プラグイン)。\
-        user: で始まるトピックはユーザーが設定フォルダの guides に書いた定石(*.md)で、一覧にあればその分野の作業の前に必ず読み、組み込みの定石より優先する。\
-        省略で一覧。その分野の作業を始める前に読むと、道具の選び方と値の目安が分かる。"
+        description = "作業の定石・手順・測定値の読み方を読む。その分野の作業を始める前に読む(曲を作るときは最初に workflow)。topic: \
+        commands(apply_commands の書き方)/ workflow(曲を作る工程と点検表)/ revise(直し方・案の出し方)/ melody / \
+        groove(ノリ・変拍子・動き)/ arrangement(構成と展開)/ instruments(音源の選び方)/ sound_design(音作り)/ genres / \
+        expression(奏法と表情)/ mix(エフェクト・バランス・解析の読み方)/ mastering / audio(音声・MIDI・\
+        譜面の取り込みと書き出し)/ reference(参考曲)/ sound_match(似た音)/ clap(プラグイン)。user: \
+        で始まるトピックはユーザーが書いた定石で、一覧にあればその分野の作業の前に必ず読み、組み込みの定石より優先する。\
+        省略で一覧。"
     )]
     async fn get_guide(&self, params: Parameters<GetGuideParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_guide");
@@ -8054,10 +7872,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "前回見た位置からの変更を要約する(get_project を読み直して自分で比べずに済む)。\
-        since に最後に見た履歴エントリ ID(apply_commands の entry_id など)を渡す。author: \"human\" で人間の編集だけ。\
-        返り値 clips にクリップごとのノートの追加・削除・変更の数と ID(多いときは最新 30 個)、tracks / effects に\
-        操作の種類、global にテンポ・拍子・セクション・マスターの操作。詳しい中身は get_project(clip_ids)で読む。"
+        description = "前に見た位置からの変更を要約する(get_project を読み直して比べずに済む)。since に最後に見た履歴エントリ \
+        ID(apply_commands の entry_id など)を渡す。返り値 clips にクリップごとのノートの追加・削除・変更の数と ID(最新 \
+        30 個まで)、tracks / effects に操作の種類、global にテンポ・拍子・セクション・マスターの操作。中身は \
+        get_project(clip_ids)で読む。"
     )]
     async fn get_changes(&self, params: Parameters<GetChangesParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_changes");
@@ -8094,9 +7912,8 @@ impl GlauxServer {
     // クリップ・ノートを 1 つずつ組み立てずに済むよう、サーバー側で絶対値のコマンド列を作る(Batch 1 件)。
 
     #[tool(
-        description = "クリップを複製する(新しい ID。ノートの ID も振り直す)。1 回の undo で戻る。\
-        to_tick(最初のクリップの置き場所)か offset_ticks(元からのずらし量)で位置を指定。両方省略すると、\
-        選んだクリップの範囲の直後に続けて置く(「サビをもう 1 回」は、サビのクリップを全トラックぶん渡すだけ)。\
+        description = "クリップを複製する(ID は振り直す)。to_tick(最初のクリップの置き場所)か offset_ticks(ずらし量)で位置を指定。\
+        両方省略すると、選んだ範囲の直後に続けて置く(「サビをもう 1 回」は、サビのクリップを全トラックぶん渡すだけ)。\
         返り値 clips に新しいクリップ ID。"
     )]
     async fn duplicate_clips(
@@ -8148,9 +7965,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "小節を挿入する(bar 小節目の頭に count 小節の空白)。それより後ろのクリップ・テンポ・拍子・\
-        セクション・オートメーションをまとめて後ろへずらし、またいでいるクリップは分割する。1 回の undo で戻る。\
-        「間奏を 4 小節足して」はこれで空けてから中身を書く。小節は拍子の変化も考慮して数える。"
+        description = "bar 小節目の頭に count 小節の空白を挿入する。後ろのクリップ・テンポ・拍子・セクション・\
+        オートメーションをまとめてずらし、またぐクリップは分割する。「間奏を 4 小節足して」\
+        はこれで空けてから中身を書く。"
     )]
     async fn insert_bars(
         &self,
@@ -8173,9 +7990,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "小節を削除して後ろを詰める(bar 小節目から count 小節)。範囲内のクリップは消し、範囲にかかる\
-        クリップは外側だけ残す。範囲内のテンポ・拍子・セクション・オートメーションの点も消し、後ろを前へずらす。\
-        1 回の undo で戻る。"
+        description = "bar 小節目から count 小節を削除して後ろを詰める。範囲内のクリップとテンポ・拍子・セクション・\
+        オートメーションの点は消え、範囲にかかるクリップは外側だけ残る。"
     )]
     async fn delete_bars(
         &self,
@@ -8198,10 +8014,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックを音声にする(フリーズ)。自分のエフェクト・音量・パン・オートメーションと、センドしているバスの\
-        響きまで込みで描き出し(マスターのエフェクトは通さない)、新しい音声トラックとして直後に置き、元のトラックはミュートする。\
-        1 回の undo で戻る。CLAP プラグインの音源はゲーム(Godot)で鳴らないので、ゲームに使う曲はこれで音声にしておく。\
-        重いトラックを軽くしたいときにも使う。時間がかかる(曲の長さの数分の 1)。"
+        description = "トラックを音声にする(フリーズ)。自分のエフェクト・音量・パン・\
+        オートメーションとセンド先の響き込みで描き出し(マスターは通さない)、音声トラックとして直後に置き、\
+        元のトラックはミュートする。重いトラックを軽くする、CLAP 音源の曲をゲーム(Godot)で鳴らせるようにするのに。\
+        時間がかかる。"
     )]
     async fn bounce_track(
         &self,
@@ -8230,13 +8046,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラック(の範囲)を音声に描き出し、内蔵の sampler の音源にする(リサンプリング)。\
-        作ったフレーズ・和音・効果を鍵盤で弾き直す、slices でチョップして並べ替える、ループ(loop)して伸ばす、\
-        フィルタ・エンベロープで作り変える、といった音作りの入口。自分のエフェクト・オートメーション・センド先の\
-        バスの響き込みで描き出す(マスターは通さない)。置き先を省略すると直後に新しい MIDI トラックを作り、\
-        元のトラックは残す(mute_source で消音)。ステレオの音は左右のまま鳴らす設定になる。\
-        描き出した音は強さ込みなので、元と同じ大きさにするには強さ 127 で root を弾く。1 回の undo で戻る。\
-        作った後は set_param でサンプラーのつまみ(loop・slices・filter_type・attack_ms など)を整える。"
+        description = "トラック(の範囲)を描き出し、内蔵 sampler の音源にする(リサンプリング)。作ったフレーズ・和音を鍵盤で弾き直す、\
+        slices でチョップする、ループして伸ばすのに。自分のエフェクト・オートメーション・\
+        センド先の響き込み(マスターは通さない)。置き先を省略すると直後に新しい MIDI トラックを作り、\
+        元のトラックは残す(mute_source で消音)。元と同じ大きさになるのは、強さ 127 で root を弾いたとき。"
     )]
     async fn resample_to_sampler(
         &self,
@@ -8281,12 +8094,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲を WAV / FLAC に書き出す。format(wav / flac。flac は可逆圧縮で 16 / 24bit のみ)、sample_rate(44100 / 48000)、bits(16 / 24 / 32 = 浮動小数)、範囲(start_tick / end_tick)、\
-        loudness_lufs(音量の目標。配信なら -14。True Peak が -1 dBTP を超える所はリミッタで抑える)を選べる。stems: true でトラックごと(マスターを通さない)。\
-        path 省略でプロジェクトの export/ に日時付きの名前。返り値に書いたファイルと、ラウドネス・サンプルのピーク・True Peak・PLR・\
-        掛けたゲイン・limiter_db(リミッタで最も下げた量。1 dB 程度を超えるなら目標が大きすぎるか、ミックスのピークが強すぎる)・\
-        streaming(配信サービスでの音量の調整の予測)。\
-        書き出したらその値で音量を確かめて報告する。"
+        description = "曲を WAV / FLAC に書き出す(形式・サンプルレート・ビット数・範囲を選べる)。loudness_lufs で音量の目標(配信なら \
+        -14。True Peak が -1 dBTP を超える所はリミッタで抑える)、stems: true でトラックごと(マスターを通さない)。\
+        返り値の loudness・True Peak・PLR・limiter_db(1 dB 程度を超えるなら目標が大きすぎるか、\
+        ミックスのピークが強すぎる)・streaming で音量を確かめて報告する。"
     )]
     async fn export_audio(&self, params: Parameters<crate::export::ExportRequest>) -> ToolResult {
         let _activity = self.handle.begin_activity("export_audio");
@@ -8304,10 +8115,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "MIDI ファイル(.mid)を読み込み、パート(元のトラック × チャンネル)ごとに新しいトラックを末尾に足す(1 回の undo で戻る)。\
-        ノート・最初の音色(GM)・音量・パン・マーカーを移す。10ch はドラム(内蔵 drum)、ほかは GM の分類で内蔵の楽器を選ぶ\
-        (soundfont を渡すとその SoundFont の GM プリセット)。テンポと拍子は、set_tempo を省略するとプロジェクトにクリップが無いときだけ使う。\
-        start_tick で置く位置をずらせる。読み込んだら get_project で中身と音源を確かめ、必要なら音色を整える。"
+        description = "MIDI ファイル(.mid)を読み込み、パートごとに新しいトラックを末尾に足す(ノート・音色〈GM〉・音量・パン・マーカー)。\
+        音源は内蔵の楽器(10ch は drum)か、soundfont を渡すとその GM プリセット。読み込んだら get_project \
+        で中身と音源を確かめ、必要なら音色を整える。"
     )]
     async fn import_midi(
         &self,
@@ -8335,15 +8145,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "MusicXML(.musicxml / .xml、圧縮の .mxl。partwise・timewise、UTF-8 / UTF-16)を読み込み、パートごとに新しいトラックを末尾に足す(段が複数あるパート=ピアノの右手・左手などは段ごと。1 回の undo で戻る)。\
-        MIDI より情報が多い: パート名、強弱記号(pp〜ff・sound dynamics・sf 系)と松葉(クレッシェンド・ディミヌエンド)を強さに、スタッカート・アクセントを奏法に、\
-        スラーの中の音をレガートに、移調楽器(B♭ クラリネットなど)を実音に、リハーサルマークを区間の目印に、拍子のまとまり\
-        (3+2 など)も移す。和音・タイ・複数の声部(backup / forward)を扱う。split_voices: true で段の中の声部(合唱のソプラノとアルトなど)もトラックに分ける。\
-        繰り返し記号・1 番 2 番括弧・D.C. / D.S. / Fine / Coda は演奏の順に展開する(expand_repeats: false で書かれた順)。\
-        装飾音符は主音符の頭に短く置く(前打音 1 つは主音符の半分)。音色は part-list の midi-program(無ければ\
-        ピアノの分類)で内蔵の楽器を選ぶ(soundfont を渡すとその SoundFont)。打楽器は midi-unpitched で GM のドラムへ。\
-        テンポ(sound tempo か メトロノーム記号)と拍子は、set_tempo を省略するとプロジェクトにクリップが無いときだけ使う。\
-        キュー音符は飛ばす。展開したこと・飛ばしたものは notes に報告する。"
+        description = "MusicXML(.musicxml / .xml / .mxl)を読み込み、パートごと(段が複数あるパートは段ごと)に新しいトラックを末尾に足す。\
+        MIDI より情報が多く、強弱記号・奏法・スラー・移調楽器・リハーサルマーク・拍子のまとまりも移す。\
+        繰り返し記号は演奏の順に展開する(expand_repeats)。展開したこと・飛ばしたものは notes に入る。\
+        移るものの詳しい一覧は get_guide audio。"
     )]
     async fn import_musicxml(
         &self,
@@ -8373,10 +8178,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲を MusicXML(譜面ソフト MuseScore・Dorico などで開ける)に書き出す。MIDI トラックごとに 1 パート。\
-        拍子の拍のまとまりは <beats>2+2+3</beats> で書け(SMF では書けない)、テンポ・調号(曲の音から推定)も入る。\
-        位置と長さは 32 分の格子にそろえ、1 パートを 1 声部にする(同じ位置の音は和音、小節をまたぐ音はタイ)。\
-        path 省略でプロジェクトの export/ に日時付きの名前。"
+        description = "曲を MusicXML に書き出す(譜面ソフト MuseScore・Dorico などで開ける)。MIDI トラックごとに 1 パート・1 声部で、\
+        位置と長さは 32 分の格子にそろえる。拍子の拍のまとまり・テンポ・調号(推定)も入る。"
     )]
     async fn export_musicxml(&self, params: Parameters<ExportMidiParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("export_musicxml");
@@ -8397,9 +8200,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲を MIDI ファイル(SMF 1)に書き出す。MIDI トラックごとに 1 トラック(ドラムは 10ch)、テンポ・拍子・マーカー・音量・パンも入れる。\
-        ループのクリップは展開する。ピッチカーブ・奏法・オートメーション・音色そのもの(GM の番号に近いものを選ぶだけ)は移らない。\
-        path 省略でプロジェクトの export/ に日時付きの名前。"
+        description = "曲を MIDI ファイル(SMF 1)に書き出す(ドラムは 10ch。テンポ・拍子・マーカー・音量・パンも入り、ループは展開する)。\
+        ピッチカーブ・奏法・オートメーション・音色そのものは移らない。"
     )]
     async fn export_midi(&self, params: Parameters<ExportMidiParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("export_midi");
@@ -8442,11 +8244,8 @@ impl GlauxServer {
     // 中身はすべて UpdateNotes 1 コマンド = 1 回の undo で戻せる。
 
     #[tool(
-        description = "クリップ内のノートを半音単位で移調する(相対編集の代行)。\
-        semitones: +12 で 1 オクターブ上、-12 で下。note_ids 省略で全ノート。\
-        音域(0..127)からはみ出す音は端に丸め、丸めた個数を clamped で返す\
-        (clamped が付いたら意図どおりか確認を)。転調・オクターブ移動はこれを使い、\
-        自分で update_notes を組み立てない。"
+        description = "クリップ内のノートを半音単位で移調する(+12 で 1 オクターブ上)。転調・オクターブ移動はこれを使い、update_notes \
+        を組み立てない。音域(0..127)からはみ出す音は端に丸め、数を clamped で返す(付いたら意図どおりか確認する)。"
     )]
     async fn transpose_notes(
         &self,
@@ -8484,11 +8283,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "クリップ内のノートを時間方向に移動する(相対編集の代行)。\
-        delta_ticks: 正で後ろ、負で前(960 = 4 分音符、3840 = 4/4 の 1 小節)。note_ids 省略で全ノート。\
-        クリップ範囲(0..length-1)からはみ出す開始位置は端に丸め、丸めた個数を clamped で返す\
-        (前に寄せすぎてタイミングが崩れていないか確認を)。\
-        フレーズ全体を 1 拍ずらす・裏拍に移す、などはこれを使う。"
+        description = "クリップ内のノートを時間方向に移動する(delta_ticks: 正で後ろ、負で前。960 = 4 分音符)。\
+        クリップからはみ出す開始位置は端に丸め、数を clamped で返す(タイミングが崩れていないか確認する)。"
     )]
     async fn shift_notes(
         &self,
@@ -8548,16 +8344,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ノートにグルーブの型を当てる(打ち込みの機械っぽさを取る)。人間のドラマーの演奏から集計した型\
-        (funk / hiphop / soul / rock / pop / jazz / latin / neworleans / afrobeat)と電子音楽の手作りの型(house / techno / trap)で、\
-        楽器ごと・16 分の位置ごとのずれ(バックビートが少し後ろ、など)と強弱(表が強く 16 分の裏が弱い、など)を付ける。\
-        pocket_ms で楽器ごとの前ノリ・後ノリ、humanize_ms で小さな 1/f の揺れ(3〜8ms)。ドラムは音程で楽器を分け、\
-        ほかのトラックは as_part(ベースは kick、コードの刻みは hat)。誇張は逆効果なので既定値から始める。\
-        電子音楽の型では 4 つ打ちのキックは動かさない(格子へ寄せる quantize だけ効く)。\
-        clip_ids で曲じゅうのクリップにまとめて当てる(クリップごとに揺れの列は変わる)。ループのクリップは中身に当たるので\
-        揺れも毎回同じ。生演奏らしさが要るなら unroll_loop: true で繰り返しを書き出してから当てる。\
-        スウィングは swing_notes を先に掛け、ここは quantize 0 で重ねる。同じ seed なら同じ結果。1 回の undo で戻る。\
-        型の出典: Groove MIDI Dataset(Google Magenta、CC BY 4.0)を集計して改変。"
+        description = "グルーブの型を当てて打ち込みの機械っぽさを取る(楽器ごと・16 分の位置ごとのずれと強弱)。\
+        型は人間のドラマーの集計(funk / hiphop / soul / rock / pop / jazz / latin / neworleans / afrobeat)\
+        と電子音楽(house / techno / trap)。clip_ids で曲じゅうのクリップにまとめて当てる。ドラム以外は as_part(ベースは \
+        kick、コードの刻みは hat)。誇張は逆効果なので既定値から。swing_notes の後に重ねるなら quantize 0。\
+        ジャンルの目安・pocket_ms・humanize_ms・ループの扱い(unroll_loop)は get_guide groove。"
     )]
     async fn apply_groove(
         &self,
@@ -8740,9 +8531,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ドラムのクリップにゴーストノート(16 分の裏に入るごく弱いスネア)を足す。ファンク・ソウル・R&B・ヒップホップの\
-        推進力になる。型(style)のゴーストの出やすい位置に倣い、バックビート(2・4 拍)と、同じ音程の音の近くは避ける。\
-        density 0.3〜0.7 から。足した後に apply_groove を掛けると強弱とずれもそろう。同じ seed なら同じ結果。1 回の undo で戻る。"
+        description = "ドラムのクリップにゴーストノート(16 分の裏のごく弱いスネア)を足す。ファンク・ソウル・R&B・\
+        ヒップホップの推進力に。density 0.3〜0.7 から。足した後に apply_groove で強弱とずれをそろえる。"
     )]
     async fn add_ghost_notes(
         &self,
@@ -8811,11 +8601,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律を変形する(動機を展開して曲に統一感を出す作曲の技法を、音程を計算して正確に)。\
-        op: invert(反行)/ retrograde(逆行)/ transpose(音階の度数で移調。steps: 1 = 2 度上)/ \
-        sequence(反復進行。steps 度ずつずらして times 回、後ろへ写す。新しいノートを作る)/ stretch(factor 倍に拡大・縮小)。\
-        音階は key(\"A minor\" など。省略で曲から推定、\"chromatic\" で半音)に沿い、臨時記号の音はそのずれを保つ。\
-        note_ids で動機だけを選ぶ。クリップの長さを越えるときは先に resize_clip。1 回の undo で戻る。"
+        description = "旋律を変形する(音程を計算して正確に): invert(反行)/ retrograde(逆行)/ transpose(音階の度数で移調)/ \
+        sequence(反復進行。新しいノートを後ろへ写す)/ stretch(拡大・縮小)。音階は key に沿い、省略で曲から推定。\
+        note_ids で動機だけを選ぶ。クリップの長さを越えるときは先に resize_clip。"
     )]
     async fn transform_notes(
         &self,
@@ -8915,13 +8703,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "コード進行から伴奏を書く(和音の積み方と声部のつながりを計算して、指定のリズムで置く)。\
-        進行は記号(Am7 / G7(b9) / C/E)か、key を付けてローマ数字(IVmaj7 V7 iii7 vi)。`|` で小節、空白で小節内を均等に分ける。\
-        積み方(style: close / open / drop2 / drop3 / spread / shell / rootless)と声の数・音域に沿って、各声部の動きが最も小さく、\
-        平行 5 度・8 度を避け、低音域で濁らない並びを選ぶ。top で一番上の声部の高さをそろえる。リズムは名前\
-        (sustain / whole / half / quarter / eighth / offbeat / charleston / backbeat / syncopated)か \"x..x-...\" の文字列。\
-        トラックに新しいクリップを作る(返り値 clip_id)。返り値の chords に各和音の実際の音。ずれ・強弱は後から apply_groove。\
-        1 回の undo で戻る。"
+        description = "コード進行から伴奏を書く(新しいクリップを作り clip_id と各和音の実際の音を返す)。進行は記号(Am7 / G7(b9) / C/E)\
+        か、key を付けてローマ数字。`|` で小節、空白で小節内を均等に分ける。積み方・声の数・音域に沿って、\
+        声部の動きが小さく濁らない並びを計算するので、暗算で和音の MIDI 番号を書かずこれを使う。\
+        積み方とリズムのジャンルごとの選び方は get_guide workflow。ずれ・強弱は後から apply_groove。"
     )]
     async fn write_chords(
         &self,
@@ -9117,12 +8902,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "コード進行からアルペジオを書く(和音の音を決まった刻みで 1 つずつ鳴らす)。並べ方は Live の 18 の型\
-        (up / down / up_down / down_up / up_and_down / down_and_up / converge / diverge / con_diverge / pinky_up / pinky_up_down /\
-        thumb_up / thumb_up_down / play_order / chord / random / random_other / random_once)。rate で刻み、octaves で広げ、\
-        gate で音の長さ、accents(強弱の列)と rhythm(x . - の列)は音の並びと別の長さで回る(3 音の並びを 4 つの強弱で = \
-        ポリメーター)。shift と shift_steps で 1 回りごとに音程をずらす。進行は write_chords と同じ書き方。\
-        トラックに新しいクリップを作る(返り値 clip_id)。シンセのアルペジオ・ハープ・ピアノの分散和音に。1 回の undo で戻る。"
+        description = "コード進行からアルペジオを書く(新しいクリップを作り clip_id を返す)。並べ方は 18 の型(style)。rate で刻み、\
+        octaves で広げる。accents(強弱の列)と rhythm(x . - の列)は音の並びと別の長さで回る。進行は write_chords \
+        と同じ書き方。シンセのアルペジオ・ハープ・ピアノの分散和音に。"
     )]
     async fn write_arpeggio(
         &self,
@@ -9324,12 +9106,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "コード進行からベースラインを書く。根音(分数コードは最低音)のオクターブは進行全体で動きが小さく選ぶ。\
-        型: root / root8 / offbeat / octave / tresillo / 808(伸ばして音が変わる所で滑らせる)/ funk / walking\
-        (根音 → 和音の音 → 次の根音へ半音で近づく)か、x o 5 3 7 - . の文字列で度数とリズムを書く。\
-        approach で区間の最後に次の根音へ近づく経過音、follow_kick でキックと同じ位置に置く(かみ合わせ)。\
-        進行は write_chords と同じ書き方。トラックに新しいクリップを作る(返り値 clip_id)。ずれ・強弱は後から\
-        apply_groove(as_part: kick)。1 回の undo で戻る。"
+        description = "コード進行からベースラインを書く(新しいクリップを作り clip_id を返す)。pattern は型の名前か、\
+        度数とリズムの文字列。approach で次の根音へ近づく経過音、follow_kick でキックと同じ位置に置く。進行は \
+        write_chords と同じ書き方(伴奏と同じ文字列を渡すと合う)。ジャンルごとの型は get_guide workflow。ずれ・\
+        強弱は後から apply_groove(as_part: kick)。"
     )]
     async fn write_bassline(
         &self,
@@ -9520,13 +9300,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ドラムの型を置く。ジャンルの型(house / techno / trap / hiphop / lofi / funk / rock / pop / dnb / disco / \
-        reggaeton / halftime / 2step)を、音の多さ(intensity: ハットの細かさ)・小節ごとの変化(variation)・フィル\
-        (fill_every 小節ごとの最後の 3・4 拍にスネアかタム)・クラッシュ(区切りの頭)と一緒に置く。ビルドは build_bars\
-        (スネアのロールがだんだん細かく強く)と gap_beats(直前の無音)。区間ごとに呼び分けると区間の差になる\
-        (イントロは intensity 0.3、山は 0.9 など)。音程は GM(36 キック・38 スネア・39 クラップ・42 / 46 ハット・49 クラッシュ)。\
-        変拍子(7/8 など)は拍子の拍のまとまり(time_sig_map の grouping)の頭にキックとスネアを置く(odd_meter)。\
-        ドラムのトラックに新しいクリップを作る(返り値 clip_id)。ずれ・強弱は後から apply_groove。1 回の undo で戻る。"
+        description = "ジャンルの型でドラムを置く(新しいクリップを作り clip_id を返す)。音の多さ(intensity)・小節ごとの変化・フィル・\
+        区切りのクラッシュ・ビルドのロール(build_bars)と直前の無音(gap_beats)まで一度に。区間ごとに intensity \
+        を変えて呼び分ける(イントロ 0.3、山 0.9 など)。音程は GM。変拍子は拍のまとまりに沿う(odd_meter)。ずれ・\
+        強弱は後から apply_groove。"
     )]
     async fn write_drums(
         &self,
@@ -9671,11 +9448,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "区間のつなぎを置く(ドロップ・サビ・区間の頭に向けて)。to に区間の名前か小節番号。\
-        gap_beats で区切りの直前を全トラック無音にする(その範囲で始まる音を消し、かかる音は手前で切る。keep_tracks は除く)。\
-        drum_track_id を渡すと、区切りでちょうど鳴り終わるリバースクラッシュ・roll_bars 小節のスネアのロール\
-        (だんだん細かく強く)・区切りのクラッシュとキックを新しいクリップで置く。フィルタを開くライザーは shape_automation。\
-        1 回の undo で戻る。"
+        description = "区間のつなぎを置く(ドロップ・サビ・区間の頭に向けて)。gap_beats \
+        で区切りの直前を全トラック無音にし(その範囲の音は消える)、drum_track_id を渡すとリバースクラッシュ・\
+        スネアのロール・区切りのクラッシュとキックを新しいクリップで置く。フィルタを開くライザーは shape_automation。"
     )]
     async fn write_transition(
         &self,
@@ -9858,10 +9633,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "定番のコード進行の候補を返す(読むだけ)。ジャンルと雰囲気で選び、キーに当てたコード名を返す\
-        (王道進行・丸サ進行・カノン・小室進行・I–V–vi–IV・ii–V–I・ブルース・短調の EDM 進行・アンダルシア終止など)。\
-        返り値の chords は write_chords / write_bassline にそのまま渡せる。区間ごとに違う進行を選ぶと展開が付く\
-        (サビは王道進行、A メロは I–vi–IV–V など)。"
+        description = "定番のコード進行の候補を返す(読むだけ)。ジャンルと雰囲気で選び、キーに当てたコード名にする。返り値の chords は \
+        write_chords / write_bassline にそのまま渡せる。区間ごとに違う進行を選ぶと展開が付く。"
     )]
     async fn suggest_progression(
         &self,
@@ -9893,15 +9666,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律を点検する(旋律を書いたら必ず)。旋律の「センス」のうち数えられる性質を測り、直し方と一緒に返す: \
-        跳躍の多さ(5 半音以上の割合)・跳躍の後に戻るか(研究では約 72% が戻る)・区間の中の音域・最高音が計画書の山の区間で\
-        初めて出るか・強拍が和音の音か・リズムの単調さと小節の型の使い回し・動機の反復率(覚えやすさ。多すぎも指摘)・\
-        食い(8 分の裏で始まる音)・句と息継ぎ・句の終わりが伸びるか・音ごとの驚き(Temperley の式)。\
-        少なすぎも欠点として見る: 休みの割合と休まずに続く長さ(全ジャンル)・2 小節ごとの音域・隣の音の往復(A–B–A)・\
-        向きの転換・跳躍が無いこと・4 小節の型を変えずに繰り返すこと・移調しただけの繰り返し。休みで句が区切れなければ \
-        4 小節ごとに切って句の点検をする。genre でしきい値を切り替える。strengths は見つかった良さ(山が 1 回・句の終わり・\
-        問いと答え・驚きの一瞬・跳躍と戻り)。score(0〜100)は欠点が無いだけなら 70 で、良さ 1 つにつき +6(警告があると割り引く)。\
-        複数の案を比べる目安で、最大の点の案が最良とは限らない(聴いて選ぶ)。和音は chords(進行)か、ほかのトラックから推定。"
+        description = "旋律を点検する(旋律を書いたら必ず)。跳躍と戻り・音域・最高音の位置・強拍の和音の音・リズムの単調さ・\
+        休みと句の切れ目・繰り返しなどを測り、直し方と一緒に返す。warn は直す。strengths は見つかった良さ。score(0〜100)\
+        は欠点が無いだけなら 70 で、案を足切りする目安(最大の点の案が最良とは限らない。聴いて選ぶ)。"
     )]
     async fn critique_melody(&self, params: Parameters<CritiqueMelodyParams>) -> ToolResult {
         use glaux_core::melody;
@@ -9925,17 +9692,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画を提案して保存する(上から下へ作る第 1 段)。区間ごとに、音域の軌跡(区間の中で動き、盛り上がる区間は\
-        後半に山。区間どうしで中心をずらして対比)・密度の起伏(疎 → 密 → 解放)・句の並び(長さを揃えすぎない 2+2+4 など、\
-        弱起や裏からの入り、A A′ B A″ などの名前と写し方)・終止(途中は開き、区間の最後は主音で閉じる)・リズムの系統\
-        (sustain / pulse / syncopated / sparse。区間どうしで変える)を決める。区間は sections か、曲の区間(set_song_plan の\
-        マーカーと盛り上がり)から。返る plan_id を get_plan で読み、edit_plan で言葉に合わせて直してから realize_melody で音にする。\
-        style: riff(edm の既定。ハウス・EDM のリードは歌ではなく電子メロディー: 1〜2 小節のリフ(16 分の格子のリズム・\
-        ペンタトニックと和音の音の形)を和音に合わせて繰り返し、4 小節目だけ変え、8 小節目で埋める。ブレイクは前半休みで\
-        1・3 拍目だけの予告、ドロップ直前の 1 拍は止める、ドロップ2 は後半を新しいリフ B に。強さはアクセントの型、\
-        ビブラート無し)/ line(歌のように骨格を経過音でつなぐ。ほかのジャンルの既定)。riffs の rhythm(x X - .)と\
-        shape(梯子の段)は edit_plan で直せる。\
-        計画は曲とは別の履歴に残る。"
+        description = "旋律の計画を提案して保存する(上から下へ作る第 1 段)。区間ごとに、音域の軌跡・密度の起伏・句の並び・終止・\
+        リズムの系統を決める。区間は sections か、曲の区間(set_song_plan)から。返る plan_id を get_plan で読み、\
+        edit_plan で直してから realize_melody で音にする。style: riff(edm の既定。短いリフの繰り返し)/ \
+        line(歌のようにつなぐ。ほかの既定)。詳しくは get_guide melody。"
     )]
     async fn plan_melody(
         &self,
@@ -10089,16 +9849,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画から音を作る(上から下へ: 骨格 → 句ごとのリズム → 表面)。骨格は句ごとにおおむね 2 拍に 1 音で、\
-        音域の軌跡と句の輪郭からの目標の高さ・和音・音程の費用で決め、終わりの音は終止の音度。A′ は A の骨格とリズムを写し、\
-        音域の軌跡に合わせてずらして終わりを作り直す。骨格の間は句の密度とリズムの系統で打点を入れ、経過音・刺繍音で埋める。\
-        句の終わりは伸ばし、句の間で息継ぎ。計画に骨格があればそれを使う(edit_plan で骨格だけ直して作り直せる)。\
-        sections で一部の区間だけ作り直す(ほかの区間の音は残る)。seed はリズムと表面の選び方。作った骨格は計画に書き戻し\
-        (keep_skeleton)、クリップに計画の版を記す(get_plan で作り直し待ちが分かる)。曲の 1 回の undo で戻る。\
-        表情は計画の expression(amount 0〜1・feel tight / laid_back / push・vibrato・glide・velocity。省略で量 0.6・tight):\
-        句の弧と拍の位置と高さで強さを変え、順次進行はレガート・連打と跳躍の前は短く、1 拍以上の音だけ遅らせたビブラート、\
-        山への跳躍にグライド、裏拍だけノリでずらす(全部の音に同じ表情を付けない)。\
-        返り値に作った旋律の分析(analyze_melody と同じ粒度付きの指摘)と点検の点数。"
+        description = "旋律の計画から音を作る(骨格 → 句ごとのリズム → 表面)。計画に骨格があればそれを使う。sections \
+        で一部の区間だけ作り直す(ほかの区間の音は残る)。seed でリズムと表面だけ選び直す。\
+        人が手で直した小節は既定で残す(応答の protected)。表情は計画の expression に従う。作った骨格は計画に書き戻し、\
+        旋律の分析と点検の点数を返す。詳しくは get_guide melody。"
     )]
     async fn realize_melody(
         &self,
@@ -10240,15 +9994,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律を直す(改稿のループの 1 手、または auto で数手)。計画を直す手を当て、作り直し、全体を測り直して\
-        良くなったときだけ採用する(accept: improve。always で必ず採用)。seed を変える手は tries 案(既定 4)を作って最も良い案を選ぶ。\
-        採否の比べ方は「[曲][区間][句] の warn の数 → warn の総数 → 点数」の順(上の粒度の問題を先に)。採用した手は計画の履歴に\
-        why・前後の測定と一緒に残り、曲は 1 手(undo で戻る)。手(op): expression(args: amount・feel・vibrato・glide・velocity。\
-        強さ・切り方・ビブラート・ノリ)/ reseed(骨格は保ち、リズムと表面だけ選び直す)/ reskeleton(args: phrase。骨格を\
-        作り直す)/ register(args: shift 半音で区間の音域の軌跡を移す、spread 倍で広げる)/ rhythm_family(args: value)/ \
-        density(args: scale)/ phrase(args: index と bars・offset_beats・cadence・ending_degree・contour)/ rephrase(区間の\
-        句の並び・長さ・入りを作り直す)/ auto(指摘を上の粒度から読んで手を選び、steps 手まで回す)。section で区間を絞る。\
-        計画から作ったクリップが無ければ先に realize_melody。"
+        description = "計画から作った旋律を直す。手(op)を当てて作り直し、測って良くなったときだけ採用する(accept: always で必ず採用)。\
+        op: auto(指摘を上の粒度から読んで手を選び steps 手まで)/ expression(表情)/ \
+        reseed(骨格を保ちリズムと表面だけ選び直す)/ reskeleton(骨格を作り直す)/ register(音域を移す・広げる)/ \
+        rhythm_family / density / phrase(句 1 つの形)/ rephrase(句の並びを作り直す)。section で区間を絞る。\
+        計画から作ったクリップが無ければ先に realize_melody。感想を手に訳す目安は get_guide melody。"
     )]
     async fn revise_melody(
         &self,
@@ -10507,17 +10257,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "計画を保存する(新しく作る・丸ごと置き換える)。種類は melody(旋律。既定)/ song(曲全体の狙い。\
-        区間ごとの盛り上がり・形・境目・鳴らすトラック・メモ〈sections〉は set_song_plan が書く。song を置き換えるとき sections を省くと今のものを引き継ぐ)/ \
-        part(パートの区間ごとの働き・存在の段階・音域の帯。形と語彙は get_design の vocab)。計画は曲とは別の文書(plans.json)で、\
-        曲とは別の git ライクな履歴を持つ(曲の undo は計画を戻さず、計画の undo は音符を戻さない)。\
-        body は melody の形: key・chords・genre・role・track・intent(作曲者の言葉)・expression(表情。amount・feel・vibrato・glide・velocity)と sections(区間ごとに name・\
-        start_bar・bars・energy・register(区間の中の小節位置 at と中心の音 center・幅 span の点列)・density・\
-        rhythm_family(sustain / pulse / syncopated / sparse)・phrases(label・bars・offset_beats(負で弱起)・like・\
-        transform・cadence(open / closed)・ending_degree・contour・density・skeleton(\"E5:h\" の列))・handoff・like)。\
-        analyze_melody の plan をそのまま渡すと、今の旋律を計画として保存できる。why(なぜ)は必須で、trigger(きっかけ: \
-        user / finding / listening)と measures(前後の測定)と一緒に計画の履歴に残る。derived_from で別案として派生する。\
-        一部だけ変えるなら edit_plan。"
+        description = "計画を保存する(新しく作る・丸ごと置き換える。一部だけ変えるなら edit_plan)。kind: melody(旋律。既定)/ \
+        song(曲全体の狙い。区間 sections は set_song_plan が書き、省くと今のものを引き継ぐ)/ \
+        part(パートの区間ごとの働き・存在の段階・音域の帯)。body の形は、song・part は get_design の vocab、melody は \
+        get_guide melody(analyze_melody の plan はそのまま渡せる)。計画は曲とは別の履歴を持つ(曲の undo \
+        は計画を戻さない)。why は必須で、trigger(きっかけ)と measures(前後の測定)と一緒に残る。"
     )]
     async fn save_plan(
         &self,
@@ -10638,10 +10382,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画の一部を変える(JSON Pointer の道で set / insert / remove)。版が 1 つ上がり、\
-        変えた所の前後(changed)を返す。why(なぜ)は必須で、trigger(きっかけ)と measures(前後の測定。例: \
-        区間の音域の幅 8 → 13)と一緒に計画の履歴に残る。形に合わない値(音名でない center・範囲外の energy など)は\
-        全体を適用せずエラー。上の粒度から直す(区間の register・density・rhythm_family → 句の長さ・入り・終止 → 骨格)。"
+        description = "計画の一部を変える(JSON Pointer の道で set / insert / remove)。変えた所の前後(changed)を返す。why は必須で、\
+        trigger と measures(前後の測定)と一緒に計画の履歴に残る。形に合わない値があれば全体を適用しない。\
+        上の粒度から直す(区間の register・density・rhythm_family → 句 → 骨格)。"
     )]
     async fn edit_plan(
         &self,
@@ -10701,8 +10444,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画を消す(計画の履歴に残り、undo_plan で戻せる)。why は必須。\
-        この計画から作ったクリップの参照は残る(get_plan で plan_missing と出る)。"
+        description = "計画を消す(undo_plan で戻せる)。why は必須。この計画から作ったクリップの参照は残る(get_plan で plan_missing \
+        と出る)。"
     )]
     async fn delete_plan(
         &self,
@@ -10734,10 +10477,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画を読む。plan_id を省略すると一覧(名前・版・派生元・区間の数・その計画から作ったクリップと状態)。\
-        plan_id で中身。rev で前の版(計画の履歴から取り出す)。compare_rev(同じ計画の別の版)か compare_plan(別案)で\
-        差(道ごとの前後)。clips はこの計画から作ったクリップと状態: up_to_date(作った時の計画のまま)/ plan_ahead\
-        (計画が先に進んでいる。作り直し待ち)。"
+        description = "計画を読む。plan_id を省略すると一覧、渡すと中身(rev で前の版、compare_rev / compare_plan で差)。clips \
+        はこの計画から作ったクリップと状態: up_to_date(計画のまま)/ plan_ahead(計画が先に進み、作り直し待ち)。"
     )]
     async fn get_plan(&self, params: Parameters<GetPlanParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_plan");
@@ -10802,9 +10543,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画の履歴を読む(git log)。新しい順に、件名・なぜ(why)・きっかけ(trigger)・前後の測定(measures)・\
-        作者・時刻・その変更の後の版・変えた道。path を渡すと、その道に触った変更だけ(git blame: 「この区間の音域は\
-        誰がなぜこの値にしたか」)。効果の無かった変更は undo_plan の revert で取り消せる。"
+        description = "計画の履歴を新しい順に読む(件名・why・trigger・measures・作者・変えた道)。path を渡すと、\
+        その道に触った変更だけ(誰がなぜこの値にしたか)。効果の無かった変更は undo_plan の revert で取り消せる。"
     )]
     async fn plan_log(&self, params: Parameters<PlanLogParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("plan_log");
@@ -10832,8 +10572,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の計画の履歴を動かす。action: undo(既定。n 回)/ redo / revert(entry_id の変更だけを取り消す\
-        git revert。後の変更は残り、取り消しも履歴に積まれる。why は必須)。曲(音符)は変わらない。"
+        description = "計画の履歴を動かす。action: undo(既定。n 回)/ redo / revert(entry_id の変更だけを取り消し、後の変更は残す。why \
+        は必須)。曲(音符)は変わらない。"
     )]
     async fn undo_plan(
         &self,
@@ -10867,18 +10607,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律の構造を読む(粒度ごとの分析)。critique_melody が音と小節の近くを見るのに対し、こちらは\
-        区間 → 句 → 骨格の層に読み返す。骨格: 最短経路による旋律の還元(AMRA、ISMIR 2025)で残る音を 2 拍ごとに 1 つ。\
-        句: 休み・長い音で区切り(区切れなければ 4 小節ごと)、始まり(弱起)・長さ・音域・骨格の輪郭(arch / rise / fall / \
-        valley / flat)・終わりの音度と伸び。expression は表情の一様さ(強さの散らばり・切り方の種類・格子どおりの割合・\
-        ビブラートが長い音だけか)で、[表情] の指摘になる。繰り返しの地図: 句どうしの高さの形とリズムの似かたで A・A′・B と名付ける。\
-        区間(マーカー。無ければ全体): 2 小節ごとの音域の中心・幅・密度の曲線、小節どうし・句どうしのリズムの似かた、\
-        山の位置、新しい素材の割合。曲: 句の終わりで伸びる割合、主音で終わる割合(句の終わり と ほか)。\
-        findings は [曲] / [区間] / [句] の粒度付きの指摘(同じリズムの輪郭が続く・音域が動かない・密度が平ら・\
-        区間どうしに対比が無い・句の終わりが伸びない・句の長さと入りが全部同じ)。summary は読み上げ用の要約。\
-        直すときは上の粒度から(区間の音域の軌跡・句の形 → リズム → 音)。plan は分析から推定した計画\
-        (区間の音域の点・句の名前と長さ・終止・骨格)で、save_plan の body にそのまま渡して保存・編集できる。\
-        引数は critique_melody と同じ。"
+        description = "旋律の構造を曲 → 区間 → 句 → 骨格の層で読む(critique_melody は音と小節の近くを見る)。句の地図(A・A′・B)、\
+        区間ごとの音域と密度の曲線、骨格、表情の一様さと、粒度付きの指摘 findings([曲] / [区間] / [句] / [表情])、要約 \
+        summary を返す。直すときは上の粒度から。plan は分析から推定した計画で、save_plan の body にそのまま渡せる。"
     )]
     async fn analyze_melody(&self, params: Parameters<CritiqueMelodyParams>) -> ToolResult {
         use glaux_core::melody;
@@ -10930,12 +10661,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "動機を形式に沿って展開して旋律にする(旋律は LLM が全部の音を書くより、動機だけ書いてこれで展開する)。\
-        form: sentence(提示 → 反復 → 断片化 → 終止)/ period(問い → 答え)/ aaba / aab / call_response / loop か操作の並び。\
-        動機の輪郭を保ったまま、繰り返しの 2 回目以降はリズムを変え(vary / diminish / augment / displace)、強拍の音を和音の音に合わせ(adapt)、音階の度数で移し、問いは 2 度・5 度で開き、\
-        答えは主音で閉じて伸ばす。最高音は全体の 60〜75% の位置(peak_bar)に 1 回だけ置き、anticipate の割合で強拍の音を\
-        8 分前へ食わせる。新しいクリップを作り、critique_melody の結果(score と指摘)も返す。seed と form を変えて\
-        2〜3 案を作り、点検と聴き比べで選ぶとよい。1 回の undo で戻る。"
+        description = "動機(motif か motif_clip_id)を形式に沿って展開して旋律にする(新しいクリップを作る)。全部の音を自分で書くより、\
+        動機だけ書いてこれで展開する方が良い。繰り返しはリズムを変え、強拍を和音の音に合わせ、最高音を 1 回だけ置き、\
+        終わりは主音で閉じる。critique_melody の結果も返す。seed と form を変えた 2〜3 案を点検と聴き比べで選ぶ。\
+        形式の選び方は get_guide melody。"
     )]
     async fn develop_motif(
         &self,
@@ -11096,13 +10825,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律を作る(動機から道具に任せる入口)。役割(verse / pre / chorus / hook / lead)とジャンルのリズムの型から\
-        動機のリズムを選び(2 小節の動機は 1 小節目が動き、2 小節目が伸ばす)、輪郭(arch / rise / fall / valley / flat_hook)に沿って\
-        強拍に和音の音・弱拍に音階の音を当て、develop_motif と同じ手順で展開し、critique_melody で点数をつける。これを\
-        candidates 案(既定 4)作る。点数は足切り(gate、既定 60)にだけ使い、通った案を形式・輪郭・リズム・動きの違う順に並べて\
-        先頭を置く(最大の点の案が良い旋律とは限らないため。pick: best で以前の「最大の点」)。ほかの案の seed・形式・輪郭・\
-        点数・足切りの通過と指摘を返す。place: 2〜3 で 2 番目からの案も複製したトラック(ミュート)に置いて聴き比べられる。返る motif は develop_motif にそのまま渡せる(動機だけ手で直して展開し直せる)。\
-        rhythm で動機のリズムを固定できる。1 回の undo で戻る。"
+        description = "旋律を手早く作る(新しいクリップを作る)。役割とジャンルから動機を作って展開し、\
+        点検で足切りした案を互いに違う順に並べて先頭を置く。ほかの案の seed・形式・輪郭・点数も返す。place: 2〜3 で 2 \
+        番目からの案も複製したトラック(ミュート)に置く。返る motif は手で直して develop_motif に渡せる。\
+        区間をまたぐ旋律を上から作るなら plan_melody。"
     )]
     async fn write_melody(
         &self,
@@ -11443,10 +11169,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "小節 1 つ(count で数小節)だけ拍子を変える: 1 拍足す・抜く(J-POP のサビ前の 2/4、プログレの 1 拍足し、\
-        7/8 を 1 小節だけ挟む)。to(\"2/4\"・\"7/8 3+2+2\")か beats(+1 / -2 など)で指定。延ばすときは小節の終わりに空白を入れ、\
-        縮めるときは小節の後ろを削る(その範囲の音は消える。消えた数を removed_notes で返す)。後ろのクリップ・テンポ・拍子・\
-        マーカー・オートメーションはずらし、次の小節で元の拍子に戻す。1 回の undo で戻る。"
+        description = "小節 1 つ(count で数小節)だけ拍子を変える: 1 拍足す・抜く(サビ前の 2/4、7/8 を 1 小節だけ挟む)。to か beats \
+        で指定。延ばすときは小節の終わりに空白を入れ、縮めるときは後ろを削る(消えた音の数は removed_notes)。\
+        後ろの内容はずらし、次の小節で元の拍子に戻す。"
     )]
     async fn change_meter(
         &self,
@@ -11540,9 +11265,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ポリリズムを置く: ratio \"a:b\" = 4 分 b 個の長さに a 個を等間隔に(3:2 = 2 拍に 3 つ、4:3、5:4 など)。\
-        bar から bars 小節に a:b の組を並べる。pitch2 を渡すと b の側(4 分の刻み)も置く。tick で割り切れないときは丸め、\
-        誤差(rounding_error_ticks)を返す。新しいクリップを作る。1 回の undo で戻る。"
+        description = "ポリリズムを置く(新しいクリップ): ratio \"a:b\" = 4 分 b 個の長さに a 個を等間隔に。pitch2 を渡すと b の側(4 \
+        分の刻み)も置く。tick で割り切れない誤差は rounding_error_ticks。"
     )]
     async fn write_polyrhythm(
         &self,
@@ -11631,10 +11355,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ポリメーターを置く: 周期の型(\"X..x..x.\" や ユークリッドリズム \"E(5,16)\")を小節線を無視して\
-        周期のまま並べる(3 ステップの型を 16 分で並べると 4/4 の上でずれていき、3 小節で元に戻る)。unit で 1 文字の長さ\
-        (16th / 8th / quarter / 8t / 16t)、reset_every_bars で何小節ごとに頭へ戻すか。返り値に元に戻るまでの小節数\
-        (realign_bars)。ハットやパーカッションを周期の違う型で重ねると、繰り返しでも同じに聞こえにくい。1 回の undo で戻る。"
+        description = "周期の型(\"X..x..x.\" や \"E(5,16)\")を小節線を無視して並べる(新しいクリップ)。元に戻るまでの小節数を \
+        realign_bars で返す。ハットやパーカッションに周期の違う型を重ねると、繰り返しでも同じに聞こえにくい。"
     )]
     async fn write_polymeter(
         &self,
@@ -11726,10 +11448,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "変拍子の「長い拍・短い拍」の比を揺らす(アクサクの揺れ): 7/8 の 2+2+3 などで、3 のまとまりを 2 のまとまりの\
-        long_ratio 倍に(1.5 = 変えない。1.4 で長い拍が詰まり前へ転がる、1.55 で溜める)、short_skew で 2 つ目以降の短い拍を\
-        少し短く。小節の長さは変えず、まとまりの中の音は比例で動かす(8 分のスウィングとは別のつまみ)。拍のまとまりが 2 と 3 の\
-        小節だけが対象(4/4 は変わらない)。今の位置から計算するので 2 回かけると重なる。1 回の undo で戻る。"
+        description = "変拍子の長い拍・短い拍の比を揺らす(アクサクの揺れ。小節の長さは変えない): long_ratio 1.4 で前へ転がり、1.55 \
+        で溜める。拍のまとまりが 2 と 3 の小節(7/8 など)だけが対象。今の位置から計算するので 2 回かけると重なる。"
     )]
     async fn set_meter_feel(
         &self,
@@ -11825,11 +11545,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律に音程の表情を付ける(ピッチカーブの点に展開): shakuri(しゃくり)/ scoop / plop / slide_in / bend / \
-        prebend_release / fall / doit / kobushi(こぶし)/ shake。note_ids で音を選ぶか、target の規則(句の頭・句の終わり・\
-        上への跳躍・長い音)と probability で選ぶ。深さ・長さは表情ごとの既定(しゃくりは −150 セントから 120ms、\
-        フォールは終わりの 250ms で −700 セント)で、そのときのテンポで tick に直す。頭の表情と終わりの表情は重ねられる\
-        (元のカーブの範囲の外の点は残す)。歌メロは shakuri を跳躍に、fall を句の終わりに少し。1 回の undo で戻る。"
+        description = "旋律に音程の表情を付ける(しゃくり・スクープ・ベンド・フォール・こぶしなどをピッチカーブに展開)。note_ids \
+        で選ぶか、target の規則と probability で選ぶ。頭の表情と終わりの表情は重ねられる。歌メロは shakuri を跳躍に、\
+        fall を句の終わりに少し。使い分けは get_guide expression。"
     )]
     async fn pitch_gesture(
         &self,
@@ -11951,10 +11669,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ノートにビブラートを付ける(速さ・深さ・始まるまで・フェード・終わりの速さ)。style で楽器の型\
-        (vocal 5.5Hz ±40 セント 250ms 後から / vocal_strong ±80 / strings ±20 / guitar / wind / synth)を選び、個々の値で上書きできる。\
-        note_ids 省略で min_beats 拍以上の音(伸ばし)だけ。humanize で音ごとに深さ・速さを少し変える。奏法の vibrato\
-        (5.5Hz ±30 固定)より細かく決められ、両方あればこちらが優先。remove: true で外す。1 回の undo で戻る。"
+        description = "伸ばす音にビブラートを付ける(速さ・深さ・始まるまで・終わりの速さ)。style で楽器の型を選び、\
+        個々の値で上書きできる。奏法の vibrato より細かく決められ、両方あればこちらが優先。remove: true で外す。"
     )]
     async fn set_vibrato(
         &self,
@@ -12075,11 +11791,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "装飾音を付ける: acciaccatura(短前打音)/ appoggiatura(長前打音)/ mordent / inverted_mordent / turn / \
-        trill / schleifer(下から滑り込む 2 音)。note_ids で音を選ぶか、target の規則と probability(既定 0.5)で選ぶ。\
-        隣の音はキーの音階(省略でクリップから推定)か interval の半音の数。装飾の音は 8 分の 20%(45〜125ms)、\
-        トリルは 1 秒 10 音(研究の目安)。短前打音は前の音の区間に置き、前の音を短くする。短すぎる音は飛ばす。\
-        ジャズ・クラシック・和風・ケルトの旋律の飾りに。1 回の undo で戻る。"
+        description = "旋律に装飾音(前打音・モルデント・ターン・トリル・シュライファー)を付ける。note_ids で選ぶか、target の規則と \
+        probability で選ぶ。短前打音は前の音を短くして置き、短すぎる音は飛ばす。ジャンルごとの使い方は get_guide \
+        expression。"
     )]
     async fn add_ornament(
         &self,
@@ -12266,9 +11980,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "旋律を伴奏より少し先に鳴らす(メロディーのリード。ピアノでは旋律の音が 20〜40ms 早く聞こえる研究がある)。\
-        和音のあるクリップはいちばん上の音だけ、単音の旋律のクリップはすべての音を lead_ms(既定 20)前へ。終わりの位置は\
-        変えない(音を長くする)。mode: by_velocity で上の音と他の音の強さの差に比例させる。1 回の undo で戻る。"
+        description = "旋律を伴奏より少し先(20〜40ms)に鳴らして浮き上がらせる。和音のあるクリップはいちばん上の音だけ、\
+        単音の旋律はすべての音を前へ(終わりの位置は変えない)。"
     )]
     async fn melody_lead(
         &self,
@@ -12334,11 +12047,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音の中の強弱・明るさの動きを付ける(ノートごとの音量・明るさの曲線): swell(ふくらむ。弦・管・パッド)/ \
-        fade(消える)/ sfz(頭を強く打って落とす)/ fp(強く入ってすぐ弱く)/ pulse(音量の揺れ)/ open(暗くから開く)/ \
-        close(明るくから閉じる)。note_ids か target の規則(既定 long = 1 拍以上)で選ぶ。内蔵音源は出口で音量と\
-        明るさ(低域を通す・高域を足す)を変え、CLAP 音源には 1 音ごとの VOLUME・BRIGHTNESS として送る。\
-        トラック全体の動きはオートメーション(shape_automation)、1 音の中の動きはこれ。1 回の undo で戻る。"
+        description = "1 音の中の音量・明るさの動きを付ける: swell / fade / sfz / fp / pulse / open / close。note_ids か target \
+        の規則(既定 long = 1 拍以上)で選ぶ。CLAP 音源にも 1 音ごとに届く。トラック全体の動きは shape_automation。"
     )]
     async fn note_dynamics(
         &self,
@@ -12468,11 +12178,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "和音をストロークにする(同時に鳴る音を少しずつずらす): style guitar(35ms。拍の頭は下げ・裏は上げ、\
-        拍の手前に幅の 2 割、後の弦ほど弱く。上げは上の 4 本だけを 0.8 倍の強さで、弦ごとの間隔 0.75 倍の速い振りで鳴らし、\
-        ダウンとアップの差を出す)/ piano(ばらし 120ms)/ harp(200ms)。個々の値で上書きできる。\
-        終わりの位置は変えない。write_chords の strum_ms より細かく、既存のクリップ(打ち込み・読み込んだ MIDI)にも掛けられる。\
-        1 回の undo で戻る。"
+        description = "和音をストロークにする(同時に鳴る音を少しずつずらす): style guitar(拍の頭は下げ・裏は上げ)/ piano(ばらし)/ harp。\
+        終わりの位置は変えない。write_chords の strum_ms より細かく、読み込んだ MIDI にも掛けられる。"
     )]
     async fn strum_chord(
         &self,
@@ -12585,10 +12292,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ドラムのルーディメントを付ける: flam(装飾音 1 つ。25ms 前、強さ半分)/ drag(2 つ)/ ruff(3 つ)/\
-        ratchet(音の長さを count 回に割る)は音に付け(note_ids か pitch の音すべて)、roll(スネアのロール)/ hat_roll\
-        (トラップのハットの連打)/ buzz(バズロール)は bar・beat・length_beats の区間を rate で埋める(区間の同じ音程の\
-        音は置き換える)。vel_curve で強さを傾ける(正でだんだん強く)。1 秒 22 打を超えると warning。1 回の undo で戻る。"
+        description = "ドラムのルーディメントを付ける: flam / drag / ruff / ratchet(音を count 回に割る)は音に付け(note_ids か pitch)、\
+        roll / hat_roll(トラップの連打)/ buzz は bar・beat・length_beats の区間を rate \
+        で埋める(区間の同じ音程の音は置き換える)。vel_curve で強さを傾ける。1 秒 22 打を超えると warning。"
     )]
     async fn drum_rudiment(
         &self,
@@ -12810,9 +12516,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音の切り方をそろえる(次の音までの間隔で長さを決める): legato(15ms 重ねる)/ tenuto(目いっぱい)/ \
-        portato(75%)/ staccato(50%)。同じ音が続くときは 30ms 空けて弾き直しを聞かせる。legato + slur で奏法 legato も付けて\
-        弾き直さずにつなぐ。打ち込みの長さがばらばら・全部同じで機械っぽいときに。1 回の undo で戻る。"
+        description = "音の長さ(切り方)をそろえる: legato / tenuto / portato / staccato。長さがばらばら・全部同じで機械っぽいときに。\
+        legato + slur で奏法 legato も付け、弾き直さずにつなぐ。"
     )]
     async fn articulate_notes(
         &self,
@@ -12915,9 +12620,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トレモロにする(音を細かく連打する): single(同じ音。弦の刻み・マンドリン)/ alternating(上の音と交互。\
-        キーの 3 度上か interval)/ chord(和音の連打)。division(既定 1/32)か rate_hz(数えないトレモロ。12Hz 前後)。\
-        note_ids 省略で 1 拍以上の音。1 打目はそのままの強さ、あとは少し弱く交互に。1 回の undo で戻る。"
+        description = "音を細かく連打する: single(同じ音。弦の刻み・マンドリン)/ alternating(上の音と交互)/ chord(和音の連打)。刻みは \
+        division か rate_hz。note_ids 省略で 1 拍以上の音。"
     )]
     async fn tremolo(
         &self,
@@ -13053,9 +12757,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "グリッサンドを付ける(note_ids の音から to へ。省略で旋律の次の音): mode steps(音を並べる。ピアノ・ハープ。\
-        scale: key / white / black / chromatic)/ continuous(音程の曲線で滑らかに。弦・トロンボーン・シンセ)。\
-        portion で始める音の後ろのどれだけを使うか。1 回の undo で戻る。"
+        description = "note_ids の音から to(省略で旋律の次の音)へグリッサンドを付ける: steps(音を並べる。ピアノ・ハープ)/ \
+        continuous(ピッチカーブで滑らかに。弦・トロンボーン・シンセ)。"
     )]
     async fn glissando(
         &self,
@@ -13240,10 +12943,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "句に呼吸を付ける(テンポの変化として書く): 句の半ばへ少し速く(arc)、終わりをリタルダンドで緩める\
-        (Friberg らの式。final_tempo 倍まで、ritard_beats 拍かけて)。強さもテンポに連動させる(速い所は強く、緩む所は弱く。\
-        Todd のモデル)。曲の終わり・バラードの句の切れ目・サビ前の溜めに。区間の中のテンポの変更は置き換え、区間の後は元のテンポに\
-        戻す。ノートの位置(tick)は変わらず、秒の長さだけ変わる。1 回の undo で戻る。"
+        description = "句に呼吸を付ける: 句の半ばへ少し速く、終わりをリタルダンドで緩め、強さも連動させる。\
+        テンポの変化として書く(区間の中のテンポの変更は置き換え、後は元に戻す。ノートの tick は変わらない)。曲の終わり・\
+        バラードの句の切れ目・サビ前の溜めに。"
     )]
     async fn shape_phrase(
         &self,
@@ -13342,9 +13044,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "メトリック・モジュレーション: 前のテンポのある音価を、新しいテンポの別の音価と同じ長さにしてテンポを変える\
-        (from triplet_8th・to 8th で 1.5 倍に速く、from dotted_quarter・to quarter で 2/3 倍に遅く。ratio \"3:2\" でも)。\
-        bar の頭にテンポの変更を置き、time_sig で拍子も変えられる(12/8 → 4/4 など)。1 回の undo で戻る。"
+        description = "前のテンポのある音価を、新しいテンポの別の音価と同じ長さにしてテンポを変える(メトリック・モジュレーション)。\
+        from と to(from triplet_8th・to 8th で 1.5 倍)か ratio で指定し、bar の頭にテンポの変更を置く。time_sig \
+        で拍子も変えられる。"
     )]
     async fn metric_modulation(
         &self,
@@ -13444,9 +13146,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ヘミオラ: 3 拍子の 2 小節を、2 拍ずつのまとまり 3 つに聞かせる(終止の前の定番)。bar からの 2 小節で、\
-        2 拍ごとの頭の音を強く、元の 2 小節目の頭を弱くする(accent)。rebar: true で拍子も 6/4(2+2+2)の 1 小節に\
-        書き換える(音の位置は同じ)。1 回の undo で戻る。"
+        description = "3 拍子の 2 小節を、2 拍ずつのまとまり 3 つに聞かせる(終止の前の定番)。2 拍ごとの頭を強く、元の 2 \
+        小節目の頭を弱くする。rebar: true で拍子も 6/4 の 1 小節に書き換える(音の位置は同じ)。"
     )]
     async fn hemiola(
         &self,
@@ -13560,9 +13261,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ティハイ(インド音楽の終止): 同じ句を 3 回、間に gap_steps の休みを挟んで並べ、3 回目の最後の音が\
-        land_bar の頭にちょうど着地するように置く(始まりは着地から逆算)。区間の終わり・ドロップの直前のキメに。\
-        新しいクリップを作る。1 回の undo で戻る。"
+        description = "ティハイ: 同じ句を 3 回、gap_steps の休みを挟んで並べ、最後の音が land_bar \
+        の頭に着地するように置く(新しいクリップ)。区間の終わり・ドロップの直前のキメに。"
     )]
     async fn write_tihai(
         &self,
@@ -13649,11 +13349,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックの音源に別の音源を重ねる(層。本体と合わせて最大 4 層)。1 つのノートで、鍵盤・ベロシティの\
-        範囲に合う層がすべて鳴る。層ごとに音量・パン・移調。定石: キックにサブ(sine、-12)やクリックを重ねる、\
-        スーパーソウに 1 オクターブ下のサイン(ベースの芯)、ピアノに弦のパッドを薄く、強く弾いたときだけ鳴る層(vel_range 90-127)。\
-        音源は instrument(内蔵の名前と params)・preset(音色のプリセットの音源部分)・sfz・soundfont(+ bank・program)の\
-        どれか。index を渡すと置き換え、remove で外す。CLAP は層にできない。1 回の undo で戻る。"
+        description = "トラックの音源に別の音源を重ねる(本体と合わせて最大 4 層。鍵盤・ベロシティの範囲に合う層がすべて鳴る)。音源は \
+        instrument・preset・sfz・soundfont(+ bank・program)のどれか。index を渡すと置き換え、remove で外す。CLAP \
+        は層にできない。キックにサブ、リードに 1 オクターブ下のサインなどの定石は get_guide instruments。"
     )]
     async fn set_layer(
         &self,
@@ -13816,13 +13514,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックのマクロ(最大 8 個)を作る・変える。1 つの値(0〜1)で、割り当てた複数のつまみを\
-        それぞれの最小〜最大の間で動かす(曲線付き)。「明るさ」= cutoff と reverb.mix、「迫力」= drive と volume など、\
-        意味の単位の取っ手にする。値は macro/N として set_param・オートメーション(shape_automation など)でも動かせ、\
-        オートメーションがあれば割り当て先のオートメーションになる。割り当て先は内蔵の音源・エフェクトのつまみ、\
-        CLAP のつまみ(device/clap:<id>・fx/<id>/clap:<id>。値はプラグインの単位で、list_params の range を見て min・max を決める)、\
-        track/volume_db・track/pan。割り当てたつまみはマクロが上書きする(元のオートメーションより優先)。\
-        index で既存を変える(値だけなら index と value)、remove で外す。1 回の undo で戻る。"
+        description = "トラックのマクロ(最大 8 個)を作る・変える。1 つの値(0〜1)で、割り当てた複数のつまみをそれぞれの min〜max \
+        の間で動かす(「明るさ」= cutoff と reverb.mix など)。値は macro/N として set_param・\
+        オートメーションでも動かせる。割り当てたつまみはマクロが上書きする(元のオートメーションより優先)。CLAP \
+        のつまみ(device/clap:<id>・fx/<id>/clap:<id>)は list_params の range を見て min・max を決める。index \
+        で既存を変え、remove で外す。"
     )]
     async fn set_macro(
         &self,
@@ -13968,11 +13664,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "変種の自動生成: 今の音色(内蔵の音源)のつまみを少しずつ揺らした変種を作り、1 音ずつ描き出して測り、\
-        互いに最も違うものを count 個選んで、違いを言葉(明るい・暗い・立ち上がりが速い・ふわっと・よく伸びる・ざらつく・広い・揺れが多い…)で添える。\
-        人に聴き比べてもらうための道具: 返した words を見せ、気に入った番号を apply(同じ seed・amount・count)で当てる。\
-        当ててからもう一度呼ぶと「これの方向にもっと」の次の世代(amount を下げると近い所を細かく探す)。\
-        当てるのは 1 回の undo で戻る。CLAP 音源は find_similar_presets / refine_plugin_params を使う。"
+        description = "今の音色(内蔵の音源)から、互いに違う変種を count 個作り、違いを言葉で添えて返す。人に聴き比べてもらう道具: \
+        words を見せ、気に入った番号を apply(同じ seed・amount・count)で当てる。当ててからもう一度呼ぶと次の世代(amount \
+        を下げると近い所を細かく探す)。CLAP 音源は find_similar_presets / refine_plugin_params を使う。"
     )]
     async fn mutate_sound(
         &self,
@@ -14056,13 +13750,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "文章から音色を作る: 「暗くて太いベース、少し揺れる」のような言葉(日本語・英語)から、内蔵音源のパッチ(音源 + エフェクト)を作る。\
-        1 段目は言葉の対応表: 役割(ベース・リード・パッド・プラック・エレピ・ベル・オルガン・ストリングス・ブラス・スーパーソー・ウォブル・母音)と、\
-        明るさ・太さ・動き・広がり・空間・アタック・歪みの向き(「少し・とても」で強弱、「〜なし・〜くない」で否定、ローファイ・8bit・息っぽい)。\
-        2 段目は CLAP のモデルがあれば、言葉に対応する音色語との近さを測って 3〜5 秒だけ追い込む(言葉の向きは覆さない)。\
-        track_id でそのトラックの音色を置き換え(エフェクトも置き換え。層・マクロは残す)、省略すると新しいトラック。1 回の undo で戻る。\
-        返り値: role・matched(読み取った言葉と強さ)・changes(土台の音色から変えたつまみ)・refine(採点の前後)。\
-        その後の微調整は set_character(明るさ・太さ…)で。"
+        description = "文章から音色を作る(「暗くて太いベース、少し揺れる」→ 内蔵の音源 + エフェクト)。役割(ベース・リード・パッド・\
+        プラック・ベルなど)と、明るさ・太さ・動き・広がり・空間・歪みの向きを読む。「少し・とても」で強弱、「〜なし・\
+        〜くない」で否定。track_id でそのトラックの音色を置き換え(エフェクトも。層・マクロは残す)、省略で新しいトラック。\
+        返り値: matched(読み取った言葉)・changes(変えたつまみ)。その後の微調整は set_character。"
     )]
     async fn design_sound(
         &self,
@@ -14164,12 +13855,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "どの音色にも効く共通の大きなつまみ: 明るさ(brightness)・太さ(body)・動き(motion)・広がり(width)・\
-        空間(space)・アタック(attack)・歪み(grit)を 0〜100 で動かす(50 = つまみを作ったときの音)。「もう少し明るく・遠く」は\
-        brightness 60〜65・space 60 のように 1〜2 個で指示できる(音源の種類ごとに cutoff・filter_env・sub・spread・analog・drive・\
-        attack、エフェクトの eq・reverb・width・distortion などへ割り当てる。CLAP 音源はつまみの名前から推定)。\
-        中身はトラックのマクロ(set_macro と同じ。名前は「明るさ」など)なので、macro/N のオートメーションで時間で動かせる。\
-        値を渡さないと 7 つをすべて 50 で作るだけ。音色を作り変えたら rebuild: true で今の音を 50 に置き直す。1 回の undo で戻る。"
+        description = "どの音色にも効く 7 つの大きなつまみ(明るさ・太さ・動き・広がり・空間・アタック・歪み)を 0〜100 で動かす(50 = \
+        つまみを作ったときの音)。「もう少し明るく・遠く」は brightness 60〜65・space 60 のように 1〜2 個で。\
+        中身はトラックのマクロなので、macro/N のオートメーションで時間でも動かせる。値を渡さないと 7 つを 50 で作るだけ。\
+        音色を作り変えたら rebuild: true で今の音を 50 に置き直す。"
     )]
     async fn set_character(
         &self,
@@ -14324,14 +14013,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "音と混ぜ具合を点検する(作曲の点検の critique_arrangement の、音の版)。トラックごとにソロで描き出して測り、\
-        直した方がよいもの(warn)と好みで検討するもの(info)を、直し方の案(fix: {tool, args} か hint)付きで返す。\
-        見るもの: 低域(150Hz 以下)の左右の広がり、音の頭・終わりのクリック(位置は小節:拍)、キックとベースの低域のぶつかり、\
-        True Peak、モノにしたときの減り、2〜5kHz の刺さり・200〜400Hz のこもり、トラックどうしのかぶり、\
-        中央に重なったユニゾン、まったく動かない長い音、空間(リバーブ・ディレイ)の無さ、\
-        マスターのクリップ防止による潰れ、打楽器のクレストの低さ(潰れ)。genre を渡すとジャンルの目安(PLR・低域の量)とも比べる。\
-        範囲を省略すると、長い曲はノートが最も多い 16 小節を調べる(重い描き出しを避ける)。\
-        ミックスや音作りを変えたら呼び、warn を fix で直して、もう一度呼んで確かめる。"
+        description = "音と混ぜ具合を点検する(音作り・ミックスを変えたら呼ぶ)。トラックごとに描き出して測り、直した方がよいもの(warn)\
+        と好みで検討するもの(info)を、直し方の案(fix: {tool, args} か hint)付きで返す。見るもの: 低域の広がり、クリック、\
+        キックとベースのぶつかり、True Peak、モノでの減り、刺さり・こもり、かぶり、動かない長い音、空間の無さ、潰れ。\
+        warn を fix で直し、もう一度呼んで確かめる。"
     )]
     async fn critique_mix(&self, params: Parameters<CritiqueMixParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("critique_mix");
@@ -14404,14 +14089,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "定番の手順(レシピ)を 1 回で組む(1 回の undo で戻る)。recipe: \
-        send_reverb(リバーブのバスを作り〈返りは 300Hz〜8kHz、プリディレイ〉tracks から送る。space: room / hall / plate。同名のバスは使い回す)/ \
-        send_delay(テンポに合わせたピンポンのディレイのバス〈note: 1/8d など〉、返りは 400Hz〜6kHz)/ \
-        kick_bass(キックとベースのすみ分け。ベースにキックで沈むサイドチェイン〈mode: duck〉か 60Hz だけ沈むダイナミック EQ〈mode: dynamic_eq〉。kick・bass を省略すると推定)/ \
-        vocal_chain(ボーカルの定番: ハイパス・濁り取りの EQ → コンプ → 歯擦音の抑え → 軽いテープ、プレートのリバーブへ送る)/ \
-        supersaw(7 声を左右に広げたスーパーソー + 1 オクターブ上の層、ホールのリバーブと付点 8 分のディレイへ送る)/ \
-        parallel_drums(ドラムの並列コンプ。強く潰したバスに送って混ぜ、アタックを残したまま太く。tracks 省略でドラムのトラック全部)。\
-        返り値 steps に何をしたか。critique_mix の指摘の直し方としても使う。"
+        description = "定番の手順を 1 回で組む。send_reverb / send_delay(共有のリバーブ・テンポに合うディレイのバスを作って tracks \
+        から送る。同名のバスは使い回す)/ kick_bass(キックが鳴る間だけベースを沈める)/ vocal_chain(EQ → コンプ → \
+        歯擦音の抑え → テープ + プレートへ送る)/ supersaw(左右に広げた 7 声 + 1 オクターブ上の層 + 空間)/ \
+        parallel_drums(強く潰したバスを混ぜて太く)。返り値 steps に何をしたか。critique_mix \
+        の指摘の直し方としても使う。"
     )]
     async fn apply_recipe(
         &self,
@@ -14441,13 +14123,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックに変調(LFO)を付けて、音源・エフェクトのつまみを揺らす(動きのある音色): target につまみ\
-        (\"cutoff\"・\"auto_filter.cutoff\"・\"fx/<id>/mix\"。CLAP のつまみも \"device/clap:<id>\"・\"fx/<id>/clap:<id>\" で。\
-        範囲と今の値はプラグインから読む)、sync でテンポに合わせた周期(\"1/4\"・\"1/8d\"・\"1/1\")か rate_hz、\
-        shape(sine / triangle / square / saw_up / saw_down / random)、depth(つまみの単位で ±)。同じつまみのオートメーションが\
-        あればその値を中心に揺らす。CLAP のつまみは、プラグインが受けるなら値を書き換えない変調(画面のつまみは動かない)で送り、\
-        per_note: true なら音ごとに頭から揺らす(受けるつまみだけ)。ワブルベース = wavetable の position か subtractive の cutoff を 1/8 の sine、うねるパッド = cutoff を\
-        2/1 の triangle、ランダムに動くアルペジオ = random。1 トラック 8 個まで。同じつまみは置き換える。remove で外す。1 回の undo で戻る。"
+        description = "トラックに LFO を付けて、音源・エフェクト・プラグインのつまみを揺らす(ワブル・うねるパッドなど動きのある音色)。\
+        target につまみ(\"cutoff\"・\"auto_filter.cutoff\"・\"fx/<id>/mix\"・\"device/clap:<id>\")、\
+        sync(テンポに合う周期)か rate_hz、shape、depth(つまみの単位で ±)。\
+        同じつまみのオートメーションがあればその値を中心に揺らす。1 トラック 8 個まで、同じつまみは置き換え、remove \
+        で外す。使い方は get_guide instruments。"
     )]
     async fn modulate(
         &self,
@@ -14586,9 +14266,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ピアノのサステインペダルを音の長さに焼き込む: 踏み替えの位置(chord = 和音が変わる所 / bar / half_bar)で区切り、\
-        区切りの中で始まる音を区切りの終わりの少し手前(lift_ms)まで伸ばす(短くはしない)。分散和音・アルペジオ・バラードの\
-        ピアノの響きがつながる。ループのクリップは飛ばす(書き出してから)。1 回の undo で戻る。"
+        description = "ピアノのサステインペダルを音の長さに焼き込む(踏み替えの区切りの少し手前まで伸ばす。短くはしない)。分散和音・\
+        バラードのピアノの響きがつながる。ループのクリップは飛ばす。"
     )]
     async fn sustain_pedal(
         &self,
@@ -14670,10 +14349,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "条件付きの発音(ループの繰り返しに変化を付ける。Elektron の条件と同じ考え方): probability(鳴る確率)と\
-        every(\"4:4\" = 4 回に 1 回・最後だけ、\"2:2\" = 1 回おき、\"1:4\" = 4 回に 1 回・最初だけ)。ノートとループの回から決まるので\
-        再生と書き出しで同じ。ループのクリップのハットに probability 0.7、4 小節目だけのフィルに every 4:4 など。\
-        note_ids か pitch で選ぶ(省略でクリップ内の全ノート)。clear で外す。1 回の undo で戻る。"
+        description = "ループの回ごとに鳴り方を変える: probability(鳴る確率)と every(\"4:4\" = 4 回に 1 回・最後だけ)。\
+        再生と書き出しで同じ結果になる。ハットに probability 0.7、4 小節目だけのフィルに every 4:4 など。note_ids か \
+        pitch で選び、clear で外す。"
     )]
     async fn set_note_condition(
         &self,
@@ -14765,10 +14443,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲の計画書を書く(曲を作るときの最初の一手)。区間ごとに名前・小節数・盛り上がり(energy 0〜10)・\
-        鳴らすトラックの名前・役割を渡すと、小節の頭に区間のマーカーを置き直し、各区間の始まりの小節と曲の長さ(秒)を返す\
-        (「3 分の曲」の長さ合わせに使う)。拍子の変化も考慮して小節を数える。critique_arrangement は、計画の盛り上がりの\
-        上がり下がりと鳴らすトラックが実際と合っているかも点検する。計画を変えたら書き直す。1 回の undo で戻る。"
+        description = "曲の計画書を書く(曲を作るときの最初の一手)。区間ごとに名前・小節数・盛り上がり・鳴らすトラックの名前・\
+        役割を渡すと、区間のマーカーを置き直し、各区間の始まりの小節と曲の長さ(秒)を返す(「3 分の曲」の長さ合わせに)。\
+        critique_arrangement が実際の音と突き合わせる。計画を変えたら書き直す。"
     )]
     async fn set_song_plan(
         &self,
@@ -14894,13 +14571,12 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "人に質問して、選択肢から選んでもらう(作る前に決め手を確かめる)。画面のチャットに質問のカード\
-        (選択肢・その他〈自由に書く〉・おまかせ)が出る。呼んだら作業を止め、ターンを終える(返答は「質問に答えてください」程度に短く)。\
-        人の答えは次の指示で【質問への答え】として届くので、それを計画(save_plan の曲全体: ジャンル・雰囲気・守ること・参考曲)に写してから作る。\
-        尋ねるとき: 新しい曲を作る・大きく作り変えるのに、決め手(ジャンル・雰囲気・長さ・テンポ・編成・主役のパート・参考曲)が\
-        指示から読み取れず、解釈で曲が大きく変わるとき。尋ねないとき: 小さな直し、対象と中身がはっきりした指示、\
-        【おまかせ】が付いた指示(決め手は自分で選び、選んだものを報告に書く)。\
-        1 回の依頼で原則 1 回、質問は 4 個まで、選択肢は 2〜4 個。指示から分かることは尋ねない。推測できるおすすめは選択肢の先頭に置く。"
+        description = "人に選択肢付きで質問する。画面のチャットに質問のカードが出るので、\
+        呼んだら作業を止めてターンを終える(返答は「質問に答えてください」程度)。\
+        答えは次の指示で【質問への答え】として届き、計画(save_plan kind song)に写してから作る。尋ねるのは、新しい曲・\
+        大きな作り変えで、決め手(ジャンル・雰囲気・長さ・編成・参考曲など)\
+        が指示から読み取れず解釈で曲が大きく変わるときだけ。小さな直し・はっきりした指示・\
+        【おまかせ】が付いた指示では尋ねない(自分で選び、選んだものを報告する)。1 回の依頼で原則 1 回。"
     )]
     async fn ask_user(&self, params: Parameters<AskUserParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("ask_user");
@@ -14959,18 +14635,13 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "AI の案(枝)を出す。好みが分かれる・大きく変える直し(ドロップをハーフタイムに、ベースを別の型に など)は、\
-        今の曲を直接変えずに案として出し、人に聴き比べてもらう。人が「案で」「候補を」「曲は変えずに」と頼んだら必ずこれを使う。\
-        音色・エフェクト・つまみ・ミックスの案も、set_param・set_device・add_effect などを commands に入れて出せる\
-        (ミュートしたトラックや複製したクリップで代用しない。それでは聴き比べの切り替えに出ず、採用もできない)。元の計画(base_plan_id)から派生した計画と、今の曲に当てると\
-        案の音になる編集の列(commands。apply_commands と同じ書き方)を持つ。今の計画にも曲にも効かない。人が設計画面で\
-        「聴き比べる」(今と案を音量をそろえて切り替える)・「採用」(案の音を曲に当て、案の計画を今の計画にする)・「捨てる」を選ぶ。\
-        固定の音への編集は外す(kept_locked)。\
-        別々の案を並べて聴き比べてもらうとき(低域・中域・高域を目立たせる 3 案 など)は、案ごとにこの道具を呼ぶ(まとめる指定は無い)。\
-        案が 2 つ以上あると、人は設計画面の「まとめて聴き比べる」で、今(A)と案(B・C … 4 つまで)を同じ範囲で切り替えて聴ける。\
-        1 つの頼みで別々の問い(サビのベースと間奏のパッド など)に案を並べるときは、group に問いの名前を付ける\
-        (採用すると同じ問いの案だけ捨て、別の問いの案は残る)。\
-        案を出したら、人に「案を出したので聴き比べて」と伝えて待つ。"
+        description = "AI の案(枝)を出す。今の曲を直接変えずに、人が設計画面で聴き比べて「採用」「捨てる」を選ぶ。好みが分かれる・\
+        大きく変える直しと、人が「案で」「候補を」「曲は変えずに」\
+        と頼んだときは必ずこれを使う(ミュートしたトラックや複製したクリップで代用しない)。commands に、\
+        今の曲に当てると案の音になる編集の列を入れる(apply_commands と同じ書き方。音色・エフェクト・ミックスの案も \
+        set_param・add_effect などで)。固定の音への編集は外す(kept_locked)。複数の案は案ごとに呼ぶ(まとめる指定は無い)。\
+        別々の問いに案を並べるときは group に問いの名前を付ける。出したら「案を出したので聴き比べて」と伝えて待つ。\
+        詳しくは get_guide revise。"
     )]
     async fn propose_design(
         &self,
@@ -15006,12 +14677,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "曲の設計(計画)と実際の音を並べて見る。曲全体の計画(song)、区間ごとの盛り上がりの計画と実測\
-        (sections: id・形 curve・境目 join)、パート × 区間の計画(存在の段階 0〜5・働き・音域の帯)と実測(鳴っているか・\
-        音量から見た段階・実際の音域・密度)、計画と実際のずれ(deviations。直すのは計画か音のどちらか)、\
-        クリップの状態(計画どおり / 計画が先に進んだ、人が手で直した小節、固定の音の数)を返す。\
-        作り直す・直す前に見て、手で直した小節(edited_bars)と固定の音は残す。計画は set_song_plan(区間)と\
-        save_plan / edit_plan(kind song・part)で直す。vocab に働き・段階・盛り上がりの型の語彙。"
+        description = "曲の設計(計画)と実際の音を並べて見る。曲全体の計画(song)、区間ごとの盛り上がりの計画と実測、パート × \
+        区間の計画と実測(働き・存在の段階・音域)、計画と実際のずれ(deviations)、人のメモ(memos)、\
+        クリップの状態(計画どおりか・人が手で直した小節 edited_bars・固定の音)を返す。直す・作り直す前に見て、\
+        手で直した小節と固定の音は残す。計画は set_song_plan(区間)と save_plan / edit_plan(kind song・part)で直す。\
+        読み方は get_guide revise。"
     )]
     async fn get_design(&self, params: Parameters<GetDesignParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("get_design");
@@ -15041,10 +14711,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "編曲を点検する(完了を報告する前に必ず使う)。楽譜だけで分かる「機械的すぎる(16 分の格子どおり・強弱が平ら)」\
-        「動きが無い(オートメーションが無い)」「変化が無い(同じ小節の繰り返し)」「区間ごとの起伏が小さい」「低い音域の濁り」\
-        「音域の端」「計画書(set_song_plan)と違う(盛り上がりの上がり下がり・鳴らすトラック)」を見つけ、直し方(使う道具)と一緒に返す。warn は直してから報告する。トラックごと・区間ごとの数値\
-        (格子どおりの割合・ベロシティの幅・違う小節の数・区間の energy 0〜10)も返す。音の点検は analyze_audio。"
+        description = "編曲を楽譜の上で点検する(完了を報告する前に必ず使う)。機械的すぎる(格子どおり・強弱が平ら)・動きが無い・\
+        同じ小節の繰り返し・区間の起伏が小さい・低い音域の濁り・計画書(set_song_plan)との食い違いを、直し方(使う道具)\
+        と一緒に返す。warn は直してから報告する。トラックごと・区間ごとの数値(energy 0〜10 など)も返す。音の点検は \
+        critique_mix。"
     )]
     async fn critique_arrangement(&self) -> ToolResult {
         let _activity = self.handle.begin_activity("critique_arrangement");
@@ -15066,11 +14736,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "オートメーションを「区間と形」で書く(点は道具が並べる)。ビルドアップのフィルタ、ライザー、フェード、\
-        スウェル、一瞬抜く、4 分ごとのポンピング、LFO のような揺れに使う。例: {track_id, target: \"device/cutoff\", start: \"9\", bars: 8, \
-        shape: \"exp\", from: 300, to: 12000} / {track_id, target: \"track/volume_db\", start: \"17\", bars: 8, shape: \"pump\", from: 0, to: -8}。\
-        位置は「小節:拍」(1 始まり)。値はつまみの単位で、範囲の外は範囲に収める。区間の外の既存の点は残る。1 回の undo で戻る。\
-        target に使えるつまみと範囲は list_params で確かめる。"
+        description = "オートメーションを「区間と形」で書く(点は道具が並べる)。ビルドアップのフィルタ、フェード、スウェル、4 \
+        分ごとのポンピング、LFO のような揺れに。例: {track_id, target: \"device/cutoff\", start: \"9\", bars: 8, \
+        shape: \"exp\", from: 300, to: 12000} / {track_id, target: \"track/volume_db\", start: \"17\", bars: 8, \
+        shape: \"pump\", from: 0, to: -8}。値はつまみの単位(範囲は list_params)。区間の外の既存の点は残る。"
     )]
     async fn shape_automation(
         &self,
@@ -15196,12 +14865,10 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ワブルベースの「速さのリズム」を書く: 声ごとのモジュレーター(mod1 / mod2)の速さを、拍(step_beats)ごとに pattern の順で\
-        切り替える(例 [\"1/8\", \"1/8\", \"1/16t\", \"1/4\"] で、8 分・8 分・16 分 3 連・4 分としゃべるように揺れる)。\
-        速さは段々のオートメーション(device/mod1_rate)として置き、区間の後は元の速さに戻す。shape(wub・yoi・saw_down_curve など)・\
-        retrig(既定 song = 曲の拍に固定)・depths(行き先ごとの深さ。cutoff・position・warp・pitch など、1 本から複数へ)も一緒に設定できる。\
-        pitches を渡すとベースのノート(note_beats ごと。\".\" で伸ばす、\"-\" で休み)も書く。音源は subtractive か wavetable。\
-        区間ごとに pattern を変えて何度か呼ぶと、ドロップの中で表情が変わる。1 回の undo で戻る。"
+        description = "ワブルベースの「速さのリズム」を書く: モジュレーター(mod1 / mod2)の速さを step_beats ごとに pattern \
+        の順で切り替える(例 [\"1/8\", \"1/8\", \"1/16t\", \"1/4\"])。揺れの形・retrig・行き先ごとの深さ(depths)\
+        も一緒に設定でき、pitches を渡すとベースのノートも書く。区間の後は元の速さに戻す。音源は subtractive か \
+        wavetable。区間ごとに pattern を変えて呼ぶ。作り込み方は get_guide instruments。"
     )]
     async fn write_wobble(
         &self,
@@ -15391,12 +15058,9 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ノートにスウィング(ハネ・シャッフル)を掛ける。裏拍(grid_ticks 480 = 8 分裏、240 = 16 分裏)の音だけを\
-        swing の位置へ寄せる(0.5 = ストレートに戻す、0.667 ≈ 3 連シャッフル、0.75 = 付点)。表の音と長さは変えない。\
-        拍は曲頭から数える。同じ設定なら何度掛けても同じ結果。analyze_rhythm の swing_ratio(裏 8 分の位置 / 480)は\
-        swing × 2 に相当する(swing_ratio 1.33 ≈ swing 0.667)。既存のノリに合わせるなら先に analyze_rhythm で測る。\
-        clip_ids で曲じゅうのクリップにまとめて掛けられる(1 回の undo で戻る)。\
-        ハネだけでは全部の音が同じ位置にそろって機械的なので、続けて apply_groove(quantize 0)で楽器ごとのずれと揺れを付ける。"
+        description = "裏拍の音だけを swing の位置へ寄せてハネさせる(0.5 = ストレートに戻す、0.667 ≈ 3 連)。長さは変えず、\
+        何度掛けても同じ結果。既存のノリに合わせるなら先に analyze_rhythm(swing_ratio 1.33 ≈ swing 0.667)。\
+        ハネだけでは機械的なので、続けて apply_groove(quantize 0)を重ねる。"
     )]
     async fn swing_notes(
         &self,
@@ -15509,10 +15173,10 @@ impl GlauxServer {
         Ok(JsonText(v))
     }
 
-    #[tool(description = "ノートの開始位置をグリッドに寄せる(クオンタイズ)。\
-        grid_ticks: 240 = 1/16、480 = 1/8。strength 1.0 で完全一致、0.5〜0.8 で人間味を残す。\
-        note_ids 省略で全ノート。長さ(dur)は変えない。\
-        人間の打ち込みのヨレを直すときは、先に get_project でリズムの意図(シャッフル等)がないか確認してから。")]
+    #[tool(
+        description = "ノートの開始位置をグリッドに寄せる(長さは変えない)。strength 0.5〜0.8 で人間味を残す。人の打ち込みを直すときは、\
+        先にリズムの意図(シャッフル等)がないか確かめる。"
+    )]
     async fn quantize_notes(
         &self,
         params: Parameters<QuantizeNotesParams>,
@@ -15551,10 +15215,8 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "ノートのベロシティをまとめて変える。vel = round(vel * factor + offset) を 1..127 に丸める。\
-        例: factor 0.8 で全体を弱く、offset +15 で底上げ、factor 0.5 + offset 40 でダイナミクスを圧縮。\
-        note_ids 省略で全ノート。端に丸めた個数を clamped で返す。\
-        「このフレーズを弱く」「ゴーストノートを作る」などに使う。"
+        description = "ノートの強さをまとめて変える(vel × factor + offset を 1..127 に丸める)。factor 0.8 で弱く、offset +15 で底上げ、\
+        factor 0.5 + offset 40 で強弱を圧縮。端に丸めた数は clamped。"
     )]
     async fn scale_velocity(
         &self,
