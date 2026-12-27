@@ -27,8 +27,9 @@ pub struct TimeStretcher {
     in_len: usize,
     /// 次のフレームの入力の本来の位置(入力の先頭から)
     ana: f64,
-    /// 直前に使った区間の頭
-    prev: Option<usize>,
+    /// 直前に使った区間の自然な続きの頭(= 区間の頭 + `hop`)。次のフレームはここと似た区間を探す。
+    /// 区間の頭のほうはもう読まず、詰め直しで捨てられることがあるので持たない
+    natural: Option<usize>,
     /// 重ね合わせの途中(出力のこれからの `n` サンプル)
     acc_l: Vec<f32>,
     acc_r: Vec<f32>,
@@ -60,7 +61,7 @@ impl TimeStretcher {
             inp_r: vec![0.0; in_cap],
             in_len: 0,
             ana: 0.0,
-            prev: None,
+            natural: None,
             acc_l: vec![0.0; n],
             acc_r: vec![0.0; n],
             out_l: vec![0.0; out_cap],
@@ -75,7 +76,7 @@ impl TimeStretcher {
     pub fn reset(&mut self) {
         self.in_len = 0;
         self.ana = 0.0;
-        self.prev = None;
+        self.natural = None;
         self.acc_l.fill(0.0);
         self.acc_r.fill(0.0);
         self.out_rd = 0;
@@ -95,8 +96,8 @@ impl TimeStretcher {
     fn deficit(&self) -> usize {
         let target = self.ana.round() as usize;
         let mut need = target + self.tol + self.n;
-        if let Some(p) = self.prev {
-            need = need.max(p + self.hop + self.n);
+        if let Some(natural) = self.natural {
+            need = need.max(natural + self.n);
         }
         need.saturating_sub(self.in_len)
     }
@@ -130,9 +131,9 @@ impl TimeStretcher {
     fn step(&mut self) {
         let n = self.n;
         let target = self.ana.round() as usize;
-        let start = match self.prev {
+        let start = match self.natural {
             None => target,
-            Some(p) => self.best_match(p + self.hop, target),
+            Some(natural) => self.best_match(natural, target),
         };
         for i in 0..n {
             let w = self.window[i];
@@ -151,15 +152,16 @@ impl TimeStretcher {
         self.acc_r.copy_within(self.hop.., 0);
         self.acc_l[n - self.hop..].fill(0.0);
         self.acc_r[n - self.hop..].fill(0.0);
-        self.prev = Some(start);
+        self.natural = Some(start + self.hop);
         self.ana += self.hop as f64 * self.speed as f64;
     }
 
-    /// もう読まない頭の部分を捨てて詰める(半分を超えたら)
+    /// もう読まない頭の部分を捨てて詰める(半分を超えたら)。
+    /// 次のフレームが読むのは、探索範囲の頭(`ana` - `tol`)と自然な続きの、早いほうから後ろだけ
     fn compact(&mut self) {
         let keep_from = (self.ana.floor() as usize)
             .saturating_sub(self.tol)
-            .min(self.prev.map_or(usize::MAX, |p| p + self.hop));
+            .min(self.natural.unwrap_or(usize::MAX));
         if keep_from == 0 || keep_from < self.inp_l.len() / 2 || keep_from > self.in_len {
             return;
         }
@@ -167,7 +169,8 @@ impl TimeStretcher {
         self.inp_r.copy_within(keep_from..self.in_len, 0);
         self.in_len -= keep_from;
         self.ana -= keep_from as f64;
-        self.prev = self.prev.map(|p| p - keep_from);
+        // keep_from は自然な続きを超えないので、引いても負にならない
+        self.natural = self.natural.map(|natural| natural - keep_from);
     }
 
     /// `target` の ±tol から、`natural` で始まる区間(重なりの長さ)といちばん似た開始位置
@@ -277,6 +280,73 @@ mod tests {
             // 途切れ・大きな山が無い
             let peak = mid.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             assert!(peak < 0.6 && peak > 0.4, "{peak}");
+        }
+    }
+
+    /// `frames` ぶんの音(倍音と雑音。似た位置が ±tol の中で散らばる)を入れ、出力と入力を詰め直した回数を返す。
+    /// 速さは `speeds` を等分に切り替える。`roomy` なら入力の入れ物を大きくして、詰め直しが起きないようにする
+    fn stretch_all(sr: f32, speeds: &[f32], frames: usize, roomy: bool) -> (Vec<f32>, usize) {
+        const BLOCK: usize = 512;
+        let mut st = TimeStretcher::new(sr, BLOCK);
+        if roomy {
+            st.inp_l = vec![0.0; frames * 4];
+            st.inp_r = vec![0.0; frames * 4];
+        }
+        let mut seed = 1u32;
+        let (mut out, mut block) = (Vec::new(), vec![0.0f32; BLOCK * 2]);
+        let (mut fed, mut dropped, mut compactions) = (0usize, 0usize, 0usize);
+        while fed < frames {
+            st.set_speed(speeds[fed * speeds.len() / frames]);
+            let want = st.input_wanted().clamp(1, BLOCK).min(frames - fed);
+            let mut input = Vec::with_capacity(want * 2);
+            for i in fed..fed + want {
+                let t = i as f32 / sr;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as f32 / 65_536.0 - 0.5;
+                let tone = (std::f32::consts::TAU * 110.0 * t).sin()
+                    + (std::f32::consts::TAU * 277.0 * t).sin();
+                input.push(tone * 0.2 + noise * 0.2);
+                input.push(tone * 0.2 - noise * 0.1);
+            }
+            st.push_interleaved(&input);
+            fed += want;
+            // 入れた長さと残っている長さの差 = 捨てた長さ
+            if fed - st.in_len > dropped {
+                dropped = fed - st.in_len;
+                compactions += 1;
+            }
+            while st.available() > 0 {
+                let n = st.pull(&mut block, 2);
+                out.extend_from_slice(&block[..n * 2]);
+            }
+        }
+        (out, compactions)
+    }
+
+    /// 入力を何度詰め直しても、詰め直さないときと同じ音になる(速さの端・途中での切り替えも)
+    #[test]
+    fn compacting_input_does_not_change_output() {
+        let speeds: [&[f32]; 9] = [
+            &[MIN_SPEED],
+            &[0.3],
+            &[0.5],
+            &[0.6],
+            &[0.75],
+            &[0.9],
+            &[1.0],
+            &[1.0, MIN_SPEED, 0.75, 0.5],
+            &[MIN_SPEED, 1.0, 0.4, 0.9],
+        ];
+        for sr in [8_000.0f32, 44_100.0] {
+            for sp in speeds {
+                let frames = (sr * 3.0) as usize;
+                let (out, compactions) = stretch_all(sr, sp, frames, false);
+                let (plain, none) = stretch_all(sr, sp, frames, true);
+                assert!(compactions >= 3, "{sr} {sp:?}: 詰め直し {compactions} 回");
+                assert_eq!(none, 0);
+                assert!(!out.is_empty());
+                assert!(out == plain, "{sr} {sp:?}: 詰め直しで音が変わった");
+            }
         }
     }
 
