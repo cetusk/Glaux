@@ -27,7 +27,7 @@
 
 ## AI のチャット
 
-### 「claude コマンドが見つかりません」「codex コマンドが見つかりません」
+### 「claude コマンドが見つかりません」「codex コマンドが見つかりません」「gemini コマンドが見つかりません」
 
 CLI が入っていないか、PATH が通っていません。
 
@@ -35,14 +35,26 @@ CLI が入っていないか、PATH が通っていません。
 |---|---|
 | Claude(Claude Code) | `npm i -g @anthropic-ai/claude-code` → `claude` を一度起動してログイン |
 | GPT(Codex CLI) | `npm i -g @openai/codex` → `codex login` |
+| Gemini(Gemini CLI) | `npm i -g @google/gemini-cli` → `gemini` を一度起動してログイン |
 
 入れた後は **Glaux を起動し直して**ください(起動したときの PATH を使います)。ターミナルで `claude --version` /
-`codex --version` が動けば、Glaux からも使えます。
+`codex --version` / `gemini --version` が動けば、Glaux からも使えます。
 
 ### 返事が来ない・ログインを求められる
 
-ターミナルで `claude` / `codex` を起動し、ログインできているか・利用の上限に達していないかを確かめます。
+ターミナルで `claude` / `codex` / `gemini` を起動し、ログインできているか・利用の上限に達していないかを確かめます。
 止まったときはチャット欄の「停止」で中断できます(送信待ちの指示も送られません)。
+
+### 選んだモデルが使えないと言われる
+
+そのモデルに、入れてある CLI の版か契約が対応していません。CLI を新しくする(`npm i -g …@latest`)か、設定の「AI」の
+「CLI から一覧を取得」で今使えるモデルを確かめてください。モデル名を手で入れたときは、綴りも確かめてください。
+
+### Gemini が「Glaux の道具が使えない」と言う
+
+Glaux は Gemini CLI に「Glaux の道具だけを許す」規則を渡しています。会社などの管理者がその PC に Gemini CLI の規則
+(Windows は `C:\ProgramData\gemini-cli\policies`)を置いていると、Glaux の規則は使われず、すべての道具が断られます。
+その PC では Claude か GPT を使ってください。
 
 ### AI の編集を戻したい
 

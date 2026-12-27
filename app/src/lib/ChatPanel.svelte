@@ -15,71 +15,66 @@
   import { defaultAbRange, rangeFromChanges } from "./abRange";
   import type { Project } from "./types";
   import {
-    CHAT_MODELS,
+    addCustomModel,
     CHAT_PROVIDERS,
-    EFFORT_LABELS,
+    chatModelGroups,
+    chatModelText,
+    currentChatEffort,
+    currentChatModel,
+    effortLabel,
     effortsFor,
+    isListedModel,
+    modelIdExample,
     playDoneChime,
     playErrorChime,
     saveSettings,
     setChatEffort,
     setChatModel,
+    setChatProvider,
     settings,
+    type ChatProvider,
   } from "./settings.svelte";
 
-  const PROVIDERS = CHAT_PROVIDERS;
-  const MODELS = CHAT_MODELS;
   const provider = $derived(settings.chatProvider);
-  const currentModel = $derived(provider === "codex" ? settings.chatCodexModel : settings.chatModel);
-  /// 一覧に無いモデル(以前に名前を手で入れたもの)。選び直すまでは残して見せる
-  const isCustomModel = $derived(!MODELS[provider].some((m) => m.value === currentModel));
-  const currentEffort = $derived(provider === "codex" ? settings.chatCodexEffort : settings.chatEffort);
+  const currentModel = $derived(currentChatModel());
+  const models = $derived(chatModelGroups(provider));
+  /// 一覧に無いモデル(以前に選んで、今は並んでいないもの)。選び直すまでは残して見せる
+  const isUnlistedModel = $derived(!isListedModel(provider, currentModel));
+  const currentEffort = $derived(currentChatEffort());
   const efforts = $derived(effortsFor(provider, currentModel));
 
+  /// 「モデル名を入力…」を選んだときの入力欄(null = 閉じている)
+  let modelInput = $state<string | null>(null);
+  let modelInputError = $state<string | null>(null);
+
   function pickProvider(e: Event) {
-    const v = (e.currentTarget as HTMLSelectElement).value;
-    settings.chatProvider = v === "codex" ? "codex" : "claude";
-    saveSettings();
+    setChatProvider((e.currentTarget as HTMLSelectElement).value);
+    closeModelInput();
   }
 
   function pickModel(e: Event) {
-    const v = (e.currentTarget as HTMLSelectElement).value;
+    const el = e.currentTarget as HTMLSelectElement;
+    const v = el.value;
+    if (v === "__input") {
+      // 使うモデルはまだ変わっていないので、表示を元に戻す
+      el.value = isUnlistedModel ? "__current" : currentModel;
+      modelInput = "";
+      modelInputError = null;
+      return;
+    }
+    closeModelInput();
     if (v !== "__current") setChatModel(v);
   }
 
-  // モデル・考える深さの表示名(settings の表は日本語なので、英語の表示はここで引く)
-  const MODEL_TEXT_EN: Record<string, string> = {
-    既定: "Default",
-    "Claude Code の既定のモデル": "Claude Code's default model",
-    "Codex CLI の既定のモデル": "Codex CLI's default model",
-    "長い文脈(100 万トークン)": "Long context (1M tokens)",
-    速くて軽い: "Fast and light",
-    最も高度な作業に: "For the most advanced work",
-    普段の作業に: "For everyday work",
-    速くて安い: "Fast and cheap",
-    前の世代: "Previous generation",
-    "前の世代・速い": "Previous generation, fast",
-    旧版: "Legacy",
-  };
-  const EFFORT_LABELS_EN: Record<string, string> = {
-    "": "Default",
-    minimal: "minimal",
-    low: "low (light, fast)",
-    medium: "medium (standard)",
-    high: "high (careful)",
-    xhigh: "xhigh (more careful)",
-    max: "max (maximum)",
-    ultra: "ultra (deepest, slow)",
-  };
-  /** モデルの名前・説明の表示(英語の表示では、日本語の所だけ訳す。モデル名はそのまま) */
-  function modelText(t: string | undefined): string | undefined {
-    if (t == null) return t;
-    const en = MODEL_TEXT_EN[t] ?? t.replace("(1M)", " (1M)");
-    return tr(t, en);
+  function closeModelInput() {
+    modelInput = null;
+    modelInputError = null;
   }
-  function effortLabel(ef: string): string {
-    const ja = EFFORT_LABELS[ef] ?? ef;
-    return tr(ja, EFFORT_LABELS_EN[ef] ?? ef);
+
+  function submitModelInput(e: Event) {
+    e.preventDefault();
+    modelInputError = addCustomModel(modelInput ?? "");
+    if (!modelInputError) closeModelInput();
   }
 
   function pickEffort(e: Event) {
@@ -137,7 +132,7 @@
     /** role "user": このターンの会話の終わり(Claude のセッションの位置。巻き戻すときに使う) */
     chainEnd?: string;
     /** role "login": ログインし直す相手と命令、もう一度送る指示(送り直したら消す) */
-    login?: { provider: "claude" | "codex"; command: string };
+    login?: { provider: ChatProvider; command: string };
     retry?: Pending;
   }
 
@@ -857,10 +852,15 @@
                       "Codex CLI のログインが切れているか、ログインしていません。",
                       "The Codex CLI login has expired, or you aren't logged in.",
                     )
-                  : tr(
-                      "Claude Code のログインの期限が切れたか、ログインしていません。",
-                      "The Claude Code login has expired, or you aren't logged in.",
-                    ),
+                  : ev.provider === "gemini"
+                    ? tr(
+                        "Gemini CLI にログインしていないか、ログインか API キーが使えなくなっています。",
+                        "You aren't signed in to Gemini CLI, or its login or API key no longer works.",
+                      )
+                    : tr(
+                        "Claude Code のログインの期限が切れたか、ログインしていません。",
+                        "The Claude Code login has expired, or you aren't logged in.",
+                      ),
               login: { provider: ev.provider, command: ev.command },
               retry: lastSent ?? undefined,
             });
@@ -891,27 +891,45 @@
         onchange={pickProvider}
         disabled={chatStatus.running}
         title={tr(
-          "チャットの相手(Claude = Claude Code、GPT = Codex CLI。どちらもインストールしてログインしておく)。切り替えると新しい会話になります",
-          "Who to chat with (Claude = Claude Code, GPT = Codex CLI; install and sign in to either first). Switching starts a new conversation",
+          "チャットの相手(Claude = Claude Code、GPT = Codex CLI、Gemini = Gemini CLI。どれもインストールしてログインしておく)。切り替えると新しい会話になります",
+          "Who to chat with (Claude = Claude Code, GPT = Codex CLI, Gemini = Gemini CLI; install and sign in first). Switching starts a new conversation",
         )}
       >
-        {#each PROVIDERS as p (p.value)}
+        {#each CHAT_PROVIDERS as p (p.value)}
           <option value={p.value}>{p.label}</option>
         {/each}
       </select>
       <select
         class="model"
-        value={isCustomModel ? "__current" : currentModel}
+        value={isUnlistedModel ? "__current" : currentModel}
         onchange={pickModel}
         disabled={chatStatus.running}
         title={tr("AI のモデル(次の指示から反映。会話の文脈はそのまま引き継がれます)", "AI model (applies from the next message; the conversation context is kept)")}
+        aria-label={tr("AI のモデル", "AI model")}
       >
-        {#each MODELS[provider] as m (m.value)}
-          <option value={m.value} title={modelText(m.note)}>{modelText(m.label)}</option>
-        {/each}
-        {#if isCustomModel}
+        {#if isUnlistedModel}
           <option value="__current">{currentModel}</option>
         {/if}
+        <optgroup label={tr("プリセット", "Presets")}>
+          {#each models.presets as m (m.value)}
+            <option value={m.value} title={m.note ? chatModelText(m.note) : undefined}>{chatModelText(m.label)}</option>
+          {/each}
+        </optgroup>
+        {#if models.cli.length > 0}
+          <optgroup label={tr("CLI から取得したモデル", "Models from the CLI")}>
+            {#each models.cli as m (m.id)}
+              <option value={m.id} title={m.description || m.id}>{m.label}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        {#if models.custom.length > 0}
+          <optgroup label={tr("追加したカスタムモデル", "Custom models you added")}>
+            {#each models.custom as id (id)}
+              <option value={id}>{id}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        <option value="__input">{tr("モデル名を入力…", "Enter a model name…")}</option>
       </select>
       <select
         class="effort"
@@ -949,6 +967,43 @@
       >
     </div>
   </div>
+  {#if modelInput !== null}
+    <form class="model-input" onsubmit={submitModelInput}>
+      <!-- svelte-ignore a11y_autofocus -->
+      <input
+        type="text"
+        bind:value={modelInput}
+        placeholder={modelIdExample(provider)}
+        maxlength="128"
+        spellcheck="false"
+        autocomplete="off"
+        autofocus
+        disabled={chatStatus.running}
+        aria-label={tr("モデル名", "Model name")}
+        aria-invalid={!!modelInputError}
+        oninput={() => (modelInputError = null)}
+        onkeydown={(e) => {
+          e.stopPropagation();
+          if (e.key === "Escape") closeModelInput();
+        }}
+      />
+      <button
+        class="btn sm"
+        type="submit"
+        disabled={chatStatus.running || !modelInput.trim()}
+        title={tr("このモデルを選択肢に足して、次の指示から使う", "Add this model to the choices and use it from the next message")}
+        ><Icon name="plus" />{tr("使う", "Use")}</button
+      >
+      <button
+        class="btn sm icon ghost"
+        type="button"
+        onclick={closeModelInput}
+        title={tr("やめる(Esc)", "Cancel (Esc)")}
+        aria-label={tr("やめる", "Cancel")}><Icon name="x" /></button
+      >
+      {#if modelInputError}<div class="model-input-error" role="alert">{modelInputError}</div>{/if}
+    </form>
+  {/if}
 
   <div class="messages" bind:this={scroller} onscroll={onScroll}>
     {#if messages.length === 0}
@@ -1142,10 +1197,15 @@
         <div class="msg login">
           <div>{m.text}</div>
           <div class="login-how">
-            {tr(
-              "「ログインし直す」で開くウィンドウからブラウザでログインしてください。ログインできるとウィンドウは自動で閉じるので、「もう一度送る」を押してください(できなかったときはウィンドウが残り、理由が読めます)。",
-              "Log in in the browser from the window that \"Log in again\" opens. It closes by itself once you're logged in; then press \"Send again\" (if login fails, the window stays open so you can read why).",
-            )}
+            {m.login.provider === "gemini"
+              ? tr(
+                  "「ログインし直す」で開くウィンドウ(Gemini CLI)で、ログインの方法を選んでログインしてください(選ぶ画面が出ないときは /auth と入れる)。終わったら /quit で閉じて、「もう一度送る」を押してください。",
+                  "In the window that \"Log in again\" opens (Gemini CLI), choose how to sign in (type /auth if it doesn't ask). When you're done, close it with /quit, then press \"Send again\".",
+                )
+              : tr(
+                  "「ログインし直す」で開くウィンドウからブラウザでログインしてください。ログインできるとウィンドウは自動で閉じるので、「もう一度送る」を押してください(できなかったときはウィンドウが残り、理由が読めます)。",
+                  "Log in in the browser from the window that \"Log in again\" opens. It closes by itself once you're logged in; then press \"Send again\" (if login fails, the window stays open so you can read why).",
+                )}
             <code>{m.login.command}</code>
           </div>
           <div class="login-actions">
@@ -1153,8 +1213,8 @@
               class="btn sm"
               type="button"
               title={tr(
-                `別のウィンドウで ${m.login.command} を動かし、ブラウザでログインし直す`,
-                `Run ${m.login.command} in another window and log in again in the browser`,
+                `別のウィンドウで ${m.login.command} を動かして、ログインし直す`,
+                `Run ${m.login.command} in another window and log in again`,
               )}
               onclick={() => openLogin(m)}><Icon name="log-in" size={13} />{tr("ログインし直す", "Log in again")}</button
             >
@@ -1355,6 +1415,35 @@
     border-radius: var(--r-sm);
     font-size: var(--fs-sm);
     padding: 0 4px;
+  }
+
+  /* 「モデル名を入力…」で開く 1 行の入力欄 */
+  .model-input {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px 6px;
+  }
+  .model-input input {
+    flex: 1;
+    min-width: 120px;
+    height: 24px;
+    box-sizing: border-box;
+    padding: 0 6px;
+    background: var(--bg-inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    font-size: var(--fs-sm);
+  }
+  .model-input input[aria-invalid="true"] {
+    border-color: var(--danger);
+  }
+  .model-input-error {
+    flex-basis: 100%;
+    font-size: var(--fs-xs);
+    color: var(--danger-text);
   }
 
   h2 {

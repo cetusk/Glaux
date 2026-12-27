@@ -29,7 +29,7 @@ The screenshots show the Japanese UI; the whole app can be switched to English.
 
 ### Compose with AI
 
-Work with Claude (Claude Code) or GPT (Codex CLI). The AI edits the project directly through Glaux's own tools, and the results show up on screen right away.
+Work with Claude (Claude Code), GPT (Codex CLI), or Gemini (Gemini CLI). The AI edits the project directly through Glaux's own tools, and the results show up on screen right away.
 
 - **One shared history** — Human and AI edits sit in the same history, and you can undo an AI's whole turn at once. For any edit, you can compare before and now at matched loudness
 - **The AI can listen** — It measures loudness, frequency balance, key and chords, rhythm, timbre and clashing notes by itself, and checks its work before reporting
@@ -130,6 +130,9 @@ The chat uses a CLI installed and signed in on your PC. Switch between them at t
 |---|---|---|
 | Claude | [Claude Code](https://claude.com/claude-code) | Install and sign in |
 | GPT | [Codex CLI](https://github.com/openai/codex) | `npm i -g @openai/codex` → `codex login` |
+| Gemini | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `npm i -g @google/gemini-cli` → run `gemini` once and sign in |
+
+Pick a model from the list. For a new model that isn't listed yet, enter its name in Settings > AI or with "Enter a model name…" above the chat ("Get list from CLI" in Settings also adds the models that CLI can use).
 
 The AI can only use Glaux's tools — it cannot read or write files on your PC or run commands.
 

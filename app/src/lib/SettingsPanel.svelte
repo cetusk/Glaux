@@ -4,19 +4,28 @@
   import { APP_VERSION, appVersionDetail } from "./appVersion";
   import {
     accentLabel,
+    addCustomModel,
     ACCENT_PRESETS,
     applyTheme,
-    CHAT_MODELS,
     CHAT_PROVIDERS,
+    chatModelGroups,
     chatModelText,
+    currentChatEffort,
+    currentChatModel,
     effortLabel,
     effortsFor,
+    isListedModel,
+    modelIdExample,
     playDoneChime,
+    removeCustomModel,
     saveSettings,
     setChatEffort,
     setChatModel,
+    setChatProvider,
+    setCliModels,
     settings,
     settingsUi,
+    type ChatProvider,
     type SettingsTab,
     welcomeUi,
   } from "./settings.svelte";
@@ -266,14 +275,72 @@
 
   // ---- AI(チャットの相手・モデル・MCP) ----
   const provider = $derived(settings.chatProvider);
-  const currentModel = $derived(provider === "codex" ? settings.chatCodexModel : settings.chatModel);
-  const isPresetModel = $derived(CHAT_MODELS[provider].some((m) => m.value === currentModel));
-  const currentEffort = $derived(provider === "codex" ? settings.chatCodexEffort : settings.chatEffort);
+  const currentModel = $derived(currentChatModel());
+  const models = $derived(chatModelGroups(provider));
+  const isUnlistedModel = $derived(!isListedModel(provider, currentModel));
+  const currentEffort = $derived(currentChatEffort());
   const efforts = $derived(effortsFor(provider, currentModel));
+  const cliName = $derived(CHAT_PROVIDERS.find((p) => p.value === provider)?.cli ?? "CLI");
 
-  function pickProvider(v: "claude" | "codex") {
-    settings.chatProvider = v;
-    saveSettings();
+  // モデル ID を入れて足す欄と、CLI からの取得(結果の一言は、相手を替えたら消す)
+  let modelInput = $state("");
+  let modelMsg = $state<{ text: string; bad: boolean } | null>(null);
+  let listing = $state(false);
+
+  function pickProvider(v: ChatProvider) {
+    setChatProvider(v);
+    modelMsg = null;
+  }
+
+  function addModel(e: Event) {
+    e.preventDefault();
+    const name = modelInput.trim();
+    const refused = addCustomModel(name);
+    if (refused) {
+      modelMsg = { text: refused, bad: true };
+      return;
+    }
+    modelInput = "";
+    modelMsg = { text: tr(`${name} を選びました`, `Selected ${name}`), bad: false };
+  }
+
+  function removeModel(name: string) {
+    removeCustomModel(name);
+    modelMsg = null;
+  }
+
+  async function fetchModels() {
+    const target = provider;
+    listing = true;
+    modelMsg = null;
+    let msg: { text: string; bad: boolean };
+    try {
+      const list = await api.listCliModels(target);
+      if (list.length > 0) {
+        setCliModels(target, list);
+        msg = {
+          text: tr(
+            `${list.length} 個のモデルを取得しました(プリセットに無いものが選択肢に加わります)`,
+            `Got ${list.length} models (ones not in the presets are added to the choices)`,
+          ),
+          bad: false,
+        };
+      } else {
+        // 前に取った一覧は残す
+        msg = {
+          text: tr(
+            "この CLI からは一覧を取得できませんでした。モデル ID を直接入力してください",
+            "Couldn't get a list from this CLI. Enter the model ID directly",
+          ),
+          bad: true,
+        };
+      }
+    } catch (e) {
+      msg = { text: String(e), bad: true };
+    } finally {
+      listing = false;
+    }
+    if (provider === target) modelMsg = msg;
   }
 
   function pickModel(e: Event) {
@@ -747,12 +814,64 @@
         <div class="srow">
           {@render row(tr("モデル", "Model"), tr("次の指示から使われます(会話の文脈はそのまま)", "Used from your next instruction (the conversation context is kept)"))}
           <div class="sc col">
-            <select value={isPresetModel ? currentModel : "__current"} onchange={pickModel} aria-label={tr("モデル", "Model")}>
-              {#each CHAT_MODELS[provider] as m (m.value)}<option value={m.value}
-                  >{chatModelText(m.label)}{m.note ? tr(`(${chatModelText(m.note)})`, ` (${chatModelText(m.note)})`) : ""}</option
-                >{/each}
-              {#if !isPresetModel}<option value="__current">{tr("以前の指定", "Previously set")}: {currentModel}</option>{/if}
+            <select value={isUnlistedModel ? "__current" : currentModel} onchange={pickModel} aria-label={tr("モデル", "Model")}>
+              {#if isUnlistedModel}<option value="__current">{tr("以前の指定", "Previously set")}: {currentModel}</option>{/if}
+              <optgroup label={tr("プリセット", "Presets")}>
+                {#each models.presets as m (m.value)}<option value={m.value}
+                    >{chatModelText(m.label)}{m.note ? tr(`(${chatModelText(m.note)})`, ` (${chatModelText(m.note)})`) : ""}</option
+                  >{/each}
+              </optgroup>
+              {#if models.cli.length > 0}
+                <optgroup label={tr("CLI から取得したモデル", "Models from the CLI")}>
+                  {#each models.cli as m (m.id)}<option value={m.id} title={m.description || undefined}
+                      >{m.label === m.id ? m.id : tr(`${m.label}(${m.id})`, `${m.label} (${m.id})`)}</option
+                    >{/each}
+                </optgroup>
+              {/if}
+              {#if models.custom.length > 0}
+                <optgroup label={tr("追加したカスタムモデル", "Custom models you added")}>
+                  {#each models.custom as id (id)}<option value={id}>{id}</option>{/each}
+                </optgroup>
+              {/if}
             </select>
+          </div>
+        </div>
+        <div class="srow top">
+          {@render row(
+            tr("モデル ID を直接入力して追加", "Add a model by ID"),
+            tr(
+              `例: ${modelIdExample(provider)}。一覧にまだ無い新しいモデルも使えます。「CLI から一覧を取得」は、この PC の ${cliName} が今使えるモデルを尋ねます`,
+              `For example, ${modelIdExample(provider)}. New models that aren't listed yet work too. "Get list from CLI" asks ${cliName} on this PC which models it can use`,
+            ),
+          )}
+          <div class="sc col models">
+            <form class="model-add" onsubmit={addModel}>
+              <input
+                type="text"
+                bind:value={modelInput}
+                placeholder={modelIdExample(provider)}
+                maxlength="128"
+                spellcheck="false"
+                autocomplete="off"
+                aria-label={tr("追加するモデル ID", "Model ID to add")}
+              />
+              <button class="btn sm" type="submit" disabled={!modelInput.trim()}><Icon name="plus" />{tr("追加", "Add")}</button>
+            </form>
+            {#each models.custom as id (id)}
+              <div class="model-own">
+                <span title={id}>{id}</span>
+                <button
+                  class="btn sm icon ghost"
+                  onclick={() => removeModel(id)}
+                  title={tr(`${id} を削除`, `Remove ${id}`)}
+                  aria-label={tr(`${id} を削除`, `Remove ${id}`)}><Icon name="trash-2" /></button
+                >
+              </div>
+            {/each}
+            <button class="btn sm" onclick={fetchModels} disabled={listing}
+              ><Icon name="refresh-cw" />{listing ? tr("取得中…", "Getting…") : tr("CLI から一覧を取得", "Get list from CLI")}</button
+            >
+            {#if modelMsg}<div class="model-msg" class:bad={modelMsg.bad} role="status">{modelMsg.text}</div>{/if}
           </div>
         </div>
         <div class="srow">
@@ -1088,6 +1207,45 @@
   .sc.col {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  /* モデル ID の追加・足したモデル・CLI からの取得 */
+  .models {
+    width: 270px;
+  }
+  .model-add,
+  .model-own {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .model-add input {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    box-sizing: border-box;
+    padding: 0 6px;
+    background: var(--bg-inset);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    font-size: var(--fs-sm);
+  }
+  .model-own span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .model-msg {
+    font-size: var(--fs-xs);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .model-msg.bad {
+    color: var(--danger-text);
   }
 
   /* いつも守らせること: 説明の下に、幅いっぱいの入力欄 */

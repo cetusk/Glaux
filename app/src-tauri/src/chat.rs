@@ -1,4 +1,4 @@
-//! アプリ内チャット: UI からの指示をヘッドレスの AI(`claude` または `codex`)に渡す。
+//! アプリ内チャット: UI からの指示をヘッドレスの AI(`claude`・`codex`・`gemini`)に渡す。
 //!
 //! 相手は [`Provider`] で切り替える。Claude(Claude Code)の場合の仕組み:
 //! - 送信ごとに `claude -p <指示> --output-format stream-json` を起動する。
@@ -15,7 +15,11 @@
 //! GPT(Codex CLI)の場合は `codex exec --json` を起動し、同じアプリ内 MCP サーバーを
 //! `-c mcp_servers.glaux.url=...` で渡す([`codex_args`])。会話の継続は `codex exec resume <thread_id>`、
 //! 出力の JSONL は [`parse_codex_line`] で同じ UI イベントに変換する。認証はホストの Codex のログインを使う。
+//!
+//! Gemini(Gemini CLI)の場合は `gemini --output-format stream-json` を Glaux 専用の作業フォルダで起動する
+//! (引数・隔離・出力の解釈は [`crate::gemini`])。モデルの一覧を CLI に尋ねるのは [`crate::cli_models`]。
 
+use crate::gemini::parse_gemini_line;
 use glaux_core::i18n::t;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -63,6 +67,8 @@ pub enum Provider {
     Claude,
     /// OpenAI の Codex CLI(`codex`)。GPT のモデルで動く
     Codex,
+    /// Google の Gemini CLI(`gemini`)
+    Gemini,
 }
 
 impl Provider {
@@ -71,6 +77,7 @@ impl Provider {
         match s.unwrap_or("") {
             "" | "claude" => Ok(Provider::Claude),
             "codex" => Ok(Provider::Codex),
+            "gemini" => Ok(Provider::Gemini),
             other => Err(glaux_core::tr!(
                 "チャットの相手が不正です: {other}",
                 "Invalid chat provider: {other}"
@@ -83,10 +90,11 @@ impl Provider {
         match self {
             Provider::Claude => "Claude",
             Provider::Codex => "GPT",
+            Provider::Gemini => "Gemini",
         }
     }
 
-    /// UI と同じ名前("claude" / "codex")
+    /// UI と同じ名前("claude" / "codex" / "gemini")。起動する命令の名前でもある
     pub fn id(self) -> &'static str {
         self.command_name()
     }
@@ -96,6 +104,8 @@ impl Provider {
         match self {
             Provider::Claude => "claude auth login",
             Provider::Codex => "codex login",
+            // ログインだけの命令は無い。起動した画面の /auth で方法を選ぶ
+            Provider::Gemini => "gemini",
         }
     }
 
@@ -103,31 +113,89 @@ impl Provider {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
         }
     }
 
-    /// 1 行を UI イベントに変換する。会話(セッション)の ID を拾ったら返す。
-    pub fn parse_line(self, line: &str) -> (Vec<ChatEvent>, Option<String>) {
+    /// 1 行を UI イベントに変換する。会話(セッション)の ID と、動いているモデルの名前を拾ったら返す
+    /// (Codex は出力にモデルの名前が無い)。
+    pub fn parse_line(self, line: &str) -> (Vec<ChatEvent>, Option<String>, Option<String>) {
         match self {
-            Provider::Claude => parse_line(line),
-            Provider::Codex => parse_codex_line(line),
+            Provider::Claude => {
+                let (events, session) = parse_line(line);
+                (events, session, init_model(line))
+            }
+            Provider::Codex => {
+                let (events, session) = parse_codex_line(line);
+                (events, session, None)
+            }
+            Provider::Gemini => parse_gemini_line(line),
+        }
+    }
+
+    /// CLI を起動できなかったときに出す文(入っていなければ入れ方)
+    pub fn spawn_error(self, e: &std::io::Error) -> String {
+        let command = self.command_name();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return glaux_core::tr!(
+                "{command} を起動できません: {e}",
+                "Can't start {command}: {e}"
+            );
+        }
+        match self {
+            Provider::Claude => t(
+                "claude コマンドが見つかりません。Claude Code をインストールして PATH を通してください",
+                "claude command not found. Install Claude Code and add it to PATH",
+            ),
+            Provider::Codex => t(
+                "codex コマンドが見つかりません。Codex CLI をインストールしてください(npm i -g @openai/codex の後、codex login でログイン)",
+                "codex command not found. Install Codex CLI (npm i -g @openai/codex, then log in with codex login)",
+            ),
+            Provider::Gemini => t(
+                "gemini コマンドが見つかりません。Gemini CLI をインストールしてください(npm i -g @google/gemini-cli の後、gemini を起動してログイン)",
+                "gemini command not found. Install Gemini CLI (npm i -g @google/gemini-cli, then run gemini and sign in)",
+            ),
+        }
+        .to_owned()
+    }
+
+    /// 画面で選んだ考える深さを、この CLI が受け付ける値にする(知らない値を渡すと、無視されるか断られる)。
+    /// `auto` は CLI に任せる = 指定しない
+    fn effort_value(self, effort: &str) -> Option<&str> {
+        match (self, effort) {
+            (_, "auto") => None,
+            // Claude Code(2.1.340)は low〜max
+            (Provider::Claude, "minimal") => Some("low"),
+            (Provider::Claude, "ultra" | "ultrathink") => Some("max"),
+            // Codex(0.157.0)の一番深い段階は ultra
+            (Provider::Codex, "ultrathink") => Some("ultra"),
+            (_, e) => Some(e),
         }
     }
 }
 
-/// 保存する会話 ID の書式。Claude は ID のみ(以前からの形式)、Codex は `codex:<ID>`。
+/// 保存する会話 ID の書式。Claude は ID のみ(以前からの形式)、ほかは `codex:<ID>`・`gemini:<ID>`。
 fn encode_session(provider: Provider, id: &str) -> String {
     match provider {
         Provider::Claude => id.to_owned(),
-        Provider::Codex => format!("codex:{id}"),
+        Provider::Codex | Provider::Gemini => format!("{}:{id}", provider.id()),
     }
 }
 
-fn decode_session(raw: &str) -> (Provider, String) {
-    match raw.strip_prefix("codex:") {
-        Some(id) => (Provider::Codex, id.to_owned()),
-        None => (Provider::Claude, raw.to_owned()),
-    }
+/// 保存した会話 ID を読む。ID の形でないものは捨てる(プロジェクトのフォルダにあるファイルなので、
+/// もらった曲に別のオプション(`--…`)が書かれていても CLI に渡さない)
+fn decode_session(raw: &str) -> Option<(Provider, String)> {
+    let (provider, id) = [Provider::Codex, Provider::Gemini]
+        .into_iter()
+        .find_map(|p| Some((p, raw.strip_prefix(p.id())?.strip_prefix(':')?)))
+        .unwrap_or((Provider::Claude, raw));
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    ok.then(|| (provider, id.to_owned()))
 }
 
 /// stream-json の 1 行を UI イベントに変換する。session_id を拾ったら返す。
@@ -183,7 +251,8 @@ pub fn parse_line(line: &str) -> (Vec<ChatEvent>, Option<String>) {
 
 /// 認証の失敗(ログインが切れた・していない)を表す文言か。
 /// Claude Code: 「Failed to authenticate: OAuth session expired and could not be refreshed」・「Not logged in」・
-/// 「Invalid API key」など。Codex: 「401 Unauthorized」など
+/// 「Invalid API key」など。Codex: 「401 Unauthorized」など。Gemini: 「API key not valid」・
+/// 「Please set an Auth method in your …」・「Manual authorization is required …」など
 pub fn is_auth_failure(text: &str) -> bool {
     let t = text.to_lowercase();
     [
@@ -194,6 +263,12 @@ pub fn is_auth_failure(text: &str) -> bool {
         "invalid api key",
         "authentication_failed",
         "401 unauthorized",
+        "api key not valid",
+        "unauthenticated",
+        "set an auth method",
+        "manual authorization is required",
+        "authentication consent could not be obtained",
+        "must specify the gemini_api_key",
     ]
     .iter()
     .any(|k| t.contains(k))
@@ -212,6 +287,15 @@ pub fn is_auth_retry(line: &str) -> bool {
 /// ログインの命令を、別のウィンドウ(端末)で動かす。ログインはブラウザで行い、Glaux は資格情報を扱わない
 pub fn open_login(provider: Provider) -> Result<(), String> {
     let command = provider.login_command();
+    // Gemini はふつうの対話の画面が開く(ファイルも触れる)ので、空のフォルダで動かす
+    let dir = match provider {
+        Provider::Gemini => {
+            let dir = crate::gemini::root_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir
+        }
+        Provider::Claude | Provider::Codex => std::path::PathBuf::from("."),
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -223,6 +307,7 @@ pub fn open_login(provider: Provider) -> Result<(), String> {
             .raw_arg(format!(
                 "/c start \"Glaux - {command}\" cmd /c \"call {command} || pause\""
             ))
+            .current_dir(&dir)
             .creation_flags(0x0800_0000)
             .spawn()
             .map(|_| ())
@@ -249,6 +334,7 @@ pub fn open_login(provider: Provider) -> Result<(), String> {
             let ok = std::process::Command::new(term)
                 .args(pre)
                 .args(["bash", "-c", &script])
+                .current_dir(&dir)
                 .spawn()
                 .is_ok();
             if ok {
@@ -412,16 +498,17 @@ pub struct ChatManager {
     last_seen_entry: Mutex<Option<String>>,
     child: Mutex<Option<Child>>,
     running: AtomicBool,
-    /// 使うモデル(`claude --model` / `codex -m` に渡す)。None なら各 CLI の既定
+    /// 使うモデル(`claude --model` / `codex -m` / `gemini --model` に渡す)。None なら各 CLI の既定
     model: Mutex<Option<String>>,
-    /// 考える深さ(`claude --effort` / Codex の `model_reasoning_effort`)。None なら各 CLI の既定
+    /// 考える深さ(`claude --effort` / Codex の `model_reasoning_effort` / Gemini の thinkingConfig)。
+    /// None なら各 CLI の既定
     effort: Mutex<Option<String>>,
     /// AI の返答の言語
     lang: Mutex<ReplyLang>,
     /// 次のターンを、会話のこのメッセージ(一つ前のターンの終わり)から再開する(送った指示を直して送り直す)
     rewind_at: Mutex<Option<String>>,
     /// 今動いている AI のモデル名(MCP サーバーと共有し、履歴の作者名に使う)。
-    /// Claude は init イベントの model(既定のモデルでも実際の名前が分かる)、Codex は選んだモデル
+    /// Claude・Gemini は init イベントの model(Claude は既定のモデルでも実際の名前が分かる)、Codex は選んだモデル
     pub chat_model: glaux_mcp::server::ChatModel,
 }
 
@@ -433,21 +520,23 @@ fn init_model(line: &str) -> Option<String> {
         .flatten()
 }
 
-/// 考える深さとして渡してよい値か(Claude Code は low〜max、Codex は minimal〜ultra。モデルが受け付けない値は画面で出さない)
+/// 考える深さとして受け付ける値か。CLI ごとに違うので、渡す前に [`Provider::effort_value`] で合わせる
+/// (モデルが受け付けない値は画面で出さない)
 pub fn valid_effort(e: &str) -> bool {
     matches!(
         e,
-        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "ultrathink" | "auto"
     )
 }
 
-/// `--model` に渡してよい値か(英数字と . _ - [ ] のみ。別オプションの注入を防ぐ)。
+/// `--model` に渡してよい値か。英数字で始まり、英数字と . _ - [ ] / : だけ、128 文字まで
+/// (別のオプションの注入と、cmd.exe・シェルが特別に扱う文字を防ぐ)。画面の `validModelName` と同じ規則
 pub fn valid_model_name(m: &str) -> bool {
-    !m.is_empty()
-        && m.len() <= 64
-        && !m.starts_with('-')
-        && m.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']'))
+    m.len() <= 128
+        && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && m.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']' | '/' | ':')
+        })
 }
 
 /// チャット固有の指示(役割・人間との並行編集・返答の書き方)。進め方と道具は glaux-mcp の
@@ -574,7 +663,7 @@ impl ChatManager {
 
     pub fn new(mcp_url: String, project_dir: String) -> Self {
         // 前回のセッション ID があれば読み込み、アプリ再起動をまたいで会話を継続する
-        let session = read_cache(&session_file(&project_dir)).map(|s| decode_session(&s));
+        let session = read_cache(&session_file(&project_dir)).and_then(|s| decode_session(&s));
         if session.is_some() {
             tracing::info!("前回のチャットセッションを再開します");
         }
@@ -614,7 +703,7 @@ impl ChatManager {
     /// 会話キャッシュ(セッション ID / last_seen)を読み込み直す。
     pub fn switch_project(&self, dir: String) {
         self.cancel();
-        let session = read_cache(&session_file(&dir)).map(|s| decode_session(&s));
+        let session = read_cache(&session_file(&dir)).and_then(|s| decode_session(&s));
         let last_seen = read_cache(&last_seen_file(&dir));
         *self.project_dir.lock().expect("project_dir lock") = dir;
         *self.session.lock().expect("session lock") = session;
@@ -699,66 +788,45 @@ impl ChatManager {
 
     /// 実行中の AI のプロセスを止める。
     pub fn cancel(&self) {
-        let child = self.child.lock().expect("child lock").take();
-        if let Some(mut child) = child {
-            // Windows の npm 版(claude.cmd / codex.cmd)は cmd.exe の子として node.exe が動くので、
-            // cmd.exe だけを止めると AI が残って編集を続けてしまう。プロセスツリーごと止める
-            #[cfg(windows)]
-            if let Some(pid) = child.id() {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/T", "/F", "/PID", &pid.to_string()])
-                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                    .status();
-            }
-            // kill は非同期だが、start_kill で即シグナルだけ送れば十分
-            let _ = child.start_kill();
+        if let Some(mut child) = self.child.lock().expect("child lock").take() {
+            kill_tree(&mut child);
         }
     }
 
-    fn build_command(&self) -> Command {
-        // Windows: npm 版は <名前>.cmd、ネイティブ版は <名前>.exe。
-        // Rust の Command は .cmd を安全に(引数をエスケープして)起動できる。
-        let name = self.provider().command_name();
-        #[cfg(windows)]
-        let program = format!("{name}.cmd");
-        #[cfg(not(windows))]
-        let program = name;
-        let mut cmd = Command::new(program);
-        self.configure(&mut cmd);
-        cmd
+    /// 次のターンで CLI に渡す考える深さ(相手が受け付ける値にしたもの)
+    fn effort_arg(&self) -> Option<String> {
+        let effort = self.effort.lock().expect("effort lock").clone()?;
+        self.provider().effort_value(&effort).map(str::to_owned)
     }
 
-    #[cfg(windows)]
-    fn build_command_fallback(&self) -> Command {
-        let mut cmd = Command::new(self.provider().command_name());
-        self.configure(&mut cmd);
-        cmd
-    }
-
-    fn configure(&self, cmd: &mut Command) {
-        match self.provider() {
-            Provider::Claude => self.configure_claude(cmd),
-            Provider::Codex => {
-                let model = self.model.lock().expect("model lock").clone();
-                let effort = self.effort.lock().expect("effort lock").clone();
-                cmd.args(codex_args(
-                    &self.chat_mcp_url(),
-                    self.resume_id().as_deref(),
-                    model.as_deref(),
-                    effort.as_deref(),
-                    &chat_prompt(self.lang()),
-                ));
-            }
-        }
+    fn configure(&self, cmd: &mut Command, gemini: Option<&crate::gemini::Workspace>) {
         cmd.current_dir(self.project_dir())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            // コンソールウィンドウを出さない(CREATE_NO_WINDOW)
-            cmd.creation_flags(0x0800_0000);
+        let model = self.model.lock().expect("model lock").clone();
+        match self.provider() {
+            Provider::Claude => self.configure_claude(cmd),
+            Provider::Codex => {
+                cmd.args(codex_args(
+                    &self.chat_mcp_url(),
+                    self.resume_id().as_deref(),
+                    model.as_deref(),
+                    self.effort_arg().as_deref(),
+                    &chat_prompt(self.lang()),
+                ));
+            }
+            Provider::Gemini => {
+                // 作業フォルダもプロジェクトの外に変わる
+                if let Some(ws) = gemini {
+                    crate::gemini::configure(
+                        cmd,
+                        ws,
+                        self.resume_id().as_deref(),
+                        model.as_deref(),
+                    );
+                }
+            }
         }
     }
 
@@ -786,27 +854,75 @@ impl ChatManager {
         if let Some(model) = self.model.lock().expect("model lock").as_ref() {
             cmd.args(["--model", model]);
         }
-        if let Some(effort) = self.effort.lock().expect("effort lock").as_ref() {
-            cmd.args(["--effort", effort]);
+        if let Some(effort) = self.effort_arg() {
+            cmd.args(["--effort", &effort]);
         }
     }
 
     fn spawn(&self) -> std::io::Result<Child> {
-        // 作者名: 選んだモデル、無ければ Claude は init イベントで分かるまで接続元の名前、Codex は「codex」
+        // 作者名: 選んだモデル、無ければ Claude は init イベントで分かるまで接続元の名前、
+        // Codex・Gemini は「codex」「gemini」(Gemini の auto は、実際のモデルが途中で変わりうる)
+        let provider = self.provider();
         let chosen = self.model.lock().expect("model lock").clone();
-        self.set_chat_model(match self.provider() {
+        self.set_chat_model(match provider {
             Provider::Claude => chosen,
             Provider::Codex => Some(chosen.unwrap_or_else(|| "codex".to_owned())),
+            Provider::Gemini => Some(
+                chosen
+                    .filter(|m| !m.starts_with("auto"))
+                    .unwrap_or_else(|| "gemini".to_owned()),
+            ),
         });
-        match self.build_command().spawn() {
-            Ok(child) => Ok(child),
-            #[cfg(windows)]
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.build_command_fallback().spawn()
-            }
-            Err(e) => Err(e),
-        }
+        let gemini = match provider {
+            Provider::Gemini => Some(crate::gemini::prepare(
+                &crate::gemini::root_dir(),
+                &self.project_dir(),
+                &self.chat_mcp_url(),
+                &chat_prompt(self.lang()),
+                self.model.lock().expect("model lock").as_deref(),
+                self.effort_arg().as_deref(),
+            )?),
+            Provider::Claude | Provider::Codex => None,
+        };
+        spawn_cli(provider.command_name(), |cmd| {
+            self.configure(cmd, gemini.as_ref())
+        })
     }
+}
+
+/// AI の CLI を起動する。Windows の npm 版は `<名前>.cmd`、ネイティブ版は `<名前>.exe` なので順に試す
+/// (Rust の Command は .cmd も安全に(引数をエスケープして)起動できる)
+pub(crate) fn spawn_cli(name: &str, configure: impl Fn(&mut Command)) -> std::io::Result<Child> {
+    let spawn = |program: &str| {
+        let mut cmd = Command::new(program);
+        configure(&mut cmd);
+        // コンソールウィンドウを出さない(CREATE_NO_WINDOW)
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn()
+    };
+    #[cfg(windows)]
+    match spawn(&format!("{name}.cmd")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    spawn(name)
+}
+
+/// CLI のプロセスを、その子ごと止める。
+/// Windows の npm 版(claude.cmd など)は cmd.exe の子として node.exe が動くので、
+/// cmd.exe だけを止めると AI が残って編集を続けてしまう
+pub(crate) fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    // kill は非同期だが、start_kill で即シグナルだけ送れば十分
+    let _ = child.start_kill();
 }
 
 /// PATH から AI の CLI を探す(初回の案内の確認用)。見つかったらそのパス。
@@ -961,24 +1077,11 @@ async fn run_turn_inner(
 ) -> Result<(), String> {
     let provider = mgr.provider();
     let command = provider.command_name();
-    let mut child = mgr.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            match provider {
-                Provider::Claude => t(
-                    "claude コマンドが見つかりません。Claude Code をインストールして PATH を通してください",
-                    "claude command not found. Install Claude Code and add it to PATH",
-                )
-                .to_owned(),
-                Provider::Codex => t(
-                    "codex コマンドが見つかりません。Codex CLI をインストールしてください(npm i -g @openai/codex の後、codex login でログイン)",
-                    "codex command not found. Install Codex CLI (npm i -g @openai/codex, then log in with codex login)",
-                )
-                .to_owned(),
-            }
-        } else {
-            glaux_core::tr!("{command} を起動できません: {e}", "Can't start {command}: {e}")
-        }
-    })?;
+    let mut child = mgr.spawn().map_err(|e| provider.spawn_error(&e))?;
+    let prompt = match provider {
+        Provider::Gemini => std::borrow::Cow::Owned(crate::gemini::prompt_text(prompt)),
+        Provider::Claude | Provider::Codex => std::borrow::Cow::Borrowed(prompt),
+    };
 
     // 指示本文を stdin で渡す(書き終えたら閉じて EOF を伝える)
     if let Some(mut stdin) = child.stdin.take() {
@@ -1018,8 +1121,13 @@ async fn run_turn_inner(
     let mut got_result = false;
     // このターンの会話の最後のメッセージ(user / assistant の行の uuid)
     let mut chain_end: Option<String> = None;
+    // Gemini の発話は細切れで届くので、ほかの相手と同じ「メッセージ単位」につなぐ
+    let mut joiner = crate::gemini::TextJoiner::default();
     while let Ok(Some(line)) = lines.next_line().await {
-        let (mut events, session_id) = provider.parse_line(&line);
+        let (mut events, session_id, model) = provider.parse_line(&line);
+        if provider == Provider::Gemini {
+            events = joiner.push(events);
+        }
         if is_auth_retry(&line) {
             *auth_failed = true;
         }
@@ -1033,10 +1141,8 @@ async fn run_turn_inner(
                 }
             }
         }
-        if provider == Provider::Claude {
-            if let Some(model) = init_model(&line) {
-                mgr.set_chat_model(Some(model));
-            }
+        if model.is_some() {
+            mgr.set_chat_model(model);
         }
         if let Some(sid) = session_id {
             mgr.set_session_id(provider, sid);
@@ -1058,6 +1164,10 @@ async fn run_turn_inner(
             }
             emit(app, ev);
         }
+    }
+    // 終わりの行が来ないまま切れたときも、届いた所までは見せる
+    if let Some(ev) = joiner.flush() {
+        emit(app, &ev);
     }
 
     // プロセス終了を待つ(child は cancel() に取られている可能性がある)
@@ -1088,6 +1198,10 @@ async fn run_turn_inner(
                     "\n(codex login でログインしてあるか、モデル名が正しいかも確認してください)",
                     "\n(Also check that you're logged in with codex login and the model name is correct)",
                 ),
+                Provider::Gemini => t(
+                    "\n(端末で gemini を起動してログインしてあるか、モデル名が正しいかも確認してください)",
+                    "\n(Also check that you're signed in by running gemini in a terminal, and that the model name is correct)",
+                ),
                 Provider::Claude => "",
             };
             Err(glaux_core::tr!(
@@ -1108,6 +1222,15 @@ mod tests {
         ));
         assert!(is_auth_failure("Not logged in · Please run /login"));
         assert!(is_auth_failure("unexpected status 401 Unauthorized"));
+        // Gemini(0.72.1 の実際の文)
+        for gemini in [
+            "[API Error: API key not valid. Please pass a valid API key.]",
+            "Please set an Auth method in your C:\\Users\\x\\.gemini\\settings.json or specify one of the following environment variables before running: GEMINI_API_KEY",
+            "Manual authorization is required but the current session is non-interactive.",
+            "When using Gemini API, you must specify the GEMINI_API_KEY environment variable.",
+        ] {
+            assert!(is_auth_failure(gemini), "{gemini}");
+        }
         assert!(!is_auth_failure("ツールの呼び出しに失敗しました"));
         assert!(is_auth_retry(
             r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"authentication_failed"}"#
@@ -1128,6 +1251,11 @@ mod tests {
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
             "claude-3.5",
+            "claude-opus-5-6[1m]",
+            "models/gemini-3.1-pro-preview",
+            "us.anthropic.claude-opus-5-6:0",
+            "9b",
+            &"a".repeat(128),
         ] {
             assert!(valid_model_name(ok), "{ok}");
         }
@@ -1135,10 +1263,18 @@ mod tests {
             "",
             "--dangerously-skip-permissions",
             "opus sonnet",
-            "a;b",
-            "x/y",
+            "/x",
+            "[1m]",
+            "モデル",
+            "a\nb",
+            "a\0",
+            &"a".repeat(129),
         ] {
             assert!(!valid_model_name(bad), "{bad}");
+        }
+        // cmd.exe・シェルが特別に扱う文字
+        for c in "\"';&|<>`$%^!()*?~#=,\\{} \t\r@+".chars() {
+            assert!(!valid_model_name(&format!("a{c}b")), "{c:?}");
         }
     }
 
@@ -1299,17 +1435,57 @@ mod tests {
         // 以前の形式(ID だけ)は Claude の会話として読む
         assert_eq!(
             decode_session("abc-123"),
-            (Provider::Claude, "abc-123".to_owned())
+            Some((Provider::Claude, "abc-123".to_owned()))
         );
-        for p in [Provider::Claude, Provider::Codex] {
+        for p in [Provider::Claude, Provider::Codex, Provider::Gemini] {
             assert_eq!(
                 decode_session(&encode_session(p, "01a0-ff")),
-                (p, "01a0-ff".to_owned())
+                Some((p, "01a0-ff".to_owned()))
             );
+            assert_eq!(Provider::parse(Some(p.id())), Ok(p));
+        }
+        assert_eq!(encode_session(Provider::Gemini, "7720"), "gemini:7720");
+        // ID の形でないもの(別のオプションなど)は渡さない
+        for bad in ["--yolo", "gemini:--yolo", "codex:", "a b", "gemini:a&b", ""] {
+            assert_eq!(decode_session(bad), None, "{bad}");
         }
         assert_eq!(Provider::parse(None), Ok(Provider::Claude));
         assert_eq!(Provider::parse(Some("codex")), Ok(Provider::Codex));
         assert!(Provider::parse(Some("--x")).is_err());
+    }
+
+    #[test]
+    fn efforts_are_mapped_to_what_each_cli_accepts() {
+        for e in [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "ultrathink",
+            "auto",
+        ] {
+            assert!(valid_effort(e), "{e}");
+            let claude = Provider::Claude.effort_value(e);
+            assert!(
+                matches!(
+                    claude,
+                    None | Some("low" | "medium" | "high" | "xhigh" | "max")
+                ),
+                "{e} → {claude:?}"
+            );
+        }
+        for bad in ["", "--x", "HIGH", "low;", "auto "] {
+            assert!(!valid_effort(bad), "{bad}");
+        }
+        assert_eq!(Provider::Claude.effort_value("ultrathink"), Some("max"));
+        assert_eq!(Provider::Codex.effort_value("ultrathink"), Some("ultra"));
+        assert_eq!(Provider::Codex.effort_value("ultra"), Some("ultra"));
+        for p in [Provider::Claude, Provider::Codex, Provider::Gemini] {
+            assert_eq!(p.effort_value("auto"), None);
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { showError } from "./toast.svelte";
 import { tr } from "./i18n.svelte";
+import type { ChatProvider, CliModel } from "./chatModels";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -892,6 +893,7 @@ export interface SetupStatus {
   audio_output: string | null;
   claude: string | null;
   codex: string | null;
+  gemini: string | null;
   soundfont: { dir: string; files: string[]; download_file: string; download_bytes: number };
 }
 
@@ -1147,12 +1149,12 @@ export function previewNote(trackId: string, pitch: number): Promise<void> {
 
 // ---- チャット(UI → AI 指示) ----
 
-/** 指示を送る。進捗は onChatEvent で届く。 */
-/** 指示を送る。provider は "claude"(Claude Code)か "codex"(Codex CLI = GPT)。 */
+/** 指示を送る。進捗は onChatEvent で届く。
+ *  provider は "claude"(Claude Code)・"codex"(Codex CLI = GPT)・"gemini"(Gemini CLI)。 */
 export function sendChat(
   prompt: string,
   model: string | null = null,
-  provider: "claude" | "codex" = "claude",
+  provider: ChatProvider = "claude",
   effort: string | null = null,
   language: "ja" | "en" = "ja",
 ): Promise<void> {
@@ -1164,8 +1166,13 @@ export function cancelChat(): Promise<void> {
 }
 
 /** チャットの CLI のログインを、別のウィンドウ(端末)で始める(ログインが切れたとき) */
-export function openChatLogin(provider: "claude" | "codex"): Promise<void> {
+export function openChatLogin(provider: ChatProvider): Promise<void> {
   return invoke("open_chat_login", { provider });
+}
+
+/** 相手の CLI が今使えるモデルの一覧(取れなければ空。CLI が無い・時間切れはエラー) */
+export function listCliModels(provider: ChatProvider): Promise<CliModel[]> {
+  return invoke("list_cli_models", { provider });
 }
 
 /** 書き出しの依頼(glaux-mcp の ExportRequest と同じ) */

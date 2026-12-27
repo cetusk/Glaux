@@ -94,7 +94,7 @@
     }
   }
 
-  const aiReady = $derived(!!status && (!!status.claude || !!status.codex));
+  const aiReady = $derived(!!status && (!!status.claude || !!status.codex || !!status.gemini));
 </script>
 
 <div class="backdrop" role="presentation" onclick={close}></div>
@@ -144,17 +144,19 @@
           <span class:found={!!status.codex}
             >{tr("Codex CLI(GPT)", "Codex CLI (GPT)")}: {status.codex ? tr("見つかりました", "Found") : tr("見つかりません", "Not found")}</span
           >
+          <span class:found={!!status.gemini}>Gemini CLI: {status.gemini ? tr("見つかりました", "Found") : tr("見つかりません", "Not found")}</span>
         </div>
         {#if !aiReady}
           <div class="note">
             {tr(
-              "チャットには、どちらかをこの PC に入れてログインしておく必要があります(入れた後は Glaux を起動し直す)。 AI 無しでも、打ち込み・ミックス・書き出しはすべて使えます。",
+              "チャットには、どれかをこの PC に入れてログインしておく必要があります(入れた後は Glaux を起動し直す)。 AI 無しでも、打ち込み・ミックス・書き出しはすべて使えます。",
               "To chat, install one of these on this PC and sign in (restart Glaux afterwards). Without AI, note entry, mixing, and export all still work.",
             )}
           </div>
           <ul class="how">
             <li>Claude Code: <code>npm i -g @anthropic-ai/claude-code</code> → {tr("", "sign in with ")}<code>claude</code>{tr(" でログイン", "")}</li>
             <li>Codex CLI: <code>npm i -g @openai/codex</code> → <code>codex login</code></li>
+            <li>Gemini CLI: <code>npm i -g @google/gemini-cli</code> → {tr("", "sign in with ")}<code>gemini</code>{tr(" でログイン", "")}</li>
           </ul>
         {:else}
           <div class="note">

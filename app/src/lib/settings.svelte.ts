@@ -1,5 +1,21 @@
 // DAW の設定(フロントエンドのみで完結するもの)。localStorage に保存。
+import {
+  CHAT_MODELS,
+  CHAT_PROVIDERS,
+  groupModels,
+  isChatProvider,
+  isListed,
+  loadCliModels,
+  loadCustomModels,
+  modelEfforts,
+  validModelName,
+  type ChatModelGroups,
+  type ChatProvider,
+  type CliModel,
+} from "./chatModels";
 import { clearColorCache } from "./palette";
+
+export { CHAT_PROVIDERS, type ChatProvider };
 
 export interface AccentPreset {
   name: string;
@@ -40,15 +56,20 @@ interface Settings {
   countInBars: number;
   /// 録音中はメトロノームを自動で鳴らす
   metronomeOnRecord: boolean;
-  /// チャットの相手。"claude" = Claude Code、"codex" = Codex CLI(GPT)
-  chatProvider: "claude" | "codex";
+  /// チャットの相手。"claude" = Claude Code、"codex" = Codex CLI(GPT)、"gemini" = Gemini CLI
+  chatProvider: ChatProvider;
   /// チャットの AI モデル(`claude --model` に渡す)。空文字 = Claude Code の既定
   chatModel: string;
   /// GPT のモデル(`codex -m` に渡す)。空文字 = Codex の既定
   chatCodexModel: string;
-  /// 考える深さ(`claude --effort` / Codex の model_reasoning_effort)。空文字 = 既定
+  /// Gemini のモデル(`gemini --model` に渡す)。空文字 = Gemini CLI の既定
+  chatGeminiModel: string;
+  /// 考える深さ(`claude --effort` / Codex の model_reasoning_effort / Gemini の thinkingConfig)。空文字 = 既定
   chatEffort: string;
   chatCodexEffort: string;
+  chatGeminiEffort: string;
+  /// 名前を入れて足したモデル(相手ごと)
+  chatCustomModels: Record<ChatProvider, string[]>;
   /// オーディオデバイス(空文字 = OS の既定)
   outputDevice: string;
   inputDevice: string;
@@ -85,11 +106,14 @@ function load(): Settings {
         recordLatencyMs: typeof v.recordLatencyMs === "number" ? v.recordLatencyMs : 60,
         countInBars: typeof v.countInBars === "number" ? v.countInBars : 1,
         metronomeOnRecord: v.metronomeOnRecord !== false,
-        chatProvider: v.chatProvider === "codex" ? "codex" : "claude",
+        chatProvider: isChatProvider(v.chatProvider) ? v.chatProvider : "claude",
         chatModel: typeof v.chatModel === "string" ? v.chatModel : "",
         chatCodexModel: typeof v.chatCodexModel === "string" ? v.chatCodexModel : "",
+        chatGeminiModel: typeof v.chatGeminiModel === "string" ? v.chatGeminiModel : "",
         chatEffort: typeof v.chatEffort === "string" ? v.chatEffort : "",
         chatCodexEffort: typeof v.chatCodexEffort === "string" ? v.chatCodexEffort : "",
+        chatGeminiEffort: typeof v.chatGeminiEffort === "string" ? v.chatGeminiEffort : "",
+        chatCustomModels: loadCustomModels(v.chatCustomModels),
         outputDevice: typeof v.outputDevice === "string" ? v.outputDevice : "",
         inputDevice: typeof v.inputDevice === "string" ? v.inputDevice : "",
         bufferFrames: typeof v.bufferFrames === "number" ? v.bufferFrames : 0,
@@ -116,8 +140,11 @@ function load(): Settings {
     chatProvider: "claude",
     chatModel: "",
     chatCodexModel: "",
+    chatGeminiModel: "",
     chatEffort: "",
     chatCodexEffort: "",
+    chatGeminiEffort: "",
+    chatCustomModels: loadCustomModels(null),
     outputDevice: "",
     inputDevice: "",
     bufferFrames: 0,
@@ -152,51 +179,9 @@ export function openSettings(tab?: SettingsTab) {
   settingsUi.open = true;
 }
 
-// ---- チャットの相手とモデル(チャットの見出しと設定の「AI」で共通) ----
-// Claude = Claude Code(claude)、GPT = Codex CLI(codex)。どちらもこの PC でログイン済みのものを使う
-export const CHAT_PROVIDERS = [
-  { value: "claude", label: "Claude", cli: "Claude Code" },
-  { value: "codex", label: "GPT", cli: "Codex CLI" },
-] as const;
-
-/// モデルの選択肢("" は各 CLI の既定)。名前を手で入れなくて済むよう、各 CLI が受け付けるものを並べる。
-/// Claude は Claude Code 2.1.287 の正式名、GPT は Codex CLI 0.156.1 に組み込まれた一覧(画面に出すもの)。
-/// efforts はそのモデルが受け付ける考える深さ(GPT はモデルごとに違う)
-export interface ChatModelOption {
-  value: string;
-  label: string;
-  note?: string;
-  efforts?: readonly string[];
-}
-
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-const GPT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
-const GPT_EFFORTS_NO_ULTRA = ["low", "medium", "high", "xhigh", "max"] as const;
-
-export const CHAT_MODELS: Record<"claude" | "codex", ChatModelOption[]> = {
-  claude: [
-    { value: "", label: "既定", note: "Claude Code の既定のモデル", efforts: CLAUDE_EFFORTS },
-    { value: "claude-fable-5-1", label: "Fable 5.1", efforts: CLAUDE_EFFORTS },
-    { value: "claude-opus-5-5", label: "Opus 5.5", efforts: CLAUDE_EFFORTS },
-    { value: "claude-opus-5-5[1m]", label: "Opus 5.5(1M)", note: "長い文脈(100 万トークン)", efforts: CLAUDE_EFFORTS },
-    { value: "claude-sonnet-5-5", label: "Sonnet 5.5", efforts: CLAUDE_EFFORTS },
-    { value: "claude-sonnet-5-5[1m]", label: "Sonnet 5.5(1M)", note: "長い文脈(100 万トークン)", efforts: CLAUDE_EFFORTS },
-    { value: "claude-haiku-4-5", label: "Haiku 4.5", note: "速くて軽い", efforts: CLAUDE_EFFORTS },
-  ],
-  codex: [
-    { value: "", label: "既定", note: "Codex CLI の既定のモデル", efforts: GPT_EFFORTS },
-    { value: "gpt-6-astra", label: "GPT-6 Astra", note: "最も高度な作業に", efforts: GPT_EFFORTS },
-    { value: "gpt-6-sol", label: "GPT-6 Sol", note: "普段の作業に", efforts: GPT_EFFORTS },
-    { value: "gpt-6-luna", label: "GPT-6 Luna", note: "速くて安い", efforts: GPT_EFFORTS_NO_ULTRA },
-    { value: "gpt-5.6-sol", label: "GPT-5.6 Sol", note: "前の世代", efforts: GPT_EFFORTS },
-    { value: "gpt-5.6-terra", label: "GPT-5.6 Terra", note: "前の世代", efforts: GPT_EFFORTS },
-    { value: "gpt-5.6-luna", label: "GPT-5.6 Luna", note: "前の世代・速い", efforts: GPT_EFFORTS_NO_ULTRA },
-    { value: "gpt-5.5", label: "GPT-5.5", note: "旧版", efforts: ["low", "medium", "high", "xhigh"] },
-  ],
-};
-
+// ---- チャットの相手とモデル(チャットの見出しと設定の「AI」で共通。表と規則は chatModels.ts) ----
 /// 考える深さの表示("" = 既定)
-export const EFFORT_LABELS: Record<string, string> = {
+const EFFORT_LABELS: Record<string, string> = {
   "": "既定",
   minimal: "最小",
   low: "low(軽く速く)",
@@ -213,6 +198,9 @@ const MODEL_TEXT_EN: Record<string, string> = {
   "Claude Code の既定のモデル": "Claude Code's default model",
   "Codex CLI の既定のモデル": "Codex CLI's default model",
   "長い文脈(100 万トークン)": "Long context (1M tokens)",
+  "Gemini CLI の既定のモデル": "Gemini CLI's default model",
+  "CLI が選ぶ最新": "Latest, picked by the CLI",
+  "指示に合わせて CLI が選ぶ": "The CLI picks one per request",
   速くて軽い: "Fast and light",
   最も高度な作業に: "For the most advanced work",
   普段の作業に: "For everyday work",
@@ -243,33 +231,112 @@ export function effortLabel(ef: string): string {
   return t(EFFORT_LABELS[ef] ?? ef, EFFORT_LABELS_EN[ef] ?? ef);
 }
 
+/** モデル ID の例(入力欄に薄く出す) */
+export function modelIdExample(provider: ChatProvider): string {
+  return { claude: "claude-opus-5-6", codex: "gpt-6-sol", gemini: "gemini-3.8-flash" }[provider];
+}
+
+const MODEL_KEYS = { claude: "chatModel", codex: "chatCodexModel", gemini: "chatGeminiModel" } as const;
+const EFFORT_KEYS = { claude: "chatEffort", codex: "chatCodexEffort", gemini: "chatGeminiEffort" } as const;
+
 /** 今の相手のモデル名("" = 既定) */
 export function currentChatModel(): string {
-  return settings.chatProvider === "codex" ? settings.chatCodexModel : settings.chatModel;
+  return settings[MODEL_KEYS[settings.chatProvider]];
 }
 
 /** 今の相手の考える深さ("" = 既定) */
 export function currentChatEffort(): string {
-  return settings.chatProvider === "codex" ? settings.chatCodexEffort : settings.chatEffort;
+  return settings[EFFORT_KEYS[settings.chatProvider]];
 }
 
-/** モデルが受け付ける考える深さ(一覧に無いモデル = 以前に手で入れた名前は、その相手の既定のモデルと同じ) */
-export function effortsFor(provider: "claude" | "codex", model: string): readonly string[] {
-  const list = CHAT_MODELS[provider];
-  return (list.find((m) => m.value === model) ?? list[0]).efforts ?? [];
+/// CLI から取得したモデル(相手ごと)。設定とは別に覚える(取り直せば作り直せるもの)
+const CLI_MODELS_KEY = "glaux.cliModels";
+const cliModels = $state<Record<ChatProvider, CliModel[]>>(readCliModels());
+
+function readCliModels(): Record<ChatProvider, CliModel[]> {
+  try {
+    return loadCliModels(JSON.parse(localStorage.getItem(CLI_MODELS_KEY) ?? "null"));
+  } catch {
+    return loadCliModels(null);
+  }
+}
+
+/** CLI から取得した一覧を覚える */
+export function setCliModels(provider: ChatProvider, list: CliModel[]) {
+  cliModels[provider] = loadCliModels({ [provider]: list })[provider];
+  try {
+    localStorage.setItem(CLI_MODELS_KEY, JSON.stringify(cliModels));
+  } catch {
+    // localStorage が使えなくても、開いている間は選べる
+  }
+  dropUnusableEffort(provider);
+}
+
+/** 選ぶ所に並べるモデル(プリセット・CLI から取得したもの・自分で足したもの) */
+export function chatModelGroups(provider: ChatProvider): ChatModelGroups {
+  return groupModels(provider, cliModels[provider], settings.chatCustomModels[provider]);
+}
+
+/** 選ぶ所に並んでいるモデルか(以前に選んで、今は並んでいないものは false) */
+export function isListedModel(provider: ChatProvider, model: string): boolean {
+  return isListed(chatModelGroups(provider), model);
+}
+
+/** モデルが受け付ける考える深さ(自分で足したモデル・一覧に無いモデルは、その相手の全部の段階) */
+export function effortsFor(provider: ChatProvider, model: string): readonly string[] {
+  return modelEfforts(provider, chatModelGroups(provider), model);
+}
+
+/** 今のモデルが受け付けない深さが残っていたら既定に戻す */
+function dropUnusableEffort(provider: ChatProvider) {
+  const key = EFFORT_KEYS[provider];
+  if (settings[key] && !effortsFor(provider, settings[MODEL_KEYS[provider]]).includes(settings[key])) {
+    settings[key] = "";
+    saveSettings();
+  }
+}
+
+/** 相手を替える(モデルと深さは相手ごとに覚えている) */
+export function setChatProvider(v: string) {
+  if (!isChatProvider(v)) return;
+  settings.chatProvider = v;
+  saveSettings();
 }
 
 export function setChatModel(v: string) {
-  if (settings.chatProvider === "codex") settings.chatCodexModel = v;
-  else settings.chatModel = v;
-  // 新しいモデルが受け付けない深さは既定に戻す
-  if (!effortsFor(settings.chatProvider, v).includes(currentChatEffort())) setChatEffort("");
+  settings[MODEL_KEYS[settings.chatProvider]] = v;
+  dropUnusableEffort(settings.chatProvider);
   saveSettings();
 }
 
 export function setChatEffort(v: string) {
-  if (settings.chatProvider === "codex") settings.chatCodexEffort = v;
-  else settings.chatEffort = v;
+  settings[EFFORT_KEYS[settings.chatProvider]] = v;
+  saveSettings();
+}
+
+/** 入れた名前を今の相手のモデルに足して選ぶ。返り値は断った理由(選べたら null) */
+export function addCustomModel(input: string): string | null {
+  const name = input.trim();
+  if (!validModelName(name)) {
+    return t(
+      "モデル ID に使えるのは、英数字と . _ - [ ] / : だけです(英数字で始める・128 文字まで)",
+      "A model ID can only contain letters, digits, and . _ - [ ] / : (start with a letter or digit, up to 128 characters)",
+    );
+  }
+  const provider = settings.chatProvider;
+  const own = settings.chatCustomModels[provider];
+  // はじめから並んでいるものは、足さずに選ぶだけ
+  if (!CHAT_MODELS[provider].some((m) => m.value === name) && !own.includes(name)) own.push(name);
+  setChatModel(name);
+  return null;
+}
+
+/** 今の相手に足したモデルを消す。選んでいたものが選べなくなるときは既定に戻す */
+export function removeCustomModel(name: string) {
+  const provider = settings.chatProvider;
+  settings.chatCustomModels[provider] = settings.chatCustomModels[provider].filter((m) => m !== name);
+  if (currentChatModel() === name && !isListedModel(provider, name)) settings[MODEL_KEYS[provider]] = "";
+  dropUnusableEffort(provider);
   saveSettings();
 }
 

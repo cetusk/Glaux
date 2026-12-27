@@ -14,6 +14,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat;
+mod cli_models;
+mod gemini;
 mod guard;
 mod latest;
 mod logging;
@@ -1106,13 +1108,14 @@ async fn download_clap_model(app: tauri::AppHandle) -> Result<Value, String> {
     .await
 }
 
-/// 初回の案内の確認: 音の出力・AI の CLI(Claude Code / Codex CLI)・SoundFont のライブラリ。
+/// 初回の案内の確認: 音の出力・AI の CLI(Claude Code / Codex CLI / Gemini CLI)・SoundFont のライブラリ。
 #[tauri::command]
 fn setup_status(state: State<'_, AppState>) -> Value {
     json!({
         "audio_output": state.engine.as_ref().map(|e| e.output_device()),
         "claude": chat::find_cli(chat::Provider::Claude),
         "codex": chat::find_cli(chat::Provider::Codex),
+        "gemini": chat::find_cli(chat::Provider::Gemini),
         "soundfont": glaux_mcp::models::soundfont_status(),
     })
 }
@@ -4490,6 +4493,15 @@ fn open_chat_login(provider: Option<String>) -> Result<(), String> {
     chat::open_login(chat::Provider::parse(provider.as_deref())?)
 }
 
+/// 相手の CLI が今使えるモデルの一覧(取れなければ空。CLI が無い・時間切れはエラー)。
+#[tauri::command]
+async fn list_cli_models(provider: Option<String>) -> Result<Vec<cli_models::CliModel>, String> {
+    guard::catching("list_cli_models", async move {
+        cli_models::list(chat::Provider::parse(provider.as_deref())?).await
+    })
+    .await
+}
+
 /// 会話をリセットする(次の送信が新しいセッションになる)。
 #[tauri::command]
 fn reset_chat(state: State<'_, AppState>) {
@@ -5036,6 +5048,7 @@ fn main() -> Result<()> {
             send_chat,
             cancel_chat,
             open_chat_login,
+            list_cli_models,
             reset_chat,
             load_chat_log,
             save_chat_log,

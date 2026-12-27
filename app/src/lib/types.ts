@@ -1,5 +1,7 @@
 // project.json / MCP レスポンスに対応する型(glaux-core の serde 形と一致させる)
 
+import type { ChatProvider } from "./chatModels";
+
 export type Articulation =
   | "normal"
   | "palm_mute"
@@ -389,6 +391,6 @@ export type ChatEvent =
   | { kind: "notice"; text: string }
   | { kind: "error"; message: string }
   /** CLI のログインが切れた・していない。command は別のウィンドウで動かすログインの命令 */
-  | { kind: "login_needed"; provider: "claude" | "codex"; command: string }
+  | { kind: "login_needed"; provider: ChatProvider; command: string }
   /** CLI のプロセスが終わり、次の指示を受け付けられる(result より後に届く) */
   | { kind: "idle" };

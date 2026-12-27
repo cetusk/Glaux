@@ -26,7 +26,7 @@
 
 ### AI と一緒に作る
 
-相手は Claude(Claude Code)か GPT(Codex CLI)。AI は Glaux の道具でプロジェクトを直接編集し、その結果はすぐ画面に出ます。
+相手は Claude(Claude Code)・GPT(Codex CLI)・Gemini(Gemini CLI)。AI は Glaux の道具でプロジェクトを直接編集し、その結果はすぐ画面に出ます。
 
 - **同じ履歴** — 人と AI の編集は 1 本の履歴に並び、AI の 1 ターン分をまとめて取り消せます。どの編集も、その前と今を音量をそろえて聴き比べられます
 - **AI の「耳」** — 音量・帯域・キーとコード・リズム・音色・音のぶつかりを AI 自身が測り、確かめてから報告します
@@ -126,6 +126,9 @@ scripts\glaux-app.bat [C:\path\to\MySong.glaux]
 |---|---|---|
 | Claude | [Claude Code](https://claude.com/claude-code) | インストールしてログイン |
 | GPT | [Codex CLI](https://github.com/openai/codex) | `npm i -g @openai/codex` → `codex login` |
+| Gemini | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `npm i -g @google/gemini-cli` → `gemini` を一度起動してログイン |
+
+モデルは選択肢から選びます。まだ並んでいない新しいモデルは、設定の「AI」かチャットの上の「モデル名を入力…」で名前を入れると使えます(設定の「CLI から一覧を取得」で、その CLI が使えるモデルも足せます)。
 
 AI が使えるのは Glaux のツールだけです(PC のファイルの読み書きやコマンドの実行はさせません)。
 

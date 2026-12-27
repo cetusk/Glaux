@@ -28,3 +28,5 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 futures.workspace = true
+# Gemini CLI の作業フォルダの名前(プロジェクトごとの印)
+sha2.workspace = true
