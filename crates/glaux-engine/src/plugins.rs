@@ -236,22 +236,106 @@ pub fn search_paths() -> Vec<PathBuf> {
     dirs
 }
 
-/// インストール済みの CLAP プラグイン(初回だけ探す。探し直すなら [`rescan`])。
-pub fn catalog() -> Vec<PluginInfo> {
-    let mut c = catalog_cell().lock().unwrap_or_else(|e| e.into_inner());
-    c.get_or_insert_with(|| glaux_clap::scan(&search_paths()))
+/// 調べた結果を覚えておくファイル(`<設定ディレクトリ>/glaux/cache/plugins-scan.json`)
+fn scan_cache_path() -> Option<PathBuf> {
+    // 単体テストは利用者の設定フォルダに書かない
+    if cfg!(test) {
+        return None;
+    }
+    crate::sf2::default_dir()
+        .parent()
+        .map(|glaux| glaux.join("cache").join("plugins-scan.json"))
+}
+
+/// 走査は 1 つずつ(重なると、同じプラグインを 2 つのスレッドが同時に読み込んで動かすことになる)
+static SCANNING: Mutex<()> = Mutex::new(());
+
+/// 覚えている一覧(まだ探していなければ None)
+fn known_catalog() -> Option<Vec<PluginInfo>> {
+    catalog_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 
-/// プラグインを探し直す(インストールした後など)。
-pub fn rescan() -> Vec<PluginInfo> {
-    let list = glaux_clap::scan(&search_paths());
+/// 探して覚える([`SCANNING`] を取ってから呼ぶ)
+fn scan_now() -> Vec<PluginInfo> {
+    let list = glaux_clap::scan(&search_paths(), scan_cache_path().as_deref());
     *catalog_cell().lock().unwrap_or_else(|e| e.into_inner()) = Some(list.clone());
     list
 }
 
+/// インストール済みの CLAP プラグイン(初回だけ探す。探し直すなら [`rescan`])。
+/// 探し直している間も、前の一覧があればすぐに返す
+pub fn catalog() -> Vec<PluginInfo> {
+    if let Some(list) = known_catalog() {
+        return list;
+    }
+    let _one = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+    // 待っている間にほかのスレッドが探し終えていれば、それを使う
+    known_catalog().unwrap_or_else(scan_now)
+}
+
+/// プラグインを探し直す(インストールした後など)。変わっていないものは読み込まない。
+pub fn rescan() -> Vec<PluginInfo> {
+    let _one = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+    scan_now()
+}
+
 pub fn find(id: &str) -> Option<PluginInfo> {
     catalog().into_iter().find(|p| p.id == id)
+}
+
+// ---- 同じプラグインを 2 つのスレッドで同時に動かさない ----
+
+/// プラグインのファイルごとの順番待ち
+#[derive(Default)]
+struct DllLocks {
+    /// 調べる仕事(パラメータの一覧・プリセットの一覧・プリセットを読んだ状態作り)は、終わるまで 1 つずつ
+    inspect: Mutex<()>,
+    /// インスタンスを作る間(初めてなら DLL の読み込みと初期化も)は、再生用のものも含めて 1 つずつ。
+    /// 短いので、プラグインのスレッドが長い調べもの(数千のプリセット)を待つことはない
+    create: Mutex<()>,
+}
+
+fn dll_locks(path: &std::path::Path) -> Arc<DllLocks> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<DllLocks>>>> = OnceLock::new();
+    LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_owned())
+        .or_default()
+        .clone()
+}
+
+/// 調べるために、呼んだスレッドで一時的にインスタンスを作る
+fn temporary_plugin(info: &PluginInfo, locks: &DllLocks) -> Result<ClapPlugin, String> {
+    let _one = locks.create.lock().unwrap_or_else(|e| e.into_inner());
+    glaux_clap::mark_main_thread();
+    ClapPlugin::new(&info.path, &info.id).map_err(|e| e.to_string())
+}
+
+/// 画面を持つスレッドで順番を待つ。待つ間もウィンドウのメッセージを処理する(先に作っているスレッドの
+/// プラグインがこのスレッドの画面へ問い合わせて返事を待つと、互いに待って止まるため)。
+/// 長く空かなければ None(順番を待たずに進む)
+fn lock_pumping(
+    m: &Mutex<()>,
+    limit: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    let start = std::time::Instant::now();
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        glaux_clap::pump_gui_events();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 // ---- プリセット ----
@@ -265,17 +349,21 @@ fn preset_cache() -> &'static Mutex<HashMap<String, PresetList>> {
 
 /// プラグインのプリセット一覧(初回だけ探す。`rescan` で探し直す)。重いので UI スレッドで呼ばないこと。
 pub fn presets(plugin_id: &str, rescan: bool) -> Result<Arc<Vec<glaux_clap::PresetEntry>>, String> {
-    if !rescan {
-        if let Some(v) = preset_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(plugin_id)
-        {
-            return Ok(v.clone());
-        }
+    let known = || {
+        let c = preset_cache().lock().unwrap_or_else(|e| e.into_inner());
+        c.get(plugin_id).cloned()
+    };
+    if let Some(v) = known().filter(|_| !rescan) {
+        return Ok(v);
     }
     let info =
         find(plugin_id).ok_or_else(|| format!("CLAP プラグインが見つかりません: {plugin_id}"))?;
+    let locks = dll_locks(&info.path);
+    let _one = locks.inspect.lock().unwrap_or_else(|e| e.into_inner());
+    // 待っている間にほかのスレッドが調べ終えていれば、それを使う
+    if let Some(v) = known().filter(|_| !rescan) {
+        return Ok(v);
+    }
     let list = Arc::new(glaux_clap::list_presets(&info.path, &info.id).map_err(|e| e.to_string())?);
     preset_cache()
         .lock()
@@ -294,8 +382,9 @@ pub fn state_with_preset(
 ) -> Result<String, String> {
     let info =
         find(plugin_id).ok_or_else(|| format!("CLAP プラグインが見つかりません: {plugin_id}"))?;
-    glaux_clap::mark_main_thread();
-    let mut p = ClapPlugin::new(&info.path, &info.id).map_err(|e| e.to_string())?;
+    let locks = dll_locks(&info.path);
+    let _one = locks.inspect.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = temporary_plugin(&info, &locks)?;
     if let Some(bytes) = state.and_then(decode_state) {
         p.load_state(&bytes).map_err(|e| e.to_string())?;
     }
@@ -354,16 +443,21 @@ fn param_info_cache() -> &'static Mutex<HashMap<String, Arc<Vec<ParamInfo>>>> {
 /// プラグインのパラメータの一覧。まだ誰も読み込んでいなければ、呼んだスレッドで一時的に
 /// インスタンスを作って調べる(以後はキャッシュ)。
 pub fn param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
-    if let Some(v) = param_info_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(plugin_id)
-    {
-        return Some(v.clone());
+    let known = || {
+        let c = param_info_cache().lock().unwrap_or_else(|e| e.into_inner());
+        c.get(plugin_id).cloned()
+    };
+    if let Some(v) = known() {
+        return Some(v);
     }
     let info = find(plugin_id)?;
-    glaux_clap::mark_main_thread();
-    let mut p = ClapPlugin::new(&info.path, &info.id).ok()?;
+    let locks = dll_locks(&info.path);
+    let _one = locks.inspect.lock().unwrap_or_else(|e| e.into_inner());
+    // 待っている間にほかのスレッドが調べ終えていれば、それを使う
+    if let Some(v) = known() {
+        return Some(v);
+    }
+    let mut p = temporary_plugin(&info, &locks).ok()?;
     let list = Arc::new(p.param_infos());
     param_info_cache()
         .lock()
@@ -591,7 +685,12 @@ fn host_thread(
                 sample_rate,
             }) => {
                 let made = (|| -> Result<(ClapPlugin, ClapProcessor), glaux_clap::ClapError> {
-                    let mut plugin = ClapPlugin::new(&info.path, &info.id)?;
+                    let mut plugin = {
+                        let locks = dll_locks(&info.path);
+                        let limit = std::time::Duration::from_secs(10);
+                        let _one = lock_pumping(&locks.create, limit);
+                        ClapPlugin::new(&info.path, &info.id)?
+                    };
                     if let Some(bytes) = &state {
                         if let Err(e) = plugin.load_state(bytes) {
                             tracing::warn!("{}: 保存された状態を戻せません: {e}", info.name);
@@ -1249,6 +1348,44 @@ mod tests {
         assert!(live_values(&gone).is_none());
         assert!(live_values(&other).is_some());
         forget_live_values(&other);
+    }
+
+    /// 同じ DLL は同じ順番待ちになり、画面を持つスレッドは空くのを待つが、待ち続けはしない
+    #[test]
+    fn plugins_of_the_same_file_wait_for_each_other_but_not_forever() {
+        use std::time::Duration;
+        let a = dll_locks(std::path::Path::new("test/a.clap"));
+        assert!(Arc::ptr_eq(
+            &a,
+            &dll_locks(std::path::Path::new("test/a.clap"))
+        ));
+        let b = dll_locks(std::path::Path::new("test/b.clap"));
+        let held = a.create.lock().unwrap();
+        assert!(lock_pumping(&b.create, Duration::ZERO).is_some());
+        assert!(lock_pumping(&a.create, Duration::from_millis(20)).is_none());
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| lock_pumping(&a.create, Duration::from_secs(30)).is_some());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!waiting.is_finished(), "空くまで待つ");
+            drop(held);
+            assert!(waiting.join().unwrap());
+        });
+    }
+
+    /// 何本のスレッドから同時に聞いても、走査は重ならず、同じ一覧が返る
+    #[test]
+    fn asking_for_the_catalog_from_many_threads_gives_one_answer() {
+        let _serial = serial();
+        let want = rescan();
+        std::thread::scope(|s| {
+            for k in 0..8 {
+                let want = &want;
+                s.spawn(move || {
+                    let got = if k % 4 == 0 { rescan() } else { catalog() };
+                    assert_eq!(&got, want);
+                });
+            }
+        });
     }
 
     /// 実プラグインを使うテストは 1 つずつ回す(テストごとにプラグインのスレッドを立てるので、並べると

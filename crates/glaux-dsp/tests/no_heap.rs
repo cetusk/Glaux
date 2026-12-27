@@ -1,4 +1,6 @@
-//! 内蔵エフェクトと畳み込みリバーブの処理は、オーディオスレッドで呼ばれるのでヒープを使わない。
+//! 内蔵の音源・エフェクトと畳み込みリバーブの処理は、オーディオスレッドで呼ばれるのでヒープを使わない。
+
+mod common;
 
 use glaux_core::{Effect, FxId};
 use glaux_dsp::convolver::ConvEngine;
@@ -91,5 +93,32 @@ fn no_effect_touches_the_heap_while_processing() {
             st.flush(&p);
         });
         assert_eq!(n, 0, "{}", info.name);
+    }
+}
+
+/// 全音源: 鳴らし始めから、まとめて作り、離して、捨てるまで
+#[test]
+fn no_instrument_touches_the_heap_while_sounding() {
+    // 撥弦の弦の置き場は、レンダラを作るときに確保する
+    glaux_dsp::string_pool::init();
+    let (mut mid, mut side) = ([0.0f32; 128], [0.0f32; 128]);
+    for c in common::cases(12) {
+        let n = heap_uses(|| {
+            let mut v = c.start();
+            for k in 0..common::LEN / 128 {
+                if k == common::OFF / 128 {
+                    v.note_off();
+                }
+                // 半端な長さでも
+                let n = 128 - (k % 3) * 41;
+                if v.render_block(&c.params, &mut mid[..n], &mut side[..n], true)
+                    .frames
+                    < n
+                {
+                    break;
+                }
+            }
+        });
+        assert_eq!(n, 0, "{}", c.name);
     }
 }

@@ -363,6 +363,76 @@ impl ZonePlayer {
         self.a3 = g * self.a2;
     }
 
+    /// `out` へ足す(`ratio` はサンプルごとの音程の倍率)。返り値は進めたサンプル数
+    /// (途中で鳴り終わったら、それを見つけたサンプルまで。そのサンプルには何も足さない)
+    fn render(
+        &mut self,
+        z: &Zone,
+        ratio: &[f64],
+        released: bool,
+        sr: f32,
+        out: &mut [f32],
+    ) -> usize {
+        let end = z.end.min(z.data.len());
+        // ループ(mode 3 はリリース後にループを抜ける)
+        let looped = z
+            .loop_range
+            .filter(|(ls, le)| le > ls && !(z.loop_until_release && released));
+        let attack = 1.0 / (z.env.attack.max(0.001) * sr);
+        for (j, (o, ratio)) in out.iter_mut().zip(ratio).enumerate() {
+            if let Some((ls, le)) = looped {
+                if self.pos >= le {
+                    self.pos = ls + (self.pos - le) % (le - ls);
+                }
+            }
+            if self.pos as usize + 1 >= end {
+                self.active = false;
+                return j + 1;
+            }
+            let step = self.rate * ratio * self.pitch_mul;
+            // 高く鳴らすときは帯域を制限した縮小版から読む(折り返し雑音を出さない)
+            let mut s = z.data.read_cached(self.pos, step, &mut self.level);
+            self.pos += step;
+            if self.filter_on {
+                s = self.filter(s);
+            }
+
+            // 音量エンベロープ
+            match self.stage {
+                STAGE_ATTACK => {
+                    self.env += attack;
+                    if self.env >= 1.0 {
+                        self.env = 1.0;
+                        self.stage = STAGE_HOLD;
+                    }
+                }
+                STAGE_HOLD => {
+                    self.hold_left -= 1.0;
+                    if self.hold_left <= 0.0 {
+                        self.stage = STAGE_DECAY;
+                    }
+                }
+                STAGE_DECAY => {
+                    self.env = z.env.sustain + (self.env - z.env.sustain) * self.decay_coef;
+                    // サスティンほぼ 0 のゾーン(ピアノ等)は減衰しきったら解放
+                    if self.env < 1e-4 {
+                        self.active = false;
+                        return j + 1;
+                    }
+                }
+                _ => {
+                    self.env *= self.release_coef;
+                    if self.env < 1e-4 {
+                        self.active = false;
+                        return j + 1;
+                    }
+                }
+            }
+            *o += s * self.env * self.gain;
+        }
+        out.len()
+    }
+
     /// TPT 状態変数フィルタ(ローパス出力)。
     #[inline]
     fn filter(&mut self, x: f32) -> f32 {
@@ -542,109 +612,87 @@ impl MultiVoice {
             .all(|pl| !pl.active)
     }
 
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
     pub fn next(&mut self, p: &MultiSamplerParams) -> f32 {
-        let sr = self.sample_rate;
-        let ratio = if self.expr.is_active() {
-            self.expr.next_ratio(sr) as f64
-        } else {
-            1.0
-        };
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
+    }
 
-        // 制御レート: LFO を進め、各ゾーンのピッチ倍率とフィルタ係数を更新
-        if self.modulated && self.age % CTRL_RATE == 0 {
-            let t = self.age as f32 / sr;
-            let vib = (self.vib_phase * std::f32::consts::TAU).sin();
-            let lfo = (self.mod_phase * std::f32::consts::TAU).sin();
-            let (mut vib_freq, mut mod_freq) = (0.0f32, 0.0f32);
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数。
+    /// 変調を求め直すまでの間(CTRL_RATE サンプルまで)を、ゾーンごとにまとめて鳴らして足す
+    pub fn render_block(&mut self, p: &MultiSamplerParams, out: &mut [f32], stop: bool) -> usize {
+        let sr = self.sample_rate;
+        let bent = self.expr.is_active();
+        let mut ratio = [1.0f64; CTRL_RATE as usize];
+        let mut at = 0;
+        while at < out.len() {
+            if stop && self.finished() {
+                return at;
+            }
+            let run = ((CTRL_RATE - self.age % CTRL_RATE) as usize).min(out.len() - at);
+            if bent {
+                for r in &mut ratio[..run] {
+                    *r = self.expr.next_ratio(sr) as f64;
+                }
+            }
+            if self.modulated && self.age % CTRL_RATE == 0 {
+                self.control(p);
+            }
+            self.age = self.age.wrapping_add(run as u32);
+
+            let seg = &mut out[at..at + run];
+            seg.fill(0.0);
+            // どのゾーンも鳴り終わるまでの長さ(鳴り終わりを見つけたサンプルも 1 つと数える)
+            let mut last = 0;
             for pl in &mut self.players[..self.live as usize] {
                 if !pl.active {
                     continue;
                 }
                 let Some(z) = p.zones.get(pl.zone as usize) else {
+                    pl.active = false;
+                    last = last.max(1);
                     continue;
                 };
-                if z.modu.is_inert() {
-                    continue;
-                }
-                pl.update_control(z, t, vib, lfo, self.released, sr);
-                vib_freq = vib_freq.max(z.modu.vib_freq);
-                mod_freq = mod_freq.max(z.modu.mod_freq);
+                last = last.max(pl.render(z, &ratio[..run], self.released, sr, seg));
             }
-            self.vib_phase = (self.vib_phase + vib_freq * CTRL_RATE as f32 / sr).fract();
-            self.mod_phase = (self.mod_phase + mod_freq * CTRL_RATE as f32 / sr).fract();
+            while self.live > 0 && !self.players[self.live as usize - 1].active {
+                self.live -= 1;
+            }
+            for o in seg.iter_mut() {
+                *o = *o * self.layer_norm * self.amp * p.gain;
+            }
+            if stop && self.finished() {
+                return at + last;
+            }
+            at += run;
         }
-        self.age = self.age.wrapping_add(1);
+        out.len()
+    }
 
-        let mut out = 0.0f32;
-        let live = self.live as usize;
-        for pl in &mut self.players[..live] {
+    /// 制御レート: LFO を進め、各ゾーンのピッチ倍率とフィルタ係数を更新
+    fn control(&mut self, p: &MultiSamplerParams) {
+        let sr = self.sample_rate;
+        let t = self.age as f32 / sr;
+        let vib = (self.vib_phase * std::f32::consts::TAU).sin();
+        let lfo = (self.mod_phase * std::f32::consts::TAU).sin();
+        let (mut vib_freq, mut mod_freq) = (0.0f32, 0.0f32);
+        for pl in &mut self.players[..self.live as usize] {
             if !pl.active {
                 continue;
             }
             let Some(z) = p.zones.get(pl.zone as usize) else {
-                pl.active = false;
                 continue;
             };
-            let len = z.data.len();
-
-            // ループ処理(mode 3 はリリース後にループを抜ける)
-            if let Some((ls, le)) = z.loop_range {
-                let looping = !(z.loop_until_release && self.released);
-                if looping && pl.pos >= le && le > ls {
-                    pl.pos = ls + (pl.pos - le) % (le - ls);
-                }
-            }
-            let i = pl.pos as usize;
-            if i + 1 >= z.end.min(len) {
-                pl.active = false;
+            if z.modu.is_inert() {
                 continue;
             }
-            let step = pl.rate * ratio * pl.pitch_mul;
-            // 高く鳴らすときは帯域を制限した縮小版から読む(折り返し雑音を出さない)
-            let mut s = z.data.read_cached(pl.pos, step, &mut pl.level);
-            pl.pos += step;
-            if pl.filter_on {
-                s = pl.filter(s);
-            }
-
-            // 音量エンベロープ
-            match pl.stage {
-                STAGE_ATTACK => {
-                    pl.env += 1.0 / (z.env.attack.max(0.001) * sr);
-                    if pl.env >= 1.0 {
-                        pl.env = 1.0;
-                        pl.stage = STAGE_HOLD;
-                    }
-                }
-                STAGE_HOLD => {
-                    pl.hold_left -= 1.0;
-                    if pl.hold_left <= 0.0 {
-                        pl.stage = STAGE_DECAY;
-                    }
-                }
-                STAGE_DECAY => {
-                    pl.env = z.env.sustain + (pl.env - z.env.sustain) * pl.decay_coef;
-                    // サスティンほぼ 0 のゾーン(ピアノ等)は減衰しきったら解放
-                    if pl.env < 1e-4 {
-                        pl.active = false;
-                        continue;
-                    }
-                }
-                _ => {
-                    pl.env *= pl.release_coef;
-                    if pl.env < 1e-4 {
-                        pl.active = false;
-                        continue;
-                    }
-                }
-            }
-
-            out += s * pl.env * pl.gain;
+            pl.update_control(z, t, vib, lfo, self.released, sr);
+            vib_freq = vib_freq.max(z.modu.vib_freq);
+            mod_freq = mod_freq.max(z.modu.mod_freq);
         }
-        while self.live > 0 && !self.players[self.live as usize - 1].active {
-            self.live -= 1;
-        }
-        out * self.layer_norm * self.amp * p.gain
+        self.vib_phase = (self.vib_phase + vib_freq * CTRL_RATE as f32 / sr).fract();
+        self.mod_phase = (self.mod_phase + mod_freq * CTRL_RATE as f32 / sr).fract();
     }
 }
 

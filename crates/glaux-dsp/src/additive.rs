@@ -428,54 +428,106 @@ impl AdditiveVoice {
         self.age += dt;
     }
 
-    pub fn next(&mut self, p: &AdditiveParams) -> f32 {
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
+    pub fn render_block(&mut self, p: &AdditiveParams, out: &mut [f32], stop: bool) -> usize {
         let sr = self.sample_rate;
-        match self.stage {
-            Stage::Attack => {
-                self.env += 1.0 / (p.attack.max(0.0005) * sr);
-                if self.env >= 1.0 {
-                    self.env = 1.0;
-                    self.stage = Stage::Decay;
+        let attack = 1.0 / (p.attack.max(0.0005) * sr);
+        let decay = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
+        let release = (6.9 / (p.release.max(0.005) * sr)).min(1.0);
+        let bent = self.expr.is_active();
+        // 数を 4 の倍数に切り上げた分の部分音は音量 0(使わない部分音は音量が 0 へ向かう)
+        let m = (p.partials as usize).clamp(1, MAX_PARTIALS).div_ceil(4) * 4;
+        let mut done = 0;
+        while done < out.len() {
+            // 部分音の周波数・音量を求め直すまでの間(CTRL サンプルまで)をまとめて作る
+            let want = if self.ctrl == 0 { CTRL } else { self.ctrl } as usize;
+            let part = &mut out[done..];
+            let want = want.min(part.len());
+            let part = &mut part[..want];
+            let mut n = want;
+            // 包絡を先に(`part` に入れておく)。音程の表現は毎サンプル進め、値は区間の頭だけ使う
+            for (k, o) in part.iter_mut().enumerate() {
+                if stop && self.finished() {
+                    n = k;
+                    break;
+                }
+                match self.stage {
+                    Stage::Attack => {
+                        self.env += attack;
+                        if self.env >= 1.0 {
+                            self.env = 1.0;
+                            self.stage = Stage::Decay;
+                        }
+                    }
+                    Stage::Decay => self.env += (p.sustain - self.env) * decay,
+                    Stage::Release => self.env -= self.env * release,
+                }
+                let ratio = if bent { self.expr.next_ratio(sr) } else { 1.0 };
+                if self.ctrl == 0 {
+                    self.control(p, ratio);
+                    self.ctrl = CTRL;
+                }
+                self.ctrl -= 1;
+                *o = self.env;
+            }
+            // 部分音は 4 本(8 本)ずつ、区間を通しで足す。4 つの和は、1 サンプルずつ 4 本ごとに足して
+            // いったときと同じ順に積まれる
+            let mut acc = [[0.0f32; 4]; CTRL as usize];
+            let mut c = 0;
+            while c + 8 <= m {
+                self.partials::<8>(c, &mut acc[..n]);
+                c += 8;
+            }
+            if c < m {
+                self.partials::<4>(c, &mut acc[..n]);
+            }
+            for (o, a) in part[..n].iter_mut().zip(&acc) {
+                let s = a[0] + a[1] + a[2] + a[3];
+                *o = s * *o * self.vel * p.gain;
+            }
+            done += n;
+            if n < want {
+                break;
+            }
+        }
+        done
+    }
+
+    /// `c` 番目からの `W` 本(4 の倍数)の部分音を、`acc` の 4 つの和へ足す。
+    /// 分岐なしなのでまとめて計算(ベクトル化)される。
+    /// 進みはナイキスト未満 = 0.5 周未満なので、位相は 1 を超えたら 1 を引くだけでよい
+    #[inline(always)]
+    fn partials<const W: usize>(&mut self, c: usize, acc: &mut [[f32; 4]]) {
+        let take = |x: &[f32; MAX_PARTIALS]| -> [f32; W] { std::array::from_fn(|l| x[c + l]) };
+        let (mut phase, mut amp) = (take(&self.phase), take(&self.amp));
+        let (inc, step) = (take(&self.inc), take(&self.amp_step));
+        for acc in acc {
+            let mut v = [0.0f32; W];
+            for l in 0..W {
+                amp[l] += step[l];
+            }
+            for l in 0..W {
+                v[l] = amp[l] * crate::fm4::sin_turns(phase[l]);
+            }
+            for l in 0..W {
+                let next = phase[l] + inc[l];
+                phase[l] = next - if next >= 1.0 { 1.0 } else { 0.0 };
+            }
+            for v in v.chunks_exact(4) {
+                for (a, v) in acc.iter_mut().zip(v) {
+                    *a += v;
                 }
             }
-            Stage::Decay => {
-                let coef = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
-                self.env += (p.sustain - self.env) * coef;
-            }
-            Stage::Release => {
-                let coef = (6.9 / (p.release.max(0.005) * sr)).min(1.0);
-                self.env -= self.env * coef;
-            }
         }
-        let ratio = if self.expr.is_active() {
-            self.expr.next_ratio(sr)
-        } else {
-            1.0
-        };
-        if self.ctrl == 0 {
-            self.control(p, ratio);
-            self.ctrl = CTRL;
-        }
-        self.ctrl -= 1;
-        let n = (p.partials as usize).clamp(1, MAX_PARTIALS);
-        let mut s = 0.0f32;
-        // 部分音のループは分岐なしで 4 本ずつ(別々の和に足すので、まとめて計算〈ベクトル化〉される)。
-        // 数を 4 の倍数に切り上げた分の部分音は音量 0(使わない部分音は音量が 0 へ向かう)。
-        // 進みはナイキスト未満 = 0.5 周未満なので、1 を超えたら 1 を引くだけでよい
-        let m = n.div_ceil(4) * 4;
-        let mut acc = [0.0f32; 4];
-        for c in 0..m / 4 {
-            for (l, sum) in acc.iter_mut().enumerate() {
-                let k = c * 4 + l;
-                let a = self.amp[k] + self.amp_step[k];
-                self.amp[k] = a;
-                *sum += a * crate::fm4::sin_turns(self.phase[k]);
-                let next = self.phase[k] + self.inc[k];
-                self.phase[k] = if next >= 1.0 { next - 1.0 } else { next };
-            }
-        }
-        s += acc[0] + acc[1] + acc[2] + acc[3];
-        s * self.env * self.vel * p.gain
+        self.phase[c..c + W].copy_from_slice(&phase);
+        self.amp[c..c + W].copy_from_slice(&amp);
+    }
+
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
+    pub fn next(&mut self, p: &AdditiveParams) -> f32 {
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
     }
 }
 

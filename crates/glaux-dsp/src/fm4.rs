@@ -140,16 +140,13 @@ fn sin_lut(t: &[f32; SIN_N + 1], x: f32) -> f32 {
     a + (t[k + 1] - a) * f
 }
 
-/// sin(2π x)(x は回転数。±2^31 の範囲ならどんな値でもよい)。9 次の多項式(誤差 4e-6 未満)。
-/// 分岐なし・ライブラリ呼び出しなし(floor の代わりに整数への変換)なので、加算合成の部分音の
-/// ループではまとめて計算(ベクトル化)される
+/// sin(2π x)(x は 0 以上 1 未満の回転数)。9 次の多項式(誤差 4e-6 未満)。
+/// 分岐なし・ライブラリ呼び出しなしなので、加算合成の部分音のループではまとめて計算(ベクトル化)される
 #[inline(always)]
 pub(crate) fn sin_turns(x: f32) -> f32 {
-    let y = x + 0.5;
-    let i = y as i32 as f32;
-    let fl = if i > y { i - 1.0 } else { i };
-    let t = x - fl; // −0.5..0.5
-                    // sin(π − θ) = sin θ で −0.25..0.25 に畳む
+    // 後ろの半周は 1 を引いて −0.5..0.5 に
+    let t = x - if x + 0.5 >= 1.0 { 1.0 } else { 0.0 };
+    // sin(π − θ) = sin θ で −0.25..0.25 に畳む
     let folded = 0.5f32.copysign(t) - t;
     let t = if t.abs() > 0.25 { folded } else { t };
     let th = t * std::f32::consts::TAU;
@@ -252,61 +249,113 @@ impl Fm4Voice {
         }
     }
 
-    pub fn next(&mut self, p: &Fm4Params) -> f32 {
-        let sr = self.sample_rate;
-        if self.ctrl == 0 {
-            self.control(p);
-            self.ctrl = CTRL;
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
+    pub fn render_block(&mut self, p: &Fm4Params, out: &mut [f32], stop: bool) -> usize {
+        // アルゴリズムの見分けは 1 回だけ(番号ごとに別のループにする)
+        match p.algorithm {
+            0 => self.render::<0>(p, out, stop),
+            1 => self.render::<1>(p, out, stop),
+            2 => self.render::<2>(p, out, stop),
+            3 => self.render::<3>(p, out, stop),
+            4 => self.render::<4>(p, out, stop),
+            5 => self.render::<5>(p, out, stop),
+            6 => self.render::<6>(p, out, stop),
+            _ => self.render::<7>(p, out, stop),
         }
-        self.ctrl -= 1;
-        // ---- エンベロープ(オペレーターごと。attack は線形、decay は指数) ----
-        for i in 0..4 {
-            match self.stage[i] {
-                Stage::Attack => {
-                    self.env[i] += self.att_inc[i];
-                    if self.env[i] >= 1.0 {
-                        self.env[i] = 1.0;
-                        self.stage[i] = Stage::Decay;
-                    }
-                }
-                Stage::Decay => {
-                    self.env[i] += (p.ops[i].sustain - self.env[i]) * self.dec_coef[i];
-                }
-            }
-        }
-        if self.released {
-            self.rel_env -= self.rel_env * self.rel_coef;
-        }
-        let ratio_expr = if self.expr.is_active() {
-            self.expr.next_ratio(sr)
-        } else {
-            1.0
-        };
-        let f = self.freq * ratio_expr;
-        // 発振は 2 倍のレートで 2 回回し、ハーフバンドで戻す(深い変調の折り返しを抑える)
-        let inc = f / (sr * 2.0);
-        let Some(t) = SIN_TABLE.get() else {
-            return 0.0;
-        };
-        let x0 = self.osc(p, t, inc);
-        let x1 = self.osc(p, t, inc);
-        let out = self.hb.down(x0, x1);
-        out * self.out_scale * self.rel_env * self.vel * p.gain
     }
 
-    /// 発振を 1 歩進める(`inc` は基準の 1 歩の位相の進み)。アルゴリズムごとに直に書く
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
+    pub fn next(&mut self, p: &Fm4Params) -> f32 {
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
+    }
+
+    // オペレーターの番号で、並んだ配列を同時に引く
+    #[allow(clippy::needless_range_loop)]
+    fn render<const ALG: u8>(&mut self, p: &Fm4Params, out: &mut [f32], stop: bool) -> usize {
+        let Some(t) = SIN_TABLE.get() else {
+            // 表は焼き込みのときに作ってある(ここには来ない)
+            out.fill(0.0);
+            return out.len();
+        };
+        let sr = self.sample_rate;
+        let rate = sr * 2.0;
+        let bent = self.expr.is_active();
+        let ratio = p.ops.map(|o| o.ratio);
+        let level = p.ops.map(|o| o.level);
+        let sustain = p.ops.map(|o| o.sustain);
+        let base = self.freq / rate;
+        let mut inc = ratio.map(|r| base * r);
+        for (k, o) in out.iter_mut().enumerate() {
+            if stop && self.finished() {
+                return k;
+            }
+            if self.ctrl == 0 {
+                self.control(p);
+                self.ctrl = CTRL;
+            }
+            self.ctrl -= 1;
+            // ---- エンベロープ(オペレーターごと。attack は線形、decay は指数) ----
+            if self.stage == [Stage::Decay; 4] {
+                for i in 0..4 {
+                    self.env[i] += (sustain[i] - self.env[i]) * self.dec_coef[i];
+                }
+            } else {
+                for i in 0..4 {
+                    match self.stage[i] {
+                        Stage::Attack => {
+                            self.env[i] += self.att_inc[i];
+                            if self.env[i] >= 1.0 {
+                                self.env[i] = 1.0;
+                                self.stage[i] = Stage::Decay;
+                            }
+                        }
+                        Stage::Decay => {
+                            self.env[i] += (sustain[i] - self.env[i]) * self.dec_coef[i];
+                        }
+                    }
+                }
+            }
+            if self.released {
+                self.rel_env -= self.rel_env * self.rel_coef;
+            }
+            if bent {
+                let base = self.freq * self.expr.next_ratio(sr) / rate;
+                inc = ratio.map(|r| base * r);
+            }
+            let mut lv = [0.0f32; 4];
+            for i in 0..4 {
+                lv[i] = level[i] * self.env[i];
+            }
+            // 発振は 2 倍のレートで 2 回回し、ハーフバンドで戻す(深い変調の折り返しを抑える)
+            let x0 = self.osc::<ALG>(p, t, &inc, &lv);
+            let x1 = self.osc::<ALG>(p, t, &inc, &lv);
+            let v = self.hb.down(x0, x1);
+            *o = v * self.out_scale * self.rel_env * self.vel * p.gain;
+        }
+        out.len()
+    }
+
+    /// 発振を 1 歩進める(`inc` は 1 歩の位相の進み、`lv` は出力 × 包絡)。アルゴリズムごとに直に書く
     /// (どのアルゴリズムも番号の大きいオペレーターが揺らす側なので、4 → 1 の順に求める)
-    #[inline]
-    fn osc(&mut self, p: &Fm4Params, t: &[f32; SIN_N + 1], inc: f32) -> f32 {
+    #[inline(always)]
+    #[allow(clippy::needless_range_loop)]
+    fn osc<const ALG: u8>(
+        &mut self,
+        p: &Fm4Params,
+        t: &[f32; SIN_N + 1],
+        inc: &[f32; 4],
+        lv: &[f32; 4],
+    ) -> f32 {
         let depth = MAX_INDEX / std::f32::consts::TAU * self.mod_scale;
         let ph = self.phase;
-        let lv = |i: usize| p.ops[i].level * self.env[i];
-        let op = |i: usize, m: f32| sin_lut(t, ph[i] + m * depth) * lv(i);
+        let op = |i: usize, m: f32| sin_lut(t, ph[i] + m * depth) * lv[i];
         // オペレーター 4(フィードバック付き。直前 2 サンプルの平均で発振を抑える)
         let fb = p.feedback * 0.25 * (self.fb_hist[0] + self.fb_hist[1]);
-        let s4 = sin_lut(t, ph[3] + fb) * lv(3);
+        let s4 = sin_lut(t, ph[3] + fb) * lv[3];
         self.fb_hist = [self.fb_hist[1], s4];
-        let out = match p.algorithm {
+        let out = match ALG {
             0 => {
                 let s3 = op(2, s4);
                 let s2 = op(1, s3);
@@ -338,8 +387,7 @@ impl Fm4Voice {
         };
         // 位相は正なので、整数への変換(切り捨て)で整数部を落とす(floor のライブラリ呼び出しを避ける)
         for i in 0..4 {
-            let next = self.phase[i] + inc * p.ops[i].ratio;
-            self.phase[i] = next - (next as i32) as f32;
+            self.phase[i] = crate::sine::frac(self.phase[i] + inc[i]);
         }
         out
     }
@@ -399,7 +447,8 @@ mod tests {
         for k in -2000..2000 {
             let x = k as f32 * 0.00377;
             let want = (x * std::f32::consts::TAU).sin();
-            let e = (sin_turns(x) - want).abs();
+            // 0 以上 1 未満の専用(位相はいつもこの範囲)
+            let e = (sin_turns(x.rem_euclid(1.0)) - want).abs();
             assert!(e < 1e-5, "{x}: {e}");
             let e = (sin_lut(t, x) - want).abs();
             assert!(e < 2e-5, "表 {x}: {e}");

@@ -174,17 +174,40 @@ pub struct SubtractiveVoice {
 /// フィルタ係数を更新する間隔(サンプル)。エンベロープによるカットオフの動きはこの粒度で十分なめらか
 const CTRL_RATE: u32 = 32;
 
-/// t ∈ [0,1) の位相不連続を滑らかにする PolyBLEP 補正。
-fn poly_blep(t: f32, dt: f32) -> f32 {
-    if t < dt {
-        let t = t / dt;
-        t + t - t * t - 1.0
-    } else if t > 1.0 - dt {
-        let t = (t - 1.0) / dt;
-        t * t + t + t + 1.0
-    } else {
-        0.0
+/// 波形の番号([`SubtractiveVoice::render`] を波形ごとに別のループにするため)
+const SAW: u8 = 0;
+const SQUARE: u8 = 1;
+const TRIANGLE: u8 = 2;
+const SINE: u8 = 3;
+
+/// 1 サンプルぶんの包絡の係数
+struct EnvCoefs {
+    sustain: f32,
+    attack: f32,
+    decay: f32,
+    release: f32,
+}
+
+/// t ∈ [0,1) の位相不連続を滑らかにする PolyBLEP 補正(声部ごと)。
+/// 分岐なし(声部をまとめて計算できるように。角の前後以外では割り算の結果を捨てる)
+#[inline(always)]
+fn poly_blep<const N: usize>(t: &[f32; N], dt: &[f32; N]) -> [f32; N] {
+    let mut out = [0.0f32; N];
+    for i in 0..N {
+        let head = t[i] < dt[i];
+        let tail = t[i] > 1.0 - dt[i];
+        let x = (if head { t[i] } else { t[i] - 1.0 }) / dt[i];
+        let a = x + x - x * x - 1.0;
+        let b = x * x + x + x + 1.0;
+        out[i] = if head {
+            a
+        } else if tail {
+            b
+        } else {
+            0.0
+        };
     }
+    out
 }
 
 impl SubtractiveVoice {
@@ -285,71 +308,106 @@ impl SubtractiveVoice {
         self.next_stereo(p).0
     }
 
-    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差
+    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差([`Self::render_block`] の 1 サンプル版)
     pub fn next_stereo(&mut self, p: &SubtractiveParams) -> (f32, f32) {
-        let sr = self.sample_rate;
+        let (mut mid, mut side) = ([0.0], [0.0]);
+        self.render_block(p, &mut mid, &mut side, false);
+        (mid[0], side[0])
+    }
 
-        // ---- ADSR(attack は線形、decay/release は指数)。奏法の倍率を反映 ----
-        let sustain = p.sustain * self.art.sustain_mul;
+    /// (中央, 左右の差) をまとめて作る(`stop` なら鳴り終わる手前で止める)
+    pub fn render_block(
+        &mut self,
+        p: &SubtractiveParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> crate::voice::Rendered {
+        // 波形と声部数の見分けは 1 回だけ。声部は 1・4・8 本ずつまとめて計算する(余った分は捨てる)
+        let n = (p.unison as usize).clamp(1, MAX_UNISON);
+        macro_rules! by_lanes {
+            ($wave:expr) => {
+                match n {
+                    1 => self.render::<{ $wave }, 1>(p, mid, side, stop),
+                    2..=4 => self.render::<{ $wave }, 4>(p, mid, side, stop),
+                    _ => self.render::<{ $wave }, 8>(p, mid, side, stop),
+                }
+            };
+        }
+        match p.waveform {
+            Waveform::Saw => by_lanes!(SAW),
+            Waveform::Square => by_lanes!(SQUARE),
+            Waveform::Triangle => by_lanes!(TRIANGLE),
+            Waveform::Sine => by_lanes!(SINE),
+        }
+    }
+
+    /// ADSR の 1 サンプル(attack は線形、decay/release は指数)
+    #[inline(always)]
+    fn step_env(&mut self, k: &EnvCoefs) {
         match self.stage {
             EnvStage::Attack => {
-                self.env += 1.0 / (p.attack.max(0.0005) * sr);
+                self.env += k.attack;
                 if self.env >= 1.0 {
                     self.env = 1.0;
                     self.stage = EnvStage::Decay;
                 }
             }
             EnvStage::Decay => {
-                let coef = 1.0 - 1.0 / ((p.decay * self.art.decay_mul).max(0.005) * sr);
-                self.env = sustain + (self.env - sustain) * coef;
+                self.env = k.sustain + (self.env - k.sustain) * k.decay;
                 // サスティン 0(プラック・パームミュート等)で減衰しきったら
                 // リリース扱いにして finished でボイスを解放できるようにする
                 if self.env < 1e-4 {
                     self.stage = EnvStage::Release;
                 }
             }
-            EnvStage::Release => {
-                // release は fm / wavetable と同じ「その時間でほぼ消える(-60dB)」。
-                // 以前は時定数として扱っていて、既定 0.2 秒でも消えるまで約 1.8 秒かかっていた
-                let coef = (6.9 / ((p.release * self.art.release_mul).max(0.005) * sr)).min(1.0);
-                self.env -= self.env * coef;
-            }
+            EnvStage::Release => self.env -= self.env * k.release,
         }
+    }
 
-        // ---- 変調(制御レート): LFO・揺らぎ・フィルタのエンベロープ → フィルタの係数 ----
-        if self.ctrl == 0 {
-            let tp = &p.tone;
-            self.tone
-                .control(tp, CTRL_RATE, sr, self.stage == EnvStage::Release);
-            if tp.spread > 0.0 {
-                self.tone.layout((p.unison as usize).clamp(1, MAX_UNISON));
-            }
-            let fc = self
-                .tone
-                .cutoff(
-                    tp,
-                    p.cutoff * self.art.cutoff_mul,
-                    p.filter_env,
-                    self.env,
-                    self.vel,
-                    self.freq,
-                )
-                .clamp(40.0, sr * 0.45);
-            self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
-            self.ctrl = CTRL_RATE;
+    /// 変調(制御レート): LFO・揺らぎ・フィルタのエンベロープ → フィルタの係数
+    fn control(&mut self, p: &SubtractiveParams) {
+        let sr = self.sample_rate;
+        let tp = &p.tone;
+        self.tone
+            .control(tp, CTRL_RATE, sr, self.stage == EnvStage::Release);
+        if tp.spread > 0.0 {
+            self.tone.layout((p.unison as usize).clamp(1, MAX_UNISON));
         }
-        self.ctrl -= 1;
+        let fc = self
+            .tone
+            .cutoff(
+                tp,
+                p.cutoff * self.art.cutoff_mul,
+                p.filter_env,
+                self.env,
+                self.vel,
+                self.freq,
+            )
+            .clamp(40.0, sr * 0.45);
+        self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
+    }
 
-        // ---- ピッチ表現(ビブラート / チョーキング)と LFO・揺らぎの音程 ----
-        let base_freq = if self.expr.is_active() {
-            self.freq * self.expr.next_ratio(sr)
-        } else {
-            self.freq
-        } * self.tone.pitch_ratio;
-
-        // ---- オシレータ(ユニゾン対応) ----
+    /// 波形 `WAVE`・声部 `LANES` 本(1 / 4 / 8。使うのは unison の数だけ)で作る
+    fn render<const WAVE: u8, const LANES: usize>(
+        &mut self,
+        p: &SubtractiveParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> crate::voice::Rendered {
+        let sr = self.sample_rate;
         let n = (p.unison as usize).clamp(1, MAX_UNISON);
-        // 声部ごとの倍率は、声部数かデチューンが変わったときだけ求め直す(毎サンプルの powf を避ける)
+        // 包絡の係数(奏法の倍率を反映)。つまみが変わらない間は同じ
+        let k = EnvCoefs {
+            sustain: p.sustain * self.art.sustain_mul,
+            attack: 1.0 / (p.attack.max(0.0005) * sr),
+            decay: 1.0 - 1.0 / ((p.decay * self.art.decay_mul).max(0.005) * sr),
+            // release は fm / wavetable と同じ「その時間でほぼ消える(-60dB)」。
+            // 以前は時定数として扱っていて、既定 0.2 秒でも消えるまで約 1.8 秒かかっていた
+            release: (6.9 / ((p.release * self.art.release_mul).max(0.005) * sr)).min(1.0),
+        };
+        // 声部ごとの倍率は、声部数かデチューンが変わったときだけ求め直す(powf を避ける)
         let key = (n, p.detune_cents.to_bits());
         if self.ratio_key != key {
             self.ratio_key = key;
@@ -363,56 +421,169 @@ impl SubtractiveVoice {
                 *r = (2.0f32).powf(spread * p.detune_cents / 1200.0);
             }
         }
-        let stereo = self.tone.stereo;
-        let mut osc = 0.0f32;
-        let mut side = 0.0f32;
-        for i in 0..n {
-            let dt = base_freq * self.ratios[i] * self.tone.unison_detune(&p.tone, i) / sr;
-            let t = self.phases[i];
-            let s = match p.waveform {
-                Waveform::Saw => 2.0 * t - 1.0 - poly_blep(t, dt),
-                Waveform::Square => {
-                    let raw = if t < 0.5 { 1.0 } else { -1.0 };
-                    let t2 = if t + 0.5 >= 1.0 { t - 0.5 } else { t + 0.5 };
-                    raw + poly_blep(t, dt) - poly_blep(t2, dt)
-                }
-                Waveform::Triangle => {
-                    // 帯域制限した矩形を積分する(角の折り返しを抑える)。わずかに漏らして直流のずれを戻す
-                    let raw = if t < 0.5 { 1.0 } else { -1.0 };
-                    let t2 = if t + 0.5 >= 1.0 { t - 0.5 } else { t + 0.5 };
-                    let sq = raw + poly_blep(t, dt) - poly_blep(t2, dt);
-                    let naive = 4.0 * (t - 0.5).abs() - 1.0;
-                    let tri = self.tri[i] * 0.999 + naive * 0.001 - 4.0 * dt * sq;
-                    self.tri[i] = tri;
-                    tri
-                }
-                Waveform::Sine => (t * std::f32::consts::TAU).sin(),
-            };
-            osc += s;
-            if stereo {
-                side += s * self.tone.unison_pan(&p.tone, i);
-            }
-            self.phases[i] += dt;
-            if self.phases[i] >= 1.0 {
-                self.phases[i] -= 1.0;
-            }
-        }
         // 本数で音量が膨らみすぎないよう等パワー正規化
         let norm = (n as f32).sqrt();
-        osc /= norm;
-        side /= norm;
-        if p.osc_level != 1.0 {
-            osc *= p.osc_level;
-            side *= p.osc_level;
-        }
+        let bent = self.expr.is_active();
+        let extras = p.sub > 0.0 || p.noise > 0.0 || p.crackle > 0.0;
+        let mut any_stereo = false;
 
+        let len = mid.len();
+        let mut at = 0;
+        while at < len {
+            if stop && self.finished() {
+                break;
+            }
+            // ---- 変調を求め直すまでの間(CTRL_RATE サンプルまで)は、フィルタの係数も音程も同じ ----
+            self.step_env(&k);
+            if self.ctrl == 0 {
+                self.control(p);
+                self.ctrl = CTRL_RATE;
+            }
+            let run = (self.ctrl as usize).min(len - at);
+            let stereo = self.tone.stereo;
+            if stereo && !any_stereo {
+                side[..at].fill(0.0);
+                any_stereo = true;
+            }
+            let detune: [f32; LANES] = std::array::from_fn(|i| {
+                if i < n {
+                    self.tone.unison_detune(&p.tone, i)
+                } else {
+                    1.0
+                }
+            });
+            let ratios: [f32; LANES] =
+                std::array::from_fn(|i| if i < n { self.ratios[i] } else { 1.0 });
+            let pan: [f32; LANES] = std::array::from_fn(|i| {
+                if i < n {
+                    self.tone.unison_pan(&p.tone, i)
+                } else {
+                    0.0
+                }
+            });
+            // 1 サンプルの位相の進み
+            let steps = |base: f32| -> [f32; LANES] {
+                std::array::from_fn(|i| base * ratios[i] * detune[i] / sr)
+            };
+            let mut base = self.freq * self.tone.pitch_ratio;
+            let mut dt = steps(base);
+            let mut ph: [f32; LANES] =
+                std::array::from_fn(|i| self.phases.get(i).copied().unwrap_or(0.0));
+            let mut tri: [f32; LANES] =
+                std::array::from_fn(|i| self.tri.get(i).copied().unwrap_or(0.0));
+            let coefs = self.coefs;
+            let amp_mul = self.tone.amp_mul;
+            let mut made = run;
+            for j in 0..run {
+                if j > 0 {
+                    if stop && self.finished() {
+                        made = j;
+                        break;
+                    }
+                    self.step_env(&k);
+                }
+                // ---- ピッチ表現(ビブラート / チョーキング)と LFO・揺らぎの音程 ----
+                if bent {
+                    base = self.freq * self.expr.next_ratio(sr) * self.tone.pitch_ratio;
+                    dt = steps(base);
+                }
+                // ---- オシレータ(ユニゾン対応) ----
+                let mut s = [0.0f32; LANES];
+                if WAVE == SAW {
+                    let b = poly_blep(&ph, &dt);
+                    for i in 0..LANES {
+                        s[i] = 2.0 * ph[i] - 1.0 - b[i];
+                    }
+                } else if WAVE == SINE {
+                    for i in 0..LANES {
+                        s[i] = crate::sine::sin(ph[i] * std::f32::consts::TAU);
+                    }
+                } else {
+                    // 半周ずらした所の角
+                    let mut half = [0.0f32; LANES];
+                    for i in 0..LANES {
+                        half[i] = if ph[i] + 0.5 >= 1.0 {
+                            ph[i] - 0.5
+                        } else {
+                            ph[i] + 0.5
+                        };
+                    }
+                    let (a, b) = (poly_blep(&ph, &dt), poly_blep(&half, &dt));
+                    for i in 0..LANES {
+                        let raw = if ph[i] < 0.5 { 1.0 } else { -1.0 };
+                        s[i] = raw + a[i] - b[i];
+                    }
+                    if WAVE == TRIANGLE {
+                        // 帯域制限した矩形を積分する(角の折り返しを抑える)。わずかに漏らして直流のずれを戻す
+                        for i in 0..LANES {
+                            let naive = 4.0 * (ph[i] - 0.5).abs() - 1.0;
+                            tri[i] = tri[i] * 0.999 + naive * 0.001 - 4.0 * dt[i] * s[i];
+                            s[i] = tri[i];
+                        }
+                    }
+                }
+                for i in 0..LANES {
+                    let next = ph[i] + dt[i];
+                    ph[i] = next - if next >= 1.0 { 1.0 } else { 0.0 };
+                }
+                let mut osc = 0.0f32;
+                for s in s.iter().take(n) {
+                    osc += s;
+                }
+                osc /= norm;
+                let mut sd = 0.0f32;
+                if stereo {
+                    for (s, pan) in s.iter().zip(&pan).take(n) {
+                        sd += s * pan;
+                    }
+                    sd /= norm;
+                }
+                if p.osc_level != 1.0 {
+                    osc *= p.osc_level;
+                    sd *= p.osc_level;
+                }
+                if extras {
+                    osc = self.add_extras(p, osc, base);
+                }
+
+                // ---- フィルタ(SVF。係数は上の制御レートで更新済み) ----
+                let (m, sd) = self.tone.filter(&p.tone, &coefs, osc, sd);
+                let g = self.env * self.amp * p.gain;
+                if stereo {
+                    let (m, sd) = self.tone.apply_pan(m, sd);
+                    mid[at + j] = m * g * amp_mul;
+                    side[at + j] = sd * g * amp_mul;
+                } else {
+                    mid[at + j] = m * g * amp_mul;
+                }
+            }
+            if any_stereo && !stereo {
+                side[at..at + made].fill(0.0);
+            }
+            self.phases[..n].copy_from_slice(&ph[..n]);
+            self.tri[..n].copy_from_slice(&tri[..n]);
+            self.ctrl -= made as u32;
+            at += made;
+            if made < run {
+                break;
+            }
+        }
+        crate::voice::Rendered {
+            frames: at,
+            stereo: any_stereo,
+        }
+    }
+
+    /// サブ・ノイズ・パチパチを足す(使っているときだけ呼ぶ)
+    fn add_extras(&mut self, p: &SubtractiveParams, mut osc: f32, base_freq: f32) -> f32 {
+        let sr = self.sample_rate;
         // サブオシレータ(1 オクターブ下のサイン。ベースの土台)
         if p.sub > 0.0 {
             self.sub_phase += base_freq * 0.5 / sr;
             if self.sub_phase >= 1.0 {
                 self.sub_phase -= 1.0;
             }
-            osc += (self.sub_phase * std::f32::consts::TAU).sin() * p.sub;
+            osc += crate::sine::sin(self.sub_phase * std::f32::consts::TAU) * p.sub;
         }
 
         // ノイズ(息・ざらつき)。ピンクは Paul Kellet の 3 段の近似、ブラウンは漏れのある積分
@@ -444,14 +615,7 @@ impl SubtractiveVoice {
             osc += self.click;
             self.click *= 0.55;
         }
-
-        // ---- フィルタ(SVF。係数は上の制御レートで更新済み) ----
-        let coefs = self.coefs;
-        let (mid, side) = self.tone.filter(&p.tone, &coefs, osc, side);
-        let (mid, side) = self.tone.apply_pan(mid, side);
-        let g = self.env * self.amp * p.gain;
-        let a = self.tone.amp_mul;
-        (mid * g * a, side * g * a)
+        osc
     }
 }
 

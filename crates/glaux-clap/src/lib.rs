@@ -16,6 +16,7 @@ mod host;
 mod plugin;
 mod presets;
 mod scan;
+mod scan_cache;
 mod vst3host;
 #[cfg(windows)]
 mod window;
@@ -54,7 +55,33 @@ pub enum ClapError {
     Gui(String),
 }
 
+/// 読み込んだ DLL が、読み込んだときにどのファイルだったか(`.clap` / `.vst3` の場所 → 見分け)
+fn loaded_files() -> std::sync::MutexGuard<'static, HashMap<PathBuf, scan_cache::FileKey>> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, scan_cache::FileKey>>> = OnceLock::new();
+    FILES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `path` の DLL を `load` で読み込み、どのファイルを読んだかを控える
+/// (読み込みの間に置き換わったかもしれないときは控えない)。
+fn load_noted<T>(path: &Path, load: impl FnOnce() -> Result<T, ClapError>) -> Result<T, ClapError> {
+    let before = scan_cache::FileKey::of(path);
+    let loaded = load()?;
+    if let Some(key) = before.filter(|b| scan_cache::FileKey::of(path).as_ref() == Some(b)) {
+        loaded_files().insert(path.to_owned(), key);
+    }
+    Ok(loaded)
+}
+
+/// 読み込んである `path` の DLL の、読み込んだときのファイルの見分け
+fn loaded_from(path: &Path) -> Option<scan_cache::FileKey> {
+    loaded_files().get(path).cloned()
+}
+
 /// 読み込んだ `.clap`(DLL)をプロセス内で使い回す(同じファイルを何度も開かない)。
+/// 外さない理由は [`scan_cache`]。
 fn load_entry(path: &Path) -> Result<PluginEntry, ClapError> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, PluginEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -62,10 +89,12 @@ fn load_entry(path: &Path) -> Result<PluginEntry, ClapError> {
     if let Some(e) = map.get(path) {
         return Ok(e.clone());
     }
-    // SAFETY: CLAP プラグインのエントリを読み込む(プラグインのコードを実行する)。
-    // 読み込む対象はユーザーがインストールした CLAP ファイルに限る
-    let entry = unsafe { PluginEntry::load(path) }
-        .map_err(|e| ClapError::Load(format!("{}: {e}", path.display())))?;
+    let entry = load_noted(path, || {
+        // SAFETY: CLAP プラグインのエントリを読み込む(プラグインのコードを実行する)。
+        // 読み込む対象はユーザーがインストールした CLAP ファイルに限る
+        unsafe { PluginEntry::load(path) }
+            .map_err(|e| ClapError::Load(format!("{}: {e}", path.display())))
+    })?;
     map.insert(path.to_owned(), entry.clone());
     Ok(entry)
 }

@@ -122,60 +122,98 @@ impl PluckVoice {
         self.released && self.env < 1e-4
     }
 
-    /// `delay` サンプル前の値(4 点の 3 次 Hermite 補間)。
-    /// 線形補間は小数部分によって高域の減り方が変わり、音程ごとに明るさがばらつくので 4 点で読む
-    fn read_at(buf: &[f32], write: usize, delay: f32) -> f32 {
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
+    pub fn render_block(&mut self, p: &PluckParams, out: &mut [f32], stop: bool) -> usize {
+        // 音程の動かない間は、弦を読む位置(周期の整数部と補間の係数)がずっと同じ
+        let (release, lp_delay) = (
+            // note_off 後は指で止めるように短く(約 60ms)フェード
+            1.0 - 1.0 / (0.06 * self.sample_rate),
+            // ループのローパス(2 点の加重平均)は 0.5 × (1 - 明るさ) サンプル遅れるので、その分を周期から引く
+            // (引かないと高い音ほど低くずれる。1760Hz・明るさ 0 で約 30 セント)
+            0.5 * (1.0 - self.bright),
+        );
+        let taps = |period: f32| {
+            let period = period - lp_delay;
+            (Tap::new(period), Tap::new(period + 1.0))
+        };
+        let bent = self.expr.is_active();
+        let (mut a, mut b) = taps(self.period);
+        let mut string = self.buf.as_mut().map(|b| b.as_mut_array());
+        for (i, o) in out.iter_mut().enumerate() {
+            if stop && self.released && self.env < 1e-4 {
+                return i;
+            }
+            let Some(buf) = string.as_deref_mut() else {
+                *o = 0.0;
+                continue;
+            };
+            // ピッチ表現(ビブラート / チョーキング): 実効周期を比で割る
+            if bent {
+                let period = self.period / self.expr.next_ratio(self.sample_rate);
+                (a, b) = taps(period.clamp(2.0, (DELAY_MAX - 4) as f32));
+            }
+            // 弦の 1 サンプル: 周期前の 2 点の平均(ローパス)と生値を明るさでブレンド
+            let s0 = a.read(buf, self.write);
+            let s1 = b.read(buf, self.write);
+            let avg = 0.5 * (s0 + s1);
+            let filtered = avg + self.bright * (s0 - avg);
+            let new = filtered * self.loop_gain;
+            buf[self.write % DELAY_MAX] = new;
+            self.write = (self.write + 1) % DELAY_MAX;
+
+            if self.released {
+                self.release_env *= release;
+            }
+            let v = new * self.amp * self.release_env * p.gain;
+            self.env = v.abs().max(self.env * 0.999);
+            // 弦が鳴り止んだら(パームミュート等)ノート終了を待たず解放できるようにする
+            if self.env < 1e-4 {
+                self.released = true;
+            }
+            *o = v;
+        }
+        out.len()
+    }
+
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
+    pub fn next(&mut self, p: &PluckParams) -> f32 {
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
+    }
+}
+
+/// 弦を `delay` サンプル前の位置で読む(4 点の 3 次 Hermite 補間)。
+/// 線形補間は小数部分によって高域の減り方が変わり、音程ごとに明るさがばらつくので 4 点で読む
+#[derive(Clone, Copy)]
+struct Tap {
+    /// 遅れの整数部と小数部
+    d0: usize,
+    t: f32,
+}
+
+impl Tap {
+    fn new(delay: f32) -> Tap {
         let delay = delay.clamp(2.0, (DELAY_MAX - 3) as f32);
-        let d0 = delay.floor();
-        let t = delay - d0;
+        let d0 = delay as usize;
+        Tap {
+            d0,
+            t: delay - d0 as f32,
+        }
+    }
+
+    #[inline(always)]
+    fn read(self, buf: &[f32; DELAY_MAX], write: usize) -> f32 {
         // y1 = d0 サンプル前、y0 はその 1 つ新しい方、y2・y3 は古い方
-        let i1 = (write + DELAY_MAX - d0 as usize) % DELAY_MAX;
+        let i1 = write + DELAY_MAX - self.d0;
         let y0 = buf[(i1 + 1) % DELAY_MAX];
-        let y1 = buf[i1];
+        let y1 = buf[i1 % DELAY_MAX];
         let y2 = buf[(i1 + DELAY_MAX - 1) % DELAY_MAX];
         let y3 = buf[(i1 + DELAY_MAX - 2) % DELAY_MAX];
         let c1 = 0.5 * (y2 - y0);
         let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
         let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-        ((c3 * t + c2) * t + c1) * t + y1
-    }
-
-    pub fn next(&mut self, p: &PluckParams) -> f32 {
-        let Some(string) = self.buf.as_mut() else {
-            return 0.0;
-        };
-        // ピッチ表現(ビブラート / チョーキング): 実効周期を比で割る
-        let period = if self.expr.is_active() {
-            (self.period / self.expr.next_ratio(self.sample_rate))
-                .clamp(2.0, (DELAY_MAX - 4) as f32)
-        } else {
-            self.period
-        };
-        // ループのローパス(2 点の加重平均)は 0.5 × (1 - 明るさ) サンプル遅れるので、その分を周期から引く
-        // (引かないと高い音ほど低くずれる。1760Hz・明るさ 0 で約 30 セント)
-        let period = period - 0.5 * (1.0 - self.bright);
-        // 弦の 1 サンプル: 周期前の 2 点の平均(ローパス)と生値を明るさでブレンド
-        let buf = string.as_mut_slice();
-        let s0 = Self::read_at(buf, self.write, period);
-        let s1 = Self::read_at(buf, self.write, period + 1.0);
-        let avg = 0.5 * (s0 + s1);
-        let filtered = avg + self.bright * (s0 - avg);
-        let new = filtered * self.loop_gain;
-        buf[self.write] = new;
-        self.write = (self.write + 1) % DELAY_MAX;
-
-        // note_off 後は指で止めるように短く(約 60ms)フェード
-        if self.released {
-            self.release_env *= 1.0 - 1.0 / (0.06 * self.sample_rate);
-        }
-
-        let out = new * self.amp * self.release_env * p.gain;
-        self.env = out.abs().max(self.env * 0.999);
-        // 弦が鳴り止んだら(パームミュート等)ノート終了を待たず解放できるようにする
-        if self.env < 1e-4 {
-            self.released = true;
-        }
-        out
+        ((c3 * self.t + c2) * self.t + c1) * self.t + y1
     }
 }
 

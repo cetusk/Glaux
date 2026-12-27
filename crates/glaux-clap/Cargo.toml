@@ -11,9 +11,14 @@ description = "CLAP plugin hosting for Glaux (scan, load, process, state)"
 clack-host.workspace = true
 clack-extensions.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 vst3.workspace = true
 libloading.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

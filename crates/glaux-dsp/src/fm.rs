@@ -9,7 +9,11 @@
 //!
 //! RT セーフ: 値型のみでアロケーションなし。
 
+use crate::sine::{frac, sin};
 use glaux_core::Articulation;
+
+/// まとめて作る長さ(サンプル)
+const PIECE: usize = 32;
 
 /// 焼き込み済みパラメータ(1 トラック分)。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,58 +124,120 @@ impl FmVoice {
         self.stage == Stage::Release && self.amp_env < 1e-4
     }
 
-    pub fn next(&mut self, p: &FmParams) -> f32 {
-        let sr = self.sample_rate;
-        // 振幅の包絡(attack は線形、decay / release は指数)
-        match self.stage {
-            Stage::Attack => {
-                self.amp_env += 1.0 / (p.attack.max(0.0005) * sr);
-                if self.amp_env >= 1.0 {
-                    self.amp_env = 1.0;
-                    self.stage = Stage::Decay;
-                }
-            }
-            // decay / release は「その時間でほぼ消える(-60dB)」
-            Stage::Decay => {
-                let coef = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
-                self.amp_env += (p.sustain - self.amp_env) * coef;
-            }
-            Stage::Release => {
-                let coef = (6.9 / ((p.release * self.decay_mul).max(0.005) * sr)).min(1.0);
-                self.amp_env -= self.amp_env * coef;
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
+    pub fn render_block(&mut self, p: &FmParams, out: &mut [f32], stop: bool) -> usize {
+        let mut done = 0;
+        for part in out.chunks_mut(PIECE) {
+            let n = self.piece(p, part, stop);
+            done += n;
+            if n < part.len() {
+                break;
             }
         }
-        // 変調の深さの包絡(1 → sustain へ指数で。index_decay でほぼ落ち着く)
-        let mcoef = (3.0 / ((p.index_decay * self.decay_mul).max(0.002) * sr)).min(1.0);
-        self.mod_env += (p.index_sustain - self.mod_env) * mcoef;
-
-        let ratio_expr = if self.expr.is_active() {
-            self.expr.next_ratio(sr)
-        } else {
-            1.0
-        };
-        let f = self.freq * ratio_expr;
-        let index = p.index * self.mod_env * self.index_scale;
-        // 発振は 2 倍のレートで 2 回回し、ハーフバンドで戻す(深い変調の折り返しを抑える)
-        let a = self.osc(p, f, index, sr * 2.0);
-        let b = self.osc(p, f, index, sr * 2.0);
-        let out = self.hb.down(a, b);
-        out * self.amp_env * self.vel * p.gain
+        done
     }
 
-    /// 発振を 1 歩進める(`rate` は回すレート)
-    #[inline]
-    fn osc(&mut self, p: &FmParams, f: f32, index: f32, rate: f32) -> f32 {
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
+    pub fn next(&mut self, p: &FmParams) -> f32 {
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
+    }
+
+    /// [`PIECE`] サンプルまでをまとめて作る。包絡 → 位相 → モジュレーター → キャリア → 戻すフィルタの順に、
+    /// それぞれを通しで計算する(前のサンプルを待つのは包絡・位相・フィルタだけで、重い正弦はベクトル化される)
+    fn piece(&mut self, p: &FmParams, out: &mut [f32], stop: bool) -> usize {
+        let sr = self.sample_rate;
+        // ---- 包絡。「その時間でほぼ消える(-60dB)」係数は、つまみが変わらない間は同じ ----
+        let attack = 1.0 / (p.attack.max(0.0005) * sr);
+        let decay = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
+        let release = (6.9 / ((p.release * self.decay_mul).max(0.005) * sr)).min(1.0);
+        // 変調の深さの包絡(1 → sustain へ指数で。index_decay でほぼ落ち着く)
+        let mcoef = (3.0 / ((p.index_decay * self.decay_mul).max(0.002) * sr)).min(1.0);
+        let mut amp = [0.0f32; PIECE];
+        let mut index = [0.0f32; PIECE];
+        let mut n = out.len().min(PIECE);
+        for (k, (amp, index)) in amp.iter_mut().zip(&mut index).take(n).enumerate() {
+            if stop && self.finished() {
+                n = k;
+                break;
+            }
+            // 振幅の包絡(attack は線形、decay / release は指数)
+            match self.stage {
+                Stage::Attack => {
+                    self.amp_env += attack;
+                    if self.amp_env >= 1.0 {
+                        self.amp_env = 1.0;
+                        self.stage = Stage::Decay;
+                    }
+                }
+                Stage::Decay => self.amp_env += (p.sustain - self.amp_env) * decay,
+                Stage::Release => self.amp_env -= self.amp_env * release,
+            }
+            self.mod_env += (p.index_sustain - self.mod_env) * mcoef;
+            *amp = self.amp_env;
+            *index = p.index * self.mod_env * self.index_scale;
+        }
+
+        // ---- 位相。発振は 2 倍のレートで回す(深い変調の折り返しを抑える) ----
+        let rate = sr * 2.0;
         let tau = std::f32::consts::TAU;
-        let fb = p.feedback * 0.5 * (self.fb_hist[0] + self.fb_hist[1]);
-        let m = (tau * self.mod_phase + fb * std::f32::consts::PI).sin();
-        self.fb_hist = [self.fb_hist[1], m];
-        let out = (tau * self.car_phase + index * m).sin();
-        self.car_phase += f / rate;
-        self.car_phase -= self.car_phase.floor();
-        self.mod_phase += f * p.ratio / rate;
-        self.mod_phase -= self.mod_phase.floor();
-        out
+        let mut car = [0.0f32; PIECE * 2];
+        let mut modu = [0.0f32; PIECE * 2];
+        let (mut cp, mut mp) = (self.car_phase, self.mod_phase);
+        let bent = self.expr.is_active();
+        let mut f = self.freq;
+        let (mut ci, mut mi) = (f / rate, f * p.ratio / rate);
+        for (c, m) in car
+            .chunks_exact_mut(2)
+            .zip(modu.chunks_exact_mut(2))
+            .take(n)
+        {
+            if bent {
+                f = self.freq * self.expr.next_ratio(sr);
+                (ci, mi) = (f / rate, f * p.ratio / rate);
+            }
+            for (c, m) in c.iter_mut().zip(m) {
+                *c = tau * cp;
+                *m = tau * mp;
+                cp = frac(cp + ci);
+                mp = frac(mp + mi);
+            }
+        }
+        (self.car_phase, self.mod_phase) = (cp, mp);
+        let (car, modu) = (&mut car[..n * 2], &mut modu[..n * 2]);
+
+        // ---- モジュレーター。自分を揺らす分があるときだけ、前の結果を待って 1 つずつ ----
+        if p.feedback == 0.0 {
+            for m in modu.iter_mut() {
+                *m = sin(*m);
+            }
+            if n > 0 {
+                self.fb_hist = [modu[n * 2 - 2], modu[n * 2 - 1]];
+            }
+        } else {
+            for m in modu.iter_mut() {
+                let fb = p.feedback * 0.5 * (self.fb_hist[0] + self.fb_hist[1]);
+                *m = sin(*m + fb * std::f32::consts::PI);
+                self.fb_hist = [self.fb_hist[1], *m];
+            }
+        }
+        // ---- キャリア ----
+        for ((c, m), index) in car
+            .chunks_exact_mut(2)
+            .zip(modu.chunks_exact(2))
+            .zip(&index)
+        {
+            c[0] += index * m[0];
+            c[1] += index * m[1];
+        }
+        for c in car.iter_mut() {
+            *c = sin(*c);
+        }
+        for ((out, c), amp) in out[..n].iter_mut().zip(car.chunks_exact(2)).zip(&amp) {
+            *out = self.hb.down(c[0], c[1]) * amp * self.vel * p.gain;
+        }
+        n
     }
 }
 

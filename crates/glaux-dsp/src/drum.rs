@@ -202,6 +202,8 @@ enum Shape {
     Swell,
 }
 
+/// まとめて作る長さの上限(サンプル。作業用の配列の長さ)
+const PIECE: usize = 64;
 const MAX_TONES: usize = 3;
 const METALS: usize = 6;
 /// 808 のハイハット・シンバルの 6 つの矩形波(Hz)
@@ -687,78 +689,145 @@ impl DrumVoice {
         self.t >= self.len || (self.choking && self.choke_gain < 1e-4)
     }
 
+    /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
     pub fn next(&mut self, p: &DrumParams) -> f32 {
-        if self.t >= self.len {
-            return 0.0;
+        let mut out = [0.0];
+        self.render_block(p, &mut out, false);
+        out[0]
+    }
+
+    /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
+    pub fn render_block(&mut self, p: &DrumParams, out: &mut [f32], stop: bool) -> usize {
+        let mut at = 0;
+        while at < out.len() {
+            if stop && self.finished(p) {
+                return at;
+            }
+            if self.t >= self.len {
+                out[at..].fill(0.0);
+                break;
+            }
+            let mut run = PIECE.min(out.len() - at).min((self.len - self.t) as usize);
+            // チョークで消えていく倍率(止まったと分かるサンプルまで)
+            let mut choke = [1.0f32; PIECE];
+            if self.choking {
+                for (j, c) in choke[..run].iter_mut().enumerate() {
+                    if stop && self.choke_gain < 1e-4 {
+                        run = j;
+                        break;
+                    }
+                    self.choke_gain *= self.choke_mul;
+                    *c = self.choke_gain;
+                }
+            }
+            self.piece(p, &choke[..run], &mut out[at..at + run]);
+            at += run;
         }
+        out.len()
+    }
+
+    /// 部品ごとにまとめて作って足す(`PIECE` サンプルまで。全長を超えないこと)
+    fn piece(&mut self, p: &DrumParams, choke: &[f32], out: &mut [f32]) {
         let sr = self.sample_rate;
-        let t = self.t;
-        self.t += 1;
-        let mut out = 0.0f32;
+        let t0 = self.t;
+        self.t += out.len() as u32;
+        out.fill(0.0);
 
         // 音程のある成分
         for tn in &mut self.tones[..self.n_tones] {
-            let f = tn.freq * (1.0 + tn.sweep * tn.pe);
-            tn.pe *= tn.pk;
-            tn.phase += f / sr;
-            if tn.phase >= 1.0 {
-                tn.phase -= 1.0;
+            let mut s = [0.0f32; PIECE];
+            let s = &mut s[..out.len()];
+            for s in s.iter_mut() {
+                let f = tn.freq * (1.0 + tn.sweep * tn.pe);
+                tn.pe *= tn.pk;
+                tn.phase += f / sr;
+                if tn.phase >= 1.0 {
+                    tn.phase -= 1.0;
+                }
+                *s = tn.phase;
             }
-            out += (tn.phase * TAU).sin() * (tn.env.next() + tn.env2.next());
+            for s in s.iter_mut() {
+                *s = crate::sine::sin(*s * TAU);
+            }
+            for (o, s) in out.iter_mut().zip(s.iter()) {
+                *o += s * (tn.env.next() + tn.env2.next());
+            }
         }
         // 金属音(矩形波の和)
         if self.n_metal > 0 {
-            let mut m = 0.0;
-            for i in 0..self.n_metal {
-                self.metal_phase[i] += self.metal_freq[i] / sr;
-                if self.metal_phase[i] >= 1.0 {
-                    self.metal_phase[i] -= 1.0;
-                }
-                m += if self.metal_phase[i] < 0.5 { 1.0 } else { -1.0 };
+            let n = self.n_metal;
+            let mut dt = [0.0f32; METALS];
+            for (d, f) in dt.iter_mut().zip(&self.metal_freq) {
+                *d = f / sr;
             }
-            m /= self.n_metal as f32;
-            let m = self.metal_f2.run(self.metal_f1.run(m));
-            out += m * (self.metal_env.next() + self.metal_env2.next()) * 2.5;
-        }
-        // ノイズ
-        if self.noise_env.v > 0.0 || self.noise_env2.v > 0.0 {
-            let n = self.noise();
-            let n = self.noise_f2.run(self.noise_f1.run(n));
-            let level = match self.shape {
-                Shape::Clap => {
-                    // 3 連打のあとに尾
-                    let gap = self.burst_gap.max(1);
-                    if t < gap * 3 {
-                        let within = (t % gap) as f32 / sr;
-                        (-within / 0.0025).exp()
-                    } else {
-                        self.noise_env.next()
-                    }
+            for o in out.iter_mut() {
+                let mut m = 0.0;
+                for (ph, dt) in self.metal_phase[..n].iter_mut().zip(&dt) {
+                    let next = *ph + dt;
+                    *ph = next - if next >= 1.0 { 1.0 } else { 0.0 };
+                    m += if *ph < 0.5 { 1.0 } else { -1.0 };
                 }
-                _ => self.noise_env.next() + self.noise_env2.next(),
-            };
-            out += n * level;
+                m /= n as f32;
+                let m = self.metal_f2.run(self.metal_f1.run(m));
+                *o += m * (self.metal_env.next() + self.metal_env2.next()) * 2.5;
+            }
         }
-        // クリック
-        if self.click_env.v > 1e-5 {
-            let n = self.noise();
-            out += self.click_f.run(n) * self.click_env.next();
+        // ノイズとクリック(乱数の列を分け合うので 1 サンプルずつ交互に)
+        for (j, o) in out.iter_mut().enumerate() {
+            let noise = self.noise_env.v > 0.0 || self.noise_env2.v > 0.0;
+            let click = self.click_env.v > 1e-5;
+            if !noise && !click {
+                // どちらも減っていくだけなので、この後も鳴らない
+                break;
+            }
+            if noise {
+                let n = self.noise();
+                let n = self.noise_f2.run(self.noise_f1.run(n));
+                let level = match self.shape {
+                    Shape::Clap => {
+                        // 3 連打のあとに尾
+                        let t = t0 + j as u32;
+                        let gap = self.burst_gap.max(1);
+                        if t < gap * 3 {
+                            let within = (t % gap) as f32 / sr;
+                            (-within / 0.0025).exp()
+                        } else {
+                            self.noise_env.next()
+                        }
+                    }
+                    _ => self.noise_env.next() + self.noise_env2.next(),
+                };
+                *o += n * level;
+            }
+            if click {
+                let n = self.noise();
+                *o += self.click_f.run(n) * self.click_env.next();
+            }
         }
         // 歪み: 鳴り始めだけ飽和させて太く(山の高さはそのまま、余韻は元の音)
         if self.drive > 0.0 {
-            let mix = (self.drive * self.drive_env.next()).min(1.0);
-            let sat = (out * 3.0).tanh() / 3.0_f32.tanh();
-            out += (sat - out) * mix;
+            let full = 3.0_f32.tanh();
+            for o in out.iter_mut() {
+                let mix = (self.drive * self.drive_env.next()).min(1.0);
+                let sat = (*o * 3.0).tanh() / full;
+                *o += (sat - *o) * mix;
+            }
         }
         if self.shape == Shape::Swell {
-            let progress = (t as f32 / self.len.max(1) as f32).clamp(0.0, 1.0);
-            out *= progress * progress * progress;
+            for (j, o) in out.iter_mut().enumerate() {
+                let t = t0 + j as u32;
+                let progress = (t as f32 / self.len.max(1) as f32).clamp(0.0, 1.0);
+                *o *= progress * progress * progress;
+            }
         }
         if self.choking {
-            self.choke_gain *= self.choke_mul;
-            out *= self.choke_gain;
+            for (o, c) in out.iter_mut().zip(choke) {
+                *o *= c;
+            }
         }
-        out * self.amp * p.gain
+        for o in out.iter_mut() {
+            *o = *o * self.amp * p.gain;
+        }
     }
 }
 

@@ -82,12 +82,17 @@ impl StringBuf {
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
-        // SAFETY: 同上。&mut self なのでこの借り手の中でも 1 つだけ
+        self.as_mut_array()
+    }
+
+    /// 長さの決まった配列として借りる(添字の範囲の確かめを省ける)
+    pub fn as_mut_array(&mut self) -> &mut [f32; STRING_LEN] {
+        // SAFETY: 同上。&mut self なのでこの借り手の中でも 1 つだけ。各バッファは STRING_LEN 個の f32
         unsafe {
-            std::slice::from_raw_parts_mut(
-                pool().data.add(self.idx as usize * STRING_LEN),
-                STRING_LEN,
-            )
+            &mut *pool()
+                .data
+                .add(self.idx as usize * STRING_LEN)
+                .cast::<[f32; STRING_LEN]>()
         }
     }
 }

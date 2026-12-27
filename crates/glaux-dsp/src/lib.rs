@@ -40,6 +40,7 @@ mod pluck;
 pub mod resonance;
 mod reverb;
 mod sampler;
+mod sine;
 pub mod stretch;
 pub mod string_pool;
 mod studio;
@@ -73,7 +74,7 @@ pub use params::{
 pub use pluck::PluckParams;
 pub use sampler::{detect_slices, hermite, Mips, SampleData, SamplerParams, SamplerVoice};
 pub use subtractive::{NoiseColor, SubtractiveParams, Waveform};
-pub use voice::{InstrumentKind, InstrumentParams, VoiceState};
+pub use voice::{InstrumentKind, InstrumentParams, Rendered, VoiceState};
 pub use wave::Wave;
 pub use wavetable::{
     builtin_cycle, cycles_from_audio, UserTable, UserTableRef, WavetableParams, WavetableVoice,

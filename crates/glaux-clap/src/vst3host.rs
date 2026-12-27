@@ -112,6 +112,7 @@ pub fn bundle_binary(path: &Path) -> PathBuf {
     candidates[0].clone()
 }
 
+/// 読み込んだ `.vst3` をプロセス内で使い回す(外さない理由は [`crate::scan_cache`])。
 fn load_module(path: &Path) -> Result<Arc<Module>, ClapError> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Module>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -119,6 +120,12 @@ fn load_module(path: &Path) -> Result<Arc<Module>, ClapError> {
     if let Some(m) = map.get(path) {
         return Ok(m.clone());
     }
+    let m = crate::load_noted(path, || open_module(path)).map(Arc::new)?;
+    map.insert(path.to_owned(), m.clone());
+    Ok(m)
+}
+
+fn open_module(path: &Path) -> Result<Module, ClapError> {
     let bin = bundle_binary(path);
     // SAFETY: ユーザーが入れた VST3 のプラグインを読み込む(プラグインのコードを実行する)
     let lib = unsafe { load_library(&bin) }
@@ -130,9 +137,7 @@ fn load_module(path: &Path) -> Result<Arc<Module>, ClapError> {
             .map_err(|e| err(&format!("GetPluginFactory がありません: {e}")))?;
         ComPtr::from_raw(get()).ok_or_else(|| err("ファクトリを作れません"))?
     };
-    let m = Arc::new(Module { _lib: lib, factory });
-    map.insert(path.to_owned(), m.clone());
-    Ok(m)
+    Ok(Module { _lib: lib, factory })
 }
 
 /// 実体を読み込み、OS ごとの初期化(Linux は ModuleEntry、Windows は InitDll)を呼ぶ

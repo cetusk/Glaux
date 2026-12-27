@@ -546,14 +546,13 @@ pub fn render_instrument(
     let freq = 440.0 * 2f32.powf((pitch as f32 - 69.0) / 12.0);
     let mut v = VoiceState::start(&ip, freq, pitch, 0.8, Default::default(), sr);
     let off = (hold * sr) as usize;
-    (0..len)
-        .map(|i| {
-            if i == off {
-                v.note_off();
-            }
-            v.next(&ip)
-        })
-        .collect()
+    let mut out = vec![0.0; len];
+    let mut side = vec![0.0; len];
+    let (held, tail) = out.split_at_mut(off.min(len));
+    v.render_block(&ip, held, &mut side, false);
+    v.note_off();
+    v.render_block(&ip, tail, &mut side, false);
+    out
 }
 
 /// subtractive で 1 音鳴らす([`render_instrument`] の短縮形)。

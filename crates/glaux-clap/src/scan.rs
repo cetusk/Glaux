@@ -2,9 +2,10 @@
 //!
 //! 探す場所は CLAP 仕様の標準パス(`CLAP_PATH` 環境変数 → OS ごとの既定フォルダ)と、
 //! 呼び出し側が足すフォルダ。`.clap` ファイルを再帰的に探し、中の記述子を読んで一覧にする。
-//! 読み込みはプラグインのコード(DLL)を実行するので、壊れたプラグインがあると
-//! 巻き込まれうる(将来は別プロセスでスキャンする)。
+//! 読み込みはプラグインのコード(DLL)を実行し、読み込んだものはプロセスが終わるまで載ったままになるので、
+//! 調べた結果をディスクに覚えて、変わっていないファイルは読み込まない([`crate::scan_cache`])。
 
+use crate::scan_cache::{Probed, ScanCache};
 use std::path::{Path, PathBuf};
 
 /// 見つかったプラグイン 1 つ分。
@@ -121,7 +122,15 @@ fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             .is_some_and(|x| x.eq_ignore_ascii_case("clap") || x.eq_ignore_ascii_case("vst3"));
         if is_plugin {
             out.push(path);
-        } else if path.is_dir() {
+            continue;
+        }
+        // 種類はフォルダを読んだときに分かっている(ファイルごとに問い合わせない。プラグインの隣に
+        // 数千のプリセットが置いてあることがある)。リンクのときだけ、指す先を見る
+        let is_dir = match e.file_type() {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => path.is_dir(),
+        };
+        if is_dir {
             collect_files(&path, depth + 1, out);
         }
     }
@@ -164,14 +173,34 @@ pub fn describe(path: &Path) -> Result<Vec<PluginInfo>, crate::ClapError> {
 
 /// 指定フォルダ群からプラグインを探す(読めないファイルは飛ばしてログに残す)。
 /// 同じ ID が複数あれば先に見つかった方を使う。
-pub fn scan(dirs: &[PathBuf]) -> Vec<PluginInfo> {
+///
+/// `cache` は調べた結果を覚えておくファイル(None なら覚えず、見つけたものを全部読み込む)。
+/// 前に調べたときから変わっていないプラグインは読み込まない
+/// (使うときに [`crate::ClapPlugin::new`] が初めて読み込む)。
+pub fn scan(dirs: &[PathBuf], cache: Option<&Path>) -> Vec<PluginInfo> {
+    scan_with(dirs, cache, &mut |path| {
+        let plugins = describe(path)?;
+        Ok(Probed {
+            plugins,
+            file: crate::loaded_from(path),
+        })
+    })
+}
+
+/// [`scan`] の本体(`probe` はプラグインを読み込んで調べる)
+pub(crate) fn scan_with(
+    dirs: &[PathBuf],
+    cache: Option<&Path>,
+    probe: &mut dyn FnMut(&Path) -> Result<Probed, crate::ClapError>,
+) -> Vec<PluginInfo> {
+    let mut cache = ScanCache::load(cache);
     let mut files = Vec::new();
     for d in dirs {
         collect_files(d, 0, &mut files);
     }
     let mut out: Vec<PluginInfo> = Vec::new();
     for f in files {
-        match describe(&f) {
+        match cache.describe(&f, probe) {
             Ok(list) => {
                 for p in list {
                     if !out.iter().any(|q| q.id == p.id) {
@@ -182,6 +211,7 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<PluginInfo> {
             Err(e) => tracing::warn!("プラグインを読めません: {e}"),
         }
     }
+    cache.save();
     out.sort_by_key(|p| p.name.to_lowercase());
     out
 }

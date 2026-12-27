@@ -4,6 +4,9 @@ use glaux_core::{Articulation, Device, ParamValue};
 use glaux_dsp::{bake_instrument, VoiceState};
 use std::time::Instant;
 
+/// エンジンがボイスごとにまとめて描く長さの上限(`render.rs` の VOICE_SEG)
+const BLOCK: usize = 128;
+
 fn bench(label: &str, device: Device, pitch: u8) {
     let (_, params) = bake_instrument(Some(&device));
     bench_params(label, params, pitch);
@@ -11,18 +14,21 @@ fn bench(label: &str, device: Device, pitch: u8) {
 
 fn bench_params(label: &str, params: glaux_dsp::InstrumentParams, pitch: u8) {
     let sr = 48_000.0;
-    let n = 48_000 * 4;
+    let n = 48_000 * 4 / BLOCK * BLOCK;
     let freq = 440.0 * 2f32.powf((pitch as f32 - 69.0) / 12.0);
     let mut acc = 0.0f32;
     let mut best = f64::MAX;
+    let (mut mid, mut side) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
     for _ in 0..5 {
         let mut v = VoiceState::start(&params, freq, pitch, 0.8, Articulation::Normal, sr);
         let t = Instant::now();
-        for i in 0..n {
-            if i == n * 3 / 4 {
+        // エンジンと同じく、まとめて作る
+        for i in (0..n).step_by(BLOCK) {
+            if i == n / BLOCK * 3 / 4 * BLOCK {
                 v.note_off();
             }
-            acc += v.next_stereo(&params).0;
+            v.render_block(&params, &mut mid, &mut side, false);
+            acc += mid.iter().sum::<f32>();
         }
         best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
     }
@@ -37,7 +43,19 @@ fn with(name: &str, kv: &[(&str, f64)]) -> Device {
     d
 }
 
+/// エンジンのオーディオスレッドと同じく、ごく小さい値(デノーマル)を 0 にする。
+/// しないと、離した後の消えかけの音だけが何倍も重く測れる
+fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
+}
+
 fn main() {
+    flush_denormals();
     bench("subtractive", with("subtractive", &[]), 60);
     // 声ごとのモジュレーター 2 本(カーブの形・複数の行き先)
     let mut wob = with(

@@ -206,7 +206,7 @@ fn read_band_limited(frames: &[f32], mips: &[Vec<f32>], pos: f64, lg: f64) -> f3
         return base(pos);
     }
     let level = lg.min(mips.len() as f64);
-    let lo = level.floor() as usize;
+    let lo = level as usize;
     let t = (level - lo as f64) as f32;
     let at = |k: usize| -> f32 {
         if k == 0 {
@@ -329,6 +329,18 @@ const CTRL_RATE: u32 = 32;
 /// ループの最短の長さ(サンプル)
 const MIN_LOOP: f64 = 16.0;
 
+/// まとめて作る間は変わらない値([`SamplerVoice::render_block`])
+struct Fixed {
+    /// ループの範囲とクロスフェードの長さ([`SamplerVoice::loop_range`])
+    looped: Option<(f64, f64, f64)>,
+    /// 減衰の係数
+    decay: f32,
+    /// スライスの終わりのフェード(サンプル)
+    fade: f32,
+    /// 左右の差も鳴らすか
+    stereo: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerVoice {
     /// 再生位置(サンプル、波形のネイティブレート基準)
@@ -438,11 +450,6 @@ impl SamplerVoice {
         self.done
     }
 
-    /// 中央の成分だけ(ステレオで鳴らしていなければ全体)
-    pub fn next(&mut self, p: &SamplerParams) -> f32 {
-        self.next_stereo(p).0
-    }
-
     /// ループの範囲(サンプル番号)と、つなぎ目のクロスフェードの長さ。ループしないなら None
     fn loop_range(&self, p: &SamplerParams) -> Option<(f64, f64, f64)> {
         if !p.looping || self.sliced {
@@ -461,13 +468,57 @@ impl SamplerVoice {
         Some((ls, le, xf))
     }
 
-    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差。ステレオで鳴らさないなら差は 0
+    /// 中央の成分だけ(モノで使う所。左右に広げていなければ全体)
+    pub fn next(&mut self, p: &SamplerParams) -> f32 {
+        self.next_stereo(p).0
+    }
+
+    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差([`Self::render_block`] の 1 サンプル版)
     pub fn next_stereo(&mut self, p: &SamplerParams) -> (f32, f32) {
-        if self.done {
-            return (0.0, 0.0);
+        let (mut mid, mut side) = ([0.0], [0.0]);
+        self.render_block(p, &mut mid, &mut side, false);
+        (mid[0], side[0])
+    }
+
+    /// (中央, 左右の差) をまとめて作る(`stop` なら鳴り終わる手前で止める)
+    pub fn render_block(
+        &mut self,
+        p: &SamplerParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> crate::voice::Rendered {
+        // ---- つまみが変わらない間は同じ値 ----
+        let sr = self.sample_rate;
+        let k = Fixed {
+            looped: self.loop_range(p),
+            decay: (6.9 / (p.decay.max(0.005) * sr)).min(1.0),
+            fade: SLICE_FADE * sr,
+            stereo: p.stereo && p.data.side.is_some(),
+        };
+        let mut frames = mid.len();
+        for (i, (m, s)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
+            if self.done {
+                if stop {
+                    frames = i;
+                    break;
+                }
+                (*m, *s) = (0.0, 0.0);
+                continue;
+            }
+            (*m, *s) = self.step(p, &k);
         }
+        crate::voice::Rendered {
+            frames,
+            stereo: k.stereo,
+        }
+    }
+
+    /// 1 サンプル。(中央, 左右の差)。ステレオで鳴らさないなら差は 0
+    #[inline(always)]
+    fn step(&mut self, p: &SamplerParams, k: &Fixed) -> (f32, f32) {
         let frames = &p.data.frames;
-        let lp = self.loop_range(p);
+        let (lp, stereo) = (k.looped, k.stereo);
         if let Some((ls, le, _)) = lp {
             if self.pos >= le {
                 self.pos = ls + (self.pos - le) % (le - ls);
@@ -486,7 +537,6 @@ impl SamplerVoice {
             1.0
         };
         let step = self.rate * ratio;
-        let stereo = p.stereo && p.data.side.is_some();
         // 高く鳴らすときは帯域を制限した縮小版から読む(折り返し雑音を出さない)
         let mut s = p.data.read_cached(self.pos, step, &mut self.level);
         let mut side = if stereo {
@@ -521,8 +571,7 @@ impl SamplerVoice {
                 self.decaying = true;
             }
         } else if p.sustain < 1.0 {
-            let coef = (6.9 / (p.decay.max(0.005) * self.sample_rate)).min(1.0);
-            self.attack_env += (p.sustain - self.attack_env) * coef;
+            self.attack_env += (p.sustain - self.attack_env) * k.decay;
         }
         if self.released {
             self.release_env *= 1.0 - p.release_coef;
@@ -534,7 +583,7 @@ impl SamplerVoice {
         let trimmed = lp.is_none() && self.end < frames.len() as f64 - 1.0;
         let tail = if self.sliced || trimmed {
             let left = ((self.end - self.pos) / self.rate) as f32;
-            (left / (SLICE_FADE * self.sample_rate)).clamp(0.0, 1.0)
+            (left / k.fade).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -636,10 +685,19 @@ pub fn detect_slices(frames: &[f32], sample_rate: f32, max: usize) -> Vec<u32> {
 /// 折り返し雑音が出て高域もこもった
 #[inline]
 pub fn hermite(frames: &[f32], i: usize, frac: f32) -> f32 {
-    let x0 = frames[i];
-    let x1 = frames[i + 1];
-    let xm1 = if i > 0 { frames[i - 1] } else { x0 };
-    let x2 = frames.get(i + 2).copied().unwrap_or(x1);
+    // 端でない所(ほとんど)は 4 点をまとめて取り出す(範囲の確かめは 1 回)
+    let (xm1, x0, x1, x2) = match frames.get(i.wrapping_sub(1)..i.wrapping_add(3)) {
+        Some(&[xm1, x0, x1, x2]) => (xm1, x0, x1, x2),
+        _ => {
+            let (x0, x1) = (frames[i], frames[i + 1]);
+            (
+                if i > 0 { frames[i - 1] } else { x0 },
+                x0,
+                x1,
+                frames.get(i + 2).copied().unwrap_or(x1),
+            )
+        }
+    };
     let c1 = 0.5 * (x1 - xm1);
     let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
     let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);

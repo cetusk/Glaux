@@ -51,10 +51,19 @@ fn quantize(x: &[f32]) -> (Box<[i16]>, f32) {
 /// [`crate::hermite`] の 16bit 版(値は `pcm` の単位)
 #[inline]
 fn hermite_i16(x: &[i16], i: usize, frac: f32) -> f32 {
-    let x0 = x[i] as f32;
-    let x1 = x[i + 1] as f32;
-    let xm1 = if i > 0 { x[i - 1] as f32 } else { x0 };
-    let x2 = x.get(i + 2).map_or(x1, |v| *v as f32);
+    // 端でない所(ほとんど)は 4 点をまとめて取り出す(範囲の確かめは 1 回)
+    let (xm1, x0, x1, x2) = match x.get(i.wrapping_sub(1)..i.wrapping_add(3)) {
+        Some(&[xm1, x0, x1, x2]) => (xm1 as f32, x0 as f32, x1 as f32, x2 as f32),
+        _ => {
+            let (x0, x1) = (x[i] as f32, x[i + 1] as f32);
+            (
+                if i > 0 { x[i - 1] as f32 } else { x0 },
+                x0,
+                x1,
+                x.get(i + 2).map_or(x1, |v| *v as f32),
+            )
+        }
+    };
     let c1 = 0.5 * (x1 - xm1);
     let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
     let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
@@ -156,7 +165,7 @@ impl Wave {
             *level = (step, step.log2());
         }
         let lv = level.1.min(MIP_LEVELS as f64);
-        let lo = lv.floor() as usize;
+        let lo = lv as usize;
         let t = (lv - lo as f64) as f32;
         let at = |k: usize| -> f32 {
             // 作っていない段は、作ってある段まで下げる

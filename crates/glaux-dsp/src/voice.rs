@@ -70,6 +70,15 @@ impl Default for InstrumentParams {
     }
 }
 
+/// [`VoiceState::render_block`] の結果
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    /// 作ったサンプル数(渡した長さより短ければ、その次のサンプルの前で鳴り終わった)
+    pub frames: usize,
+    /// 左右の差を書いたか
+    pub stereo: bool,
+}
+
 /// 発音中の 1 ボイス。
 /// 撥弦の弦のバッファは起動時に確保した置き場([`crate::string_pool`])から借りるので、ボイス自体は小さい
 /// (借りたバッファを返すため、コピーはできない)。
@@ -216,6 +225,57 @@ impl VoiceState {
             (VoiceState::Sampler(v), InstrumentParams::Sampler(p)) => v.next_stereo(p),
             (VoiceState::Granular(v), InstrumentParams::Granular(p)) => v.next_stereo(p),
             (v, p) => (v.next(p), 0.0),
+        }
+    }
+
+    /// `mid.len()` サンプルをまとめて作り、`mid` に中央、`side` に左右の差を書く([`Self::next_stereo`] を
+    /// 並べたのとビット単位で同じ音)。音源の種類の見分けは 1 回だけなので、1 サンプルずつ呼ぶより速い。
+    /// `stop` なら、鳴り終わった([`Self::finished`])サンプルの手前で止める。
+    /// 返り値は作ったサンプル数と、`side` を書いたか(書かなければ差は 0)
+    pub fn render_block(
+        &mut self,
+        params: &InstrumentParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> Rendered {
+        let n = mid.len().min(side.len());
+        let (mid, side) = (&mut mid[..n], &mut side[..n]);
+        let mono = |frames| Rendered {
+            frames,
+            stereo: false,
+        };
+        match (self, params) {
+            (VoiceState::Subtractive(v), InstrumentParams::Subtractive(p)) => {
+                v.render_block(p, mid, side, stop)
+            }
+            (VoiceState::Wavetable(v), InstrumentParams::Wavetable(p)) => {
+                v.render_block(p, mid, side, stop)
+            }
+            (VoiceState::Sampler(v), InstrumentParams::Sampler(p)) => {
+                v.render_block(p, mid, side, stop)
+            }
+            (VoiceState::Granular(v), InstrumentParams::Granular(p)) => {
+                v.render_block(p, mid, side, stop)
+            }
+            (VoiceState::Drum(v), InstrumentParams::Drum(p)) => mono(v.render_block(p, mid, stop)),
+            (VoiceState::Pluck(v), InstrumentParams::Pluck(p)) => {
+                mono(v.render_block(p, mid, stop))
+            }
+            (VoiceState::Fm(v), InstrumentParams::Fm(p)) => mono(v.render_block(p, mid, stop)),
+            (VoiceState::Fm4(v), InstrumentParams::Fm4(p)) => mono(v.render_block(p, mid, stop)),
+            (VoiceState::Additive(v), InstrumentParams::Additive(p)) => {
+                mono(v.render_block(p, mid, stop))
+            }
+            (VoiceState::Sf2(v), InstrumentParams::Sf2(p)) => mono(v.render_block(p, mid, stop)),
+            // 種類の合わない組: 音は出ない(状態も進まない)
+            (v, p) => {
+                if stop && v.finished(p) {
+                    return mono(0);
+                }
+                mid.fill(0.0);
+                mono(n)
+            }
         }
     }
 

@@ -172,6 +172,8 @@ pub struct GranularVoice {
 
 /// 係数を求め直す間隔(サンプル)
 const CTRL: u32 = 32;
+/// まとめて鳴らす長さの上限(サンプル。作業用の配列の長さ)
+const PIECE: usize = 64;
 
 impl GranularVoice {
     pub fn start(
@@ -241,108 +243,218 @@ impl GranularVoice {
         self.next_stereo(p).0
     }
 
-    /// (中央, 左右の差)
+    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差([`Self::render_block`] の 1 サンプル版)
     pub fn next_stereo(&mut self, p: &GranularParams) -> (f32, f32) {
+        let (mut mid, mut side) = ([0.0], [0.0]);
+        self.render_block(p, &mut mid, &mut side, false);
+        (mid[0], side[0])
+    }
+
+    /// (中央, 左右の差) をまとめて作る(`stop` なら鳴り終わる手前で止める)
+    pub fn render_block(
+        &mut self,
+        p: &GranularParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> crate::voice::Rendered {
+        side.fill(0.0);
+        let mut at = 0;
+        while at < mid.len() {
+            let to = (at + PIECE).min(mid.len());
+            let made = self.piece(p, &mut mid[at..to], &mut side[at..to], stop);
+            at += made;
+            if at < to {
+                break;
+            }
+        }
+        crate::voice::Rendered {
+            frames: at,
+            stereo: true,
+        }
+    }
+
+    /// 全体の ADSR と粒の誕生を 1 サンプルずつ進め、誕生と誕生の間は粒ごとにまとめて鳴らす
+    /// (`PIECE` サンプルまで。`side` は 0 で埋めてあること)
+    fn piece(
+        &mut self,
+        p: &GranularParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> usize {
         let sr = self.sample_rate;
-        // 係数は CTRL サンプルごとに求め直す(割り算・平方根を 1 サンプルごとにしない)
-        if self.ctrl == 0 {
-            self.coefs = [
-                1.0 / (p.attack.max(0.0005) * sr),
-                (6.9 / (p.decay.max(0.005) * sr)).min(1.0),
-                (6.9 / (p.release.max(0.005) * sr)).min(1.0),
-                // 重なりの数で音量をそろえる(重なるほど大きくならないように。無相関の和なので √)
-                1.0 / (p.density * p.grain).max(1.0).sqrt(),
-            ];
-            self.ctrl = CTRL;
-        }
-        self.ctrl -= 1;
-        // ---- 全体の ADSR ----
-        match self.stage {
-            Stage::Attack => {
-                self.env += self.coefs[0];
-                if self.env >= 1.0 {
-                    self.env = 1.0;
-                    self.stage = Stage::Decay;
+        mid.fill(0.0);
+        let data = p.data.as_deref().filter(|d| d.frames.len() >= 8);
+        let bent = self.expr.is_active();
+        let mut gain = [0.0f32; PIECE];
+        let mut ratio = [1.0f64; PIECE];
+        // ここまでは粒を鳴らし終えている
+        let mut done = 0;
+        let mut made = mid.len();
+        for j in 0..mid.len() {
+            if stop && self.finished() {
+                made = j;
+                break;
+            }
+            // 係数は CTRL サンプルごとに求め直す(割り算・平方根を 1 サンプルごとにしない)
+            if self.ctrl == 0 {
+                self.coefs = [
+                    1.0 / (p.attack.max(0.0005) * sr),
+                    (6.9 / (p.decay.max(0.005) * sr)).min(1.0),
+                    (6.9 / (p.release.max(0.005) * sr)).min(1.0),
+                    // 重なりの数で音量をそろえる(重なるほど大きくならないように。無相関の和なので √)
+                    1.0 / (p.density * p.grain).max(1.0).sqrt(),
+                ];
+                self.ctrl = CTRL;
+            }
+            self.ctrl -= 1;
+            // ---- 全体の ADSR ----
+            match self.stage {
+                Stage::Attack => {
+                    self.env += self.coefs[0];
+                    if self.env >= 1.0 {
+                        self.env = 1.0;
+                        self.stage = Stage::Decay;
+                    }
+                }
+                Stage::Decay => {
+                    self.env += (p.sustain - self.env) * self.coefs[1];
+                }
+                Stage::Release => {
+                    self.env -= self.env * self.coefs[2];
                 }
             }
-            Stage::Decay => {
-                self.env += (p.sustain - self.env) * self.coefs[1];
-            }
-            Stage::Release => {
-                self.env -= self.env * self.coefs[2];
-            }
-        }
-        let Some(data) = p.data.as_deref() else {
-            return (0.0, 0.0);
-        };
-        let n = data.frames.len();
-        if n < 8 {
-            return (0.0, 0.0);
-        }
-        let ratio = if self.expr.is_active() {
-            self.expr.next_ratio(sr) as f64
-        } else {
-            1.0
-        };
-        self.elapsed += self.dt;
-
-        // ---- 新しい粒 ----
-        self.until_next -= 1.0;
-        if self.until_next <= 0.0 {
-            let interval = sr / p.density.max(0.1);
-            // 間隔に ±30% のゆらぎ(機械的な周期の唸りを出さない)
-            self.until_next += interval * (0.7 + 0.6 * self.rand());
-            if self.until_next < 1.0 {
-                self.until_next = 1.0;
-            }
-            if let Some(slot) = self.grains.iter().position(|g| g.len == 0) {
-                let len = (p.grain * sr).max(16.0) as u32;
-                let src = data.sample_rate as f64;
-                let centre = p.position as f64 * n as f64 + p.scan as f64 * self.elapsed * src;
-                let jitter = (self.rand() as f64 * 2.0 - 1.0) * p.spray as f64 * src;
-                let semis = (self.rand() * 2.0 - 1.0) * p.pitch_rand;
-                let step = self.base_step * 2f64.powf(semis as f64 / 12.0);
-                // 粒が素材の外へはみ出さないように、頭を詰める(scan で端を越えたら折り返す)
-                let span = len as f64 * step;
-                let room = (n as f64 - 2.0 - span).max(0.0);
-                let mut start = (centre + jitter).rem_euclid(n as f64);
-                if start > room {
-                    start = room;
-                }
-                let pan = (self.rand() * 2.0 - 1.0) * p.spread;
-                self.grains[slot] = Grain {
-                    pos: start,
-                    step: step as f32,
-                    lg: step.log2() as f32,
-                    age: 0,
-                    len,
-                    pan,
-                };
-            }
-        }
-
-        // ---- 粒を鳴らす ----
-        let (mut mid, mut side) = (0.0f32, 0.0f32);
-        for g in self.grains.iter_mut().filter(|g| g.len != 0) {
-            let t = g.age as f32 / g.len as f32;
-            let w = p.window.at(t);
-            let i = g.pos as usize;
-            let s = if i + 1 < n {
-                data.read_at_level(g.pos, g.lg as f64)
-            } else {
-                0.0
+            let Some(data) = data else {
+                continue;
             };
-            let v = s * w;
-            mid += v;
-            side += v * g.pan;
-            g.pos += g.step as f64 * ratio;
-            g.age += 1;
+            gain[j] = self.env * self.amp * p.gain * self.coefs[3];
+            if bent {
+                ratio[j] = self.expr.next_ratio(sr) as f64;
+            }
+            self.elapsed += self.dt;
+
+            // ---- 新しい粒(空きを探すので、先にここまでの粒を鳴らしておく) ----
+            self.until_next -= 1.0;
+            if self.until_next <= 0.0 {
+                self.play(
+                    p,
+                    data,
+                    &ratio[done..j],
+                    &mut mid[done..j],
+                    &mut side[done..j],
+                );
+                done = j;
+                self.spawn(p, data);
+            }
+        }
+        if let Some(data) = data {
+            self.play(
+                p,
+                data,
+                &ratio[done..made],
+                &mut mid[done..made],
+                &mut side[done..made],
+            );
+            for ((m, s), g) in mid.iter_mut().zip(side.iter_mut()).zip(&gain).take(made) {
+                *m *= g;
+                *s *= g;
+            }
+        }
+        made
+    }
+
+    /// 粒を 1 つ生む(空きが無ければ次の間隔を決めるだけ)
+    fn spawn(&mut self, p: &GranularParams, data: &SampleData) {
+        let sr = self.sample_rate;
+        let n = data.frames.len();
+        let interval = sr / p.density.max(0.1);
+        // 間隔に ±30% のゆらぎ(機械的な周期の唸りを出さない)
+        self.until_next += interval * (0.7 + 0.6 * self.rand());
+        if self.until_next < 1.0 {
+            self.until_next = 1.0;
+        }
+        let Some(slot) = self.grains.iter().position(|g| g.len == 0) else {
+            return;
+        };
+        let len = (p.grain * sr).max(16.0) as u32;
+        let src = data.sample_rate as f64;
+        let centre = p.position as f64 * n as f64 + p.scan as f64 * self.elapsed * src;
+        let jitter = (self.rand() as f64 * 2.0 - 1.0) * p.spray as f64 * src;
+        let semis = (self.rand() * 2.0 - 1.0) * p.pitch_rand;
+        let step = self.base_step * 2f64.powf(semis as f64 / 12.0);
+        // 粒が素材の外へはみ出さないように、頭を詰める(scan で端を越えたら折り返す)
+        let span = len as f64 * step;
+        let room = (n as f64 - 2.0 - span).max(0.0);
+        let mut start = (centre + jitter).rem_euclid(n as f64);
+        if start > room {
+            start = room;
+        }
+        let pan = (self.rand() * 2.0 - 1.0) * p.spread;
+        self.grains[slot] = Grain {
+            pos: start,
+            step: step as f32,
+            lg: step.log2() as f32,
+            age: 0,
+            len,
+            pan,
+        };
+    }
+
+    /// 鳴っている粒を、枠の順に `mid`・`side` へ足す(長さは `ratio` と同じ、`PIECE` まで)
+    fn play(
+        &mut self,
+        p: &GranularParams,
+        data: &SampleData,
+        ratio: &[f64],
+        mid: &mut [f32],
+        side: &mut [f32],
+    ) {
+        if ratio.is_empty() {
+            return;
+        }
+        let n = data.frames.len();
+        let mut v = [0.0f32; PIECE];
+        for g in self.grains.iter_mut().filter(|g| g.len != 0) {
+            let run = ratio.len().min((g.len - g.age) as usize);
+            let v = &mut v[..run];
+            // 窓
+            let len = g.len as f32;
+            for (k, w) in v.iter_mut().enumerate() {
+                *w = (g.age as i32 + k as i32) as f32 / len;
+            }
+            match p.window {
+                GrainWindow::Hann => v.iter_mut().for_each(|w| *w = GrainWindow::Hann.at(*w)),
+                GrainWindow::Triangle => {
+                    v.iter_mut().for_each(|w| *w = GrainWindow::Triangle.at(*w))
+                }
+                GrainWindow::Trapezoid => v
+                    .iter_mut()
+                    .for_each(|w| *w = GrainWindow::Trapezoid.at(*w)),
+                GrainWindow::Perc => v.iter_mut().for_each(|w| *w = GrainWindow::Perc.at(*w)),
+            }
+            // 素材
+            let (step, lg) = (g.step as f64, g.lg as f64);
+            let mut pos = g.pos;
+            for (w, r) in v.iter_mut().zip(ratio) {
+                let s = if pos as usize + 1 < n {
+                    data.read_at_level(pos, lg)
+                } else {
+                    0.0
+                };
+                *w *= s;
+                pos += step * r;
+            }
+            g.pos = pos;
+            for ((m, s), v) in mid.iter_mut().zip(side.iter_mut()).zip(v.iter()) {
+                *m += v;
+                *s += v * g.pan;
+            }
+            g.age += run as u32;
             if g.age >= g.len {
                 g.len = 0;
             }
         }
-        let g = self.env * self.amp * p.gain * self.coefs[3];
-        (mid * g, side * g)
     }
 }
 

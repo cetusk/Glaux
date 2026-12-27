@@ -17,6 +17,7 @@
 
 use std::sync::OnceLock;
 
+use crate::sine::{frac, sin};
 use rustfft::{num_complex::Complex, FftPlanner};
 
 /// 1 フレームのサンプル数
@@ -559,11 +560,16 @@ fn level_for(freq: f32, sample_rate: f32) -> usize {
     level
 }
 
-fn read(row: &[f32], phase: f32) -> f32 {
+/// 1 周期の中の位置 `phase`(0..1)を、隣り合う 2 枚から読んで `mix` の割合で混ぜる
+#[inline(always)]
+fn read(row0: &[f32], row1: &[f32], phase: f32, mix: f32) -> f32 {
     let x = phase * N as f32;
     let i = (x as usize).min(N - 1);
     let f = x - i as f32;
-    row[i] + (row[i + 1] - row[i]) * f
+    let (r0, r1) = (&row0[i..i + 2], &row1[i..i + 2]);
+    let a = r0[0] + (r0[1] - r0[0]) * f;
+    let b = r1[0] + (r1[1] - r1[0]) * f;
+    a + (b - a) * mix
 }
 
 /// 読む位置を変形する(位相 0..1 → 0..1)。`amount` 0..=1
@@ -586,7 +592,7 @@ fn warp_phase(mode: u8, amount: f32, ph: f32) -> f32 {
             }
         }
         // シンク: 1 周期の中で 1 → 8 回読む(ギラつく)
-        3 => (ph * (1.0 + 7.0 * a)).fract(),
+        3 => frac(ph * (1.0 + 7.0 * a)),
         // 鏡写し: 前半で 1 周期を読み、後半で逆向きに読む(左右対称になって奇数倍音が増える)
         4 => {
             let m = if ph < 0.5 { ph * 2.0 } else { 2.0 - ph * 2.0 };
@@ -594,16 +600,22 @@ fn warp_phase(mode: u8, amount: f32, ph: f32) -> f32 {
             ph + (m - ph) * a
         }
         // FM: 同じ高さの正弦で読む位置を揺らす
-        6 => (ph + a * 0.6 * (std::f32::consts::TAU * ph).sin()).rem_euclid(1.0),
+        6 => {
+            let x = ph + a * 0.6 * sin(std::f32::consts::TAU * ph);
+            let x = x - (x as i32) as f32;
+            if x < 0.0 {
+                x + 1.0
+            } else {
+                x
+            }
+        }
         _ => ph,
     }
 }
 
-/// 値を段に丸める(ビットを落としたような粗さ。`amount` 1 で 2 段)
-#[inline]
-fn quantize(v: f32, amount: f32) -> f32 {
-    let steps = 256f32 * (2.0f32 / 256.0).powf(amount.clamp(0.0, 1.0));
-    (v * steps).round() / steps
+/// 値を丸める段の数(ビットを落としたような粗さ。`amount` 1 で 2 段)
+fn quantize_steps(amount: f32) -> f32 {
+    256f32 * (2.0f32 / 256.0).powf(amount.clamp(0.0, 1.0))
 }
 
 impl WavetableVoice {
@@ -696,90 +708,43 @@ impl WavetableVoice {
         self.next_stereo(p).0
     }
 
-    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差
+    /// (中央, 左右の差)。L = 中央 + 差、R = 中央 − 差([`Self::render_block`] の 1 サンプル版)
     pub fn next_stereo(&mut self, p: &WavetableParams) -> (f32, f32) {
+        let (mut mid, mut side) = ([0.0], [0.0]);
+        self.render_block(p, &mut mid, &mut side, false);
+        (mid[0], side[0])
+    }
+
+    /// (中央, 左右の差) をまとめて作る(`stop` なら鳴り終わる手前で止める)
+    pub fn render_block(
+        &mut self,
+        p: &WavetableParams,
+        mid: &mut [f32],
+        side: &mut [f32],
+        stop: bool,
+    ) -> crate::voice::Rendered {
         let Some(bank) = BANK.get() else {
-            return (0.0, 0.0);
+            // 表は焼き込みのときに作ってある(ここには来ない)
+            mid.fill(0.0);
+            return crate::voice::Rendered {
+                frames: mid.len(),
+                stereo: false,
+            };
         };
         let sr = self.sample_rate;
-
-        // ---- 振幅 ADSR(decay / release はその時間でほぼ消える -60dB) ----
+        // ---- つまみが変わらない間は同じ値 ----
+        // 振幅 ADSR(decay / release はその時間でほぼ消える -60dB)
         let sustain = p.sustain * self.sustain_mul;
-        match self.stage {
-            Stage::Attack => {
-                self.env += 1.0 / (p.attack.max(0.0005) * sr);
-                if self.env >= 1.0 {
-                    self.env = 1.0;
-                    self.stage = Stage::Decay;
-                }
-            }
-            Stage::Decay => {
-                let coef = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
-                self.env += (sustain - self.env) * coef;
-                if self.env < 1e-4 {
-                    self.stage = Stage::Release;
-                }
-            }
-            Stage::Release => {
-                let coef = (6.9 / ((p.release * self.release_mul).max(0.005) * sr)).min(1.0);
-                self.env -= self.env * coef;
-            }
-        }
-
-        // ---- 変調(制御レート): LFO・揺らぎ・フィルタのエンベロープ → フィルタの係数 ----
-        if self.ctrl == 0 {
-            let tp = &p.tone;
-            self.tone
-                .control(tp, CTRL_RATE, sr, self.stage == Stage::Release);
-            if tp.spread > 0.0 {
-                self.tone.layout((p.unison as usize).clamp(1, MAX_UNISON));
-            }
-            let fc = self
-                .tone
-                .cutoff(
-                    tp,
-                    p.cutoff * self.cutoff_mul,
-                    p.filter_env,
-                    self.env,
-                    self.vel,
-                    self.freq,
-                )
-                .clamp(40.0, sr * 0.45);
-            self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
-            self.ctrl = CTRL_RATE;
-        }
-        self.ctrl -= 1;
-
-        // ---- position(基準 + エンベロープ + LFO + 奏法) ----
-        self.pos_env -= self.pos_env * (4.6 / (p.pos_decay.max(0.005) * sr)).min(1.0);
-        // LFO の深さが 0 のときは sin を求めない(位相だけ進める)
-        let lfo = if p.lfo_depth != 0.0 {
-            (std::f32::consts::TAU * self.lfo_phase).sin()
-        } else {
-            0.0
-        };
-        self.lfo_phase = (self.lfo_phase + p.lfo_rate / sr).fract();
-        let pos = (p.position + p.pos_env * self.pos_env + p.lfo_depth * 0.5 * lfo + self.pos_bias)
-            .clamp(0.0, 1.0);
-        let pos = if self.tone.position_add != 0.0 {
-            (pos + self.tone.position_add).clamp(0.0, 1.0)
-        } else {
-            pos
-        };
+        let attack = 1.0 / (p.attack.max(0.0005) * sr);
+        let decay = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
+        let release = (6.9 / ((p.release * self.release_mul).max(0.005) * sr)).min(1.0);
+        let pos_decay = (4.6 / (p.pos_decay.max(0.005) * sr)).min(1.0);
+        let lfo_step = p.lfo_rate / sr;
         let frames = p.user.as_ref().map_or(FRAMES, |u| u.0.frames());
-        let fpos = pos * (frames - 1) as f32;
-        let f0 = (fpos as usize).min(frames - 2);
-        let ff = fpos - f0 as f32;
         let table = (p.table as usize).min(TABLE_NAMES.len() - 1);
-
-        // ---- ピッチ ----
-        let base = if self.expr.is_active() {
-            self.freq * self.expr.next_ratio(sr)
-        } else {
-            self.freq
-        } * self.tone.pitch_ratio;
         let n = (p.unison as usize).clamp(1, MAX_UNISON);
-        // 声部ごとの倍率は、声部数かデチューンが変わったときだけ求め直す(毎サンプルの powf を避ける)
+        let norm = (n as f32).sqrt();
+        // 声部ごとの倍率は、声部数かデチューンが変わったときだけ求め直す(powf を避ける)
         let key = (n, p.detune_cents.to_bits());
         if self.ratio_key != key {
             self.ratio_key = key;
@@ -793,69 +758,177 @@ impl WavetableVoice {
             }
             self.top_ratio = 2.0f32.powf(p.detune_cents / 1200.0);
         }
-        // いちばん高い声部で段を選ぶ(折り返しを出さない側に寄せる)
-        let top = base * self.top_ratio;
-        // 変形の量(LFO の分も足す)
-        let warp_amount = if self.tone.warp_add != 0.0 {
-            (p.warp_amount + self.tone.warp_add).clamp(0.0, 1.0)
-        } else {
-            p.warp_amount
-        };
-        let warp = if warp_amount > 0.0 && p.warp != 0 {
-            p.warp
-        } else {
-            0
-        };
-        // 変形で増える倍音のぶん、倍音を間引いた段を使う(折り返しを抑える)
-        let extra = match warp {
-            0 => 0,
-            3 => 1 + (warp_amount * 3.0) as usize,
-            5 => 0,
-            _ => 1,
-        };
-        let level = (level_for(top, sr) + extra).min(LEVELS - 1);
-        let (row0, row1) = match &p.user {
-            Some(u) => (u.0.row(f0, level), u.0.row(f0 + 1, level)),
-            None => (bank.row(table, f0, level), bank.row(table, f0 + 1, level)),
-        };
+        let bent = self.expr.is_active();
+        let mut any_stereo = false;
 
-        let mut osc = 0.0f32;
-        let mut side = 0.0f32;
-        let stereo = self.tone.stereo;
-        // 1 サンプルの位相の進み。fract は 1 を超えたとき(1 周期に 1 回)だけ求める
-        let base_dt = base / sr;
-        for i in 0..n {
-            let dt = base_dt * self.ratios[i] * self.tone.unison_detune(&p.tone, i);
-            let ph = self.phases[i];
-            let rp = if warp == 0 || warp == 5 {
-                ph
+        // ---- 制御レートで決まる値(CTRL_RATE サンプルごとと、この呼び出しの頭で求める) ----
+        let mut warp = 0;
+        let mut warp_amount = 0.0f32;
+        let mut quant_steps = 1.0f32;
+        let mut extra = 0;
+        let mut detune = [1.0f32; MAX_UNISON];
+        let mut pan = [0.0f32; MAX_UNISON];
+        // 声部ごとの 1 サンプルの位相の進みと、倍音を間引いた段(音程が動かない間は同じ)
+        let mut dt = [0.0f32; MAX_UNISON];
+        let mut level = 0;
+        let mut fresh = true;
+
+        let mut made = mid.len();
+        for (j, (out, out_side)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
+            if stop && self.finished() {
+                made = j;
+                break;
+            }
+            match self.stage {
+                Stage::Attack => {
+                    self.env += attack;
+                    if self.env >= 1.0 {
+                        self.env = 1.0;
+                        self.stage = Stage::Decay;
+                    }
+                }
+                Stage::Decay => {
+                    self.env += (sustain - self.env) * decay;
+                    if self.env < 1e-4 {
+                        self.stage = Stage::Release;
+                    }
+                }
+                Stage::Release => self.env -= self.env * release,
+            }
+
+            // ---- 変調(制御レート): LFO・揺らぎ・フィルタのエンベロープ → フィルタの係数 ----
+            if self.ctrl == 0 {
+                self.control(p);
+                self.ctrl = CTRL_RATE;
+                fresh = true;
+            }
+            self.ctrl -= 1;
+
+            // ---- ピッチ ----
+            if fresh || bent {
+                let ratio = if bent { self.expr.next_ratio(sr) } else { 1.0 };
+                let base = self.freq * ratio * self.tone.pitch_ratio;
+                if fresh {
+                    fresh = false;
+                    any_stereo |= self.tone.stereo;
+                    // 変形の量(LFO の分も足す)
+                    warp_amount = if self.tone.warp_add != 0.0 {
+                        (p.warp_amount + self.tone.warp_add).clamp(0.0, 1.0)
+                    } else {
+                        p.warp_amount
+                    };
+                    warp = if warp_amount > 0.0 && p.warp != 0 {
+                        p.warp
+                    } else {
+                        0
+                    };
+                    if warp == 5 {
+                        quant_steps = quantize_steps(warp_amount);
+                    }
+                    // 変形で増える倍音のぶん、倍音を間引いた段を使う(折り返しを抑える)
+                    extra = match warp {
+                        0 => 0,
+                        3 => 1 + (warp_amount * 3.0) as usize,
+                        5 => 0,
+                        _ => 1,
+                    };
+                    for i in 0..n {
+                        detune[i] = self.tone.unison_detune(&p.tone, i);
+                        pan[i] = self.tone.unison_pan(&p.tone, i);
+                    }
+                }
+                // いちばん高い声部で段を選ぶ(折り返しを出さない側に寄せる)
+                level = (level_for(base * self.top_ratio, sr) + extra).min(LEVELS - 1);
+                let base_dt = base / sr;
+                for i in 0..n {
+                    dt[i] = base_dt * self.ratios[i] * detune[i];
+                }
+            }
+
+            // ---- position(基準 + エンベロープ + LFO + 奏法) ----
+            self.pos_env -= self.pos_env * pos_decay;
+            // LFO の深さが 0 のときは sin を求めない(位相だけ進める)
+            let lfo = if p.lfo_depth != 0.0 {
+                sin(std::f32::consts::TAU * self.lfo_phase)
             } else {
-                warp_phase(warp, warp_amount, ph)
+                0.0
             };
-            let a = read(row0, rp);
-            let b = read(row1, rp);
-            let mut v = a + (b - a) * ff;
-            if warp == 5 {
-                v = quantize(v, warp_amount);
-            }
-            osc += v;
-            if stereo {
-                side += v * self.tone.unison_pan(&p.tone, i);
-            }
-            let next = ph + dt;
-            self.phases[i] = if next >= 1.0 { next.fract() } else { next };
-        }
-        let norm = (n as f32).sqrt();
-        osc /= norm;
-        side /= norm;
+            self.lfo_phase = frac(self.lfo_phase + lfo_step);
+            let pos =
+                (p.position + p.pos_env * self.pos_env + p.lfo_depth * 0.5 * lfo + self.pos_bias)
+                    .clamp(0.0, 1.0);
+            let pos = if self.tone.position_add != 0.0 {
+                (pos + self.tone.position_add).clamp(0.0, 1.0)
+            } else {
+                pos
+            };
+            let fpos = pos * (frames - 1) as f32;
+            let f0 = (fpos as usize).min(frames - 2);
+            let ff = fpos - f0 as f32;
+            let (row0, row1) = match &p.user {
+                Some(u) => (u.0.row(f0, level), u.0.row(f0 + 1, level)),
+                None => (bank.row(table, f0, level), bank.row(table, f0 + 1, level)),
+            };
 
-        // ---- フィルタ(SVF。係数は上の制御レートで更新済み) ----
-        let coefs = self.coefs;
-        let (mid, side) = self.tone.filter(&p.tone, &coefs, osc, side);
-        let (mid, side) = self.tone.apply_pan(mid, side);
-        let g = self.env * self.amp * p.gain;
-        let a = self.tone.amp_mul;
-        (mid * g * a, side * g * a)
+            let mut osc = 0.0f32;
+            let mut sd = 0.0f32;
+            let stereo = self.tone.stereo;
+            for i in 0..n {
+                let ph = self.phases[i];
+                let rp = if warp == 0 || warp == 5 {
+                    ph
+                } else {
+                    warp_phase(warp, warp_amount, ph)
+                };
+                let mut v = read(row0, row1, rp, ff);
+                if warp == 5 {
+                    v = (v * quant_steps).round() / quant_steps;
+                }
+                osc += v;
+                if stereo {
+                    sd += v * pan[i];
+                }
+                self.phases[i] = frac(ph + dt[i]);
+            }
+            osc /= norm;
+            sd /= norm;
+
+            // ---- フィルタ(SVF。係数は上の制御レートで更新済み) ----
+            let coefs = self.coefs;
+            let (m, sd) = self.tone.filter(&p.tone, &coefs, osc, sd);
+            let (m, sd) = self.tone.apply_pan(m, sd);
+            let g = self.env * self.amp * p.gain;
+            let a = self.tone.amp_mul;
+            *out = m * g * a;
+            *out_side = sd * g * a;
+        }
+        crate::voice::Rendered {
+            frames: made,
+            stereo: any_stereo,
+        }
+    }
+
+    /// 変調(制御レート): LFO・揺らぎ・フィルタのエンベロープ → フィルタの係数
+    fn control(&mut self, p: &WavetableParams) {
+        let sr = self.sample_rate;
+        let tp = &p.tone;
+        self.tone
+            .control(tp, CTRL_RATE, sr, self.stage == Stage::Release);
+        if tp.spread > 0.0 {
+            self.tone.layout((p.unison as usize).clamp(1, MAX_UNISON));
+        }
+        let fc = self
+            .tone
+            .cutoff(
+                tp,
+                p.cutoff * self.cutoff_mul,
+                p.filter_env,
+                self.env,
+                self.vel,
+                self.freq,
+            )
+            .clamp(40.0, sr * 0.45);
+        self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
     }
 }
 

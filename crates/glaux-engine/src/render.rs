@@ -67,6 +67,9 @@ fn has_block_automation(data: &PlaybackData) -> bool {
 
 /// 同時発音数(全トラック合計)。超えると古い音を短いフェードで奪う(ボイススティール)
 pub const MAX_VOICES: usize = 256;
+/// ボイスごとにまとめて描く区間の長さの上限(サンプル)。長いほど音源の呼び出しは減るが、
+/// 1 つのボイスの (中央, 左右の差) の作業場が L1 キャッシュに楽に収まる長さにする
+const VOICE_SEG: usize = 128;
 /// 奪われてフェードアウト中のボイスのための予備枠(この分も起動時に確保しておく)。
 /// 層のある音色は 1 音で 4 つ奪うことがあるので、同じ瞬間の 32 音 × 4 層ぶん
 const STEAL_RESERVE: usize = 128;
@@ -728,6 +731,343 @@ const BRANCH_RINGS: usize = 16;
 /// 分岐の揃えを使わない印
 const NO_RING: u8 = u8::MAX;
 
+/// 楽器データを手放す([`Renderer::retire`] の中身)
+fn retire_to(
+    tx: &Option<std::sync::mpsc::SyncSender<glaux_dsp::InstrumentParams>>,
+    inst: glaux_dsp::InstrumentParams,
+) {
+    if !inst.holds_shared_data() {
+        return;
+    }
+    if let Some(tx) = tx {
+        let _ = tx.try_send(inst);
+    }
+}
+
+/// 配列のボイスを `i` 番目から順に、区間の中の `a..b` サンプルぶん描く。`render(ボイス, a, b)` は、途中の
+/// サンプル `f` の前で鳴り終わったら `Some(f)`(`a..f` は描き終えている)を返す。鳴り終わったボイスは
+/// 末尾のボイスと入れ替えて外し、`gone` に渡す。
+///
+/// 1 サンプルごとに全部のボイスを回して外していたときと、足し合わせる順(配列の並びの変わり方)まで同じにする:
+/// `i` 番目が `f` で終わったら、残りのボイスは `f` の手前まで今の並びで、`f` からは入れ替えた後の並びで描く。
+/// 入れ子の深さは区間の長さ([`VOICE_SEG`])まで(1 段ごとに `b` が必ず減る)
+fn each_voice<V>(
+    voices: &mut Vec<V>,
+    mut i: usize,
+    mut a: usize,
+    b: usize,
+    render: &mut impl FnMut(&mut V, usize, usize) -> Option<usize>,
+    gone: &mut impl FnMut(V),
+) {
+    while a < b && i < voices.len() {
+        match render(&mut voices[i], a, b) {
+            None => i += 1,
+            Some(f) => {
+                each_voice(voices, i + 1, a, f, render, gone);
+                take_out(voices, i, gone);
+                a = f;
+            }
+        }
+    }
+}
+
+/// ボイスを外す(大きな値を [`each_voice`] の入れ子の枠に置かないよう、別の関数にする)
+#[inline(never)]
+fn take_out<V>(voices: &mut Vec<V>, i: usize, gone: &mut impl FnMut(V)) {
+    gone(voices.swap_remove(i));
+}
+
+/// ボイスの外で何も起きない 1 区間。ボイスごとに描いてトラックの合算へ足す。
+/// 各関数の `a..b` は区間の中の位置で、`Some(f)` は「`f` の前で鳴り終わった」([`each_voice`])
+struct Segment<'a> {
+    data: &'a PlaybackData,
+    inst_scratch: &'a [glaux_dsp::InstrumentParams],
+    sr: f32,
+    hard_limit: u64,
+    legato_gain_k: f32,
+    /// 区間の頭の再生位置・時計・ブロックの中の位置
+    pos: u64,
+    now: u64,
+    frame: usize,
+    /// ボイス 1 つ分の (中央, 左右の差)
+    scratch: &'a mut ([f32; VOICE_SEG], [f32; VOICE_SEG]),
+    /// 足す先(使っているトラックの分だけ)と、エフェクトなしでマスターへ行く分(左右)
+    mono: &'a mut [ZeroBuf],
+    side: &'a mut [ZeroBuf],
+    direct: &'a mut [Vec<f32>; 2],
+    samples: &'a mut [u32; MAX_TRACKS],
+}
+
+impl Segment<'_> {
+    /// 作業場の先頭 `n` サンプルを、区間の中の `at` からトラックへ足す。
+    /// MAX_TRACKS を超えるトラックは、エフェクトなしで音量・パン(`gains`)だけ掛けて直行する
+    fn add(&mut self, track: usize, at: usize, n: usize, stereo: bool, gains: (f32, f32)) {
+        let from = self.frame + at;
+        let m = &self.scratch.0[..n];
+        let s = &self.scratch.1[..n];
+        let Some(mono) = self.mono.get_mut(track) else {
+            return self.add_direct(at, n, stereo, gains);
+        };
+        for (d, m) in mono[from..from + n].iter_mut().zip(m) {
+            *d += m;
+        }
+        if stereo {
+            for (d, s) in self.side[track][from..from + n].iter_mut().zip(s) {
+                *d += s;
+            }
+        }
+    }
+
+    fn add_direct(&mut self, at: usize, n: usize, stereo: bool, (gl, gr): (f32, f32)) {
+        let from = self.frame + at;
+        if !stereo {
+            self.scratch.1[..n].fill(0.0);
+        }
+        let [l, r] = &mut *self.direct;
+        let out = l[from..from + n].iter_mut().zip(&mut r[from..from + n]);
+        let src = self.scratch.0[..n].iter().zip(&self.scratch.1[..n]);
+        for ((l, r), (m, s)) in out.zip(src) {
+            *l += (m + s) * gl;
+            *r += (m - s) * gr;
+        }
+    }
+
+    fn count(&mut self, track: u32, n: usize) {
+        if let Some(c) = self.samples.get_mut(track as usize) {
+            *c += n as u32;
+        }
+    }
+
+    /// 曲のノートのボイス
+    fn voice(&mut self, v: &mut Voice, a: usize, b: usize) -> Option<usize> {
+        let data = self.data;
+        // resync 直後以外で track が範囲外になることはない
+        let Some(mix) = data.tracks.get(v.track as usize) else {
+            return Some(a);
+        };
+        let ti = v.track as usize;
+        // device オートメーションのあるトラックはスクラッチ(適用済み)を読む。層は層の音源
+        let layer = match v.layer {
+            0 => None,
+            n => match mix.layers.get(n as usize - 1) {
+                Some(l) => Some(l),
+                None => return Some(a),
+            },
+        };
+        let inst = match layer {
+            Some(l) => &l.instrument,
+            None if !mix.device_auto.is_empty() && ti < MAX_TRACKS => &self.inst_scratch[ti],
+            None => &mix.instrument,
+        };
+        let mut at = a;
+        while at < b {
+            // 「離す・消し始める・消し終わる」の手前までを一気に描く
+            let pos = self.pos + at as u64;
+            let mut left = (b - at) as u64;
+            // レガートでつながれた音は end で離さず、つなぎ目の長さで消す
+            let mut fading = None;
+            if !v.released {
+                if pos < v.end {
+                    left = left.min(v.end - pos);
+                } else if v.fade_out > 0 {
+                    let k = pos - v.end;
+                    if k >= v.fade_out as u64 {
+                        return Some(at);
+                    }
+                    left = left.min(v.fade_out as u64 - k);
+                    fading = Some(k);
+                } else {
+                    v.state.note_off();
+                    v.released = true;
+                }
+            }
+            let limit = v.end + self.hard_limit;
+            if pos >= limit {
+                return Some(at);
+            }
+            let n = left.min(limit - pos) as usize;
+
+            // 鳴り終わったボイスはノート終了を待たずに解放する
+            // (減衰しきったピアノ・読み切ったワンショット等が
+            //  スロットと CPU を占有し続けないように)
+            // 左右に広がる音源(ユニゾンの広がり・パンの LFO)は左右の差も出す
+            let (m, s) = (&mut self.scratch.0[..n], &mut self.scratch.1[..n]);
+            let done = v.state.render_block(inst, m, s, true);
+            let (got, mut stereo) = (done.frames, done.stereo);
+            let (m, s) = (&mut m[..got], &mut s[..got]);
+            if !stereo && (v.shape.is_active() || layer.is_some_and(|l| l.side != 0.0)) {
+                s.fill(0.0);
+                stereo = true;
+            }
+            // レガートで移った音の強さ(約 10ms で寄せる)
+            if v.gain != 1.0 || v.gain != v.gain_to {
+                for (m, s) in m.iter_mut().zip(s.iter_mut()) {
+                    if v.gain != v.gain_to {
+                        v.gain += (v.gain_to - v.gain) * self.legato_gain_k;
+                        if (v.gain - v.gain_to).abs() < 1e-4 {
+                            v.gain = v.gain_to;
+                        }
+                    }
+                    if v.gain != 1.0 {
+                        *m *= v.gain;
+                        if stereo {
+                            *s *= v.gain;
+                        }
+                    }
+                }
+            }
+            if fading.is_some() || v.age < v.fade_in {
+                for (j, (m, s)) in m.iter_mut().zip(s.iter_mut()).enumerate() {
+                    let mut fade = match fading {
+                        Some(k) => 1.0 - (k + j as u64) as f32 / v.fade_out as f32,
+                        None => 1.0,
+                    };
+                    let age = v.age.saturating_add(j as u32);
+                    if age < v.fade_in {
+                        fade *= age as f32 / v.fade_in as f32;
+                    }
+                    *m *= fade;
+                    if stereo {
+                        *s *= fade;
+                    }
+                }
+            }
+            if v.shape.is_active() {
+                for (j, (m, s)) in m.iter_mut().zip(s.iter_mut()).enumerate() {
+                    let age = v.age.saturating_add(j as u32 + 1);
+                    (*m, *s) = v.shape.process_stereo(*m, *s, age as f32, self.sr);
+                }
+            }
+            // 層は層の音量・パン(中央成分と左右差成分)を掛ける。声の左右の差は層の音量で
+            if let Some(l) = layer {
+                for (m, s) in m.iter_mut().zip(s.iter_mut()) {
+                    if stereo {
+                        *s = *m * l.side + *s * l.mid;
+                    }
+                    *m *= l.mid;
+                }
+            }
+            v.age = v.age.saturating_add(got as u32);
+            self.count(v.track, got);
+            self.add(ti, at, got, stereo, (mix.gain_l, mix.gain_r));
+            at += got;
+            if got < n {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// 音声クリップ(3 次の補間で読み出し、フェードを掛けてトラックへ合算)
+    fn audio(&mut self, v: &mut AudioVoice, a: usize, b: usize) -> Option<usize> {
+        let ev = &self.data.audio_events[v.idx];
+        let frames = &ev.data.frames;
+        // ステレオ素材の左右差成分(L = M + S、R = M − S)
+        let sides = ev.data.side.as_deref();
+        let mut n = 0;
+        for (pos, (m, s)) in (self.pos + a as u64..).zip(
+            self.scratch.0[..b - a]
+                .iter_mut()
+                .zip(&mut self.scratch.1[..b - a]),
+        ) {
+            let i0 = v.pos as usize;
+            if pos >= ev.end || i0 + 1 >= frames.len() {
+                break;
+            }
+            let frac = (v.pos - i0 as f64) as f32;
+            let mut amp = ev.gain;
+            let since_start = pos - ev.start;
+            if ev.fade_in > 0 && since_start < ev.fade_in {
+                amp *= since_start as f32 / ev.fade_in as f32;
+            }
+            let until_end = ev.end - pos;
+            if ev.fade_out > 0 && until_end < ev.fade_out {
+                amp *= until_end as f32 / ev.fade_out as f32;
+            }
+            *m = glaux_dsp::hermite(frames, i0, frac) * amp;
+            *s = match sides {
+                Some(sd) if i0 + 1 < sd.len() => glaux_dsp::hermite(sd, i0, frac) * amp,
+                _ => 0.0,
+            };
+            v.pos += ev.rate;
+            n += 1;
+        }
+        self.count(ev.track, n);
+        if let Some(mix) = self.data.tracks.get(ev.track as usize) {
+            let gains = (mix.gain_l, mix.gain_r);
+            self.add(ev.track as usize, a, n, sides.is_some(), gains);
+        }
+        (n < b - a).then_some(a + n)
+    }
+
+    /// MIDI キーボードのライブ発音・時刻指定のノート
+    fn live(&mut self, v: &mut LiveVoice, a: usize, b: usize) -> Option<usize> {
+        // 鳴らし始めの位置まで飛ばす
+        let mut at = a.max(v.start_at.saturating_sub(self.now).min(b as u64) as usize);
+        while at < b {
+            let now = self.now + at as u64;
+            let mut left = (b - at) as u64;
+            if !v.released {
+                if now >= v.off_at {
+                    v.state.note_off();
+                    v.released = true;
+                } else {
+                    left = left.min(v.off_at - now);
+                }
+            }
+            let n = left as usize;
+            let (m, s) = (&mut self.scratch.0[..n], &mut self.scratch.1[..n]);
+            let done = v.state.render_block(&v.instrument, m, s, v.released);
+            let (got, mut stereo) = (done.frames, done.stereo);
+            if v.shape.is_active() {
+                if !stereo {
+                    s.fill(0.0);
+                    stereo = true;
+                }
+                for (m, s) in m[..got].iter_mut().zip(&mut s[..got]) {
+                    (*m, *s) = v.shape.process_stereo(*m, *s, 0.0, self.sr);
+                }
+            }
+            match self.data.tracks.get(v.track as usize) {
+                Some(mix) => {
+                    let gains = (mix.gain_l, mix.gain_r);
+                    self.add(v.track as usize, at, got, stereo, gains);
+                }
+                None => self.add_direct(at, got, stereo, (0.8, 0.8)),
+            }
+            at += got;
+            if got < n {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// 試聴のボイス
+    fn preview(&mut self, v: &mut PreviewVoice, a: usize, b: usize) -> Option<usize> {
+        let mut at = a;
+        while at < b {
+            if v.remaining == 0 && !v.released {
+                v.state.note_off();
+                v.released = true;
+            }
+            let mut n = b - at;
+            if !v.released {
+                n = n.min(v.remaining as usize);
+            }
+            let (m, s) = (&mut self.scratch.0[..n], &mut self.scratch.1[..n]);
+            let done = v.state.render_block(&v.instrument, m, s, v.released);
+            v.remaining = v.remaining.saturating_sub(done.frames as u32);
+            self.add_direct(at, done.frames, done.stereo, (v.gain_l, v.gain_r));
+            at += done.frames;
+            if done.frames < n {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
 /// 音のバッファ(`Vec<f32>` か、大きな領域から切り出した [`ZeroBuf`])
 trait Buf: std::ops::DerefMut<Target = [f32]> {}
 impl<T: std::ops::DerefMut<Target = [f32]>> Buf for T {}
@@ -1105,6 +1445,8 @@ pub struct Renderer {
     /// メトロノーム: 次のクリック位置と発音中のクリック
     next_beat: Option<crate::data::Beat>,
     click: Click,
+    /// ボイスごとにまとめて描く区間の長さの上限([`VOICE_SEG`]。テストでは 1 にして 1 サンプルずつ回した音と比べる)
+    max_seg: usize,
     /// `pos` に対応する音楽的位置(tick)。データ差し替え(テンポ変更)時に
     /// この tick を保ったままサンプル位置を換算し直す
     last_tick: f64,
@@ -1342,12 +1684,7 @@ impl Renderer {
     /// 楽器データを手放す。共有データ(波形など)を持つものは別のスレッドで捨てる。
     /// 送れない(満杯・受け取り手が無い)ときはその場で捨てる
     fn retire(&self, inst: glaux_dsp::InstrumentParams) {
-        if !inst.holds_shared_data() {
-            return;
-        }
-        if let Some(tx) = &self.retired {
-            let _ = tx.try_send(inst);
-        }
+        retire_to(&self.retired, inst);
     }
 
     /// 差し替え・シークで発音内容が変わったトラックか(MAX_TRACKS 超のトラックは常に鳴らし直す)
@@ -1601,6 +1938,7 @@ impl Renderer {
             stop_pos: 0,
             next_beat: None,
             click: Click::default(),
+            max_seg: VOICE_SEG,
             last_tick: 0.0,
             last_call: None,
         }
@@ -2229,15 +2567,24 @@ impl Renderer {
             }
         }
 
-        // 1. フレームごとに発音し、トラックごとの合算(エフェクト前)をブロック用のバッファに溜める
+        // 1. 発音し、トラックごとの合算(エフェクト前)をブロック用のバッファに溜める。
+        //    音の始まり・ループの折り返しなど「ボイスの外で何かが起きる位置」でブロックを区間に切り、
+        //    区間の中はボイスごとにまとめて描く(1 サンプルごとに全部のボイスを回ると、ボイスの状態
+        //    〈1 つ約 2.4 KiB〉がキャッシュからあふれ、音源の種類の見分けも毎サンプルになる)
         let ntracks = data.tracks.len().min(MAX_TRACKS);
-        // トラックごとのモノ合算(エフェクト前)。毎フレーム消すのは使っているトラックの分だけ
-        // (それより後ろのトラックの値は写さないので消さなくてよい)
-        let mut track_mono = [0.0f32; MAX_TRACKS];
-        let mut track_side = [0.0f32; MAX_TRACKS];
+        for b in [&mut self.blk_mono, &mut self.blk_side] {
+            for t in b.iter_mut().take(ntracks) {
+                t[..frames].fill(0.0);
+            }
+        }
+        for b in self.blk_direct.iter_mut() {
+            b[..frames].fill(0.0);
+        }
+        let mut scratch = ([0.0f32; VOICE_SEG], [0.0f32; VOICE_SEG]);
         let t_voices = self.stopwatch();
         self.voice_samples = [0; MAX_TRACKS];
-        for frame in 0..frames {
+        let mut frame = 0;
+        while frame < frames {
             // ループ終端に達したら区間頭へ。発音中の音は note_off でリリースに回し
             // (ぶつ切りのクリックを避ける)、イベント・オートメーションのカーソルを再同期。
             // 旧世代のボイスは 1 周分のリリース猶予の後に解放する(無限に世代が
@@ -2518,146 +2865,6 @@ impl Renderer {
                 }
             }
 
-            track_mono[..ntracks].fill(0.0);
-            track_side[..ntracks].fill(0.0);
-            let mut direct_l = 0.0f32; // MAX_TRACKS 超のトラックはエフェクトなしで直行
-            let mut direct_r = 0.0f32;
-            let mut i = 0;
-            while i < self.voices.len() {
-                let v = &mut self.voices[i];
-                // resync 直後以外で track が範囲外になることはない
-                let Some(mix) = data.tracks.get(v.track as usize) else {
-                    self.voices.swap_remove(i);
-                    continue;
-                };
-                // レガートでつながれた音は end で離さず、つなぎ目の長さで消す
-                let mut fade = 1.0f32;
-                if v.fade_out > 0 && self.pos >= v.end && !v.released {
-                    let k = self.pos - v.end;
-                    if k >= v.fade_out as u64 {
-                        self.voices.swap_remove(i);
-                        continue;
-                    }
-                    fade = 1.0 - k as f32 / v.fade_out as f32;
-                } else if self.pos >= v.end && !v.released {
-                    v.state.note_off();
-                    v.released = true;
-                }
-                if v.age < v.fade_in {
-                    fade *= v.age as f32 / v.fade_in as f32;
-                }
-                v.age = v.age.saturating_add(1);
-                // device オートメーションのあるトラックはスクラッチ(適用済み)を読む。層は層の音源
-                let ti = v.track as usize;
-                let layer = match v.layer {
-                    0 => None,
-                    n => match mix.layers.get(n as usize - 1) {
-                        Some(l) => Some(l),
-                        None => {
-                            self.voices.swap_remove(i);
-                            continue;
-                        }
-                    },
-                };
-                let inst = match layer {
-                    Some(l) => &l.instrument,
-                    None if !mix.device_auto.is_empty() && ti < MAX_TRACKS => {
-                        &self.inst_scratch[ti]
-                    }
-                    None => &mix.instrument,
-                };
-                // 鳴り終わったボイスはノート終了を待たずに解放する
-                // (減衰しきったピアノ・読み切ったワンショット等が
-                //  スロットと CPU を占有し続けないように)
-                if v.state.finished(inst) || self.pos >= v.end + hard_limit {
-                    self.voices.swap_remove(i);
-                    continue;
-                }
-                // 左右に広がる音源(ユニゾンの広がり・パンの LFO)は左右の差も出す
-                let (mut sample, mut vside) = v.state.next_stereo(inst);
-                // レガートで移った音の強さ(約 10ms で寄せる)
-                if v.gain != v.gain_to {
-                    v.gain += (v.gain_to - v.gain) * legato_gain_k;
-                    if (v.gain - v.gain_to).abs() < 1e-4 {
-                        v.gain = v.gain_to;
-                    }
-                }
-                if v.gain != 1.0 {
-                    sample *= v.gain;
-                    vside *= v.gain;
-                }
-                sample *= fade;
-                vside *= fade;
-                if v.shape.is_active() {
-                    (sample, vside) = v.shape.process_stereo(sample, vside, v.age as f32, sr);
-                }
-                if let Some(c) = self.voice_samples.get_mut(v.track as usize) {
-                    *c += 1;
-                }
-                // 層は層の音量・パン(中央成分と左右差成分)を掛ける。声の左右の差は層の音量で
-                let (mid, side) = match layer {
-                    Some(l) => (sample * l.mid, sample * l.side + vside * l.mid),
-                    None => (sample, vside),
-                };
-                match track_mono.get_mut(v.track as usize) {
-                    Some(acc) => {
-                        *acc += mid;
-                        track_side[v.track as usize] += side;
-                    }
-                    None => {
-                        direct_l += (mid + side) * mix.gain_l;
-                        direct_r += (mid - side) * mix.gain_r;
-                    }
-                }
-                i += 1;
-            }
-
-            // 音声クリップ(線形補間で読み出し、フェードを掛けてトラックへ合算)
-            let mut i = 0;
-            while i < self.audio_voices.len() {
-                let v = &mut self.audio_voices[i];
-                let ev = &data.audio_events[v.idx];
-                let frames = &ev.data.frames;
-                let i0 = v.pos as usize;
-                if self.pos >= ev.end || i0 + 1 >= frames.len() {
-                    self.audio_voices.swap_remove(i);
-                    continue;
-                }
-                let frac = (v.pos - i0 as f64) as f32;
-                let mut amp = ev.gain;
-                let since_start = self.pos - ev.start;
-                if ev.fade_in > 0 && since_start < ev.fade_in {
-                    amp *= since_start as f32 / ev.fade_in as f32;
-                }
-                let until_end = ev.end - self.pos;
-                if ev.fade_out > 0 && until_end < ev.fade_out {
-                    amp *= until_end as f32 / ev.fade_out as f32;
-                }
-                let sample = glaux_dsp::hermite(frames, i0, frac) * amp;
-                // ステレオ素材の左右差成分(L = M + S、R = M − S)
-                let side = match &ev.data.side {
-                    Some(sd) if i0 + 1 < sd.len() => glaux_dsp::hermite(sd, i0, frac) * amp,
-                    _ => 0.0,
-                };
-                v.pos += ev.rate;
-                if let Some(c) = self.voice_samples.get_mut(ev.track as usize) {
-                    *c += 1;
-                }
-                match track_mono.get_mut(ev.track as usize) {
-                    Some(acc) => {
-                        *acc += sample;
-                        track_side[ev.track as usize] += side;
-                    }
-                    None => {
-                        if let Some(mix) = data.tracks.get(ev.track as usize) {
-                            direct_l += (sample + side) * mix.gain_l;
-                            direct_r += (sample - side) * mix.gain_r;
-                        }
-                    }
-                }
-                i += 1;
-            }
-
             // 時刻指定のノート: 時計が来たものを鳴らし始める
             let now = self.clock + frame as u64;
             if !self.timed.is_empty() {
@@ -2672,79 +2879,98 @@ impl Renderer {
                 }
             }
 
-            // MIDI キーボードのライブ発音・時刻指定のノート(送り先トラックのエフェクトを通す)
-            let mut i = 0;
-            while i < self.live_voices.len() {
-                let v = &mut self.live_voices[i];
-                if now < v.start_at {
-                    i += 1;
-                    continue;
+            // 次に何かが起きる位置までを 1 区間にする(少なくとも 1 サンプル)
+            let mut len = (frames - frame).min(self.max_seg);
+            let mut until = |at: u64, from: u64| {
+                let left = at.saturating_sub(from).clamp(1, VOICE_SEG as u64);
+                len = len.min(left as usize);
+            };
+            if playing {
+                until(jump_at, self.pos);
+                if looping {
+                    until(loop_end, self.pos);
                 }
-                if !v.released && now >= v.off_at {
-                    v.state.note_off();
-                    v.released = true;
+                if let Some(b) = self.next_beat {
+                    until(b.sample, self.pos);
                 }
-                if v.released && v.state.finished(&v.instrument) {
-                    let v = self.live_voices.swap_remove(i);
-                    self.retire(v.instrument);
-                    continue;
-                }
-                let (mut sample, mut vside) = v.state.next_stereo(&v.instrument);
-                if v.shape.is_active() {
-                    (sample, vside) = v.shape.process_stereo(sample, vside, 0.0, sr);
-                }
-                match data.tracks.get(v.track as usize) {
-                    Some(mix) => match track_mono.get_mut(v.track as usize) {
-                        Some(acc) => {
-                            *acc += sample;
-                            track_side[v.track as usize] += vside;
-                        }
-                        None => {
-                            direct_l += (sample + vside) * mix.gain_l;
-                            direct_r += (sample - vside) * mix.gain_r;
-                        }
-                    },
-                    None => {
-                        direct_l += (sample + vside) * 0.8;
-                        direct_r += (sample - vside) * 0.8;
+                if !click_only {
+                    if let Some(e) = data.audio_events.get(self.next_audio) {
+                        until(e.start, self.pos);
+                    }
+                    if let Some(e) = data.events.get(self.next_event) {
+                        until(e.start, self.pos);
                     }
                 }
-                i += 1;
+            }
+            for n in &self.timed {
+                until(n.at, now);
             }
 
+            let mut seg = Segment {
+                data,
+                inst_scratch: &self.inst_scratch,
+                sr,
+                hard_limit,
+                legato_gain_k,
+                pos: self.pos,
+                now,
+                frame,
+                scratch: &mut scratch,
+                mono: &mut self.blk_mono[..ntracks],
+                side: &mut self.blk_side[..ntracks],
+                direct: &mut self.blk_direct,
+                samples: &mut self.voice_samples,
+            };
+            // 足す順(曲の音 → 音声クリップ → ライブ → 試聴、それぞれ配列の順)は 1 サンプルずつ
+            // 回していたときと同じ
+            each_voice(
+                &mut self.voices,
+                0,
+                0,
+                len,
+                &mut |v, a, b| seg.voice(v, a, b),
+                &mut drop,
+            );
+            each_voice(
+                &mut self.audio_voices,
+                0,
+                0,
+                len,
+                &mut |v, a, b| seg.audio(v, a, b),
+                &mut drop,
+            );
+            // 手放す楽器データは別のスレッドで捨てる
+            let retired = &self.retired;
+            // MIDI キーボードのライブ発音・時刻指定のノート(送り先トラックのエフェクトを通す)
+            each_voice(
+                &mut self.live_voices,
+                0,
+                0,
+                len,
+                &mut |v, a, b| seg.live(v, a, b),
+                &mut |v| retire_to(retired, v.instrument),
+            );
             // 試聴ボイス(停止中でも鳴る。トラックエフェクトはバイパスしてマスターへ)
-            let mut i = 0;
-            while i < self.preview_voices.len() {
-                let v = &mut self.preview_voices[i];
-                if v.remaining == 0 && !v.released {
-                    v.state.note_off();
-                    v.released = true;
-                }
-                if v.released && v.state.finished(&v.instrument) {
-                    let v = self.preview_voices.swap_remove(i);
-                    self.retire(v.instrument);
-                    continue;
-                }
-                v.remaining = v.remaining.saturating_sub(1);
-                let (sample, vside) = v.state.next_stereo(&v.instrument);
-                direct_l += (sample + vside) * v.gain_l;
-                direct_r += (sample - vside) * v.gain_r;
-                i += 1;
-            }
+            each_voice(
+                &mut self.preview_voices,
+                0,
+                0,
+                len,
+                &mut |v, a, b| seg.preview(v, a, b),
+                &mut |v| retire_to(retired, v.instrument),
+            );
 
-            // ブロック用のバッファへ(エフェクトはこの後ブロック単位で通す)
-            for (ti, m) in track_mono.iter().enumerate().take(ntracks) {
-                self.blk_mono[ti][frame] = *m;
-                self.blk_side[ti][frame] = track_side[ti];
-            }
-            self.blk_direct[0][frame] = direct_l;
-            self.blk_direct[1][frame] = direct_r;
             // クリックはマスターエフェクト・マスター音量を通さず直接足す
-            self.blk_click[frame] = self.click.next(sr);
-            self.blk_pos[frame] = self.pos;
-            if playing {
-                self.pos += 1;
+            for c in &mut self.blk_click[frame..frame + len] {
+                *c = self.click.next(sr);
             }
+            for p in &mut self.blk_pos[frame..frame + len] {
+                *p = self.pos;
+                if playing {
+                    self.pos += 1;
+                }
+            }
+            frame += len;
         }
 
         // 発音にかかった時間を、トラックごとに鳴らした声の数で按分する
@@ -4976,6 +5202,143 @@ mod tests {
         let mut buf = vec![0.0f32; frames * 2];
         r.process(&mut buf, 2);
         buf
+    }
+
+    /// 音源ごとに 1 トラック、重なり・レガート・奏法・音符の曲線・オートメーションのある曲
+    fn busy_song() -> glaux_core::Project {
+        use glaux_core::{Clip, ClipId, Device, Tick, Track, TrackId, TrackKind};
+        let mut p = glaux_core::Project::new("t");
+        let arts = [
+            "normal",
+            "legato",
+            "staccato",
+            "accent",
+            "vibrato",
+            "portamento",
+            "bend",
+            "palm_mute",
+        ];
+        let names = [
+            "subtractive",
+            "wavetable",
+            "fm",
+            "fm4",
+            "additive",
+            "pluck",
+            "drum",
+        ];
+        for (k, name) in names.into_iter().enumerate() {
+            let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);
+            let mut d = Device::builtin(name);
+            if k < 2 {
+                d.params.insert("unison".into(), 5.0.into());
+                d.params.insert("spread".into(), 0.6.into());
+                d.params.insert("release".into(), 1.5.into());
+            }
+            t.device = Some(d);
+            let mut c = Clip::new_midi(ClipId::new(), "c", Tick(0), Tick(3840 * 2));
+            let notes = c.notes_mut().expect("MIDI のクリップ");
+            for i in 0..40usize {
+                let mut n = serde_json::json!({
+                    "id": format!("nt_{:08}", k * 100 + i),
+                    "pos": i as u64 * 187,
+                    "dur": 150 + (i as u64 % 5) * 170,
+                    "pitch": 38 + (i * 7) % 40,
+                    "vel": 50 + (i * 13) % 70,
+                    "articulation": arts[(i + k) % arts.len()],
+                });
+                if i % 9 == 4 {
+                    n["volume_curve"] = serde_json::json!([[0, -12.0], [120, 0.0]]);
+                    n["brightness_curve"] = serde_json::json!([[0, -0.8], [120, 0.5]]);
+                }
+                notes.push(serde_json::from_value(n).expect("音符"));
+            }
+            t.clips.push(c);
+            p.tracks.push(t);
+        }
+        p
+    }
+
+    /// ボイスごとにまとめて描いても、1 サンプルずつ全ボイスを回した音とビット単位で同じ。
+    /// 重なり・受け渡し・チョーク・ボイスの奪い合い・ループの折り返し・予約した飛び・メトロノーム・
+    /// ライブ演奏・時刻指定・試聴・差し替えを混ぜ、ブロックの長さも変える
+    #[test]
+    fn drawing_voices_in_segments_sounds_exactly_like_one_sample_at_a_time() {
+        let song = busy_song();
+        let mut edited = song.clone();
+        edited.tracks[0].volume_db = -9.0;
+        edited.tracks[3].clips.clear();
+        let (song, edited) = (build(&song), build(&edited));
+        let render = |max_seg: usize| {
+            let shared = Arc::new(Shared::new((*song).clone()));
+            shared.playing.store(true, Ordering::Release);
+            shared.metronome.store(true, Ordering::Release);
+            shared.loop_start.store(1_003, Ordering::Release);
+            shared.loop_end.store(61_777, Ordering::Release);
+            let mut r = Renderer::new(shared.clone());
+            r.max_seg = max_seg;
+            let mut out = Vec::new();
+            for k in 0..700usize {
+                match k % 100 {
+                    11 => {
+                        for i in 0..6 {
+                            shared.live.push(LiveEvent::NoteOn {
+                                track: k as u32 / 100,
+                                pitch: 50 + i * 4,
+                                vel: 100,
+                                ch: 0,
+                            });
+                        }
+                    }
+                    37 => {
+                        for i in 0..6 {
+                            shared.live.push(LiveEvent::NoteOff {
+                                pitch: 50 + i * 4,
+                                ch: 0,
+                            });
+                        }
+                    }
+                    53 => {
+                        assert!(shared.notes.push(crate::midi::TimedNote {
+                            at: r.clock() + 333,
+                            track: (k / 100) as _,
+                            pitch: 64,
+                            vel: 100,
+                            dur: 5_000,
+                            ..Default::default()
+                        }));
+                    }
+                    71 => shared.preview.store(
+                        ((k as u64) << 48) | (1u64 << 32) | (40 << 16) | (60 << 8) | 100,
+                        Ordering::Release,
+                    ),
+                    _ => {}
+                }
+                match k {
+                    300 => shared.data.store(edited.clone()),
+                    450 => {
+                        shared.jump_to.store(30_011, Ordering::Release);
+                        shared
+                            .jump_at
+                            .store(shared.pos.load(Ordering::Acquire) + 100, Ordering::Release);
+                    }
+                    600 => shared.playing.store(false, Ordering::Release),
+                    _ => {}
+                }
+                // ライブ演奏は押した実時刻でブロックの中の位置が決まるので、頭にそろえる
+                r.live_prev_ns = None;
+                out.extend(render_block(
+                    &mut r,
+                    [64, 441, 1, 512, 77, 1024, 256][k % 7],
+                ));
+            }
+            out
+        };
+        let (want, got) = (render(1), render(VOICE_SEG));
+        assert!(rms(&want) > 0.02);
+        if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
+            panic!("{i} 個目が違う: {} と {}", want[i], got[i]);
+        }
     }
 
     // ---- 再生中の編集・シークで音を切らない ----------------------------------------

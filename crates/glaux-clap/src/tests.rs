@@ -16,7 +16,205 @@ fn rms(x: &[f32]) -> f32 {
 fn scan_finds_nothing_in_empty_dir() {
     let tmp = std::env::temp_dir().join("glaux-clap-empty");
     let _ = std::fs::create_dir_all(&tmp);
-    assert!(scan(&[tmp]).is_empty());
+    assert!(scan(&[tmp], None).is_empty());
+}
+
+// ---- 走査の覚え ----
+
+/// にせのプラグイン(中身の文字を名前と ID にする)。`bad` で始まるものは読めない。調べた回数を数える
+struct FakeProbe(usize);
+
+impl FakeProbe {
+    fn scan(&mut self, dir: &Path, cache: Option<&Path>) -> Vec<String> {
+        let list = scan::scan_with(&[dir.to_owned()], cache, &mut |path| {
+            self.0 += 1;
+            let file = scan_cache::FileKey::of(path);
+            let text = std::fs::read_to_string(path).map_err(|e| ClapError::Load(e.to_string()))?;
+            if text.starts_with("bad") {
+                return Err(ClapError::Load("壊れている".into()));
+            }
+            Ok(scan_cache::Probed {
+                plugins: text
+                    .split(',')
+                    .map(|n| PluginInfo {
+                        id: format!("test.{n}"),
+                        name: n.to_owned(),
+                        vendor: "作者 \"A\"".into(),
+                        version: "1.0".into(),
+                        path: path.to_owned(),
+                        features: vec!["instrument".into(), "synthesizer".into()],
+                    })
+                    .collect(),
+                file,
+            })
+        });
+        for p in &list {
+            assert_eq!(p.vendor, "作者 \"A\"");
+            assert!(p.is_instrument() && p.path.starts_with(dir));
+        }
+        list.into_iter().map(|p| p.name).collect()
+    }
+
+    /// 前に聞いてから調べた回数
+    fn count(&mut self) -> usize {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[test]
+fn an_unchanged_plugin_is_never_loaded_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    // まだ無いフォルダでも作って書く
+    let cache = tmp.path().join("a").join("b").join("plugins-scan.json");
+    std::fs::write(dir.join("one.clap"), "alpha,beta").unwrap();
+    std::fs::write(dir.join("sub").join("two.vst3"), "gamma").unwrap();
+
+    let mut p = FakeProbe(0);
+    assert_eq!(p.scan(&dir, Some(&cache)), ["alpha", "beta", "gamma"]);
+    assert_eq!(p.count(), 2, "最初は全部調べる");
+    let written = std::fs::metadata(&cache).unwrap().modified().unwrap();
+    for _ in 0..3 {
+        assert_eq!(p.scan(&dir, Some(&cache)), ["alpha", "beta", "gamma"]);
+    }
+    assert_eq!(p.count(), 0, "変わっていなければ 1 つも読み込まない");
+    assert_eq!(
+        std::fs::metadata(&cache).unwrap().modified().unwrap(),
+        written,
+        "変わらなければ書き直さない"
+    );
+    // 一時ファイルを残さない
+    assert_eq!(
+        std::fs::read_dir(cache.parent().unwrap()).unwrap().count(),
+        1
+    );
+    // 覚えない走査は毎回調べる
+    p.scan(&dir, None);
+    p.scan(&dir, None);
+    assert_eq!(p.count(), 4);
+}
+
+#[test]
+fn updated_added_and_removed_plugins_are_noticed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = tmp.path().join("plugins-scan.json");
+    let (one, two, three) = (dir.join("1.clap"), dir.join("2.clap"), dir.join("3.clap"));
+    std::fs::write(&one, "aaa").unwrap();
+    std::fs::write(&two, "bbb").unwrap();
+    let mut p = FakeProbe(0);
+    p.scan(&dir, Some(&cache));
+    assert_eq!(p.count(), 2);
+
+    // 大きさが変わった
+    std::fs::write(&one, "aaaa").unwrap();
+    assert_eq!(p.scan(&dir, Some(&cache)), ["aaaa", "bbb"]);
+    assert_eq!(p.count(), 1, "変わったものだけ調べる");
+
+    // 大きさは同じで、更新時刻だけ変わった(過去へ戻った場合も)
+    std::fs::write(&two, "BBB").unwrap();
+    let f = std::fs::File::options().write(true).open(&two).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+        .unwrap();
+    drop(f);
+    assert_eq!(p.scan(&dir, Some(&cache)), ["aaaa", "BBB"]);
+    assert_eq!(p.count(), 1);
+
+    // 増えた
+    std::fs::write(&three, "ccc").unwrap();
+    assert_eq!(p.scan(&dir, Some(&cache)), ["aaaa", "BBB", "ccc"]);
+    assert_eq!(p.count(), 1);
+
+    // 減った(覚えからも消える)
+    std::fs::remove_file(&one).unwrap();
+    assert_eq!(p.scan(&dir, Some(&cache)), ["BBB", "ccc"]);
+    assert_eq!(p.count(), 0);
+    assert!(!std::fs::read_to_string(&cache).unwrap().contains("aaaa"));
+
+    // 読めないものは覚えず、次もまた試す
+    std::fs::write(&one, "bad").unwrap();
+    assert_eq!(p.scan(&dir, Some(&cache)), ["BBB", "ccc"]);
+    assert_eq!(p.scan(&dir, Some(&cache)), ["BBB", "ccc"]);
+    assert_eq!(p.count(), 2);
+}
+
+#[test]
+fn a_broken_or_foreign_cache_only_means_scanning_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("1.clap"), "aaa").unwrap();
+    let cache = tmp.path().join("plugins-scan.json");
+    let mut p = FakeProbe(0);
+    p.scan(&dir, Some(&cache));
+    p.count();
+    let good = std::fs::read_to_string(&cache).unwrap();
+    let broken = [
+        String::new(),
+        "{".into(),
+        "null".into(),
+        "[1, 2, 3]".into(),
+        good[..good.len() / 2].to_owned(),
+        // 版が違う・ほかの種類の CPU のもの
+        good.replacen("\"format\": 1", "\"format\": 999", 1),
+        good.replacen(std::env::consts::ARCH, "other", 1),
+    ];
+    for text in broken {
+        assert_ne!(text, good);
+        std::fs::write(&cache, &text).unwrap();
+        assert_eq!(p.scan(&dir, Some(&cache)), ["aaa"], "{text}");
+        assert_eq!(p.count(), 1, "調べ直す: {text}");
+        // 書き直してあるので、次は調べない
+        assert_eq!(p.scan(&dir, Some(&cache)), ["aaa"]);
+        assert_eq!(p.count(), 0);
+    }
+    // 文字として読めない中身でも
+    std::fs::write(&cache, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(p.scan(&dir, Some(&cache)), ["aaa"]);
+    assert_eq!(p.count(), 1);
+    // 書けない場所(フォルダと同じ名前)でも一覧は返る
+    assert_eq!(p.scan(&dir, Some(&dir)), ["aaa"]);
+}
+
+/// 読み込み済みの DLL から読んだ(= 今のファイルとは限らない)記述子は覚えない
+#[test]
+fn descriptors_of_a_replaced_file_are_not_remembered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("1.clap");
+    let cache = tmp.path().join("plugins-scan.json");
+    std::fs::write(&file, "old").unwrap();
+    let old = scan_cache::FileKey::of(&file);
+    std::fs::write(&file, "newer").unwrap();
+    let mut probes = 0;
+    for _ in 0..2 {
+        scan::scan_with(&[tmp.path().to_owned()], Some(&cache), &mut |_| {
+            probes += 1;
+            Ok(scan_cache::Probed {
+                plugins: vec![],
+                file: old.clone(),
+            })
+        });
+    }
+    assert_eq!(probes, 2);
+}
+
+/// 本物のプラグイン(`GLAUX_TEST_CLAP`): 覚えから返した一覧は、読み込んで調べた一覧と同じ
+#[test]
+fn a_real_plugin_comes_back_from_the_cache_unchanged() {
+    let Some(path) = test_plugin() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("plugins-scan.json");
+    let dir = path.parent().unwrap().to_owned();
+    let first = scan(std::slice::from_ref(&dir), Some(&cache));
+    assert!(!first.is_empty());
+    let again = scan::scan_with(&[dir], Some(&cache), &mut |p| {
+        panic!("読み込もうとした: {}", p.display())
+    });
+    assert_eq!(first, again);
 }
 
 #[test]
@@ -478,7 +676,7 @@ fn vst3_instrument_scans_plays_and_restores_state() {
         return;
     };
     // 走査で見つかる(バンドルのフォルダ)
-    let found = scan(&[path.parent().unwrap().to_owned()]);
+    let found = scan(&[path.parent().unwrap().to_owned()], None);
     let info = found
         .iter()
         .find(|p| p.path == path && p.is_instrument())
