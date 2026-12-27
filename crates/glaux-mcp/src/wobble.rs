@@ -3,7 +3,25 @@
 //! ワブルベースは、1 拍(や半拍)ごとに揺れの速さを 1/4 → 1/8 → 1/16t … と切り替えて「しゃべる」。
 //! 声ごとのモジュレーター(`mod1_rate`。拍あたりの回数)のオートメーションを、拍に合わせて段々(hold)に置く。
 
-use glaux_core::{AutomationPoint, Curve, Tick};
+use glaux_core::{AutomationPoint, Curve, ParamMap, ParamValue, Tick};
+
+/// 行き先を決めずに write_wobble を使ったときの、主役の行き先([`main_dest`])への深さ
+pub const DEFAULT_DEPTH: f64 = 0.6;
+
+/// 音源ごとの、ワブルの主役になる行き先(`mod1_<行き先>`)。`params` は今のつまみ
+pub fn main_dest(instrument: &str, params: &ParamMap) -> &'static str {
+    let num = |k: &str| params.get(k).and_then(ParamValue::as_f64);
+    match instrument {
+        "fm" => "index",
+        // アルゴリズム 8 は全部キャリアで、変調の深さを揺らしても変わらない
+        "fm4" if num("algorithm").is_some_and(|a| a.round() >= 8.0) => "amp",
+        "fm4" => "index",
+        // 母音の山があればその位置を、無ければ明るさの傾きを
+        "additive" if num("formant_db").is_some_and(|d| d > 0.0) => "formant",
+        "additive" => "tilt",
+        _ => "cutoff",
+    }
+}
 
 /// 速さの書き方を、拍(4 分音符)あたりの回数にする。
 /// "1/4" = 1、"1/8" = 2、"1/16" = 4、"1/32" = 8、"1/2" = 0.5、"1/1" = 0.25、"2/1" = 0.125。

@@ -1,4 +1,4 @@
-//! 音色の共通部品(subtractive・wavetable が使う)。「生きた音」にするための仕掛けをまとめる:
+//! 音色の共通部品(subtractive・wavetable が使う。声ごとのモジュレーターは fm・fm4・additive も)。「生きた音」にするための仕掛けをまとめる:
 //!
 //! - **広がり**(spread): ユニゾンの声部を左右に振り分ける。中央の成分(mid)は振り分けない時と同じなので、
 //!   モノに畳んでも音は変わらない。左右の差(side)だけが増える
@@ -320,12 +320,24 @@ pub enum ModRetrig {
     Song,
 }
 
-/// モジュレーターの行き先の数
+/// モジュレーターの行き先の数の上限
 pub const MOD_DESTS: usize = 8;
-/// 行き先の名前(つまみの名前は `mod1_<行き先>`)
+/// subtractive・wavetable の行き先の名前(つまみの名前は `mod1_<行き先>`)
 pub const MOD_DEST_NAMES: [&str; MOD_DESTS] = [
     "pitch", "cutoff", "res", "amp", "pan", "position", "warp", "drive",
 ];
+
+/// 内蔵の音源 `instrument` のモジュレーターの行き先の名前([`ModParams::depth`] の並び)。
+/// 声ごとのモジュレーターを持たない音源なら None
+pub fn mod_dests(instrument: &str) -> Option<&'static [&'static str]> {
+    match instrument {
+        "subtractive" | "wavetable" => Some(&MOD_DEST_NAMES),
+        "fm" => Some(&crate::fm::MOD_DEST_NAMES),
+        "fm4" => Some(&crate::fm4::MOD_DEST_NAMES),
+        "additive" => Some(&crate::additive::MOD_DEST_NAMES),
+        _ => None,
+    }
+}
 
 /// 声ごとのモジュレーター 1 本(焼き込み済み)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -338,7 +350,7 @@ pub struct ModParams {
     pub retrig: ModRetrig,
     /// 始まりの位相 0..1
     pub phase: f32,
-    /// 行き先ごとの深さ −1..1([`MOD_DEST_NAMES`] の順)
+    /// 行き先ごとの深さ −1..1([`mod_dests`] の順。使わない後ろは 0)
     pub depth: [f32; MOD_DESTS],
 }
 
@@ -382,6 +394,174 @@ impl ModParams {
                 }),
             };
         }
+    }
+}
+
+/// 2 本のどちらかが掛かっているか(どちらも深さが 0 なら、声の側は従来の計算のままでよい)
+#[inline]
+pub fn mods_active(mods: &[ModParams; 2]) -> bool {
+    mods[0].active() || mods[1].active()
+}
+
+/// モジュレーターの連続値のつまみ(mod1_rate / mod2_cutoff …)をオートメーションで変える(変えられたら true)。
+/// `dests` はその音源の行き先の名前
+pub fn set_mod_continuous(mods: &mut [ModParams; 2], dests: &[&str], name: &str, v: f32) -> bool {
+    let (m, key) = if let Some(key) = name.strip_prefix("mod1_") {
+        (&mut mods[0], key)
+    } else if let Some(key) = name.strip_prefix("mod2_") {
+        (&mut mods[1], key)
+    } else {
+        return false;
+    };
+    match key {
+        "rate" => m.rate = v.clamp(1.0 / 32.0, 32.0),
+        "hz" => m.hz = v.clamp(0.0, 40.0),
+        "phase" => m.phase = v.clamp(0.0, 1.0),
+        _ => match dests.iter().position(|d| *d == key) {
+            Some(i) => m.depth[i] = v.clamp(-1.0, 1.0),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// 揺れを求め直す間隔(サンプル)
+pub const MOD_CTRL: u32 = 32;
+
+/// 音量へ送る深さ `d` の揺れ `v`(−1..1)の倍率(1 で谷が無音。負で向きが逆)
+#[inline]
+pub fn mod_amp(v: f32, d: f32) -> f32 {
+    let vv = if d > 0.0 { v } else { -v };
+    1.0 - d.abs() * (0.5 - 0.5 * vv)
+}
+
+/// 声ごとのモジュレーター 2 本の、1 音分の状態
+#[derive(Clone, Copy, Debug)]
+pub struct ModVoice {
+    /// 位相と、乱数の形の今の値
+    phase: [f32; 2],
+    hold: [f32; 2],
+    /// この音の今の曲の位置(拍)
+    song_beat: f64,
+}
+
+impl ModVoice {
+    pub fn new(seed: u32) -> ModVoice {
+        let mut v = ModVoice {
+            phase: [0.0; 2],
+            hold: [0.0; 2],
+            song_beat: song_beat(),
+        };
+        v.reseed(seed);
+        v
+    }
+
+    /// 乱数の形の種を決め直す
+    fn reseed(&mut self, seed: u32) {
+        let mut r = (seed ^ 0x2545_f491).wrapping_mul(0x9e37_79b9) | 1;
+        for h in self.hold.iter_mut() {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            *h = (r as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        }
+    }
+
+    /// 音の頭に呼ぶ: 始まりの位相へ(曲の拍に固定するものは [`Self::advance`] で求める)
+    pub fn start(&mut self, mods: &[ModParams; 2]) {
+        for (ph, m) in self.phase.iter_mut().zip(mods) {
+            *ph = m.phase;
+        }
+    }
+
+    /// `dt` 秒ぶん進め、掛かっているモジュレーターごとに、この区間の揺れの値(−1..1)と行き先ごとの深さを `to` に渡す。
+    /// 掛かっていなくても曲の位置は進める(途中のオートメーションで掛け始めても拍に合うように)
+    #[inline]
+    pub fn advance(
+        &mut self,
+        mods: &[ModParams; 2],
+        dt: f32,
+        mut to: impl FnMut(f32, &[f32; MOD_DESTS]),
+    ) {
+        let beats = dt / beat_secs();
+        if mods_active(mods) {
+            for (k, m) in mods.iter().enumerate() {
+                if m.active() {
+                    let v = self.step(k, m, dt, beats);
+                    to(v, &m.depth);
+                }
+            }
+        }
+        self.song_beat += beats as f64;
+    }
+
+    /// `k` 本目の今の値を求めて、位相を進める
+    fn step(&mut self, k: usize, m: &ModParams, dt: f32, beats: f32) -> f32 {
+        // 位相: 音の頭からの経過か、曲の拍に固定か
+        let ph = match (m.retrig, m.hz > 0.0) {
+            (ModRetrig::Song, false) => {
+                ((self.song_beat * m.rate as f64 + m.phase as f64).rem_euclid(1.0)) as f32
+            }
+            _ => self.phase[k],
+        };
+        let v = match m.shape {
+            ModShape::Sine => (ph * std::f32::consts::TAU).sin(),
+            ModShape::Triangle => 1.0 - 4.0 * (ph - 0.5).abs(),
+            ModShape::Square => {
+                if ph < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            ModShape::SawUp => 2.0 * ph - 1.0,
+            ModShape::SawDown => 1.0 - 2.0 * ph,
+            ModShape::Random => self.hold[k],
+            ModShape::Curve => m.curve.at(ph),
+        };
+        let step = if m.hz > 0.0 {
+            m.hz * dt
+        } else {
+            m.rate * beats
+        };
+        let next = ph + step;
+        if next >= 1.0 && m.shape == ModShape::Random {
+            // 周期ごとに次の値(声の乱数とは別に回す)
+            let mut r = self.hold[k].to_bits() | 1;
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            self.hold[k] = (r as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        }
+        self.phase[k] = next.fract();
+        v
+    }
+}
+
+/// [`MOD_CTRL`] サンプルごとに求めた値を、間は直線でつなぐ(変調の深さや音量が段々に動くと、
+/// ジッという雑音になるため)
+#[derive(Clone, Copy, Debug)]
+pub struct Ramp {
+    from: f32,
+    to: f32,
+}
+
+impl Ramp {
+    pub fn new(v: f32) -> Ramp {
+        Ramp { from: v, to: v }
+    }
+
+    /// 次の区間の終わりの値を決める。`first` なら(音の頭)、つながずにその値から始める
+    #[inline]
+    pub fn aim(&mut self, v: f32, first: bool) {
+        self.from = if first { v } else { self.to };
+        self.to = v;
+    }
+
+    /// 区間の `i` 番目(0 から)のサンプルの値
+    #[inline(always)]
+    pub fn at(&self, i: u32) -> f32 {
+        self.from + (self.to - self.from) * ((i + 1) as f32 * (1.0 / MOD_CTRL as f32))
     }
 }
 
@@ -450,27 +630,7 @@ impl ToneParams {
             "lfo1_depth" => self.lfo[0].depth = v.clamp(0.0, 1.0),
             "lfo2_rate" => self.lfo[1].rate = v.clamp(0.05, 20.0),
             "lfo2_depth" => self.lfo[1].depth = v.clamp(0.0, 1.0),
-            _ => {
-                // mod1_rate / mod2_cutoff …
-                let Some(rest) = name.strip_prefix("mod") else {
-                    return false;
-                };
-                let (k, key) = match rest.split_once('_') {
-                    Some(("1", key)) => (0, key),
-                    Some(("2", key)) => (1, key),
-                    _ => return false,
-                };
-                let m = &mut self.mods[k];
-                match key {
-                    "rate" => m.rate = v.clamp(1.0 / 32.0, 32.0),
-                    "hz" => m.hz = v.clamp(0.0, 40.0),
-                    "phase" => m.phase = v.clamp(0.0, 1.0),
-                    _ => match MOD_DEST_NAMES.iter().position(|d| *d == key) {
-                        Some(i) => m.depth[i] = v.clamp(-1.0, 1.0),
-                        None => return false,
-                    },
-                }
-            }
+            _ => return set_mod_continuous(&mut self.mods, &MOD_DEST_NAMES, name, v),
         }
         true
     }
@@ -483,8 +643,7 @@ impl ToneParams {
             && self.drive == 0.0
             && self.lfo[0].depth == 0.0
             && self.lfo[1].depth == 0.0
-            && !self.mods[0].active()
-            && !self.mods[1].active()
+            && !mods_active(&self.mods)
     }
 }
 
@@ -520,10 +679,8 @@ pub struct ToneVoice {
     /// レゾナンス・ドライブに足す分(声ごとのモジュレーター)
     pub res_add: f32,
     pub drive_add: f32,
-    /// 声ごとのモジュレーターの位相・乱数の今の値と、この音の曲の位置(拍)
-    mod_phase: [f32; 2],
-    mod_hold: [f32; 2],
-    song_beat: f64,
+    /// 声ごとのモジュレーター
+    mods: ModVoice,
     /// フィルタのエンベロープ
     fenv: f32,
     fenv_stage: u8,
@@ -602,9 +759,7 @@ impl ToneVoice {
             warp_add: 0.0,
             res_add: 0.0,
             drive_add: 0.0,
-            mod_phase: [0.0; 2],
-            mod_hold: [0.0; 2],
-            song_beat: song_beat(),
+            mods: ModVoice::new(seed),
             fenv: 0.0,
             fenv_stage: 0,
             svf: [[Svf::default(); 2]; 2],
@@ -630,14 +785,8 @@ impl ToneVoice {
         for k in 0..2 {
             self.lfo_hold[k] = self.rand();
         }
-        // 声ごとのモジュレーターの乱数は、ほかの乱数の並びを変えないよう別の種から
-        let mut r = (seed ^ 0x2545_f491).wrapping_mul(0x9e37_79b9) | 1;
-        for h in self.mod_hold.iter_mut() {
-            r ^= r << 13;
-            r ^= r >> 17;
-            r ^= r << 5;
-            *h = (r as f32 / u32::MAX as f32) * 2.0 - 1.0;
-        }
+        // 声ごとのモジュレーターの乱数は、ほかの乱数の並びを変えないよう別に回す
+        self.mods.reseed(seed);
     }
 
     /// −1..1 の乱数(xorshift32)
@@ -669,10 +818,7 @@ impl ToneVoice {
 
     /// 音の頭に呼ぶ。ユニゾンの初期位相を乱数にする(analog があるとき。無ければ従来の固定の並び)
     pub fn start_phases(&mut self, p: &ToneParams, phases: &mut [f32; MAX_UNISON]) {
-        // 声ごとのモジュレーターは音の頭で始まりの位相へ(曲の拍に固定するものは control で求める)
-        for (ph, m) in self.mod_phase.iter_mut().zip(&p.mods) {
-            *ph = m.phase;
-        }
+        self.mods.start(&p.mods);
         if p.analog > 0.0 {
             for ph in phases.iter_mut() {
                 let r = self.rand() * 0.5 + 0.5;
@@ -761,67 +907,18 @@ impl ToneVoice {
         // 声ごとのモジュレーター(深さが 0 のものは計算しない)
         let mut res = 0.0f32;
         let mut drive = 0.0f32;
-        // 曲の位置は常に進める(途中のオートメーションで掛け始めても拍に合うように)
-        let beats = dt / beat_secs();
-        if p.mods[0].active() || p.mods[1].active() {
-            for k in 0..2 {
-                let m = &p.mods[k];
-                if !m.active() {
-                    continue;
-                }
-                // 位相: 音の頭からの経過か、曲の拍に固定か
-                let ph = match (m.retrig, m.hz > 0.0) {
-                    (ModRetrig::Song, false) => {
-                        ((self.song_beat * m.rate as f64 + m.phase as f64).rem_euclid(1.0)) as f32
-                    }
-                    _ => self.mod_phase[k],
-                };
-                let v = match m.shape {
-                    ModShape::Sine => (ph * std::f32::consts::TAU).sin(),
-                    ModShape::Triangle => 1.0 - 4.0 * (ph - 0.5).abs(),
-                    ModShape::Square => {
-                        if ph < 0.5 {
-                            1.0
-                        } else {
-                            -1.0
-                        }
-                    }
-                    ModShape::SawUp => 2.0 * ph - 1.0,
-                    ModShape::SawDown => 1.0 - 2.0 * ph,
-                    ModShape::Random => self.mod_hold[k],
-                    ModShape::Curve => m.curve.at(ph),
-                };
-                let step = if m.hz > 0.0 {
-                    m.hz * dt
-                } else {
-                    m.rate * beats
-                };
-                let next = ph + step;
-                if next >= 1.0 && m.shape == ModShape::Random {
-                    // 周期ごとに次の値(声の乱数とは別に回す)
-                    let mut r = self.mod_hold[k].to_bits() | 1;
-                    r ^= r << 13;
-                    r ^= r >> 17;
-                    r ^= r << 5;
-                    self.mod_hold[k] = (r as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                }
-                self.mod_phase[k] = next.fract();
-                let d = &m.depth;
-                pitch_semi += v * d[0] * 12.0;
-                cutoff_oct += v * d[1] * 4.0;
-                res += v * d[2] * 0.9;
-                if d[3] != 0.0 {
-                    let a = d[3].abs();
-                    let vv = if d[3] > 0.0 { v } else { -v };
-                    amp *= 1.0 - a * (0.5 - 0.5 * vv);
-                }
-                pan += v * d[4];
-                pos += v * d[5];
-                warp += v * d[6];
-                drive += v * d[7];
+        self.mods.advance(&p.mods, dt, |v, d| {
+            pitch_semi += v * d[0] * 12.0;
+            cutoff_oct += v * d[1] * 4.0;
+            res += v * d[2] * 0.9;
+            if d[3] != 0.0 {
+                amp *= mod_amp(v, d[3]);
             }
-        }
-        self.song_beat += beats as f64;
+            pan += v * d[4];
+            pos += v * d[5];
+            warp += v * d[6];
+            drive += v * d[7];
+        });
         self.res_add = res;
         self.drive_add = drive;
         // 揺らぎ: 音程 ±4 セント、明るさ ±0.15 オクターブ

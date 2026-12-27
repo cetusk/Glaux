@@ -9,6 +9,8 @@
 //! - キャリア(音として出るオペレーター)の level は音量、モジュレーター(ほかを揺らす)の level は
 //!   変調の深さ(1 で約 6 ラジアン)
 //! - オペレーター 4 は自分自身を揺らせる(feedback。ノコギリ波寄りのざらつき・ノイズ)
+//! - 声ごとのモジュレーター(mod1 / mod2。[`crate::tone`])で音程・音量・変調の深さ(揺らす側の出力)・
+//!   フィードバックを揺らせる。深さが全部 0 なら計算ごと省く
 //! - 深い変調の側帯波の折り返しを抑えるため、発振は 2 倍のレートで回してハーフバンドで戻す
 //!
 //! アルゴリズム(→ は「揺らす」、[ ] がキャリア):
@@ -26,7 +28,11 @@
 //!
 //! RT セーフ: 値型のみでアロケーションなし。
 
+use crate::tone::{mod_amp, mods_active, ModParams, ModVoice, Ramp, MOD_CTRL};
 use glaux_core::Articulation;
+
+/// 声ごとのモジュレーターの行き先(つまみの名前は `mod1_<行き先>`)
+pub const MOD_DEST_NAMES: [&str; 4] = ["pitch", "amp", "index", "feedback"];
 
 /// アルゴリズムの数
 pub const ALGORITHMS: usize = 8;
@@ -62,6 +68,8 @@ pub struct Fm4Params {
     pub vel_bright: f32,
     /// リニアゲイン(dB から変換済み)
     pub gain: f32,
+    /// 声ごとのモジュレーター([`MOD_DEST_NAMES`]。深さが全部 0 なら掛からない)
+    pub mods: [ModParams; 2],
 }
 
 /// アルゴリズムごとのキャリアの印(ビット。1 << 添字、添字 0 = オペレーター 1)。
@@ -82,6 +90,9 @@ enum Stage {
 }
 
 #[derive(Clone, Copy, Debug)]
+// 並びと揃えを固定する: 位相・包絡の 4 つ組は毎サンプルまとめて読み書きするので、置き場所の境界が悪いと
+// 4 割ほど遅くなる(フィールドを足しただけで並べ替わって遅くなった)
+#[repr(C, align(16))]
 pub struct Fm4Voice {
     freq: f32,
     /// 位相(回転数。0..1)
@@ -106,10 +117,17 @@ pub struct Fm4Voice {
     rel_coef: f32,
     out_scale: f32,
     ctrl: u32,
+    mods: ModVoice,
+    mod_started: bool,
+    /// 今の揺れ: 音程の倍率・音量の倍率・変調の深さの倍率・フィードバックに足す分
+    mod_pitch: f32,
+    mod_amp: Ramp,
+    mod_index: Ramp,
+    mod_feedback: Ramp,
 }
 
-/// 係数を求め直す間隔(サンプル)
-const CTRL: u32 = 32;
+/// 係数と、声ごとのモジュレーターの揺れを求め直す間隔(サンプル)
+const CTRL: u32 = MOD_CTRL;
 
 /// 正弦の表の大きさ(1 周期)
 const SIN_N: usize = 4096;
@@ -157,11 +175,23 @@ pub(crate) fn sin_turns(x: f32) -> f32 {
 
 impl Fm4Voice {
     pub fn start(
-        _p: &Fm4Params,
+        p: &Fm4Params,
         freq: f32,
         vel: f32,
         articulation: Articulation,
         sample_rate: f32,
+    ) -> Self {
+        Self::start_seeded(p, freq, vel, articulation, sample_rate, freq.to_bits())
+    }
+
+    /// モジュレーターの乱数の形の種を渡して鳴らす
+    pub fn start_seeded(
+        p: &Fm4Params,
+        freq: f32,
+        vel: f32,
+        articulation: Articulation,
+        sample_rate: f32,
+        seed: u32,
     ) -> Self {
         let (vel, decay_mul) = match articulation {
             Articulation::Accent => ((vel * 1.3).min(1.0), 1.0),
@@ -169,6 +199,8 @@ impl Fm4Voice {
             Articulation::PalmMute => (vel, 0.25),
             _ => (vel, 1.0),
         };
+        let mut mods = ModVoice::new(seed);
+        mods.start(&p.mods);
         Fm4Voice {
             freq,
             phase: [0.0; 4],
@@ -188,6 +220,12 @@ impl Fm4Voice {
             rel_coef: 0.0,
             out_scale: 1.0,
             ctrl: 0,
+            mods,
+            mod_started: false,
+            mod_pitch: 1.0,
+            mod_amp: Ramp::new(1.0),
+            mod_index: Ramp::new(1.0),
+            mod_feedback: Ramp::new(0.0),
         }
     }
 
@@ -247,20 +285,52 @@ impl Fm4Voice {
             self.released = true;
             self.rel_env = 0.0;
         }
+        self.refresh_mods(p);
+    }
+
+    /// 声ごとのモジュレーターの揺れを求め直す(掛かっていなければ曲の位置だけ進む)
+    fn refresh_mods(&mut self, p: &Fm4Params) {
+        let (mut semi, mut amp, mut index, mut feedback) = (0.0f32, 1.0f32, 0.0f32, 0.0f32);
+        let dt = CTRL as f32 / self.sample_rate;
+        self.mods.advance(&p.mods, dt, |v, d| {
+            semi += v * d[0] * 12.0;
+            amp *= mod_amp(v, d[1]);
+            index += v * d[2];
+            feedback += v * d[3];
+        });
+        self.mod_pitch = if semi == 0.0 {
+            1.0
+        } else {
+            2f32.powf(semi / 12.0)
+        };
+        let first = !self.mod_started;
+        self.mod_amp.aim(amp, first);
+        // 揺らす側の出力の倍率 0〜2(2 倍までなら、位相の揺れは正弦の表の範囲 ±8 周に収まる)
+        self.mod_index.aim((1.0 + index).clamp(0.0, 2.0), first);
+        self.mod_feedback.aim(feedback, first);
+        self.mod_started = true;
     }
 
     /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
     pub fn render_block(&mut self, p: &Fm4Params, out: &mut [f32], stop: bool) -> usize {
-        // アルゴリズムの見分けは 1 回だけ(番号ごとに別のループにする)
+        // 揺れの有無とアルゴリズムの見分けは 1 回だけ(組ごとに別のループにする)
+        if mods_active(&p.mods) {
+            self.render_alg::<true>(p, out, stop)
+        } else {
+            self.render_alg::<false>(p, out, stop)
+        }
+    }
+
+    fn render_alg<const MOD: bool>(&mut self, p: &Fm4Params, out: &mut [f32], stop: bool) -> usize {
         match p.algorithm {
-            0 => self.render::<0>(p, out, stop),
-            1 => self.render::<1>(p, out, stop),
-            2 => self.render::<2>(p, out, stop),
-            3 => self.render::<3>(p, out, stop),
-            4 => self.render::<4>(p, out, stop),
-            5 => self.render::<5>(p, out, stop),
-            6 => self.render::<6>(p, out, stop),
-            _ => self.render::<7>(p, out, stop),
+            0 => self.render::<0, MOD>(p, out, stop),
+            1 => self.render::<1, MOD>(p, out, stop),
+            2 => self.render::<2, MOD>(p, out, stop),
+            3 => self.render::<3, MOD>(p, out, stop),
+            4 => self.render::<4, MOD>(p, out, stop),
+            5 => self.render::<5, MOD>(p, out, stop),
+            6 => self.render::<6, MOD>(p, out, stop),
+            _ => self.render::<7, MOD>(p, out, stop),
         }
     }
 
@@ -273,7 +343,12 @@ impl Fm4Voice {
 
     // オペレーターの番号で、並んだ配列を同時に引く
     #[allow(clippy::needless_range_loop)]
-    fn render<const ALG: u8>(&mut self, p: &Fm4Params, out: &mut [f32], stop: bool) -> usize {
+    fn render<const ALG: u8, const MOD: bool>(
+        &mut self,
+        p: &Fm4Params,
+        out: &mut [f32],
+        stop: bool,
+    ) -> usize {
         let Some(t) = SIN_TABLE.get() else {
             // 表は焼き込みのときに作ってある(ここには来ない)
             out.fill(0.0);
@@ -285,7 +360,10 @@ impl Fm4Voice {
         let ratio = p.ops.map(|o| o.ratio);
         let level = p.ops.map(|o| o.level);
         let sustain = p.ops.map(|o| o.sustain);
-        let base = self.freq / rate;
+        let mut base = self.freq / rate;
+        if MOD {
+            base *= self.mod_pitch;
+        }
         let mut inc = ratio.map(|r| base * r);
         for (k, o) in out.iter_mut().enumerate() {
             if stop && self.finished() {
@@ -294,6 +372,10 @@ impl Fm4Voice {
             if self.ctrl == 0 {
                 self.control(p);
                 self.ctrl = CTRL;
+                if MOD {
+                    let base = self.freq / rate * self.mod_pitch;
+                    inc = ratio.map(|r| base * r);
+                }
             }
             self.ctrl -= 1;
             // ---- エンベロープ(オペレーターごと。attack は線形、decay は指数) ----
@@ -321,38 +403,53 @@ impl Fm4Voice {
                 self.rel_env -= self.rel_env * self.rel_coef;
             }
             if bent {
-                let base = self.freq * self.expr.next_ratio(sr) / rate;
+                let mut base = self.freq * self.expr.next_ratio(sr) / rate;
+                if MOD {
+                    base *= self.mod_pitch;
+                }
                 inc = ratio.map(|r| base * r);
             }
             let mut lv = [0.0f32; 4];
             for i in 0..4 {
                 lv[i] = level[i] * self.env[i];
             }
+            let mut depth = MAX_INDEX / std::f32::consts::TAU * self.mod_scale;
+            let mut feedback = p.feedback;
+            // 揺れの区間の中の位置
+            let at = CTRL - 1 - self.ctrl;
+            if MOD {
+                depth *= self.mod_index.at(at);
+                feedback = (feedback + self.mod_feedback.at(at)).clamp(0.0, 1.0);
+            }
             // 発振は 2 倍のレートで 2 回回し、ハーフバンドで戻す(深い変調の折り返しを抑える)
-            let x0 = self.osc::<ALG>(p, t, &inc, &lv);
-            let x1 = self.osc::<ALG>(p, t, &inc, &lv);
+            let x0 = self.osc::<ALG>(t, &inc, &lv, depth, feedback);
+            let x1 = self.osc::<ALG>(t, &inc, &lv, depth, feedback);
             let v = self.hb.down(x0, x1);
             *o = v * self.out_scale * self.rel_env * self.vel * p.gain;
+            if MOD {
+                *o *= self.mod_amp.at(at);
+            }
         }
         out.len()
     }
 
-    /// 発振を 1 歩進める(`inc` は 1 歩の位相の進み、`lv` は出力 × 包絡)。アルゴリズムごとに直に書く
+    /// 発振を 1 歩進める(`inc` は 1 歩の位相の進み、`lv` は出力 × 包絡、`depth` は揺らす側の出力 1 の
+    /// 位相の揺れ〈回転数〉、`feedback` はオペレーター 4 の自己変調)。アルゴリズムごとに直に書く
     /// (どのアルゴリズムも番号の大きいオペレーターが揺らす側なので、4 → 1 の順に求める)
     #[inline(always)]
     #[allow(clippy::needless_range_loop)]
     fn osc<const ALG: u8>(
         &mut self,
-        p: &Fm4Params,
         t: &[f32; SIN_N + 1],
         inc: &[f32; 4],
         lv: &[f32; 4],
+        depth: f32,
+        feedback: f32,
     ) -> f32 {
-        let depth = MAX_INDEX / std::f32::consts::TAU * self.mod_scale;
         let ph = self.phase;
         let op = |i: usize, m: f32| sin_lut(t, ph[i] + m * depth) * lv[i];
         // オペレーター 4(フィードバック付き。直前 2 サンプルの平均で発振を抑える)
-        let fb = p.feedback * 0.25 * (self.fb_hist[0] + self.fb_hist[1]);
+        let fb = feedback * 0.25 * (self.fb_hist[0] + self.fb_hist[1]);
         let s4 = sin_lut(t, ph[3] + fb) * lv[3];
         self.fb_hist = [self.fb_hist[1], s4];
         let out = match ALG {
@@ -420,6 +517,7 @@ mod tests {
             release: 0.2,
             vel_bright: 0.0,
             gain: 1.0,
+            mods: Default::default(),
         }
     }
 

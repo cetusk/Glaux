@@ -3,6 +3,8 @@
 //! CLAP と同じ使い方になるよう、[`crate::ClapPlugin`] / [`crate::ClapProcessor`] の中身として使う。
 //! - プラグイン ID は `vst3:<クラス ID の 32 桁の 16 進>`。パスは `.vst3` のバンドル(か中の実体)
 //! - パラメータは正規化値(0〜1)をそのまま「プラグインの単位」として扱う
+//! - 値を書き換えない変調は規格に無いので、つまみの基準値とずれを自分で持ち、合わせた値を処理側へ送る([`ParamTable`])。
+//!   オートメーションで動いた基準値は、プラグインのスレッドから画面の側(setParamNormalized)へも伝える
 //! - 画面での操作(performEdit)はホストが処理側へ渡す決まりなので、ロックの無い輪状の列でオーディオスレッドへ送る
 //! - オーディオスレッドでは確保しない(イベント列・パラメータの列・バッファは起動時に確保して使い回す)
 //! - 入力も出力も無音が続き、送るノート・パラメータも無いあいだは処理を休む([`Idle`])。CLAP の `Sleep` に当たる
@@ -11,6 +13,7 @@
 // VST3 の列挙の型は OS で違う(Windows は i32、ほかは u32)ので、同じ型への変換も残しておく
 #![allow(clippy::unnecessary_cast)]
 
+use crate::vst3param::ParamTable;
 use crate::{
     ClapError, GuiEvent, HostTransport, NoteMsg, ParamInfo, PluginInfo, MAX_EVENTS, MAX_FRAMES,
 };
@@ -19,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 #[cfg(target_os = "linux")]
 use vst3::ComRef;
 use vst3::Steinberg::Vst::*;
@@ -56,6 +59,18 @@ fn parse_id(id: &str) -> Option<TUID> {
         *o = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()? as i8;
     }
     Some(out)
+}
+
+/// プリセットのファイルに書かれる形のクラス ID
+fn preset_class_id(cid: &TUID) -> String {
+    crate::vstpreset::class_id_text(&cid.map(|b| b as u8), cfg!(windows))
+}
+
+/// 標準の保存場所にある、このプラグインのプリセット(`.vstpreset`)
+pub(crate) fn list_presets(id: &str) -> Vec<crate::PresetEntry> {
+    parse_id(id).map_or_else(Vec::new, |cid| {
+        crate::vstpreset::list(&preset_class_id(&cid))
+    })
 }
 
 fn err(what: &str) -> ClapError {
@@ -305,6 +320,13 @@ impl ParamRing {
 
 struct Shared {
     edits: ParamRing,
+    /// つまみの基準値と変調のずれ(起動時か、状態を読み込んだときに作る)。
+    /// 差し替えと取り出しはプラグインのスレッドだけ(オーディオスレッドは起動時に受け取ったものを使う)
+    table: RwLock<Option<Arc<ParamTable>>>,
+    /// ホストから画面の側へ値を伝えている最中(その間のプラグインからの知らせは、画面での操作ではない)
+    syncing: AtomicBool,
+    /// プラグインが自分で値を変えたので、基準値を読み直す
+    reread: AtomicBool,
     dirty: AtomicBool,
     restart: AtomicBool,
     /// プラグインが頼んだ画面の大きさ(幅 << 32 | 高さ。0 = なし)
@@ -326,6 +348,9 @@ impl Shared {
     fn new() -> Self {
         Shared {
             edits: ParamRing::new(),
+            table: RwLock::new(None),
+            syncing: AtomicBool::new(false),
+            reread: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             requested_size: AtomicU64::new(0),
@@ -335,6 +360,21 @@ impl Shared {
             tail: AtomicU32::new(0),
             tail_stale: AtomicBool::new(false),
         }
+    }
+
+    fn table(&self) -> Option<Arc<ParamTable>> {
+        self.table.try_read().ok().and_then(|t| t.clone())
+    }
+
+    fn set_table(&self, t: Arc<ParamTable>) {
+        *self.table.write().unwrap_or_else(|e| e.into_inner()) = Some(t);
+    }
+
+    /// ホストから画面の側へ値を伝える間の印を付けて `f` を呼ぶ
+    fn while_syncing(&self, f: impl FnOnce()) {
+        self.syncing.store(true, Ordering::Release);
+        f();
+        self.syncing.store(false, Ordering::Release);
     }
 
     /// 戻り値を持っているあいだ、処理を休ませない
@@ -469,12 +509,24 @@ impl IComponentHandlerTrait for HostContext {
     }
 
     unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
+        // ホストが伝えた値をそのまま知らせ返すプラグインがある。操作として積むと、古い値が処理側へ戻ってしまう
+        if self.shared.syncing.load(Ordering::Acquire) {
+            return kResultOk;
+        }
+        if let Some(t) = self.shared.table() {
+            if let Some(i) = t.index(id) {
+                t.set_base(i, value);
+            }
+        }
         self.shared.edits.push(id, value);
         self.shared.dirty.store(true, Ordering::Release);
         kResultOk
     }
 
     unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+        if self.shared.syncing.load(Ordering::Acquire) {
+            return kResultOk;
+        }
         self.shared.dirty.store(true, Ordering::Release);
         kResultOk
     }
@@ -490,7 +542,10 @@ impl IComponentHandlerTrait for HostContext {
         if f & restart != 0 {
             self.shared.restart.store(true, Ordering::Release);
         }
-        if f & RestartFlags_::kParamValuesChanged as u32 != 0 {
+        if f & RestartFlags_::kParamValuesChanged as u32 != 0
+            && !self.shared.syncing.load(Ordering::Acquire)
+        {
+            self.shared.reread.store(true, Ordering::Release);
             self.shared.dirty.store(true, Ordering::Release);
         }
         kResultOk
@@ -933,7 +988,8 @@ impl ParamChanges {
         self.used.set(0);
     }
 
-    fn add(&self, id: u32, offset: i32, value: f64) {
+    /// 点を足す。列か点の数がいっぱいで入らなければ false
+    fn add(&self, id: u32, offset: i32, value: f64) -> bool {
         let n = self.used.get();
         let q = match self.queues[..n].iter().find(|q| q.id.get() == id) {
             Some(q) => q,
@@ -942,12 +998,10 @@ impl ParamChanges {
                 self.used.set(n + 1);
                 &self.queues[n]
             }
-            None => return,
+            None => return false,
         };
         // SAFETY: 自分のキューに点を足すだけ
-        unsafe {
-            q.addPoint(offset, value.clamp(0.0, 1.0), std::ptr::null_mut());
-        }
+        unsafe { q.addPoint(offset, value.clamp(0.0, 1.0), std::ptr::null_mut()) == kResultOk }
     }
 }
 
@@ -1002,8 +1056,49 @@ struct Layout {
     events: bool,
 }
 
+/// プラグインに渡すホストの窓口の一式
+struct Host {
+    shared: Arc<Shared>,
+    context: ComWrapper<HostContext>,
+    #[cfg(target_os = "linux")]
+    loop_frame: Option<ComWrapper<LoopFrame>>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let shared = Arc::new(Shared::new());
+        Host {
+            context: ComWrapper::new(HostContext {
+                shared: shared.clone(),
+            }),
+            #[cfg(target_os = "linux")]
+            loop_frame: crate::host::runs_event_loop().then(|| {
+                ComWrapper::new(LoopFrame {
+                    shared: shared.clone(),
+                    run_loop: Mutex::new(RunLoop::default()),
+                })
+            }),
+            shared,
+        }
+    }
+}
+
+/// 鳴らしている間に渡した状態が、プラグインの中で済むのを待っている
+struct Loading {
+    /// 状態の中身より優先する基準値
+    bases: Vec<(u32, f64)>,
+    since: std::time::Instant,
+}
+
+/// 渡した状態が済んだとみなすまでの、処理の回数と時間。受け取るだけ受け取って、次の処理のときに中身を
+/// 入れ替えるプラグイン(Surge XT など)があり、渡した直後に読める値はまだ前のもの
+const LOAD_BLOCKS: u64 = 3;
+const LOAD_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+
 pub struct Vst3Plugin {
-    _module: Arc<Module>,
+    /// 読み込んだ `.vst3`(使っている間は手放さない。試験の偽のプラグインには無い)
+    _module: Option<Arc<Module>>,
+    cid: TUID,
     /// プラグインが参照する窓口(画面の枠・Linux の run loop にも使う)
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     host: ComWrapper<HostContext>,
@@ -1014,6 +1109,7 @@ pub struct Vst3Plugin {
     /// 処理と編集が別のオブジェクトのとき、互いにつないだ点
     connection: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
     separate_controller: bool,
+    loading: Option<Loading>,
     /// イベントループのスレッドで作ったときの画面の枠(Linux::IRunLoop を出す)
     #[cfg(target_os = "linux")]
     loop_frame: Option<ComWrapper<LoopFrame>>,
@@ -1031,18 +1127,9 @@ impl Vst3Plugin {
         crate::host::mark_main_thread();
         let module = load_module(path)?;
         let cid = parse_id(id).ok_or_else(|| err(&format!("ID の形が違います: {id}")))?;
-        let shared = Arc::new(Shared::new());
-        let host = ComWrapper::new(HostContext {
-            shared: shared.clone(),
-        });
-        #[cfg(target_os = "linux")]
-        let loop_frame = crate::host::runs_event_loop().then(|| {
-            ComWrapper::new(LoopFrame {
-                shared: shared.clone(),
-                run_loop: Mutex::new(RunLoop::default()),
-            })
-        });
+        let host = Host::new();
         let host_unk = host
+            .context
             .as_com_ref::<FUnknown>()
             .ok_or_else(|| err("ホストの窓口を作れません"))?
             .as_ptr();
@@ -1075,7 +1162,31 @@ impl Vst3Plugin {
                     }
                 }
             };
-            let mut connection = None;
+            Ok(Self::assemble(
+                Some(module),
+                cid,
+                host,
+                component,
+                processor,
+                controller,
+                separate,
+            ))
+        }
+    }
+
+    /// 作って初期化した部品どうしと、ホストの窓口をつなぐ
+    fn assemble(
+        module: Option<Arc<Module>>,
+        cid: TUID,
+        host: Host,
+        component: ComPtr<IComponent>,
+        processor: ComPtr<IAudioProcessor>,
+        controller: Option<ComPtr<IEditController>>,
+        separate: bool,
+    ) -> Self {
+        let mut connection = None;
+        // SAFETY: VST3 の生成の手順の続き(つなぐ → 窓口を渡す → 状態を伝える)
+        unsafe {
             if let Some(ctrl) = &controller {
                 if separate {
                     if let (Some(a), Some(b)) = (
@@ -1087,35 +1198,33 @@ impl Vst3Plugin {
                         connection = Some((a, b));
                     }
                 }
-                if let Some(h) = host.as_com_ref::<IComponentHandler>() {
+                if let Some(h) = host.context.as_com_ref::<IComponentHandler>() {
                     ctrl.setComponentHandler(h.as_ptr());
                 }
                 // 編集の部分に音声の部分の状態を伝える
                 if separate {
-                    let s = ComWrapper::new(MemStream::default());
-                    if component.getState(stream_ptr(&s)) == kResultOk {
-                        s.pos.set(0);
-                        ctrl.setComponentState(stream_ptr(&s));
-                    }
+                    tell_component_state(&component, ctrl);
                 }
             }
-            Ok(Vst3Plugin {
-                _module: module,
-                host,
-                shared,
-                component,
-                processor,
-                controller,
-                connection,
-                separate_controller: separate,
-                #[cfg(target_os = "linux")]
-                loop_frame,
-                active: false,
-                view: None,
-                #[cfg(any(windows, target_os = "linux"))]
-                window: None,
-                gui_open: false,
-            })
+        }
+        Vst3Plugin {
+            _module: module,
+            cid,
+            host: host.context,
+            shared: host.shared,
+            component,
+            processor,
+            controller,
+            connection,
+            separate_controller: separate,
+            loading: None,
+            #[cfg(target_os = "linux")]
+            loop_frame: host.loop_frame,
+            active: false,
+            view: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            window: None,
+            gui_open: false,
         }
     }
 
@@ -1245,6 +1354,7 @@ impl Vst3Plugin {
             Ok(Vst3Processor::new(
                 self.processor.clone(),
                 self.shared.clone(),
+                self.renew_table(),
                 layout,
                 sample_rate,
                 latency,
@@ -1269,7 +1379,69 @@ impl Vst3Plugin {
         self.active
     }
 
+    /// つまみの基準値の表を今のつまみの並びで作り直す(変調していたものは引き継ぐ)
+    fn renew_table(&mut self) -> Arc<ParamTable> {
+        self.sync_controller();
+        let params = self.controller.as_ref().map_or_else(Vec::new, |c| {
+            self.infos()
+                .into_iter()
+                // SAFETY: 読み取りだけ
+                .map(|p| (p.id, p.modulatable, unsafe { c.getParamNormalized(p.id) }))
+                .collect()
+        });
+        let t = Arc::new(ParamTable::new(params, self.shared.table().as_deref()));
+        if let Some(l) = &mut self.loading {
+            l.since = std::time::Instant::now();
+            t.set_waiting(true);
+        }
+        self.shared.set_table(t.clone());
+        t
+    }
+
+    /// オーディオスレッドで動いた基準値を画面の側へ伝え、プラグインが自分で変えた値を読み直す
+    /// (プラグインのスレッドで、こまめに呼ぶ)
+    fn sync_controller(&mut self) {
+        let Some(t) = self.shared.table() else {
+            return;
+        };
+        let loaded = |l: &mut Loading| t.blocks() >= LOAD_BLOCKS && l.since.elapsed() >= LOAD_TIME;
+        if let Some(l) = self.loading.take_if(loaded) {
+            // 渡した直後の画面の側は、まだ前の値を音声の部分から写していることがある
+            if let Some(c) = self
+                .controller
+                .as_ref()
+                .filter(|_| self.separate_controller)
+            {
+                self.shared
+                    .while_syncing(|| tell_component_state(&self.component, c));
+            }
+            self.finish_load(&l.bases);
+        }
+        let Some(c) = &self.controller else {
+            return;
+        };
+        self.shared.while_syncing(|| {
+            t.take_gui(|i| {
+                // SAFETY: 画面の側に値を置くだけ
+                unsafe { c.setParamNormalized(t.id(i), t.base(i)) };
+                // 音声と画面が同じ物なら、いま置いた基準値で処理側の揺れた値も上書きされている
+                if !self.separate_controller && t.is_modulated(i) {
+                    t.mark_audio(i);
+                }
+            });
+        });
+        // 状態の読み込みを待っている間は、済んだときに全部読み直す
+        if self.shared.reread.swap(false, Ordering::AcqRel) && self.loading.is_none() {
+            // SAFETY: 読み取りだけ
+            t.refresh(|id| unsafe { c.getParamNormalized(id) });
+        }
+    }
+
     pub fn param_infos(&mut self) -> Vec<ParamInfo> {
+        self.infos()
+    }
+
+    fn infos(&self) -> Vec<ParamInfo> {
         let Some(c) = &self.controller else {
             return vec![];
         };
@@ -1283,6 +1455,8 @@ impl Vst3Plugin {
                     }
                     let flags = p.flags as u32;
                     let has = |f: ParameterInfo_::ParameterFlags| flags & f as u32 != 0;
+                    let automatable = has(ParameterInfo_::ParameterFlags_::kCanAutomate);
+                    let readonly = has(ParameterInfo_::ParameterFlags_::kIsReadOnly);
                     Some(ParamInfo {
                         id: p.id,
                         name: wstr(&p.title),
@@ -1291,18 +1465,22 @@ impl Vst3Plugin {
                         max: 1.0,
                         default: p.defaultNormalizedValue,
                         stepped: p.stepCount > 0,
-                        automatable: has(ParameterInfo_::ParameterFlags_::kCanAutomate),
-                        modulatable: false,
+                        automatable,
+                        modulatable: automatable && !readonly,
                         per_note: false,
                         hidden: has(ParameterInfo_::ParameterFlags_::kIsHidden),
-                        readonly: has(ParameterInfo_::ParameterFlags_::kIsReadOnly),
+                        readonly,
                     })
                 })
                 .collect()
         }
     }
 
+    /// 今の値(変調で揺れているものは、揺れる前の基準値)
     pub fn param_values(&mut self, ids: &[u32]) -> Vec<(u32, f64, String)> {
+        self.sync_controller();
+        let table = self.shared.table();
+        let loading = self.loading.as_ref().map_or(&[][..], |l| &l.bases);
         let Some(c) = &self.controller else {
             return vec![];
         };
@@ -1311,6 +1489,12 @@ impl Vst3Plugin {
             ids.iter()
                 .map(|&id| {
                     let v = c.getParamNormalized(id);
+                    let slot = table.as_ref().and_then(|t| Some((t, t.index(id)?)));
+                    let v = match (loading.iter().find(|b| b.0 == id), slot) {
+                        (Some(b), _) => b.1,
+                        (None, Some((t, i))) => t.settled(i, v),
+                        (None, None) => v,
+                    };
                     let mut s: String128 = [0; 128];
                     let text = if c.getParamStringByValue(id, v, &mut s) == kResultOk {
                         wstr(&s)
@@ -1323,8 +1507,10 @@ impl Vst3Plugin {
         }
     }
 
-    /// 状態: `GV3S` + 音声の部分の長さ(u32 LE)+ 中身 + 編集の部分の長さ + 中身
+    /// 状態: `GV3S` + 音声の部分の長さ(u32 LE)+ 中身 + 編集の部分の長さ + 中身。
+    /// 変調したつまみがあれば、中身には揺れた値が入っているので、後ろに基準値を添える([`push_bases`])
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapError> {
+        self.sync_controller();
         let _awake = self.shared.keep_awake();
         // SAFETY: 自前の流れに書いてもらう
         unsafe {
@@ -1342,18 +1528,82 @@ impl Vst3Plugin {
             out.extend_from_slice(&a);
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(&b);
+            if let Some(l) = &self.loading {
+                push_bases(&mut out, &l.bases);
+            } else if let (Some(c), Some(t)) = (&self.controller, self.shared.table()) {
+                let bases: Vec<(u32, f64)> = (0..t.len())
+                    .filter(|&i| t.needs_base_in_state(i))
+                    .map(|i| (t.id(i), t.settled(i, c.getParamNormalized(t.id(i)))))
+                    .collect();
+                push_bases(&mut out, &bases);
+            }
             self.shared.dirty.store(false, Ordering::Release);
             Ok(out)
         }
     }
 
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), ClapError> {
-        let _awake = self.shared.keep_awake();
-        let (comp, ctrl) = split_state(bytes);
+        let (comp, ctrl, bases) = split_state(bytes);
+        self.apply_state(
+            comp,
+            (!ctrl.is_empty()).then_some(ctrl),
+            &parse_bases(bases),
+        )?;
+        self.shared.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn can_load_presets(&self) -> bool {
+        true
+    }
+
+    /// プリセット(`.vstpreset`)を読み込む
+    pub fn load_preset(&mut self, location: &crate::PresetLocation) -> Result<(), ClapError> {
+        match location {
+            crate::PresetLocation::File(p) => self.load_preset_file(p),
+            crate::PresetLocation::Plugin => Err(ClapError::State(
+                "VST3 のプリセットはファイル(.vstpreset)で指定してください".into(),
+            )),
+        }
+    }
+
+    pub fn load_preset_file(&mut self, path: &Path) -> Result<(), ClapError> {
+        let bytes = crate::vstpreset::read(path)?;
+        let preset = crate::vstpreset::parse(&bytes)?;
+        let own = preset_class_id(&self.cid);
+        if preset.class_id != own {
+            return Err(ClapError::State(format!(
+                "別のプラグインのプリセットです(プリセットのクラス ID {}、このプラグインは {own})",
+                preset.class_id
+            )));
+        }
+        self.apply_state(preset.comp, preset.cont, &[])?;
+        self.shared.dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// 音声の部分と画面の側に状態を渡し、つまみの基準値を読み直す。`bases` は状態の中身より優先する値
+    fn apply_state(
+        &mut self,
+        comp: &[u8],
+        ctrl: Option<&[u8]>,
+        bases: &[(u32, f64)],
+    ) -> Result<(), ClapError> {
+        let shared = self.shared.clone();
+        let _awake = shared.keep_awake();
+        // 鳴らしているなら、渡す前から古い基準値を送らないようにしておく
+        let playing = shared.table().filter(|_| self.active);
+        if let Some(t) = &playing {
+            t.set_waiting(true);
+        }
         // SAFETY: 自前の流れから読んでもらう
         unsafe {
             let s = stream_with(comp);
             if self.component.setState(stream_ptr(&s)) != kResultOk {
+                // 前に渡した状態を待っている途中なら、そちらは待ち続ける
+                if let Some(t) = playing.filter(|_| self.loading.is_none()) {
+                    t.set_waiting(false);
+                }
                 return Err(ClapError::State("VST3: 状態を戻せません".into()));
             }
             if let Some(c) = &self.controller {
@@ -1361,15 +1611,55 @@ impl Vst3Plugin {
                     let s = stream_with(comp);
                     c.setComponentState(stream_ptr(&s));
                 }
-                if !ctrl.is_empty() {
+                if let Some(ctrl) = ctrl {
                     let s = stream_with(ctrl);
                     c.setState(stream_ptr(&s));
                 }
             }
         }
-        self.shared.dirty.store(false, Ordering::Release);
-        self.shared.tail_stale.store(true, Ordering::Release);
+        shared.tail_stale.store(true, Ordering::Release);
+        self.loading = None;
+        match playing {
+            Some(_) => {
+                self.loading = Some(Loading {
+                    bases: bases.to_vec(),
+                    since: std::time::Instant::now(),
+                });
+            }
+            None => {
+                // 前の状態への操作の残りを、起動したときに新しい状態へ掛けない
+                while shared.edits.pop().is_some() {}
+                if !bases.is_empty() && shared.table().is_none() {
+                    self.renew_table();
+                }
+                self.finish_load(bases);
+            }
+        }
         Ok(())
+    }
+
+    /// プラグインに状態が入ったあと: `bases` を置き、残りの基準値をプラグインから読み直す
+    fn finish_load(&self, bases: &[(u32, f64)]) {
+        let shared = &self.shared;
+        if let (Some(c), Some(t)) = (&self.controller, shared.table()) {
+            shared.while_syncing(|| {
+                // SAFETY: 画面の側の値の読み書きだけ
+                unsafe {
+                    for &(id, v) in bases {
+                        c.setParamNormalized(id, v);
+                    }
+                    t.reload(|id| c.getParamNormalized(id));
+                }
+            });
+            for &(id, v) in bases {
+                if let Some(i) = t.index(id) {
+                    t.set_base(i, v);
+                    t.mark_audio(i);
+                }
+            }
+            shared.reread.store(false, Ordering::Release);
+            t.set_waiting(false);
+        }
     }
 
     pub fn take_restart_requested(&self) -> bool {
@@ -1508,6 +1798,7 @@ impl Vst3Plugin {
         if !self.gui_open {
             return GuiEvent::None;
         }
+        self.sync_controller();
         #[cfg(any(windows, target_os = "linux"))]
         {
             #[cfg(target_os = "linux")]
@@ -1552,8 +1843,9 @@ impl Vst3Plugin {
         GuiEvent::None
     }
 
-    /// 残響の長さの読み直しと、プラグインが頼んだタイマーと fd の見張り(Linux)を回す
+    /// 画面の側へのつまみの値の反映、残響の長さの読み直しと、プラグインが頼んだタイマーと fd の見張り(Linux)を回す
     pub fn poll(&mut self) {
+        self.sync_controller();
         if self.active && self.shared.tail_stale.load(Ordering::Acquire) {
             read_tail(&self.processor, &self.shared);
         }
@@ -1603,22 +1895,55 @@ impl Vst3Plugin {
     }
 }
 
-fn split_state(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let read = |b: &[u8], at: usize| -> Option<usize> {
-        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
-    };
-    if bytes.starts_with(b"GV3S") {
-        if let Some(a) = read(bytes, 4) {
-            if let Some(comp) = bytes.get(8..8 + a) {
-                let rest = &bytes[8 + a..];
-                let ctrl = read(rest, 0)
-                    .and_then(|b| rest.get(4..4 + b))
-                    .unwrap_or(&[]);
-                return (comp, ctrl);
-            }
+/// 音声の部分の今の状態を、別に作られた画面の側に伝える
+fn tell_component_state(component: &ComPtr<IComponent>, controller: &ComPtr<IEditController>) {
+    let s = ComWrapper::new(MemStream::default());
+    // SAFETY: 自前の流れに書いてもらい、頭に戻して読んでもらう
+    unsafe {
+        if component.getState(stream_ptr(&s)) == kResultOk {
+            s.pos.set(0);
+            controller.setComponentState(stream_ptr(&s));
         }
     }
-    (bytes, &[])
+}
+
+/// 状態を(音声の部分, 画面の側, 後ろに添えた基準値の区画)に分ける
+fn split_state(bytes: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    fn block(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, rest) = b.split_first_chunk::<4>()?;
+        rest.split_at_checked(u32::from_le_bytes(*len) as usize)
+    }
+    match bytes.strip_prefix(b"GV3S").and_then(block) {
+        Some((comp, rest)) => {
+            let (ctrl, rest) = block(rest).unwrap_or((&[], &[]));
+            (comp, ctrl, rest)
+        }
+        None => (bytes, &[], &[]),
+    }
+}
+
+/// 変調したつまみの基準値の区画: `GV3B` + (ID u32 LE, 値 f64 LE)の並び。無ければ何も足さない
+fn push_bases(out: &mut Vec<u8>, bases: &[(u32, f64)]) {
+    if bases.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"GV3B");
+    for (id, v) in bases {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn parse_bases(b: &[u8]) -> Vec<(u32, f64)> {
+    let mut out = Vec::new();
+    let (entries, _) = b.strip_prefix(b"GV3B").unwrap_or(&[]).as_chunks::<12>();
+    for [a, b, c, d, v @ ..] in entries {
+        let v = f64::from_le_bytes(*v);
+        if v.is_finite() {
+            out.push((u32::from_le_bytes([*a, *b, *c, *d]), v.clamp(0.0, 1.0)));
+        }
+    }
+    out
 }
 
 /// ファクトリからクラスを作る
@@ -1708,6 +2033,8 @@ fn is_quiet(x: &[f32]) -> bool {
 pub struct Vst3Processor {
     processor: ComPtr<IAudioProcessor>,
     shared: Arc<Shared>,
+    /// つまみの基準値と変調のずれ
+    table: Arc<ParamTable>,
     layout: Layout,
     /// [バス][チャンネル][フレーム](起動時に確保)
     in_bufs: Vec<Vec<Vec<f32>>>,
@@ -1739,6 +2066,7 @@ impl Vst3Processor {
     fn new(
         processor: ComPtr<IAudioProcessor>,
         shared: Arc<Shared>,
+        table: Arc<ParamTable>,
         layout: Layout,
         sample_rate: f64,
         latency: u32,
@@ -1776,6 +2104,7 @@ impl Vst3Processor {
         Vst3Processor {
             processor,
             shared,
+            table,
             layout,
             in_bufs,
             out_bufs,
@@ -1836,6 +2165,29 @@ impl Vst3Processor {
         ));
     }
 
+    /// つまみの基準値を変える。`from_host` なら画面の側へも伝える
+    fn set_param(&self, id: u32, offset: i32, value: f64, from_host: bool) {
+        let Some(i) = self.table.index(id) else {
+            self.params.add(id, offset, value);
+            return;
+        };
+        self.table.set_base(i, value);
+        if from_host {
+            self.table.mark_gui(i);
+        }
+        self.send_param(i, offset);
+    }
+
+    /// 今の値(基準値 + ずれ)を積む。いっぱいで入らなければ次のブロックで送る
+    fn send_param(&self, i: usize, offset: i32) {
+        if !self
+            .params
+            .add(self.table.id(i), offset, self.table.value(i))
+        {
+            self.table.mark_audio(i);
+        }
+    }
+
     fn note_off(&mut self, offset: i32, key: u8) {
         self.held[key as usize & 0x7F] = false;
         self.push_event(Self::note_event(
@@ -1871,8 +2223,10 @@ impl Vst3Processor {
             self.params.clear();
             // 画面での操作
             while let Some((id, v)) = self.shared.edits.pop() {
-                self.params.add(id, 0, v);
+                self.set_param(id, 0, v, false);
             }
+            // 送り直し(状態の読み込み・画面の側への反映・前のブロックで入りきらなかったぶん)
+            self.table.take_audio(|i| self.send_param(i, 0));
             for msg in notes {
                 let t = (msg.time() as usize).min(frames.saturating_sub(1)) as i32;
                 match *msg {
@@ -1906,8 +2260,18 @@ impl Vst3Processor {
                             }
                         }
                     }
-                    NoteMsg::Param { id, value, .. } => self.params.add(id, t, value),
-                    NoteMsg::ParamMod { .. } => {}
+                    NoteMsg::Param { id, value, .. } => self.set_param(id, t, value, true),
+                    // 1 音ごとの変調は受けない(`can_modulate_per_note` が false なので送られてこない)
+                    NoteMsg::ParamMod { note: Some(_), .. } => {}
+                    NoteMsg::ParamMod { id, amount, .. } => {
+                        if let Some(i) = self.table.index(id) {
+                            self.table.set_offset(i, amount);
+                            // 基準値が分かるまでは送らない(済んだら、変調中のものは送り直しの印が付く)
+                            if !self.table.is_waiting() {
+                                self.send_param(i, t);
+                            }
+                        }
+                    }
                     NoteMsg::Midi { data, .. } => {
                         // MIDI のコントローラーは、プラグインが割り当てたパラメータへ
                         let (slot, v) = match data[0] & 0xF0 {
@@ -1922,7 +2286,7 @@ impl Vst3Processor {
                         };
                         let pid = self.midi_map[slot];
                         if pid != u32::MAX {
-                            self.params.add(pid, t, v);
+                            self.set_param(pid, t, v, false);
                         }
                     }
                     // 1 音ごとの表現(VST3 の決まりの正規化: 音程は ±120 半音、音量は 0.25 = そのまま)
@@ -1946,7 +2310,23 @@ impl Vst3Processor {
                         note_id,
                         value,
                     ),
-                    NoteMsg::Pressure { .. } => {}
+                    NoteMsg::Pressure {
+                        key,
+                        note_id,
+                        value,
+                        ..
+                    } => self.push_event(Self::note_event(
+                        t,
+                        Event_::EventTypes_::kPolyPressureEvent,
+                        Event__type0 {
+                            polyPressure: PolyPressureEvent {
+                                channel: 0,
+                                pitch: key as i16,
+                                pressure: value.clamp(0.0, 1.0) as f32,
+                                noteId: note_id as i32,
+                            },
+                        },
+                    )),
                 }
             }
             // 出力は前のブロックの音が残らないように消してから
@@ -1992,6 +2372,7 @@ impl Vst3Processor {
                 processContext: &mut self.context,
             };
             let _ = self.processor.process(&mut data);
+            self.table.count_block();
         }
         // パラメータで残響の長さが変わりうるので、プラグインが受け取ったあとに読み直してもらう
         if self.params.used.get() > 0 {
@@ -2162,11 +2543,12 @@ impl Vst3Processor {
         self.latency
     }
 
-    /// VST3 には値を書き換えない変調が無い
-    pub fn can_modulate(&self, _id: u32) -> bool {
-        false
+    /// 規格に変調は無いが、ホストが基準値とずれを分けて持つので、自動化できるつまみなら受けられる
+    pub fn can_modulate(&self, id: u32) -> bool {
+        self.table.can_modulate(id)
     }
 
+    /// 1 音ごとには送り分けられない
     pub fn can_modulate_per_note(&self, _id: u32) -> bool {
         false
     }
@@ -2209,6 +2591,10 @@ impl Drop for Vst3Processor {
 }
 
 #[cfg(test)]
+#[path = "vst3host_tests.rs"]
+mod plugin_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use vst3::ComRef;
@@ -2225,8 +2611,21 @@ mod tests {
         s.extend_from_slice(b"abc");
         s.extend_from_slice(&2u32.to_le_bytes());
         s.extend_from_slice(b"xy");
-        assert_eq!(split_state(&s), (&b"abc"[..], &b"xy"[..]));
-        assert_eq!(split_state(b"raw"), (&b"raw"[..], &b""[..]));
+        assert_eq!(split_state(&s), (&b"abc"[..], &b"xy"[..], &b""[..]));
+        assert_eq!(split_state(b"raw"), (&b"raw"[..], &b""[..], &b""[..]));
+        // 後ろに添えた基準値(無ければ 1 バイトも足さない)
+        let plain = s.clone();
+        push_bases(&mut s, &[]);
+        assert_eq!(s, plain);
+        push_bases(&mut s, &[(7, 0.25), (u32::MAX, 1.0)]);
+        let (comp, ctrl, bases) = split_state(&s);
+        assert_eq!((comp, ctrl), (&b"abc"[..], &b"xy"[..]));
+        assert_eq!(parse_bases(bases), vec![(7, 0.25), (u32::MAX, 1.0)]);
+        assert_eq!(parse_bases(&bases[..bases.len() - 1]), vec![(7, 0.25)]);
+        // 長さの壊れた状態でも落ちない
+        for n in 0..s.len() {
+            split_state(&s[..n]);
+        }
     }
 
     // ---- 無音のあいだ処理を休む ----
@@ -2362,7 +2761,16 @@ mod tests {
                 main_out: 0,
                 events,
             };
-            let p = Vst3Processor::new(ptr.clone(), shared.clone(), layout, SR, 0, [u32::MAX; 130]);
+            let table = Arc::new(ParamTable::new(vec![(3, true, 0.0)], None));
+            let p = Vst3Processor::new(
+                ptr.clone(),
+                shared.clone(),
+                table,
+                layout,
+                SR,
+                0,
+                [u32::MAX; 130],
+            );
             Rig {
                 fake,
                 ptr,

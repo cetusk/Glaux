@@ -10,6 +10,8 @@
 //! - 高い部分音ほど速く消える damping(撥弦・打鍵の、明るい頭から丸い尾への変化)
 //! - 部分音の伸び inharmonic(ピアノ・ベルのように上の部分音が少しずつ高い)
 //! - 揺らぎ wobble(部分音ごとのゆっくりした音程・音量の漂い。アナログの生きた感じ)
+//! - 声ごとのモジュレーター(mod1 / mod2。[`crate::tone`])で音程・音量・明るさの傾き・フォルマントの位置を揺らせる
+//!   (フォルマントを揺らすと母音がしゃべるように動く)
 //! - 全体の ADSR
 //!
 //! 部分音の周波数・音量は 32 サンプルごとに求め、間は直線でつなぐ(1 サンプルごとの計算は位相を進めて
@@ -17,12 +19,22 @@
 //! 揺らぎの乱数は音ごとの種から作る(同じ曲は何度描き出しても同じ音)。
 //! RT セーフ: 値型のみでアロケーションなし。
 
+use crate::tone::{mod_amp, ModParams, ModVoice, MOD_CTRL};
 use glaux_core::Articulation;
+
+/// 声ごとのモジュレーターの行き先(つまみの名前は `mod1_<行き先>`)
+pub const MOD_DEST_NAMES: [&str; 4] = ["pitch", "amp", "tilt", "formant"];
+/// 深さ 1 で動く幅: 明るさの傾き(dB/oct)・フォルマントの位置(オクターブ)
+const MOD_TILT_DB: f32 = 12.0;
+const MOD_FORMANT_OCT: f32 = 2.0;
+/// つまみの範囲(揺れを足した後もこの中に収める)
+pub const TILT_RANGE: (f32, f32) = (-24.0, 3.0);
+pub const FORMANT_HZ_RANGE: (f32, f32) = (200.0, 5000.0);
 
 /// 部分音の数の上限
 pub const MAX_PARTIALS: usize = 64;
-/// 部分音の周波数・音量を求め直す間隔(サンプル)
-const CTRL: u32 = 32;
+/// 部分音の周波数・音量と、声ごとのモジュレーターの揺れを求め直す間隔(サンプル)
+const CTRL: u32 = MOD_CTRL;
 /// 手で描いた山の点・山の数の上限
 pub const MAX_EDIT_POINTS: usize = 64;
 pub const MAX_EDIT_GROUPS: usize = 32;
@@ -187,6 +199,8 @@ pub struct AdditiveParams {
     pub gain: f32,
     /// 手で描いた山
     pub edits: PartialEdits,
+    /// 声ごとのモジュレーター([`MOD_DEST_NAMES`]。深さが全部 0 なら掛からない)
+    pub mods: [ModParams; 2],
 }
 
 /// −1..1 を 16 ビットに
@@ -226,6 +240,7 @@ pub struct AdditiveVoice {
     ctrl: u32,
     rng: u32,
     decay_mul: f32,
+    mods: ModVoice,
     pub(crate) expr: crate::expr::PitchExpr,
     sample_rate: f32,
 }
@@ -273,6 +288,7 @@ impl AdditiveVoice {
             ctrl: 0,
             rng: (seed ^ 0x68e3_1da4).wrapping_mul(0x9e37_79b9) | 1,
             decay_mul,
+            mods: ModVoice::new(seed),
             expr: crate::expr::PitchExpr::new(articulation, sample_rate),
             sample_rate,
         };
@@ -286,6 +302,7 @@ impl AdditiveVoice {
                 v.drift_to[k] = to_i16(v.rand());
             }
         }
+        v.mods.start(&p.mods);
         // 頭の音量を先に求めておく(最初の 32 サンプルが無音にならないように)
         v.control(p, 1.0);
         v.ctrl = CTRL;
@@ -334,11 +351,32 @@ impl AdditiveVoice {
     fn control(&mut self, p: &AdditiveParams, ratio: f32) {
         let sr = self.sample_rate;
         let dt = CTRL as f32 / sr;
-        let f0 = self.freq * ratio;
+        // 声ごとのモジュレーター(掛かっていなければ 0 と 1 のまま。曲の位置だけ進む)
+        let (mut semi, mut amp, mut tilt_db, mut formant_oct) = (0.0f32, 1.0f32, 0.0f32, 0.0f32);
+        self.mods.advance(&p.mods, dt, |v, d| {
+            semi += v * d[0] * 12.0;
+            amp *= mod_amp(v, d[1]);
+            tilt_db += v * d[2] * MOD_TILT_DB;
+            formant_oct += v * d[3] * MOD_FORMANT_OCT;
+        });
+        let mut f0 = self.freq * ratio;
+        if semi != 0.0 {
+            f0 *= 2f32.powf(semi / 12.0);
+        }
+        let mut tilt = p.tilt;
+        if tilt_db != 0.0 {
+            tilt = (tilt + tilt_db).clamp(TILT_RANGE.0, TILT_RANGE.1);
+        }
+        let mut formant_hz = p.formant_hz;
+        // 山の高さが 0 なら、位置を動かしても音は変わらない(形を求め直す手間も省く)
+        if formant_oct != 0.0 && p.formant_db > 0.0 {
+            formant_hz =
+                (formant_hz * 2f32.powf(formant_oct)).clamp(FORMANT_HZ_RANGE.0, FORMANT_HZ_RANGE.1);
+        }
         let n = (p.partials as usize).clamp(1, MAX_PARTIALS);
         let nyq = sr * 0.45;
         // 傾き: k 番目は k^(tilt/6.02)(−6dB/oct で 1/k)
-        let slope = p.tilt / 6.0206;
+        let slope = tilt / 6.0206;
         // 伸び(ピアノの弦の式 f_k = k f0 √(1 + B k²))
         let b = p.inharmonic * p.inharmonic * 0.002;
         let wob = p.wobble;
@@ -346,9 +384,9 @@ impl AdditiveVoice {
         // 部分音の形(傾き・奇数偶数・フォルマント)は、つまみか高さが変わったときだけ求め直す
         // (累乗・対数・指数を 32 サンプルごとに 64 本ぶん求めない)
         let key = [
-            p.tilt.to_bits(),
+            tilt.to_bits(),
             p.odd_even.to_bits(),
-            p.formant_hz.to_bits(),
+            formant_hz.to_bits(),
             p.formant_db.to_bits(),
             p.formant_width.to_bits(),
             p.inharmonic.to_bits(),
@@ -374,7 +412,7 @@ impl AdditiveVoice {
                 }
                 // フォルマント(対数周波数の上のガウスの山)
                 if p.formant_db > 0.0 {
-                    let oct = (fk / p.formant_hz.max(20.0)).log2() / p.formant_width.max(0.05);
+                    let oct = (fk / formant_hz.max(20.0)).log2() / p.formant_width.max(0.05);
                     a *= 10f32.powf(p.formant_db / 20.0 * (-0.5 * oct * oct).exp());
                 }
                 // 部分音の数・傾きを変えても音量がそろうように(2 乗和で割る)。手で描いた山は、
@@ -387,7 +425,7 @@ impl AdditiveVoice {
             }
             self.shape_gain = 0.5 / norm.max(1e-9).sqrt();
         }
-        let g = self.shape_gain;
+        let g = self.shape_gain * amp;
         for k in 0..n {
             let kf = (k + 1) as f32;
             // 揺らぎ: 目標へ寄り、着いたら次の目標
@@ -552,6 +590,7 @@ mod tests {
             release: 0.2,
             gain: 1.0,
             edits: PartialEdits::default(),
+            mods: Default::default(),
         }
     }
 

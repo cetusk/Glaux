@@ -2148,6 +2148,91 @@ async fn write_wobble_switches_the_rate_by_beat_and_writes_notes() {
         .is_none_or(|a| a.is_empty()));
 }
 
+/// fm・fm4・additive でもワブルを書ける。行き先は音源ごとで、省略すれば主役の行き先に送る
+#[tokio::test]
+async fn write_wobble_works_on_fm_and_additive_with_their_own_destinations() {
+    let fx = setup().await;
+    let cases = [
+        ("fm", json!({}), "index", "tilt"),
+        ("fm4", json!({}), "index", "cutoff"),
+        ("fm4", json!({ "algorithm": 8 }), "amp", "formant"),
+        ("additive", json!({}), "tilt", "index"),
+        ("additive", json!({ "formant_db": 18.0 }), "formant", "res"),
+        ("wavetable", json!({}), "cutoff", "index"),
+    ];
+    for (i, (inst, params, main, wrong)) in cases.into_iter().enumerate() {
+        let track = format!("trk_wbf00{i}");
+        call(&fx, "apply_commands", add_track_args(&track, inst)).await;
+        ok_json(
+            &call(
+                &fx,
+                "apply_commands",
+                json!({ "commands": [ { "op": "set_device", "track": track,
+                    "device": { "type": "builtin", "name": inst, "params": params } } ],
+                    "label": "音源" }),
+            )
+            .await,
+        );
+        let wobble = |extra: Value| {
+            let mut a = json!({ "track_id": track, "start": "1", "bars": 1,
+                "pattern": ["1/8", "1/16t"], "shape": "yoi" });
+            a.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            a
+        };
+        let device_params = || async {
+            let p = ok_json(&call(&fx, "get_project", json!({})).await)["project"].clone();
+            p["tracks"][i]["device"]["params"].clone()
+        };
+        // ほかの音源の行き先は、使える名前を添えて断る
+        let r = call(
+            &fx,
+            "write_wobble",
+            wobble(json!({ "depths": { wrong: 0.5 } })),
+        )
+        .await;
+        assert_eq!(r.is_error, Some(true), "{inst} {wrong}");
+        assert!(format!("{r:?}").contains(main), "{inst}: {r:?}");
+        // 省略すると主役の行き先へ
+        let v = ok_json(&call(&fx, "write_wobble", wobble(json!({}))).await);
+        assert_eq!(v["default_depths"], json!({ main: 0.6 }), "{inst}");
+        let key = format!("mod1_{main}");
+        assert_eq!(device_params().await[&key], 0.6, "{inst}");
+        // もう送っていれば、省略しても変えない。指定すればその深さ
+        let r = call(
+            &fx,
+            "write_wobble",
+            wobble(json!({ "depths": { main: -0.3 } })),
+        )
+        .await;
+        assert!(ok_json(&r).get("default_depths").is_none());
+        let v = ok_json(&call(&fx, "write_wobble", wobble(json!({}))).await);
+        assert!(v.get("default_depths").is_none());
+        assert_eq!(device_params().await[&key], -0.3, "{inst}");
+        // つまみの説明が list_params に出る
+        let lp = ok_json(&call(&fx, "list_params", json!({ "track_id": track })).await);
+        assert!(lp.to_string().contains(&key), "{inst}");
+    }
+    // モジュレーターを持たない音源は断る
+    call(&fx, "apply_commands", add_track_args("trk_wbf009", "Drum")).await;
+    call(
+        &fx,
+        "apply_commands",
+        json!({ "commands": [ { "op": "set_device", "track": "trk_wbf009",
+            "device": { "type": "builtin", "name": "drum" } } ], "label": "音源" }),
+    )
+    .await;
+    let r = call(
+        &fx,
+        "write_wobble",
+        json!({ "track_id": "trk_wbf009", "start": "1", "bars": 1, "pattern": ["1/8"] }),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(format!("{r:?}").contains("additive"), "{r:?}");
+}
+
 #[tokio::test]
 async fn edits_come_with_aftercare_and_review_edits_sums_them_up() {
     let fx = setup().await;

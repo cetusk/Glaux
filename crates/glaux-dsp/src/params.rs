@@ -2,10 +2,12 @@
 //!
 //! description は AI が読む唯一の「つまみの説明書」。聴感上の効果を書くこと。
 
+use crate::additive::{FORMANT_HZ_RANGE, TILT_RANGE};
 use crate::drum::DrumParams;
 use crate::fm::FmParams;
 use crate::pluck::PluckParams;
 use crate::subtractive::{SubtractiveParams, Waveform};
+use crate::tone::set_mod_continuous;
 use crate::voice::{InstrumentKind, InstrumentParams};
 use crate::wavetable::WavetableParams;
 use glaux_core::{Device, ParamMap, ParamRange, ParamSpec, ParamValue, PluginSource};
@@ -223,7 +225,7 @@ const TONE_LFO2_TARGET: ParamSpec = ParamSpec {
     description: "LFO2 で動かすもの(LFO1 と同じ)。",
 };
 
-// ---- 声ごとのモジュレーター 2 本(crate::tone の mods。深さが全部 0 なら掛からない = 従来の音) ----
+// ---- 声ごとのモジュレーター 2 本(crate::tone の mods。共通のつまみは fm・fm4・additive も使う。深さが全部 0 なら掛からない = 従来の音) ----
 
 const TONE_MOD1_RATE: ParamSpec = ParamSpec {
     name: "mod1_rate",
@@ -470,6 +472,27 @@ const TONE_MOD2_DRIVE: ParamSpec = ParamSpec {
     range: ParamRange::Float { min: -1.0, max: 1.0, default: 0.0, skew: None },
     description: "フィルタの前の歪みへ送る深さ(±1)。開くときに荒れる。0 で送らない。1 本の揺れから複数の行き先へ送れる(変調行列)。",
 };
+
+/// 声ごとのモジュレーターの行き先のつまみ(−1〜1、0 で送らない)
+macro_rules! mod_depth {
+    ($name:literal, $display:literal, $what:literal) => {
+        ParamSpec {
+            name: $name,
+            display_name: $display,
+            unit: None,
+            range: ParamRange::Float {
+                min: -1.0,
+                max: 1.0,
+                default: 0.0,
+                skew: None,
+            },
+            description: concat!(
+                $what,
+                "0 で送らない。1 本の揺れから複数の行き先へ送れる(変調行列)。"
+            ),
+        }
+    };
+}
 
 pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
     ParamSpec {
@@ -1034,6 +1057,32 @@ pub static FM_SPECS: &[ParamSpec] = &[
         },
         description: "楽器自体の音量。トラック音量と別。",
     },
+    TONE_MOD1_RATE,
+    TONE_MOD1_HZ,
+    TONE_MOD1_SHAPE,
+    TONE_MOD1_POINTS,
+    TONE_MOD1_RETRIG,
+    TONE_MOD1_PHASE,
+    TONE_MOD1_PITCH,
+    TONE_MOD1_AMP,
+    mod_depth!(
+        "mod1_index",
+        "MOD1 → index",
+        "変調の深さ(index)へ送る深さ(±1 で ±6。0〜12 に収める)。倍音が開いたり閉じたりする、FM のワブル・グロウルの主役。index_sustain で残る深さを中心に揺れるので、0.3〜0.7 で大きく動く。"
+    ),
+    TONE_MOD2_RATE,
+    TONE_MOD2_HZ,
+    TONE_MOD2_SHAPE,
+    TONE_MOD2_POINTS,
+    TONE_MOD2_RETRIG,
+    TONE_MOD2_PHASE,
+    TONE_MOD2_PITCH,
+    TONE_MOD2_AMP,
+    mod_depth!(
+        "mod2_index",
+        "MOD2 → index",
+        "変調の深さ(index)へ送る深さ(±1 で ±6。0〜12 に収める)。倍音が開いたり閉じたりする、FM のワブル・グロウルの主役。index_sustain で残る深さを中心に揺れるので、0.3〜0.7 で大きく動く。"
+    ),
 ];
 
 pub static WAVETABLE_SPECS: &[ParamSpec] = &[
@@ -1641,6 +1690,42 @@ pub static FM4_SPECS: &[ParamSpec] = &[
         },
         description: "楽器自体の音量。トラック音量と別。",
     },
+    TONE_MOD1_RATE,
+    TONE_MOD1_HZ,
+    TONE_MOD1_SHAPE,
+    TONE_MOD1_POINTS,
+    TONE_MOD1_RETRIG,
+    TONE_MOD1_PHASE,
+    TONE_MOD1_PITCH,
+    TONE_MOD1_AMP,
+    mod_depth!(
+        "mod1_index",
+        "MOD1 → index",
+        "変調の深さ(揺らす側のオペレーターの出力)へ送る深さ(±1 で 0〜2 倍)。倍音が開いたり閉じたりする、FM のワブル・グロウルの主役。揺らす側の level と sustain が高いほどよく効く。0.5〜0.9。アルゴリズム 8 には揺らす側が無いので効かない。"
+    ),
+    mod_depth!(
+        "mod1_feedback",
+        "MOD1 → feedback",
+        "オペレーター 4 のフィードバックへ送る深さ(±1。0〜1 に収める)。開くときにざらつき・うなりが増える。"
+    ),
+    TONE_MOD2_RATE,
+    TONE_MOD2_HZ,
+    TONE_MOD2_SHAPE,
+    TONE_MOD2_POINTS,
+    TONE_MOD2_RETRIG,
+    TONE_MOD2_PHASE,
+    TONE_MOD2_PITCH,
+    TONE_MOD2_AMP,
+    mod_depth!(
+        "mod2_index",
+        "MOD2 → index",
+        "変調の深さ(揺らす側のオペレーターの出力)へ送る深さ(±1 で 0〜2 倍)。倍音が開いたり閉じたりする、FM のワブル・グロウルの主役。揺らす側の level と sustain が高いほどよく効く。0.5〜0.9。アルゴリズム 8 には揺らす側が無いので効かない。"
+    ),
+    mod_depth!(
+        "mod2_feedback",
+        "MOD2 → feedback",
+        "オペレーター 4 のフィードバックへ送る深さ(±1。0〜1 に収める)。開くときにざらつき・うなりが増える。"
+    ),
 ];
 
 pub static GRANULAR_SPECS: &[ParamSpec] = &[
@@ -2018,6 +2103,42 @@ pub static ADDITIVE_SPECS: &[ParamSpec] = &[
             例「hz|1800:6,2000:9,2200:6」は 2 kHz あたりを最大 9 dB 持ち上げる山、「idx|6:-12」は 7 番目を 12 dB 下げる。\
             周波数の山は山の中を周波数(対数)でつなぎ、外側は 2 半音かけて 0 に戻る。傾き・フォルマントなどで作った形に掛ける。空なら無し。",
     },
+    TONE_MOD1_RATE,
+    TONE_MOD1_HZ,
+    TONE_MOD1_SHAPE,
+    TONE_MOD1_POINTS,
+    TONE_MOD1_RETRIG,
+    TONE_MOD1_PHASE,
+    TONE_MOD1_PITCH,
+    TONE_MOD1_AMP,
+    mod_depth!(
+        "mod1_tilt",
+        "MOD1 → tilt",
+        "明るさの傾き(tilt)へ送る深さ(±1 で ±12dB/oct)。正で山が明るい。フィルタのように開いて閉じるワブル。0.3〜0.7。"
+    ),
+    mod_depth!(
+        "mod1_formant",
+        "MOD1 → formant",
+        "フォルマントの位置(formant_hz)へ送る深さ(±1 で ±2 オクターブ。200〜5000Hz に収める)。母音がしゃべるように動く(ワウワウ・ヨイヨイ)。formant_db を 12 以上にしておく(0 だと効かない)。0.3〜0.6。"
+    ),
+    TONE_MOD2_RATE,
+    TONE_MOD2_HZ,
+    TONE_MOD2_SHAPE,
+    TONE_MOD2_POINTS,
+    TONE_MOD2_RETRIG,
+    TONE_MOD2_PHASE,
+    TONE_MOD2_PITCH,
+    TONE_MOD2_AMP,
+    mod_depth!(
+        "mod2_tilt",
+        "MOD2 → tilt",
+        "明るさの傾き(tilt)へ送る深さ(±1 で ±12dB/oct)。正で山が明るい。フィルタのように開いて閉じるワブル。0.3〜0.7。"
+    ),
+    mod_depth!(
+        "mod2_formant",
+        "MOD2 → formant",
+        "フォルマントの位置(formant_hz)へ送る深さ(±1 で ±2 オクターブ。200〜5000Hz に収める)。母音がしゃべるように動く(ワウワウ・ヨイヨイ)。formant_db を 12 以上にしておく(0 だと効かない)。0.3〜0.6。"
+    ),
 ];
 
 pub static SAMPLER_SPECS: &[ParamSpec] = &[
@@ -2701,7 +2822,7 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             description: "FM シンセ(2 オペレーター + フィードバック)。エレピ(ratio 1、index 3、\
                 index_decay 0.3)、ベル・鐘(ratio 3.5 など非整数、sustain 0、長い release)、\
                 マレット・木琴(短い decay)、FM ベース(ratio 1、feedback 0.5)など、\
-                減算式(subtractive)では出ない金属的・打鍵的な音色に使う。",
+                減算式(subtractive)では出ない金属的・打鍵的な音色に使う。mod1_index で FM のワブル・グロウルになる。",
             params: FM_SPECS,
             articulations: FM_ARTS,
         },
@@ -2711,7 +2832,7 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
                 エンベロープ)。2 オペレーターの fm より作り込める: DX のエレピ(既定。アルゴリズム 5、OP4 の比 14 で\
                 金属的なアタック)、ベル(非整数比・sustain 0・長い release)、ブラス(アルゴリズム 1〜2、\
                 モジュレーターの attack を遅く)、オルガン(アルゴリズム 8、比 0.5・1・2・3、sustain 1)、\
-                FM ベース(アルゴリズム 1、feedback 0.5)、マリンバ・木琴(アルゴリズム 7、短い decay)。",
+                FM ベース(アルゴリズム 1、feedback 0.5。mod1_index でワブル)、マリンバ・木琴(アルゴリズム 7、短い decay)。",
             params: FM4_SPECS,
             articulations: FM4_ARTS,
         },
@@ -2729,7 +2850,7 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             name: "additive",
             description: "加算合成(正弦波の部分音を最大 64 本足す)。倍音の並びを直接作る: 澄んだガラスのようなパッド\
                 (tilt -12、wobble 0.2)、オルガン(odd_even・sustain 1)、クラリネット風(odd_even -1)、\
-                声・トーキング(formant_db 18、formant_hz をオートメーション)、ピアノ・エレピ(damping 0.4、\
+                声・トーキング(formant_db 18、mod1_formant で揺らすか formant_hz をオートメーション)、ピアノ・エレピ(damping 0.4、\
                 inharmonic 0.3)、ベル(inharmonic 0.9、sustain 0)。部分音が多いほど重い。",
             params: ADDITIVE_SPECS,
             articulations: ADDITIVE_ARTS,
@@ -3032,7 +3153,7 @@ impl crate::InstrumentParams {
             },
             I::Fm(p) => match name {
                 "ratio" => p.ratio = value.clamp(0.5, 16.0),
-                "index" => p.index = value.clamp(0.0, 12.0),
+                "index" => p.index = value.clamp(0.0, crate::fm::MAX_INDEX),
                 "index_decay" => p.index_decay = value.clamp(0.005, 4.0),
                 "index_sustain" => p.index_sustain = value.clamp(0.0, 1.0),
                 "feedback" => p.feedback = value.clamp(0.0, 1.0),
@@ -3041,7 +3162,9 @@ impl crate::InstrumentParams {
                 "sustain" => p.sustain = value.clamp(0.0, 1.0),
                 "release" => p.release = value.clamp(0.01, 6.0),
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
-                _ => return false,
+                _ => {
+                    return set_mod_continuous(&mut p.mods, &crate::fm::MOD_DEST_NAMES, name, value)
+                }
             },
             I::Fm4(p) => {
                 // op1_level などはオペレーターの番号と項目に分けて
@@ -3067,14 +3190,21 @@ impl crate::InstrumentParams {
                         "release" => p.release = value.clamp(0.01, 8.0),
                         "vel_bright" => p.vel_bright = value.clamp(0.0, 1.0),
                         "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
-                        _ => return false,
+                        _ => {
+                            return set_mod_continuous(
+                                &mut p.mods,
+                                &crate::fm4::MOD_DEST_NAMES,
+                                name,
+                                value,
+                            )
+                        }
                     }
                 }
             }
             I::Additive(p) => match name {
-                "tilt" => p.tilt = value.clamp(-24.0, 3.0),
+                "tilt" => p.tilt = value.clamp(TILT_RANGE.0, TILT_RANGE.1),
                 "odd_even" => p.odd_even = value.clamp(-1.0, 1.0),
-                "formant_hz" => p.formant_hz = value.clamp(200.0, 5000.0),
+                "formant_hz" => p.formant_hz = value.clamp(FORMANT_HZ_RANGE.0, FORMANT_HZ_RANGE.1),
                 "formant_db" => p.formant_db = value.clamp(0.0, 24.0),
                 "formant_width" => p.formant_width = value.clamp(0.1, 2.0),
                 "damping" => p.damping = value.clamp(0.0, 1.0),
@@ -3085,7 +3215,14 @@ impl crate::InstrumentParams {
                 "sustain" => p.sustain = value.clamp(0.0, 1.0),
                 "release" => p.release = value.clamp(0.01, 10.0),
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
-                _ => return false,
+                _ => {
+                    return set_mod_continuous(
+                        &mut p.mods,
+                        &crate::additive::MOD_DEST_NAMES,
+                        name,
+                        value,
+                    )
+                }
             },
             I::Granular(p) => match name {
                 "position" => p.position = value.clamp(0.0, 1.0),
@@ -3153,13 +3290,18 @@ fn bake_tone(map: &ParamMap, s: &[ParamSpec]) -> crate::tone::ToneParams {
         filter_decay: get_f32(map, s, "filter_decay").clamp(0.0, 5.0),
         filter_sustain: get_f32(map, s, "filter_sustain").clamp(0.0, 1.0),
         lfo: [lfo(1), lfo(2)],
-        mods: [bake_mod(map, s, 1), bake_mod(map, s, 2)],
+        mods: bake_mods(map, s, &crate::tone::MOD_DEST_NAMES),
     }
 }
 
+/// 声ごとのモジュレーター 2 本を焼き込む(`dests` はその音源の行き先の名前)
+fn bake_mods(map: &ParamMap, s: &[ParamSpec], dests: &[&str]) -> [crate::tone::ModParams; 2] {
+    [bake_mod(map, s, dests, 1), bake_mod(map, s, dests, 2)]
+}
+
 /// 声ごとのモジュレーター `k`(1 か 2)を焼き込む
-fn bake_mod(map: &ParamMap, s: &[ParamSpec], k: u8) -> crate::tone::ModParams {
-    use crate::tone::{ModParams, ModRetrig, MOD_DEST_NAMES};
+fn bake_mod(map: &ParamMap, s: &[ParamSpec], dests: &[&str], k: u8) -> crate::tone::ModParams {
+    use crate::tone::{ModParams, ModRetrig};
     let key = |name: &str| format!("mod{k}_{name}");
     let mut m = ModParams {
         rate: get_f32(map, s, &key("rate")).clamp(1.0 / 32.0, 32.0),
@@ -3172,7 +3314,7 @@ fn bake_mod(map: &ParamMap, s: &[ParamSpec], k: u8) -> crate::tone::ModParams {
         phase: get_f32(map, s, &key("phase")).clamp(0.0, 1.0),
         ..ModParams::default()
     };
-    for (i, d) in MOD_DEST_NAMES.iter().enumerate() {
+    for (i, d) in dests.iter().enumerate() {
         m.depth[i] = get_f32(map, s, &key(d)).clamp(-1.0, 1.0);
     }
     let shape = get_enum(map, s, &key("shape")).to_owned();
@@ -3208,7 +3350,7 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
             let s = FM_SPECS;
             let p = FmParams {
                 ratio: get_f32(map, s, "ratio").clamp(0.5, 16.0),
-                index: get_f32(map, s, "index").clamp(0.0, 12.0),
+                index: get_f32(map, s, "index").clamp(0.0, crate::fm::MAX_INDEX),
                 index_decay: get_f32(map, s, "index_decay").clamp(0.005, 4.0),
                 index_sustain: get_f32(map, s, "index_sustain").clamp(0.0, 1.0),
                 feedback: get_f32(map, s, "feedback").clamp(0.0, 1.0),
@@ -3217,6 +3359,7 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
                 sustain: get_f32(map, s, "sustain").clamp(0.0, 1.0),
                 release: get_f32(map, s, "release").clamp(0.01, 6.0),
                 gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 6.0)),
+                mods: bake_mods(map, s, &crate::fm::MOD_DEST_NAMES),
             };
             (InstrumentKind::Fm, InstrumentParams::Fm(p))
         }
@@ -3241,6 +3384,7 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
                 release: get_f32(map, s, "release").clamp(0.01, 8.0),
                 vel_bright: get_f32(map, s, "vel_bright").clamp(0.0, 1.0),
                 gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 6.0)),
+                mods: bake_mods(map, s, &crate::fm4::MOD_DEST_NAMES),
             };
             (InstrumentKind::Fm4, InstrumentParams::Fm4(p))
         }
@@ -3248,9 +3392,10 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
             let s = ADDITIVE_SPECS;
             let p = crate::additive::AdditiveParams {
                 partials: get_f32(map, s, "partials").round().clamp(8.0, 64.0) as u8,
-                tilt: get_f32(map, s, "tilt").clamp(-24.0, 3.0),
+                tilt: get_f32(map, s, "tilt").clamp(TILT_RANGE.0, TILT_RANGE.1),
                 odd_even: get_f32(map, s, "odd_even").clamp(-1.0, 1.0),
-                formant_hz: get_f32(map, s, "formant_hz").clamp(200.0, 5000.0),
+                formant_hz: get_f32(map, s, "formant_hz")
+                    .clamp(FORMANT_HZ_RANGE.0, FORMANT_HZ_RANGE.1),
                 formant_db: get_f32(map, s, "formant_db").clamp(0.0, 24.0),
                 formant_width: get_f32(map, s, "formant_width").clamp(0.1, 2.0),
                 damping: get_f32(map, s, "damping").clamp(0.0, 1.0),
@@ -3262,6 +3407,7 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
                 release: get_f32(map, s, "release").clamp(0.01, 10.0),
                 gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 6.0)),
                 edits: crate::additive::PartialEdits::parse(get_enum(map, s, "partial_edits")),
+                mods: bake_mods(map, s, &crate::additive::MOD_DEST_NAMES),
             };
             (InstrumentKind::Additive, InstrumentParams::Additive(p))
         }

@@ -96,6 +96,44 @@ fn no_effect_touches_the_heap_while_processing() {
     }
 }
 
+/// 声ごとのモジュレーターを 2 本とも全部の行き先へ掛け、鳴っている途中でつまみも動かす
+#[test]
+fn voice_modulators_never_touch_the_heap() {
+    use glaux_core::{Device, ParamValue};
+    use glaux_dsp::tone::mod_dests;
+    let (mut mid, mut side) = ([0.0f32; 128], [0.0f32; 128]);
+    for name in ["subtractive", "wavetable", "fm", "fm4", "additive"] {
+        let mut d = Device::builtin(name);
+        for k in 1..=2 {
+            for dest in mod_dests(name).unwrap() {
+                d.params
+                    .insert(format!("mod{k}_{dest}"), ParamValue::Float(0.4));
+            }
+        }
+        for (key, shape) in [("mod1_shape", "yoi"), ("mod2_shape", "random")] {
+            d.params.insert(key.into(), ParamValue::Enum(shape.into()));
+        }
+        let mut p = glaux_dsp::bake_instrument(Some(&d)).1;
+        let n = heap_uses(|| {
+            let mut v = glaux_dsp::VoiceState::start_variant(
+                &p,
+                110.0,
+                45,
+                0.9,
+                Default::default(),
+                common::SR,
+                7,
+            );
+            for k in 0..200 {
+                assert!(p.set_continuous("mod1_rate", (k % 9) as f32));
+                assert!(p.set_continuous("mod2_pitch", (k % 3) as f32 * 0.1));
+                v.render_block(&p, &mut mid, &mut side, false);
+            }
+        });
+        assert_eq!(n, 0, "{name}");
+    }
+}
+
 /// 全音源: 鳴らし始めから、まとめて作り、離して、捨てるまで
 #[test]
 fn no_instrument_touches_the_heap_while_sounding() {

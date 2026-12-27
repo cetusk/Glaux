@@ -1,18 +1,25 @@
 //! 声ごとのモジュレーター: 描き出した音の揺れが、テンポと速さのオートメーションに合う
 use glaux_core::*;
 
-/// 1 音(A5。1ms の窓で音量を測れる高さ)を 4 小節伸ばす subtractive。mod1 で音量を矩形に揺らす
 fn project(rate: f64, lane: Option<Vec<(u64, f64)>>, bpm: f64) -> Project {
+    project_of("subtractive", rate, lane, bpm)
+}
+
+/// 1 音(A5。1ms の窓で音量を測れる高さ)を 4 小節伸ばす。mod1 で音量を矩形に揺らす
+fn project_of(inst: &str, rate: f64, lane: Option<Vec<(u64, f64)>>, bpm: f64) -> Project {
     let mut p = Project::new("w");
     p.tempo_map = TempoMap::new(vec![TempoEvent { tick: Tick(0), bpm }]).unwrap();
     let mut t = Track::new(TrackId::new(), "B", TrackKind::Midi);
-    let mut d = Device::builtin("subtractive");
+    let mut d = Device::builtin(inst);
     for (k, v) in [
         ("sustain", 1.0),
         ("mod1_rate", rate),
         ("mod1_amp", 1.0),
         ("attack", 0.001),
         ("release", 0.01),
+        // fm4 はオペレーターごと(ほかの音源は知らないつまみとして読み飛ばす)
+        ("op1_sustain", 1.0),
+        ("op3_sustain", 1.0),
     ] {
         d.params.insert(k.into(), ParamValue::Float(v));
     }
@@ -94,4 +101,26 @@ fn wobble_period_follows_tempo_and_rate_lane() {
     let fast = gate_intervals(&out, 2100, 3900);
     assert!(slow.iter().all(|d| d.abs_diff(500) <= 4), "{slow:?}");
     assert!(fast.iter().all(|d| d.abs_diff(125) <= 3), "{fast:?}");
+}
+
+/// FM・加算合成でも、テンポと速さのオートメーションに合う
+#[test]
+fn fm_and_additive_wobble_in_time_too() {
+    let bank = glaux_engine::SampleBank::default();
+    for inst in ["fm", "fm4", "additive"] {
+        let lane = Some(vec![(0, 1.0), (3840, 4.0)]);
+        let p = project_of(inst, 2.0, lane, 150.0);
+        let out = glaux_engine::export::render_project(&p, 48_000.0, &bank).unwrap();
+        // 1 小節目は 1/4(400ms)、2 小節目から 1/16(100ms)
+        let slow = gate_intervals(&out, 50, 1550);
+        let fast = gate_intervals(&out, 1700, 3100);
+        assert!(
+            slow.len() >= 2 && slow.iter().all(|d| d.abs_diff(400) <= 4),
+            "{inst}: {slow:?}"
+        );
+        assert!(
+            fast.len() >= 8 && fast.iter().all(|d| d.abs_diff(100) <= 3),
+            "{inst}: {fast:?}"
+        );
+    }
 }

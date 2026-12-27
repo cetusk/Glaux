@@ -31,6 +31,8 @@ pub enum InstrumentKind {
 /// トラックごとに焼き込まれたパラメータ。
 /// Sampler は波形の `Arc` を持つため Copy ではない(clone は参照カウントのみで
 /// アロケーションしないので、オーディオスレッドでも安全)。
+/// 大きい種類も Box に入れない(オーディオスレッドで写して、オートメーションの値を当てるため)。
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum InstrumentParams {
     Subtractive(SubtractiveParams),
@@ -355,6 +357,23 @@ impl VoiceState {
             )),
             // 加算は部分音の揺らぎ(wobble)の種に使う
             InstrumentParams::Additive(p) => VoiceState::Additive(AdditiveVoice::start_seeded(
+                p,
+                freq,
+                vel,
+                articulation,
+                sample_rate,
+                variant,
+            )),
+            // FM は声ごとのモジュレーターの乱数の形の種に使う
+            InstrumentParams::Fm(p) => VoiceState::Fm(FmVoice::start_seeded(
+                p,
+                freq,
+                vel,
+                articulation,
+                sample_rate,
+                variant,
+            )),
+            InstrumentParams::Fm4(p) => VoiceState::Fm4(Fm4Voice::start_seeded(
                 p,
                 freq,
                 vel,

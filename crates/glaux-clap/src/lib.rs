@@ -18,6 +18,8 @@ mod presets;
 mod scan;
 mod scan_cache;
 mod vst3host;
+mod vst3param;
+mod vstpreset;
 #[cfg(windows)]
 mod window;
 #[cfg(target_os = "linux")]

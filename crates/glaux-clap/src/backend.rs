@@ -129,7 +129,7 @@ impl ClapPlugin {
     pub fn can_load_presets(&self) -> bool {
         match &self.inner {
             Inner::Clap(p) => p.can_load_presets(),
-            Inner::Vst3(_) => false,
+            Inner::Vst3(p) => p.can_load_presets(),
         }
     }
 
@@ -140,7 +140,7 @@ impl ClapPlugin {
     ) -> Result<(), ClapError> {
         match &mut self.inner {
             Inner::Clap(p) => p.load_preset_file(path, load_key),
-            Inner::Vst3(_) => Err(vst3_no_presets()),
+            Inner::Vst3(p) => p.load_preset_file(path),
         }
     }
 
@@ -151,7 +151,7 @@ impl ClapPlugin {
     ) -> Result<(), ClapError> {
         match &mut self.inner {
             Inner::Clap(p) => p.load_preset(location, load_key),
-            Inner::Vst3(_) => Err(vst3_no_presets()),
+            Inner::Vst3(p) => p.load_preset(location),
         }
     }
 
@@ -193,10 +193,6 @@ impl ClapPlugin {
     pub fn poll(&mut self) {
         each!(mut self, p => p.poll())
     }
-}
-
-fn vst3_no_presets() -> ClapError {
-    ClapError::State("VST3 のプリセットの読み込みにはまだ対応していません".into())
 }
 
 impl ClapProcessor {

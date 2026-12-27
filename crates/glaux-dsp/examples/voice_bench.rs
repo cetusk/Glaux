@@ -122,6 +122,51 @@ fn main() {
         with("fm4", &[("algorithm", 1.0), ("feedback", 0.5)]),
         60,
     );
+    // 声ごとのモジュレーター 2 本(行き先は音源ごと)
+    let wob = |name: &str, kv: &[(&str, f64)]| {
+        let mut d = with(name, &[("mod1_rate", 3.0), ("mod2_rate", 0.5)]);
+        for (k, v) in kv {
+            d.params.insert((*k).into(), ParamValue::Float(*v));
+        }
+        d.params
+            .insert("mod1_shape".into(), ParamValue::Enum("yoi".into()));
+        d
+    };
+    bench(
+        "fm ワブル",
+        wob(
+            "fm",
+            &[("mod1_index", 0.6), ("mod2_pitch", 0.05), ("mod2_amp", 0.3)],
+        ),
+        36,
+    );
+    bench(
+        "fm4 ワブル",
+        wob(
+            "fm4",
+            &[
+                ("mod1_index", 0.6),
+                ("mod1_feedback", 0.4),
+                ("mod2_pitch", 0.05),
+                ("mod2_amp", 0.3),
+            ],
+        ),
+        36,
+    );
+    bench(
+        "additive 32 ワブル",
+        wob(
+            "additive",
+            &[
+                ("formant_db", 12.0),
+                ("mod1_formant", 0.5),
+                ("mod1_tilt", 0.4),
+                ("mod2_pitch", 0.05),
+                ("mod2_amp", 0.3),
+            ],
+        ),
+        48,
+    );
     bench("additive 16", with("additive", &[("partials", 16.0)]), 48);
     bench("additive 32", with("additive", &[]), 48);
     bench("additive 64", with("additive", &[("partials", 64.0)]), 48);

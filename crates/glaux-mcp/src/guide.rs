@@ -327,9 +327,11 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   position か subtractive の cutoff を 1/8〜1/16 の sine、うねるパッド = cutoff を 2/1 の triangle、ランダムに動く音色 = random。プラグインのつまみは、受けるものなら画面の値を書き換えずに揺らす\n\
   (per_note: true で音ごとに頭から)。\n\
 - wavetable: position を LFO やオートメーションで動かすウォブルベース・うねるパッド・母音のような音・sync のギラついたリード。\n\
-- ワブル(subtractive・wavetable): 声ごとのモジュレーター mod1 / mod2 を使う。速さはテンポに合う拍あたりの回数(mod1_rate: 1/4 = 1、\n\
+- ワブル(subtractive・wavetable・fm・fm4・additive): 声ごとのモジュレーター mod1 / mod2 を使う。速さはテンポに合う拍あたりの回数(mod1_rate: 1/4 = 1、\n\
   1/8 = 2、1/8t = 3、1/16 = 4、1/16t = 6)、形 mod1_shape(wub・yoi・saw_down_curve・stairs・custom = mod1_points で描く)、\n\
   1 本から複数の行き先へ(mod1_cutoff・mod1_position・mod1_warp・mod1_pitch・mod1_res・mod1_drive・mod1_amp。−1〜1)。\n\
+  fm・fm4 は mod1_index(変調の深さ = 倍音の開閉が主役。金属的なグロウル。fm4 は mod1_feedback も)、additive は mod1_formant\n\
+  (母音がしゃべる。formant_db を 12 以上に)か mod1_tilt(明るさ)。どれも mod1_pitch・mod1_amp がある。\n\
   ワブルの表情は「速さのリズム」: write_wobble で拍ごとに速さを切り替える(例 [1/8, 1/8, 1/16t, 1/4]、区間ごとに pattern を変える)。\n\
   さらに、ノートを刻む・音程を跳ばす(オクターブ・5 度)・2 本目の mod を別の速さで変形やピッチに送る・ドロップの後半で形を替える、で単調にしない。\n\
   retrig: note は音ごとに揺れ直す(刻むワブル)、song は曲の拍に固定(長い音で速さを替えるとき)。\n\
@@ -635,8 +637,9 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   (LFO のテンポ同期・モジュレーション)も入っているので、動きのある音はまずプリセットから探す。\n\
 - CLAP のエフェクトも add_effect / add_master_effect に {type: \"clap\", plugin_id} で挿せる。つまみは list_params の effects\n\
   (path fx/<id>/clap:<番号>。最大 64 個なので filter で絞る)。プリセットの道具には fx_id を渡す。内蔵のエフェクトと混ぜてよく、チェーンの順に通る。\n\
-- VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値、\n\
-  プリセットの一覧・読み込みは未対応。get_project ではプラグインの状態(state)は省略表示になる。\n\
+- VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値。\n\
+  プリセットは標準の保存場所の .vstpreset を list_plugin_presets で一覧・load_plugin_preset で読む(プラグインが独自の形式で\n\
+  持つものは出ない)。get_project ではプラグインの状態(state)は省略表示になる。\n\
 - ピアノロールのピッチカーブもプラグインに届く。",
     ),
 ];

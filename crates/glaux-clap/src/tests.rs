@@ -687,7 +687,8 @@ fn vst3_instrument_scans_plays_and_restores_state() {
         info.name, info.id, info.features
     );
     assert!(crate::is_vst3_id(&info.id));
-    assert!(list_presets(&path, &info.id).unwrap().is_empty());
+    // 標準の保存場所のプリセット(ユーザーが置いていれば出る)
+    list_presets(&path, &info.id).expect("プリセットを調べられる");
 
     let mut plugin = ClapPlugin::new(&path, &info.id).expect("生成できる");
     assert!(plugin.is_vst3() && plugin.has_gui());
@@ -864,4 +865,81 @@ fn vst3_instrument_rests_in_silence_and_plays_again() {
     assert!((second / first - 1.0).abs() < 0.1, "{first} → {second}");
     assert!(resting < awake / 2, "{awake:?} → {resting:?}");
     plugin.deactivate(proc);
+}
+
+/// 変調は基準値を書き換えず、鳴らしながら保存した状態にも基準値が残る。プリセットのファイルも読み込める
+#[test]
+fn vst3_instrument_is_modulated_without_losing_its_values_and_loads_presets() {
+    let Some(path) = test_vst3("GLAUX_TEST_VST3") else {
+        eprintln!("GLAUX_TEST_VST3 が未設定のためスキップ");
+        return;
+    };
+    let info = describe(&path)
+        .expect("記述子を読める")
+        .into_iter()
+        .find(|p| p.is_instrument())
+        .expect("音源が入っている");
+    let mut plugin = ClapPlugin::new(&path, &info.id).expect("生成できる");
+    let id = plugin
+        .param_infos()
+        .iter()
+        .find(|p| p.modulatable && !p.hidden && !p.stepped)
+        .expect("変調できるつまみがある")
+        .id;
+    let mut proc = plugin.activate(48_000.0).expect("起動できる");
+    assert!(proc.can_modulate(id) && !proc.can_modulate_per_note(id));
+    let mut run = |plugin: &mut ClapPlugin, notes: &[NoteMsg]| {
+        proc.process(512, notes);
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            plugin.poll();
+            proc.process(512, &[]);
+        }
+    };
+    let set = |value| NoteMsg::Param { time: 0, id, value };
+    let modulate = |amount| NoteMsg::ParamMod {
+        time: 0,
+        id,
+        amount,
+        note: None,
+    };
+    let near = |p: &mut ClapPlugin, want: f64, what: &str| {
+        let v = p.param_values(&[id])[0].1;
+        assert!((v - want).abs() < 0.01, "{what}: {v}");
+    };
+    run(&mut plugin, &[set(0.4)]);
+    near(&mut plugin, 0.4, "オートメーション");
+    let state = plugin.save_state().unwrap();
+    run(&mut plugin, &[modulate(0.3)]);
+    near(&mut plugin, 0.4, "変調中");
+    let modulated = plugin.save_state().unwrap();
+    run(&mut plugin, &[set(0.2)]);
+    near(&mut plugin, 0.2, "変調中のオートメーション");
+    let mut fresh = ClapPlugin::new(&path, &info.id).unwrap();
+    fresh.load_state(&modulated).unwrap();
+    near(&mut fresh, 0.4, "変調中に保存した状態");
+
+    // 保存した状態の音声の部分を、プリセットのファイルにして読み込む
+    let comp = u32::from_le_bytes(state[4..8].try_into().unwrap()) as usize;
+    let raw: Vec<u8> = (0..16)
+        .map(|i| u8::from_str_radix(&info.id[5 + i * 2..7 + i * 2], 16).unwrap())
+        .collect();
+    let class = crate::vstpreset::class_id_text(&raw.try_into().unwrap(), cfg!(windows));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.vstpreset");
+    std::fs::write(
+        &file,
+        crate::vstpreset::build(&class, &[(b"Comp", &state[8..8 + comp])]),
+    )
+    .unwrap();
+    plugin.load_preset_file(&file, None).expect("読み込める");
+    run(&mut plugin, &[]);
+    near(&mut plugin, 0.4, "プリセット");
+    run(&mut plugin, &[modulate(0.0)]);
+    near(&mut plugin, 0.4, "変調を外した後");
+    plugin.deactivate(proc);
+    let last = plugin.save_state().unwrap();
+    let mut fresh = ClapPlugin::new(&path, &info.id).unwrap();
+    fresh.load_state(&last).unwrap();
+    near(&mut fresh, 0.4, "最後の状態");
 }

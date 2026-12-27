@@ -98,7 +98,7 @@ const ADD: any = {
     gain_db: d.gain,
     partial_edits: ADD.editsString(d),
   }),
-  staticParams: { wobble: 0 },
+  staticParams: { wobble: 0, mod1_tilt: 0, mod2_tilt: 0, mod1_formant: 0, mod2_formant: 0 },
   /** 手で描いた山 → partial_edits。山が無くても「何番目」に切り替えてあれば残す(取り消しで一緒に戻るように) */
   editsString(d: Data) {
     if (!d.edits.length && d.drawTo === "hz") return "";

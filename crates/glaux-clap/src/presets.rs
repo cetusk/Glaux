@@ -1,4 +1,5 @@
-//! プラグインのプリセット(音色の保存データ)の一覧。CLAP の preset-discovery を使う。
+//! プラグインのプリセット(音色の保存データ)の一覧。CLAP は preset-discovery、VST3 は標準の保存場所の
+//! `.vstpreset`([`crate::vstpreset`])を使う。
 //!
 //! プラグインが「プリセットの置き場所(フォルダ)」と「ファイルの種類(拡張子)」を宣言し、
 //! ホストがフォルダをたどってファイルごとにメタデータ(名前・作者など)を問い合わせる。
@@ -190,7 +191,7 @@ impl Receiver<'_> {
 }
 
 /// フォルダを再帰的にたどって、指定の拡張子のファイルを集める(深さ・数に上限)。
-fn crawl(dir: &Path, exts: &[String], depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn crawl(dir: &Path, exts: &[String], depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 8 || out.len() >= 20_000 {
         return;
     }
@@ -213,14 +214,13 @@ fn crawl(dir: &Path, exts: &[String], depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 /// `plugin_path` の `.clap` に入っている `plugin_id` のプラグインのプリセット一覧。
-/// プリセットの一覧に対応していなければ空。
+/// プリセットの一覧に対応していなければ空。VST3 はプラグインを読み込まず、保存場所のファイルを調べる。
 pub fn list_presets(
     plugin_path: &Path,
     plugin_id: &str,
 ) -> Result<Vec<PresetEntry>, crate::ClapError> {
-    // VST3 のプリセット(.vstpreset)はまだ扱わない
     if crate::is_vst3_id(plugin_id) {
-        return Ok(vec![]);
+        return Ok(crate::vst3host::list_presets(plugin_id));
     }
     let entry = crate::load_entry(plugin_path)?;
     let Some(factory) = entry.get_factory::<PresetDiscoveryFactory>() else {

@@ -5,15 +5,26 @@
 //! 整数比は楽器らしい倍音、非整数比(例 3.5、1.41)は金属的・鐘のような非調和な響きになる。
 //! 減算式(subtractive)では作れない音色の担当。
 //!
+//! 声ごとのモジュレーター(mod1 / mod2。[`crate::tone`])で音程・音量・変調の深さを揺らせる。変調の深さを
+//! 揺らすと倍音が開いたり閉じたりして、FM のワブル・グロウルになる。深さが全部 0 なら計算ごと省く。
+//!
 //! 変調が深いと側帯波がナイキストを超えて折り返すので、発振は 2 倍のレートで回して戻す(ハーフバンド)。
 //!
 //! RT セーフ: 値型のみでアロケーションなし。
 
 use crate::sine::{frac, sin};
+use crate::tone::{mod_amp, mods_active, ModParams, ModVoice, Ramp, MOD_CTRL};
 use glaux_core::Articulation;
 
 /// まとめて作る長さ(サンプル)
 const PIECE: usize = 32;
+
+/// 声ごとのモジュレーターの行き先(つまみの名前は `mod1_<行き先>`)
+pub const MOD_DEST_NAMES: [&str; 3] = ["pitch", "amp", "index"];
+/// 変調の深さ(index)の上限
+pub const MAX_INDEX: f32 = 12.0;
+/// 深さ 1 で変調の深さが動く幅(index の単位)
+const MOD_INDEX_SPAN: f32 = 6.0;
 
 /// 焼き込み済みパラメータ(1 トラック分)。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +45,8 @@ pub struct FmParams {
     pub release: f32,
     /// リニアゲイン(dB から変換済み)
     pub gain: f32,
+    /// 声ごとのモジュレーター([`MOD_DEST_NAMES`]。深さが全部 0 なら掛からない)
+    pub mods: [ModParams; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +69,14 @@ pub struct FmVoice {
     /// 2 倍のレートから戻すハーフバンド
     hb: crate::oversample::Halfband,
     sample_rate: f32,
+    mods: ModVoice,
+    /// 揺れを次に求め直すまでの残り(サンプル)と、もう求めたか
+    mod_left: u32,
+    mod_started: bool,
+    /// 今の揺れ: 音程の倍率・音量の倍率・変調の深さに足す分
+    mod_pitch: f32,
+    mod_amp: Ramp,
+    mod_index: Ramp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,11 +88,23 @@ enum Stage {
 
 impl FmVoice {
     pub fn start(
-        _p: &FmParams,
+        p: &FmParams,
         freq: f32,
         vel: f32,
         articulation: Articulation,
         sample_rate: f32,
+    ) -> Self {
+        Self::start_seeded(p, freq, vel, articulation, sample_rate, freq.to_bits())
+    }
+
+    /// モジュレーターの乱数の形の種を渡して鳴らす
+    pub fn start_seeded(
+        p: &FmParams,
+        freq: f32,
+        vel: f32,
+        articulation: Articulation,
+        sample_rate: f32,
+        seed: u32,
     ) -> Self {
         let (vel, decay_mul) = match articulation {
             Articulation::Accent => ((vel * 1.3).min(1.0), 1.0),
@@ -79,6 +112,8 @@ impl FmVoice {
             Articulation::PalmMute => (vel, 0.25),
             _ => (vel, 1.0),
         };
+        let mut mods = ModVoice::new(seed);
+        mods.start(&p.mods);
         FmVoice {
             freq,
             car_phase: 0.0,
@@ -93,6 +128,12 @@ impl FmVoice {
             expr: crate::expr::PitchExpr::new(articulation, sample_rate),
             hb: Default::default(),
             sample_rate,
+            mods,
+            mod_left: 0,
+            mod_started: false,
+            mod_pitch: 1.0,
+            mod_amp: Ramp::new(1.0),
+            mod_index: Ramp::new(0.0),
         }
     }
 
@@ -127,14 +168,64 @@ impl FmVoice {
     /// `out` をまとめて作る(`stop` なら鳴り終わる手前で止める)。返り値は作ったサンプル数
     pub fn render_block(&mut self, p: &FmParams, out: &mut [f32], stop: bool) -> usize {
         let mut done = 0;
-        for part in out.chunks_mut(PIECE) {
-            let n = self.piece(p, part, stop);
+        if !mods_active(&p.mods) {
+            for part in out.chunks_mut(PIECE) {
+                let n = self.piece::<false>(p, part, stop);
+                done += n;
+                if n < part.len() {
+                    break;
+                }
+            }
+            // 揺れは掛かっていないが、曲の位置は進める(途中で掛け始めても拍に合うように)
+            let mut n = done as u32;
+            while n > 0 {
+                self.refresh_mods(p);
+                let k = n.min(self.mod_left);
+                self.mod_left -= k;
+                n -= k;
+            }
+            return done;
+        }
+        // 揺れを求め直すまでの間をまとめて作る
+        while done < out.len() {
+            if stop && self.finished() {
+                break;
+            }
+            self.refresh_mods(p);
+            let want = (self.mod_left as usize).min(PIECE).min(out.len() - done);
+            let n = self.piece::<true>(p, &mut out[done..done + want], stop);
+            self.mod_left -= n as u32;
             done += n;
-            if n < part.len() {
+            if n < want {
                 break;
             }
         }
         done
+    }
+
+    /// 区間([`MOD_CTRL`] サンプル)の頭なら、揺れを求め直す
+    #[inline]
+    fn refresh_mods(&mut self, p: &FmParams) {
+        if self.mod_left > 0 {
+            return;
+        }
+        self.mod_left = MOD_CTRL;
+        let (mut semi, mut amp, mut index) = (0.0f32, 1.0f32, 0.0f32);
+        let dt = MOD_CTRL as f32 / self.sample_rate;
+        self.mods.advance(&p.mods, dt, |v, d| {
+            semi += v * d[0] * 12.0;
+            amp *= mod_amp(v, d[1]);
+            index += v * d[2] * MOD_INDEX_SPAN;
+        });
+        self.mod_pitch = if semi == 0.0 {
+            1.0
+        } else {
+            2f32.powf(semi / 12.0)
+        };
+        let first = !self.mod_started;
+        self.mod_amp.aim(amp, first);
+        self.mod_index.aim(index, first);
+        self.mod_started = true;
     }
 
     /// 1 サンプル作る([`Self::render_block`] の 1 サンプル版)
@@ -145,9 +236,12 @@ impl FmVoice {
     }
 
     /// [`PIECE`] サンプルまでをまとめて作る。包絡 → 位相 → モジュレーター → キャリア → 戻すフィルタの順に、
-    /// それぞれを通しで計算する(前のサンプルを待つのは包絡・位相・フィルタだけで、重い正弦はベクトル化される)
-    fn piece(&mut self, p: &FmParams, out: &mut [f32], stop: bool) -> usize {
+    /// それぞれを通しで計算する(前のサンプルを待つのは包絡・位相・フィルタだけで、重い正弦はベクトル化される)。
+    /// `MOD` は声ごとのモジュレーターを掛けるか(掛けないなら、その分の計算はコードごと消える)
+    fn piece<const MOD: bool>(&mut self, p: &FmParams, out: &mut [f32], stop: bool) -> usize {
         let sr = self.sample_rate;
+        // 揺れの区間の中の位置(掛けないときは使わない)
+        let at = MOD_CTRL.saturating_sub(self.mod_left);
         // ---- 包絡。「その時間でほぼ消える(-60dB)」係数は、つまみが変わらない間は同じ ----
         let attack = 1.0 / (p.attack.max(0.0005) * sr);
         let decay = (6.9 / ((p.decay * self.decay_mul).max(0.005) * sr)).min(1.0);
@@ -175,8 +269,15 @@ impl FmVoice {
                 Stage::Release => self.amp_env -= self.amp_env * release,
             }
             self.mod_env += (p.index_sustain - self.mod_env) * mcoef;
-            *amp = self.amp_env;
-            *index = p.index * self.mod_env * self.index_scale;
+            if MOD {
+                let i = at + k as u32;
+                *amp = self.amp_env * self.mod_amp.at(i);
+                *index = (p.index * self.mod_env + self.mod_index.at(i)).clamp(0.0, MAX_INDEX)
+                    * self.index_scale;
+            } else {
+                *amp = self.amp_env;
+                *index = p.index * self.mod_env * self.index_scale;
+            }
         }
 
         // ---- 位相。発振は 2 倍のレートで回す(深い変調の折り返しを抑える) ----
@@ -186,7 +287,12 @@ impl FmVoice {
         let mut modu = [0.0f32; PIECE * 2];
         let (mut cp, mut mp) = (self.car_phase, self.mod_phase);
         let bent = self.expr.is_active();
-        let mut f = self.freq;
+        let base = if MOD {
+            self.freq * self.mod_pitch
+        } else {
+            self.freq
+        };
+        let mut f = base;
         let (mut ci, mut mi) = (f / rate, f * p.ratio / rate);
         for (c, m) in car
             .chunks_exact_mut(2)
@@ -194,7 +300,7 @@ impl FmVoice {
             .take(n)
         {
             if bent {
-                f = self.freq * self.expr.next_ratio(sr);
+                f = base * self.expr.next_ratio(sr);
                 (ci, mi) = (f / rate, f * p.ratio / rate);
             }
             for (c, m) in c.iter_mut().zip(m) {
@@ -257,6 +363,7 @@ mod tests {
             sustain: 0.5,
             release: 0.2,
             gain: 0.5,
+            mods: Default::default(),
         }
     }
 

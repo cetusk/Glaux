@@ -749,7 +749,7 @@ pub struct LoadEffectPresetParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WriteWobbleParams {
-    /// トラック ID。音源が subtractive か wavetable のトラック
+    /// トラック ID。音源が subtractive / wavetable / fm / fm4 / additive のトラック
     pub track_id: String,
     /// 始まり。"小節" か "小節:拍"(1 始まり)
     pub start: String,
@@ -773,8 +773,9 @@ pub struct WriteWobbleParams {
     /// note(音の頭で揺れ直す)か song(曲の拍に固定)。既定 song(速さを拍ごとに替えても拍に合う)
     #[serde(default)]
     pub retrig: Option<String>,
-    /// 行き先ごとの深さ(−1〜1)。例 {"cutoff": 0.6, "position": 0.5}。行き先: pitch / cutoff / res / amp / pan / position / warp / drive。
-    /// 省略で今のまま(どれも 0 なら揺れないので、初めて使うときは指定する)
+    /// 行き先ごとの深さ(−1〜1)。例 {"cutoff": 0.6, "position": 0.5}。行き先: subtractive・wavetable は pitch / cutoff / res / amp /
+    /// pan / position / warp / drive、fm は pitch / amp / index、fm4 はそれと feedback、additive は pitch / amp / tilt / formant。
+    /// 省略で今のまま。どれも 0 なら主役の行き先(cutoff・index・tilt か formant)に 0.6
     #[serde(default)]
     pub depths: Option<serde_json::Map<String, Value>>,
     /// ベースのノートも書く: 音の並び(音名 "F1" か MIDI 番号。"." は前の音を伸ばす、"-" は休み)。note_beats ごとに 1 つ、足りなければ繰り返す
@@ -6241,7 +6242,7 @@ impl GlauxServer {
 
     #[tool(
         description = "インストール済みの CLAP / VST3 プラグインを一覧する(VST3 は plugin_id が \"vst3:<クラス ID>\"。使い方は CLAP \
-        と同じで type も \"clap\"。値は 0〜1 の正規化値で、プリセットは未対応)。音源(instrument: true)は set_device \
+        と同じで type も \"clap\"。値は 0〜1 の正規化値)。音源(instrument: true)は set_device \
         {track, device: {type: \"clap\", plugin_id}}、エフェクト(effect: true)は add_effect / add_master_effect の \
         effect に {type: \"clap\", plugin_id}。音源を差し替えるときは state を付けない。つまみは list_params、使い方は \
         get_guide clap。"
@@ -14913,8 +14914,8 @@ impl GlauxServer {
     #[tool(
         description = "ワブルベースの「速さのリズム」を書く: モジュレーター(mod1 / mod2)の速さを step_beats ごとに pattern \
         の順で切り替える(例 [\"1/8\", \"1/8\", \"1/16t\", \"1/4\"])。揺れの形・retrig・行き先ごとの深さ(depths)\
-        も一緒に設定でき、pitches を渡すとベースのノートも書く。区間の後は元の速さに戻す。音源は subtractive か \
-        wavetable。区間ごとに pattern を変えて呼ぶ。作り込み方は get_guide instruments。"
+        も一緒に設定でき、pitches を渡すとベースのノートも書く。区間の後は元の速さに戻す。音源は subtractive・wavetable・\
+        fm・fm4・additive。区間ごとに pattern を変えて呼ぶ。作り込み方は get_guide instruments。"
     )]
     async fn write_wobble(
         &self,
@@ -14930,17 +14931,16 @@ impl GlauxServer {
             .track(&tid)
             .ok_or_else(|| format!("トラックが見つかりません: {}", p.track_id))?;
         let inst = match track.device.as_ref().map(|d| &d.source) {
-            Some(glaux_core::PluginSource::Builtin { name }) if name == "subtractive" || name == "wavetable" => {
-                name.clone()
-            }
+            Some(glaux_core::PluginSource::Builtin { name }) => name.clone(),
             None => "subtractive".to_owned(),
-            _ => {
-                return Err(format!(
-                    "「{}」の音源は subtractive か wavetable にしてください(声ごとのモジュレーターはこの 2 つで使える)",
-                    track.name
-                ))
-            }
+            _ => String::new(),
         };
+        let dests = glaux_dsp::tone::mod_dests(&inst).ok_or_else(|| {
+            format!(
+                "「{}」の音源は subtractive・wavetable・fm・fm4・additive のどれかにしてください(声ごとのモジュレーターを持つ音源)",
+                track.name
+            )
+        })?;
         let k = p.modulator.unwrap_or(1);
         if !(1..=2).contains(&k) {
             return Err("mod は 1 か 2".to_owned());
@@ -15030,16 +15030,35 @@ impl GlauxServer {
             cmds.push(set(key("points"), ParamValue::Enum(pt.clone())));
         }
         for (d, v) in p.depths.iter().flatten() {
-            if !glaux_dsp::tone::MOD_DEST_NAMES.contains(&d.as_str()) {
+            if !dests.contains(&d.as_str()) {
                 return Err(format!(
-                    "depths の行き先は {} のどれか(got: {d})",
-                    glaux_dsp::tone::MOD_DEST_NAMES.join(" / ")
+                    "{inst} の depths の行き先は {} のどれか(got: {d})",
+                    dests.join(" / ")
                 ));
             }
             let x = v
                 .as_f64()
                 .ok_or_else(|| format!("depths.{d} は数(−1〜1)"))?;
             cmds.push(set(key(d), ParamValue::Float(x.clamp(-1.0, 1.0))));
+        }
+        // 行き先の指定が無く、どこへも送っていなければ、その音源の主役の行き先へ(速さだけ書いても音は揺れない)
+        let empty = glaux_core::ParamMap::new();
+        let now = track.device.as_ref().map_or(&empty, |d| &d.params);
+        let sends = |d: &&str| {
+            let name = key(d);
+            now.get(&name)
+                .and_then(ParamValue::as_f64)
+                .is_some_and(|x| x != 0.0)
+                || track
+                    .automation
+                    .iter()
+                    .any(|l| l.target == ParamPath::device(name.clone()) && !l.points.is_empty())
+        };
+        let default_dest = (p.depths.as_ref().is_none_or(|d| d.is_empty())
+            && !dests.iter().any(sends))
+        .then(|| crate::wobble::main_dest(&inst, now));
+        if let Some(d) = default_dest {
+            cmds.push(set(key(d), ParamValue::Float(crate::wobble::DEFAULT_DEPTH)));
         }
         cmds.push(Command::SetAutomationPoints {
             track: tid.clone(),
@@ -15098,6 +15117,9 @@ impl GlauxServer {
         let mut v = mutated_json(&m);
         v["entry_id"] = json!(entry_id);
         v["rate_points"] = json!(n_points);
+        if let Some(d) = default_dest {
+            v["default_depths"] = json!({ d: crate::wobble::DEFAULT_DEPTH });
+        }
         v["range_ticks"] = json!([start, end]);
         v["notes"] = json!(notes_written);
         Ok(JsonText(v))
