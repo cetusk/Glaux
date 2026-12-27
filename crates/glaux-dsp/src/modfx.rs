@@ -256,53 +256,84 @@ impl ModFxState {
 
     /// `buf` は flanger のディレイ([`FL_BUF`]。足りなければ flanger は素通し)
     pub fn process(&mut self, p: &ModFxParams, buf: &mut [f32], l: f32, r: f32) -> (f32, f32) {
-        let out = match *p {
+        let (mut l, mut r) = ([l], [r]);
+        self.process_block(p, buf, &mut l, &mut r);
+        (l[0], r[0])
+    }
+
+    /// 1 サンプルずつの処理 `f` を区間に通し、曲の位置を進める
+    #[inline(always)]
+    fn run(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        mut f: impl FnMut(&mut Self, f32, f32) -> (f32, f32),
+    ) {
+        for (l, r) in l.iter_mut().zip(r) {
+            (*l, *r) = f(self, *l, *r);
+            self.tick += self.tps;
+        }
+    }
+
+    /// 区間をまとめて処理する(種類の判定は 1 回だけ。[`Self::process`] は長さ 1 の区間)
+    pub fn process_block(
+        &mut self,
+        p: &ModFxParams,
+        buf: &mut [f32],
+        l: &mut [f32],
+        r: &mut [f32],
+    ) {
+        match *p {
             ModFxParams::Clipper {
                 drive,
                 mode,
                 ceiling,
                 mix,
             } => {
-                let drive = self.sm[0].next(drive, SMOOTH_K);
-                let mix = self.sm[1].next(mix, SMOOTH_K);
-                let f = |x: f32| {
-                    let y = x * drive / ceiling;
-                    let c = match mode {
-                        ClipMode::Soft => y.tanh(),
-                        ClipMode::Hard => y.clamp(-1.0, 1.0),
-                        // 1 を超えた分を折り返す(サイン折り返し)
-                        ClipMode::Fold => (y * std::f32::consts::FRAC_PI_2).sin(),
+                self.run(l, r, |st, l, r| {
+                    let drive = st.sm[0].next(drive, SMOOTH_K);
+                    let mix = st.sm[1].next(mix, SMOOTH_K);
+                    let f = |x: f32| {
+                        let y = x * drive / ceiling;
+                        let c = match mode {
+                            ClipMode::Soft => y.tanh(),
+                            ClipMode::Hard => y.clamp(-1.0, 1.0),
+                            // 1 を超えた分を折り返す(サイン折り返し)
+                            ClipMode::Fold => (y * std::f32::consts::FRAC_PI_2).sin(),
+                        };
+                        let c = c * ceiling;
+                        // 原音との混ぜ合わせも 2 倍のレートの中で(遅れをそろえる)
+                        x + (c - x) * mix
                     };
-                    let c = c * ceiling;
-                    // 原音との混ぜ合わせも 2 倍のレートの中で(遅れをそろえる)
-                    x + (c - x) * mix
-                };
-                // 潰した角の倍音が折り返さないよう、2 倍のレートで掛けて戻す
-                (self.os[0].run(l, f), self.os[1].run(r, f))
+                    // 潰した角の倍音が折り返さないよう、2 倍のレートで掛けて戻す
+                    (st.os[0].run(l, f), st.os[1].run(r, f))
+                })
             }
-            ModFxParams::Bitcrush { levels, hold, mix } => {
-                let mix = self.sm[0].next(mix, SMOOTH_K);
-                if self.hold_count == 0 {
+            ModFxParams::Bitcrush { levels, hold, mix } => self.run(l, r, |st, l, r| {
+                let mix = st.sm[0].next(mix, SMOOTH_K);
+                if st.hold_count == 0 {
                     let q = |x: f32| (x * levels).round() / levels;
-                    self.held = [q(l), q(r)];
+                    st.held = [q(l), q(r)];
                 }
-                self.hold_count = (self.hold_count + 1) % hold.max(1);
-                (l + (self.held[0] - l) * mix, r + (self.held[1] - r) * mix)
-            }
+                st.hold_count = (st.hold_count + 1) % hold.max(1);
+                (l + (st.held[0] - l) * mix, r + (st.held[1] - r) * mix)
+            }),
             ModFxParams::Tremolo {
                 rate,
                 depth,
                 shape,
                 stereo,
             } => {
-                let depth = self.sm[0].next(depth, SMOOTH_K);
-                let ph = self.lfo_phase(&rate);
-                let a = shape.at(ph);
-                // stereo 1 で左右が逆向き(オートパン)
-                let b = shape.at((ph + 0.5 * stereo).fract());
-                let gl = 1.0 - depth * 0.5 * (1.0 - a);
-                let gr = 1.0 - depth * 0.5 * (1.0 - b);
-                (l * gl, r * gr)
+                self.run(l, r, |st, l, r| {
+                    let depth = st.sm[0].next(depth, SMOOTH_K);
+                    let ph = st.lfo_phase(&rate);
+                    let a = shape.at(ph);
+                    // stereo 1 で左右が逆向き(オートパン)
+                    let b = shape.at((ph + 0.5 * stereo).fract());
+                    let gl = 1.0 - depth * 0.5 * (1.0 - a);
+                    let gr = 1.0 - depth * 0.5 * (1.0 - b);
+                    (l * gl, r * gr)
+                })
             }
             ModFxParams::Phaser {
                 rate,
@@ -313,24 +344,27 @@ impl ModFxState {
                 mix,
                 sr,
             } => {
-                let mix = self.sm[0].next(mix, SMOOTH_K);
-                let ph = self.lfo_phase(&rate);
-                // 中心から ±depth × 2 オクターブ
-                let fc = (center * (depth * 2.0 * (TAU * ph).sin()).exp2()).clamp(40.0, sr * 0.45);
-                let t = (std::f32::consts::PI * fc / sr).tan();
-                let a = (t - 1.0) / (t + 1.0);
-                let mut run = |ch: usize, x: f32| {
-                    let mut s = x + self.ph_fb[ch] * feedback;
-                    for k in 0..stages as usize {
-                        let y = a * s + self.ap_x[ch][k] - a * self.ap_y[ch][k];
-                        self.ap_x[ch][k] = s;
-                        self.ap_y[ch][k] = y;
-                        s = y;
-                    }
-                    self.ph_fb[ch] = s;
-                    x * (1.0 - mix * 0.5) + s * mix * 0.5
-                };
-                (run(0, l), run(1, r))
+                self.run(l, r, |st, l, r| {
+                    let mix = st.sm[0].next(mix, SMOOTH_K);
+                    let ph = st.lfo_phase(&rate);
+                    // 中心から ±depth × 2 オクターブ
+                    let fc =
+                        (center * (depth * 2.0 * (TAU * ph).sin()).exp2()).clamp(40.0, sr * 0.45);
+                    let t = (std::f32::consts::PI * fc / sr).tan();
+                    let a = (t - 1.0) / (t + 1.0);
+                    let mut run = |ch: usize, x: f32| {
+                        let mut s = x + st.ph_fb[ch] * feedback;
+                        for k in 0..stages as usize {
+                            let y = a * s + st.ap_x[ch][k] - a * st.ap_y[ch][k];
+                            st.ap_x[ch][k] = s;
+                            st.ap_y[ch][k] = y;
+                            s = y;
+                        }
+                        st.ph_fb[ch] = s;
+                        x * (1.0 - mix * 0.5) + s * mix * 0.5
+                    };
+                    (run(0, l), run(1, r))
+                })
             }
             ModFxParams::Flanger {
                 rate,
@@ -340,44 +374,49 @@ impl ModFxState {
                 mix,
             } => {
                 if buf.len() < FL_BUF {
-                    return (l, r);
+                    return;
                 }
-                let (fl, fr) = buf[..FL_BUF].split_at_mut(FL_LEN);
-                let fl = [fl, fr];
-                let mix = self.sm[0].next(mix, SMOOTH_K);
-                let ph = self.lfo_phase(&rate);
-                let idx = self.fl_idx;
-                let mut out = [0.0f32; 2];
-                for ((ch, x), buf) in [l, r].into_iter().enumerate().zip(fl) {
-                    // 左右で LFO を 90° ずらす
-                    let m = (TAU * (ph + 0.25 * ch as f32)).sin() * 0.5 + 0.5;
-                    let d = (base + depth * m).clamp(1.0, (FL_LEN - 2) as f32);
-                    let pos = idx as f32 + FL_LEN as f32 - d;
-                    let i0 = pos.floor() as usize & FL_MASK;
-                    let fr = pos.fract();
-                    let y = buf[i0] * (1.0 - fr) + buf[(i0 + 1) & FL_MASK] * fr;
-                    buf[idx] = x + y * feedback;
-                    out[ch] = x * (1.0 - mix * 0.5) + y * mix * 0.5;
-                }
-                self.fl_idx = (idx + 1) & FL_MASK;
-                (out[0], out[1])
+                let (line_l, line_r) = buf[..FL_BUF].split_at_mut(FL_LEN);
+                self.run(l, r, |st, l, r| {
+                    let mix = st.sm[0].next(mix, SMOOTH_K);
+                    let ph = st.lfo_phase(&rate);
+                    let idx = st.fl_idx;
+                    let mut out = [0.0f32; 2];
+                    for ((ch, x), buf) in [l, r]
+                        .into_iter()
+                        .enumerate()
+                        .zip([&mut *line_l, &mut *line_r])
+                    {
+                        // 左右で LFO を 90° ずらす
+                        let m = (TAU * (ph + 0.25 * ch as f32)).sin() * 0.5 + 0.5;
+                        let d = (base + depth * m).clamp(1.0, (FL_LEN - 2) as f32);
+                        let pos = idx as f32 + FL_LEN as f32 - d;
+                        let i0 = pos.floor() as usize & FL_MASK;
+                        let fr = pos.fract();
+                        let y = buf[i0] * (1.0 - fr) + buf[(i0 + 1) & FL_MASK] * fr;
+                        buf[idx] = x + y * feedback;
+                        out[ch] = x * (1.0 - mix * 0.5) + y * mix * 0.5;
+                    }
+                    st.fl_idx = (idx + 1) & FL_MASK;
+                    (out[0], out[1])
+                })
             }
             ModFxParams::TranceGate {
                 pattern,
                 step_ticks,
                 depth,
                 smooth,
-            } => {
+            } => self.run(l, r, |st, l, r| {
                 let on = if step_ticks > 0.0 {
-                    let step = (self.tick / step_ticks).floor() as i64;
+                    let step = (st.tick / step_ticks).floor() as i64;
                     pattern[step.rem_euclid(16) as usize]
                 } else {
                     true
                 };
                 let target = if on { 1.0 } else { 1.0 - depth };
-                self.gate += (target - self.gate) * smooth;
-                (l * self.gate, r * self.gate)
-            }
+                st.gate += (target - st.gate) * smooth;
+                (l * st.gate, r * st.gate)
+            }),
             ModFxParams::AutoFilter {
                 mode,
                 cutoff,
@@ -388,28 +427,27 @@ impl ModFxState {
                 env_amount,
                 sr,
             } => {
-                let cutoff = self.sm[0].next(cutoff, SMOOTH_K);
-                let ph = self.lfo_phase(&rate);
-                // 音量に追従(速く上がってゆっくり下がる)
-                let lvl = l.abs().max(r.abs());
-                let k = if lvl > self.env { 0.01 } else { 0.0005 };
-                self.env += (lvl - self.env) * k;
-                if self.coef_count == 0 || self.coeffs.is_none() {
-                    let oct = depth * shape.at(ph) + env_amount * self.env.min(1.0) * 2.0;
-                    let fc = (cutoff * oct.exp2()).clamp(30.0, sr * 0.45);
-                    let q = 0.5 + resonance * 9.5;
-                    self.coeffs = Some(match mode {
-                        FilterMode::Low => SvfCoeffs::low_pass_q(sr, fc, q),
-                        FilterMode::High => SvfCoeffs::high_pass_q(sr, fc, q),
-                        FilterMode::Band => SvfCoeffs::band_pass_q(sr, fc, q),
-                    });
-                }
-                self.coef_count = (self.coef_count + 1) % 16;
-                let c = self.coeffs.expect("上で作る");
-                (
-                    self.svf[0].process(&c, 1.0, l),
-                    self.svf[1].process(&c, 1.0, r),
-                )
+                self.run(l, r, |st, l, r| {
+                    let cutoff = st.sm[0].next(cutoff, SMOOTH_K);
+                    let ph = st.lfo_phase(&rate);
+                    // 音量に追従(速く上がってゆっくり下がる)
+                    let lvl = l.abs().max(r.abs());
+                    let k = if lvl > st.env { 0.01 } else { 0.0005 };
+                    st.env += (lvl - st.env) * k;
+                    if st.coef_count == 0 || st.coeffs.is_none() {
+                        let oct = depth * shape.at(ph) + env_amount * st.env.min(1.0) * 2.0;
+                        let fc = (cutoff * oct.exp2()).clamp(30.0, sr * 0.45);
+                        let q = 0.5 + resonance * 9.5;
+                        st.coeffs = Some(match mode {
+                            FilterMode::Low => SvfCoeffs::low_pass_q(sr, fc, q),
+                            FilterMode::High => SvfCoeffs::high_pass_q(sr, fc, q),
+                            FilterMode::Band => SvfCoeffs::band_pass_q(sr, fc, q),
+                        });
+                    }
+                    st.coef_count = (st.coef_count + 1) % 16;
+                    let c = st.coeffs.expect("上で作る");
+                    (st.svf[0].process(&c, 1.0, l), st.svf[1].process(&c, 1.0, r))
+                })
             }
             ModFxParams::VolumeShaper {
                 period_ticks,
@@ -417,31 +455,31 @@ impl ModFxState {
                 curve,
                 release,
             } => {
-                let depth = self.sm[0].next(depth, SMOOTH_K);
-                let x = if period_ticks > 0.0 {
-                    (self.tick / period_ticks).fract() as f32
-                } else {
-                    1.0
-                };
-                // 周期の頭で沈み、release の割合で戻る
-                let y = (x / release.max(0.01)).min(1.0);
-                let back = match curve {
-                    ShaperCurve::Pump => 1.0 - (1.0 - y).powi(3),
-                    ShaperCurve::Linear => y,
-                    ShaperCurve::Gate => {
-                        if y >= 1.0 {
-                            1.0
-                        } else {
-                            0.0
+                self.run(l, r, |st, l, r| {
+                    let depth = st.sm[0].next(depth, SMOOTH_K);
+                    let x = if period_ticks > 0.0 {
+                        (st.tick / period_ticks).fract() as f32
+                    } else {
+                        1.0
+                    };
+                    // 周期の頭で沈み、release の割合で戻る
+                    let y = (x / release.max(0.01)).min(1.0);
+                    let back = match curve {
+                        ShaperCurve::Pump => 1.0 - (1.0 - y).powi(3),
+                        ShaperCurve::Linear => y,
+                        ShaperCurve::Gate => {
+                            if y >= 1.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
                         }
-                    }
-                };
-                let g = depth + (1.0 - depth) * back;
-                (l * g, r * g)
+                    };
+                    let g = depth + (1.0 - depth) * back;
+                    (l * g, r * g)
+                })
             }
-        };
-        self.tick += self.tps;
-        out
+        }
     }
 }
 

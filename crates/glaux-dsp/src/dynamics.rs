@@ -9,10 +9,12 @@
 //!
 //! どちらもアロケーションなし(`Copy` の状態だけ)。
 
-use crate::effects::{time_coef, CompressorParams, SvfCoeffs, SvfState};
+use crate::effects::{run_svf_chain, time_coef, CompressorParams, SvfCoeffs, SvfLanes, SvfState};
 
 /// 帯域の数
 pub const BANDS: usize = 3;
+/// 区間の処理で、途中の結果を置く長さ(サンプル。スタックに置く)
+const CHUNK: usize = 64;
 /// 帯域のコンプの固定のニー(dB)
 const BAND_KNEE_DB: f32 = 6.0;
 
@@ -97,6 +99,16 @@ impl Split {
         let high = two(&mut self.hp2, &p.hp2, rest);
         [low, mid, high]
     }
+
+    /// どのフィルタも係数が落ち着いているか
+    fn settled(&self, p: &MultibandParams) -> bool {
+        let two = |st: &[SvfState; 2], c: &SvfCoeffs| st.iter().all(|s| s.settled_at(c));
+        two(&self.lp1, &p.lp1)
+            && two(&self.hp1, &p.hp1)
+            && two(&self.lp2, &p.lp2)
+            && two(&self.hp2, &p.hp2)
+            && self.ap2.settled_at(&p.ap2)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,6 +136,86 @@ impl MultibandState {
             or += br[b] * g;
         }
         (ol, or)
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)。
+    /// 左右 × 低い側・高い側の 4 本のフィルタを並べて進め、対数と累乗は要るときだけ取る
+    pub fn process_block(&mut self, p: &MultibandParams, l: &mut [f32], r: &mut [f32]) {
+        let mut i = 0;
+        while i < l.len() && !self.split.iter().all(|s| s.settled(p)) {
+            (l[i], r[i]) = self.process(p, l[i], r[i]);
+            i += 1;
+        }
+        // これより小さい音は、ニーに届かず減衰が 0(対数を取らずに分かる)
+        let floor = p
+            .bands
+            .map(|c| 10.0_f32.powf((c.threshold_db - 0.5 * c.knee_db) / 20.0) * 0.999);
+        for (l, r) in l[i..].chunks_mut(CHUNK).zip(r[i..].chunks_mut(CHUNK)) {
+            let mut bands = [[[0.0f32; 2]; CHUNK]; BANDS];
+            self.split_block(p, l, r, &mut bands);
+            l.fill(0.0);
+            r.fill(0.0);
+            for (b, band) in bands.iter().enumerate() {
+                let c = &p.bands[b];
+                let (mut y1, mut env) = (self.y1[b], self.env[b]);
+                for ((l, r), &[x, y]) in l.iter_mut().zip(r.iter_mut()).zip(band) {
+                    let level = x.abs().max(y.abs());
+                    let want = if level < floor[b] {
+                        0.0
+                    } else {
+                        -c.gain_db(20.0 * level.max(1e-6).log10())
+                    };
+                    y1 = want.max(c.release_coef * y1 + (1.0 - c.release_coef) * want);
+                    env = c.attack_coef * env + (1.0 - c.attack_coef) * y1;
+                    // 1e-7 dB 未満の減衰は、f32 では 1 倍と同じ
+                    let g = if env < 1e-7 {
+                        c.makeup
+                    } else {
+                        10.0_f32.powf(-env / 20.0) * c.makeup
+                    };
+                    *l += x * g;
+                    *r += y * g;
+                }
+                self.y1[b] = y1;
+                self.env[b] = env;
+            }
+        }
+    }
+
+    /// [`Split::bands`] を左右まとめて区間に通す(どのフィルタも係数が落ち着いていること)
+    #[inline(never)]
+    fn split_block(
+        &mut self,
+        p: &MultibandParams,
+        l: &[f32],
+        r: &[f32],
+        out: &mut [[[f32; 2]; CHUNK]; BANDS],
+    ) {
+        debug_assert!(self.split.iter().all(|s| s.settled(p)));
+        let [a, b] = &mut self.split;
+        // 低い方の分かれ目・高い方の分かれ目(それぞれ [左の低い側, 右の低い側, 左の高い側, 右の高い側] × 2 段)
+        let mut first: [SvfLanes<4>; 2] =
+            std::array::from_fn(|k| SvfLanes::load([&a.lp1[k], &b.lp1[k], &a.hp1[k], &b.hp1[k]]));
+        let mut second: [SvfLanes<4>; 2] =
+            std::array::from_fn(|k| SvfLanes::load([&a.lp2[k], &b.lp2[k], &a.hp2[k], &b.hp2[k]]));
+        let mut align = SvfLanes::load([&a.ap2, &b.ap2]);
+        let [low, mid, high] = out;
+        for ((((l, r), low), mid), high) in l.iter().zip(r).zip(low).zip(mid).zip(high) {
+            let x = first[0].step([*l, *r, *l, *r]);
+            let [ll, lr, hl, hr] = first[1].step(x);
+            *low = align.step([ll, lr]);
+            let x = second[0].step([hl, hr, hl, hr]);
+            let [ml, mr, hl, hr] = second[1].step(x);
+            *mid = [ml, mr];
+            *high = [hl, hr];
+        }
+        for (k, lanes) in first.iter().enumerate() {
+            lanes.store([&mut a.lp1[k], &mut b.lp1[k], &mut a.hp1[k], &mut b.hp1[k]]);
+        }
+        for (k, lanes) in second.iter().enumerate() {
+            lanes.store([&mut a.lp2[k], &mut b.lp2[k], &mut a.hp2[k], &mut b.hp2[k]]);
+        }
+        align.store([&mut a.ap2, &mut b.ap2]);
     }
 }
 
@@ -397,6 +489,59 @@ impl VirtualBassState {
             *x = base + h * p.amount * 3.0;
         }
         (out[0], out[1])
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)。フィルタは左右を並べて進める
+    pub fn process_block(&mut self, p: &VirtualBassParams, l: &mut [f32], r: &mut [f32]) {
+        let targets = [p.lp, p.lp, p.band_lo, p.band_lo, p.band_hi];
+        let mut i = 0;
+        while i < l.len() && !self.settled(p, &targets) {
+            (l[i], r[i]) = self.process(p, l[i], r[i]);
+            i += 1;
+        }
+        for (l, r) in l[i..].chunks_mut(CHUNK).zip(r[i..].chunks_mut(CHUNK)) {
+            let n = l.len();
+            let [a, b] = &mut self.split;
+            let mut chain: [SvfLanes<2>; 5] =
+                std::array::from_fn(|k| SvfLanes::load([&a[k], &b[k]]));
+            let (mut hl, mut hr) = ([0.0f32; CHUNK], [0.0f32; CHUNK]);
+            let (hl, hr) = (&mut hl[..n], &mut hr[..n]);
+            hl.copy_from_slice(l);
+            hr.copy_from_slice(r);
+            run_svf_chain(&mut chain[..2], hl, hr);
+            for h in hl.iter_mut().chain(hr.iter_mut()) {
+                let d = *h * p.drive;
+                *h = (d + 0.5 * d * d).tanh() / p.drive;
+            }
+            run_svf_chain(&mut chain[2..], hl, hr);
+            for (k, lanes) in chain.iter().enumerate() {
+                lanes.store([&mut a[k], &mut b[k]]);
+            }
+            if p.remove_lows > 0.0 {
+                let [a, b] = &mut self.keep;
+                let mut keep = [SvfLanes::load([&*a, &*b])];
+                let (mut kl, mut kr) = ([0.0f32; CHUNK], [0.0f32; CHUNK]);
+                let (kl, kr) = (&mut kl[..n], &mut kr[..n]);
+                kl.copy_from_slice(l);
+                kr.copy_from_slice(r);
+                run_svf_chain(&mut keep, kl, kr);
+                keep[0].store([a, b]);
+                for (x, hp) in l.iter_mut().zip(kl).chain(r.iter_mut().zip(kr)) {
+                    *x = *x * (1.0 - p.remove_lows) + *hp * p.remove_lows;
+                }
+            }
+            for (x, h) in l.iter_mut().zip(hl).chain(r.iter_mut().zip(hr)) {
+                *x += *h * p.amount * 3.0;
+            }
+        }
+    }
+
+    /// 使うフィルタの係数がどれも落ち着いているか
+    fn settled(&self, p: &VirtualBassParams, targets: &[SvfCoeffs; 5]) -> bool {
+        self.split
+            .iter()
+            .all(|ch| ch.iter().zip(targets).all(|(s, t)| s.settled_at(t)))
+            && (p.remove_lows <= 0.0 || self.keep.iter().all(|s| s.settled_at(&p.hp)))
     }
 }
 

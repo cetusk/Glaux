@@ -217,10 +217,17 @@ impl Default for LimiterState {
     }
 }
 
+/// 区間の処理で、途中の結果を置く長さ(サンプル。スタックに置く)
+const CHUNK: usize = 64;
+/// 補間を同時に進めるサンプル数
+const LANES: usize = 8;
+/// 履歴と区間を並べる長さ(最後の組の読み出しがはみ出さないよう 1 つ余分に)
+const EXT: usize = TAPS + CHUNK + 1;
+
 impl LimiterState {
+    /// 先読みの幅が変わったら、減衰の履歴を入れ直す
     #[inline]
-    pub fn process(&mut self, p: &LimiterParams, l: f32, r: f32) -> (f32, f32) {
-        let w = p.window;
+    fn set_window(&mut self, w: usize) {
         if self.window != w {
             self.window = w;
             self.req = SlidingMin::new();
@@ -228,6 +235,11 @@ impl LimiterState {
             self.mins_sum = w as f64;
             self.mins_pos = 0;
         }
+    }
+
+    #[inline]
+    pub fn process(&mut self, p: &LimiterParams, l: f32, r: f32) -> (f32, f32) {
+        self.set_window(p.window);
         let x = [l * p.input, r * p.input];
         for (h, v) in self.hist.iter_mut().zip(x) {
             h[self.hist_pos] = v;
@@ -258,6 +270,40 @@ impl LimiterState {
                 raise(a.abs());
             }
         }
+        self.reduce(p, x, tp)
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)。
+    /// 補間は前のサンプルの結果を待たないので、時間の方向にまとめて計算する
+    pub fn process_block(&mut self, p: &LimiterParams, l: &mut [f32], r: &mut [f32]) {
+        self.set_window(p.window);
+        for (l, r) in l.chunks_mut(CHUNK).zip(r.chunks_mut(CHUNK)) {
+            let n = l.len();
+            let mut tp = [0.0f32; CHUNK];
+            // 直近 TAPS サンプルの履歴に、この区間の音を続けて並べる
+            let mut ext = [[0.0f32; EXT]; 2];
+            for ((ext, h), x) in ext.iter_mut().zip(&mut self.hist).zip([&*l, &*r]) {
+                ext[..TAPS].copy_from_slice(&h[self.hist_pos..self.hist_pos + TAPS]);
+                for (e, x) in ext[TAPS..].iter_mut().zip(x) {
+                    *e = x * p.input;
+                }
+                raise_true_peaks(self.kernel, ext, &mut tp, n);
+                let last = &ext[n..n + TAPS];
+                h[..TAPS].copy_from_slice(last);
+                h[TAPS..].copy_from_slice(last);
+            }
+            self.hist_pos = 0;
+            for (i, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                let x = [ext[0][TAPS + i], ext[1][TAPS + i]];
+                (*l, *r) = self.reduce(p, x, tp[i]);
+            }
+        }
+    }
+
+    /// 入力ゲインを掛けた今の音 `x` と、HALF サンプル前の True Peak `tp` から、減衰を掛けて遅らせた音を出す
+    #[inline(always)]
+    fn reduce(&mut self, p: &LimiterParams, x: [f32; 2], tp: f32) -> (f32, f32) {
+        let w = p.window;
         // m の前後の区間の山で決める(m の前の区間は 1 つ前のフレームの値)
         let peak = tp.max(self.prev_tp);
         self.prev_tp = tp;
@@ -290,6 +336,45 @@ impl LimiterState {
         let i = (self.delay_pos + DELAY_CAP - d) % DELAY_CAP;
         self.delay_pos = (self.delay_pos + 1) % DELAY_CAP;
         (self.delay[0][i] * self.gain, self.delay[1][i] * self.gain)
+    }
+}
+
+/// 1 チャンネル分の True Peak で `tp[..n]` を持ち上げる(`tp` の余りにも書く)。`ext` は直近 TAPS サンプルと、
+/// 続けて今の `n` サンプル。足す順と NaN の扱いは [`LimiterState::process`] と同じ
+#[inline(never)]
+fn raise_true_peaks(
+    kernel: &[[f32; TP_OS]; TAPS],
+    ext: &[f32; EXT],
+    tp: &mut [f32; CHUNK],
+    n: usize,
+) {
+    let raise = |tp: &mut [f32], a: &[f32; LANES]| {
+        for (t, a) in tp.iter_mut().zip(a) {
+            let a = a.abs();
+            *t = if a > *t { a } else { *t };
+        }
+    };
+    for (g, tp) in tp
+        .chunks_exact_mut(LANES)
+        .enumerate()
+        .take(n.div_ceil(LANES))
+    {
+        // i 番目のサンプルの「直近 TAPS サンプル」は ext[i + 1..]
+        let recent = &ext[g * LANES + 1..][..TAPS + LANES];
+        let at = |k: usize| -> [f32; LANES] { std::array::from_fn(|i| recent[k + i]) };
+        raise(tp, &at(TP_HALF - 1));
+        let mut acc = [[0.0f32; LANES]; TP_OS - 1];
+        for (k, coefs) in kernel.iter().enumerate() {
+            let v = at(k);
+            for (acc, c) in acc.iter_mut().zip(coefs) {
+                for (a, v) in acc.iter_mut().zip(&v) {
+                    *a += c * v;
+                }
+            }
+        }
+        for a in &acc {
+            raise(tp, a);
+        }
     }
 }
 

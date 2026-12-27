@@ -293,16 +293,15 @@ pub fn fx_probe(track: &glaux_core::Track) -> FxProbe {
             .iter()
             .map(|(_, p)| glaux_dsp::EffectState::for_params(p))
             .collect();
-        input
-            .iter()
-            .map(|&x| {
-                let (mut l, mut r) = (x, x);
-                for (st, (_, p)) in states.iter_mut().zip(&chain) {
-                    (l, r) = st.process(p, l, r, 0.0);
-                }
-                (l + r) * 0.5
-            })
-            .collect()
+        let mut out = Vec::with_capacity(input.len());
+        for x in input.chunks(512) {
+            let (mut l, mut r) = (x.to_vec(), x.to_vec());
+            for (st, (_, p)) in states.iter_mut().zip(&chain) {
+                st.process_block(p, &mut l, &mut r, None);
+            }
+            out.extend(l.iter().zip(&r).map(|(l, r)| (l + r) * 0.5));
+        }
+        out
     };
     let len = (SR * 1.0) as usize;
     let skip = (SR * 0.5) as usize;

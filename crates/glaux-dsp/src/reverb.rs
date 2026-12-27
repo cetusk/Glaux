@@ -323,6 +323,37 @@ impl Ring {
         };
         buf[self.off + i]
     }
+
+    /// 次に書く位置から `d` サンプル前を頭に、続けて読む([`Self::read`] を、書き込みと交互に呼ぶのと同じ。
+    /// `d` は `out` より短くないこと)
+    #[inline]
+    fn read_run(&self, buf: &[f32], d: usize, out: &mut [f32]) {
+        let d = d.clamp(1, self.cap);
+        debug_assert!(d >= out.len());
+        let i = if self.w >= d {
+            self.w - d
+        } else {
+            self.w + self.cap - d
+        };
+        let line = &buf[self.off..self.off + self.cap];
+        let first = out.len().min(self.cap - i);
+        let (a, b) = out.split_at_mut(first);
+        a.copy_from_slice(&line[i..i + first]);
+        b.copy_from_slice(&line[..b.len()]);
+    }
+
+    /// 続けて書く
+    #[inline]
+    fn write_run(&mut self, buf: &mut [f32], v: &[f32]) {
+        let line = &mut buf[self.off..self.off + self.cap];
+        let (a, b) = v.split_at(v.len().min(self.cap - self.w));
+        line[self.w..self.w + a.len()].copy_from_slice(a);
+        line[..b.len()].copy_from_slice(b);
+        self.w += v.len();
+        if self.w >= self.cap {
+            self.w -= self.cap;
+        }
+    }
 }
 
 /// リバーブの状態(1 スロット分、ステレオ)。遅延線の置き場([`Self::buf_len`])は呼ぶ側が渡す
@@ -515,6 +546,198 @@ impl FdnState {
             return (out_l + er_l * p.early, out_r + er_r * p.early);
         }
         (out_l, out_r)
+    }
+}
+
+/// まとめて計算する長さの上限(サンプル。途中の結果はスタックに置く)
+const RUN: usize = 64;
+
+impl FdnState {
+    /// 区間をまとめて処理し、ウェットを `out_l` / `out_r` に書く([`Self::process`] を 1 サンプルずつ
+    /// 呼ぶのと同じ結果)。どの遅延線もいちばん短い線より短い区間なら、読む音はもう書き終わっているので、
+    /// 線ごとに続けて読み書きして時間の方向にまとめて計算する
+    pub fn process_block(
+        &mut self,
+        buf: &mut [f32],
+        p: &ReverbParams,
+        (l, r): (&[f32], &[f32]),
+        (out_l, out_r): (&mut [f32], &mut [f32]),
+    ) {
+        let mut shortest = p.len.iter().chain(&p.diff_len).fold(RUN, |m, &d| m.min(d));
+        if p.early > 0.0 {
+            shortest = p.er_len.iter().fold(shortest, |m, &d| m.min(d - 1));
+        }
+        // シマーは前のサンプルの響きを戻すので、まとめられない。輪が短すぎるときも 1 サンプルずつ
+        if p.shimmer > 0.0 || shortest < 4 {
+            for (((l, r), ol), or) in l.iter().zip(r).zip(out_l).zip(out_r) {
+                (*ol, *or) = self.process(buf, p, *l, *r);
+            }
+            return;
+        }
+        for (((l, r), ol), or) in l
+            .chunks(shortest)
+            .zip(r.chunks(shortest))
+            .zip(out_l.chunks_mut(shortest))
+            .zip(out_r.chunks_mut(shortest))
+        {
+            self.run(buf, p, (l, r), (ol, or));
+        }
+    }
+
+    /// 書いてから `d` サンプル前を読む(1 = いま書いた音)のを続けて行う
+    #[inline]
+    fn write_then_read(ring: &mut Ring, buf: &mut [f32], x: &[f32], d: usize, out: &mut [f32]) {
+        let d = d.clamp(1, ring.cap);
+        if d > x.len() {
+            // 書く前の輪に、もう全部ある
+            ring.read_run(buf, d - 1, out);
+            ring.write_run(buf, x);
+        } else {
+            for (x, o) in x.iter().zip(out) {
+                ring.write(buf, *x);
+                *o = ring.read(buf, d);
+            }
+        }
+    }
+
+    fn run(
+        &mut self,
+        buf: &mut [f32],
+        p: &ReverbParams,
+        (l, r): (&[f32], &[f32]),
+        (out_l, out_r): (&mut [f32], &mut [f32]),
+    ) {
+        let n = l.len();
+        let mut x = [0.0f32; RUN];
+        let x = &mut x[..n];
+        for ((x, l), r) in x.iter_mut().zip(l).zip(r) {
+            *x = (l + r) * 0.5;
+        }
+        let mut tmp = [0.0f32; RUN];
+        let tmp = &mut tmp[..n];
+        // プリディレイ
+        if p.pre > 0 {
+            Self::write_then_read(&mut self.pre, buf, x, p.pre, tmp);
+            x.copy_from_slice(tmp);
+        } else {
+            self.pre.write_run(buf, x);
+        }
+        // 初期反射
+        let (mut er_l, mut er_r) = ([0.0f32; RUN], [0.0f32; RUN]);
+        if p.early > 0.0 {
+            // どの読み出し口の音も、書く前の輪にもう全部ある([`Self::process`] は書いてから読むので 1 つ手前)。
+            // 先に書くと、いちばん長い読み出し口の古い音に上書きしてしまう
+            for k in 0..ER_TAPS {
+                self.er.read_run(buf, p.er_len[k].min(self.er.cap) - 1, tmp);
+                for ((v, a), b) in tmp.iter().zip(&mut er_l).zip(&mut er_r) {
+                    *a += v * p.er_l[k];
+                    *b += v * p.er_r[k];
+                }
+            }
+            self.er.write_run(buf, x);
+        }
+        // 入力の拡散
+        for k in 0..4 {
+            let ring = &mut self.diff[k];
+            ring.read_run(buf, p.diff_len[k], tmp);
+            let g = p.diff_g[k];
+            let mut w = [0.0f32; RUN];
+            for ((x, w), delayed) in x.iter_mut().zip(&mut w).zip(&*tmp) {
+                *w = *x + g * delayed;
+                *x = delayed - g * *w;
+            }
+            ring.write_run(buf, &w[..n]);
+        }
+        // 遅延線の出口
+        let mut y = [[0.0f32; RUN]; LINES];
+        for (i, y) in y.iter_mut().enumerate() {
+            let y = &mut y[..n];
+            if p.mod_depth > 0.0 {
+                let ph = &mut self.mod_ph[i];
+                let mut ring = self.lines[i];
+                for y in y {
+                    *ph += p.mod_inc[i];
+                    if *ph >= 1.0 {
+                        *ph -= 1.0;
+                    }
+                    let u = 2.0 * *ph - 1.0;
+                    let sine = 4.0 * u * (1.0 - u.abs());
+                    *y = ring.read_frac(buf, p.len[i] as f32 + p.mod_depth * (1.0 + sine));
+                    ring.w += 1;
+                    if ring.w >= ring.cap {
+                        ring.w = 0;
+                    }
+                }
+            } else {
+                self.lines[i].read_run(buf, p.len[i], y);
+            }
+        }
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        for (i, y) in y.iter().enumerate() {
+            for ((y, l), r) in y.iter().zip(out_l.iter_mut()).zip(out_r.iter_mut()) {
+                *l += y * OUT_L[i];
+                *r += y * OUT_R[i];
+            }
+        }
+        // ダンピング → Hadamard → 減衰を掛けて入口へ
+        // (ローパスは前のサンプルを待つので、8 本を並べて進める)
+        let mut lp = self.lp;
+        // `t` は 8 本の線に共通の時刻なので、`y` を順に回す形にはできない
+        #[allow(clippy::needless_range_loop)]
+        for t in 0..n {
+            for i in 0..LINES {
+                lp[i] = y[i][t] * (1.0 - p.damp) + lp[i] * p.damp;
+                y[i][t] = lp[i];
+            }
+        }
+        self.lp = lp;
+        hadamard8_runs(&mut y, n);
+        for (i, v) in y.iter().enumerate() {
+            let v = &v[..n];
+            for ((w, v), x) in tmp.iter_mut().zip(v).zip(&*x) {
+                let inject = x * std::f32::consts::FRAC_1_SQRT_2 * 0.5;
+                *w = if p.bands {
+                    let (blo, bhi) = (&mut self.band_lo[i], &mut self.band_hi[i]);
+                    *blo += (v - *blo) * (1.0 - p.band_lo_a);
+                    *bhi += (v - *bhi) * (1.0 - p.band_hi_a);
+                    let (lo, hi) = (*blo, v - *bhi);
+                    let mid = v - lo - hi;
+                    inject * IN_SIGN[i] + p.gain_lo[i] * lo + p.gain[i] * mid + p.gain_hi[i] * hi
+                } else {
+                    inject * IN_SIGN[i] + p.gain[i] * v
+                };
+            }
+            self.lines[i].write_run(buf, tmp);
+        }
+        for (o, er) in [(out_l, &er_l), (out_r, &er_r)] {
+            for (o, er) in o.iter_mut().zip(er) {
+                *o *= p.out_gain;
+                if p.early > 0.0 {
+                    *o += er * p.early;
+                }
+            }
+        }
+    }
+}
+
+/// [`hadamard8`] を、線ごとに並べた `n` サンプルにまとめて掛ける
+fn hadamard8_runs(v: &mut [[f32; RUN]; LINES], n: usize) {
+    let mut h = 1;
+    while h < LINES {
+        for pair in v.chunks_exact_mut(2 * h) {
+            let (a, b) = pair.split_at_mut(h);
+            for (a, b) in a.iter_mut().zip(b) {
+                for (a, b) in a[..n].iter_mut().zip(&mut b[..n]) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+        }
+        h *= 2;
+    }
+    let g = 1.0 / (LINES as f32).sqrt();
+    for x in v.iter_mut().flat_map(|v| &mut v[..n]) {
+        *x *= g;
     }
 }
 
@@ -863,5 +1086,54 @@ mod tests {
         assert!(shim > plain * 4.0, "{shim} {plain}");
         let (_, peak) = energy_at(&with(1.0, ReverbCharacter::Shimmer, 1.0), 440.0);
         assert!(peak.is_finite() && peak < 4.0, "{peak}");
+    }
+
+    /// どのサンプルレート・種類・追加の処理でも、区間の処理は 1 サンプルずつと同じ
+    /// (低いレートでは拡散の線が短く、区間が細かく分かれる)
+    #[test]
+    fn blocks_match_single_samples_at_every_rate() {
+        for sr in [4_000.0f32, 8_000.0, 44_100.0, 96_000.0, 192_000.0] {
+            for (k, ch) in ["room", "plate", "hall", "chamber", "shimmer"]
+                .into_iter()
+                .enumerate()
+            {
+                let on = |bit: usize| if (k + bit) % 2 == 0 { 0.7 } else { 0.0 };
+                let p = ReverbParams::new(
+                    1.0,
+                    ReverbRaw {
+                        size: 1.0,
+                        damping: 0.4,
+                        predelay_ms: [0.0, 0.3, 100.0][k % 3],
+                        character: ReverbCharacter::parse(ch),
+                        shimmer: 0.5,
+                        modulation: on(0),
+                        low_mult: 1.0 + on(1),
+                        high_mult: 1.0,
+                        early: on(0),
+                        sample_rate: sr,
+                    },
+                );
+                let (mut a, mut b) = (Fdn::new(), Fdn::new());
+                let x: Vec<f32> = (0..30_000)
+                    .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
+                    .collect();
+                let y: Vec<f32> = x.iter().rev().copied().collect();
+                let (mut l, mut r) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+                for (((x, y), l), r) in x
+                    .chunks(301)
+                    .zip(y.chunks(301))
+                    .zip(l.chunks_mut(301))
+                    .zip(r.chunks_mut(301))
+                {
+                    a.0.process_block(&mut a.1, &p, (x, y), (l, r));
+                }
+                for i in 0..x.len() {
+                    assert!(
+                        b.process(&p, x[i], y[i]) == (l[i], r[i]),
+                        "{ch} {sr}Hz の {i} サンプル目"
+                    );
+                }
+            }
+        }
     }
 }

@@ -122,6 +122,9 @@ fn metrics(stereo: &[f32]) -> (MasterMetrics, TonalBalance) {
     (m, tb)
 }
 
+/// エフェクトを通す区間の長さ(サンプル)
+const BLOCK: usize = 512;
+
 /// エフェクトを順に通す(オフライン)
 fn apply(stereo: &[f32], chain: &[PlannedEffect]) -> Vec<f32> {
     let baked: Vec<glaux_dsp::EffectParams> = chain
@@ -137,13 +140,17 @@ fn apply(stereo: &[f32], chain: &[PlannedEffect]) -> Vec<f32> {
         .map(glaux_dsp::EffectState::for_params)
         .collect();
     let mut out = Vec::with_capacity(stereo.len());
-    for c in stereo.as_chunks::<2>().0 {
-        let (mut l, mut r) = (c[0], c[1]);
+    let (mut l, mut r) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
+    for block in stereo.chunks(BLOCK * 2) {
+        let frames = block.as_chunks::<2>().0;
+        l.clear();
+        r.clear();
+        l.extend(frames.iter().map(|f| f[0]));
+        r.extend(frames.iter().map(|f| f[1]));
         for (p, st) in baked.iter().zip(states.iter_mut()) {
-            (l, r) = st.process(p, l, r, 0.0);
+            st.process_block(p, &mut l, &mut r, None);
         }
-        out.push(l);
-        out.push(r);
+        out.extend(l.iter().zip(&r).flat_map(|(l, r)| [*l, *r]));
     }
     // リミッタの遅れの分だけ先頭がずれるが、測るだけなので気にしない
     out

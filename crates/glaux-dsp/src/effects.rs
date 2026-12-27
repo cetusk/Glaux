@@ -7,7 +7,8 @@
 //! - 状態([`EffectState`])は、再生用のエンジンが全種類分を起動時にプール確保する([`EffectState::full`])。
 //!   オーディオスレッドでのアロケーションはない。書き出し・解析など種類が決まっている所では、
 //!   その種類に要る分だけを持つ([`EffectState::for_params`])
-//! - 処理はステレオ 1 サンプルずつ(`process`)
+//! - 処理は区間ごと([`EffectState::process_block`]。エンジンはこれを使う)か、ステレオ 1 サンプルずつ
+//!   ([`EffectState::process`])。どちらもビット単位で同じ音になる
 
 use crate::zerobuf::ZeroBuf;
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
@@ -250,33 +251,132 @@ impl SvfState {
         c.m0 * v0 + c.m1 * v1 + c.m2 * v2
     }
 
-    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)。
-    /// 係数が目標に落ち着くまでは 1 サンプルずつ、落ち着いた後は係数を固定した速い繰り返しで回す
-    pub fn process_block(&mut self, target: &SvfCoeffs, smooth: f32, buf: &mut [f32]) {
-        let mut i = 0;
-        while i < buf.len() && !(self.settled && self.cur == *target) {
-            buf[i] = self.process(target, smooth, buf[i]);
-            i += 1;
-        }
-        let [a1, a2, a3] = self.a;
-        let SvfCoeffs { m0, m1, m2, .. } = self.cur;
-        let (mut ic1, mut ic2) = (self.ic1, self.ic2);
-        for s in &mut buf[i..] {
-            let v0 = *s;
-            let v3 = v0 - ic2;
-            let v1 = a1 * ic1 + a2 * v3;
-            let v2 = ic2 + a2 * ic1 + a3 * v3;
-            ic1 = 2.0 * v1 - ic1;
-            ic2 = 2.0 * v2 - ic2;
-            *s = m0 * v0 + m1 * v1 + m2 * v2;
-        }
-        self.ic1 = ic1;
-        self.ic2 = ic2;
+    /// 係数が目標に落ち着いているか([`SvfLanes`] で進めてよいか)
+    pub(crate) fn settled_at(&self, target: &SvfCoeffs) -> bool {
+        self.settled && self.cur == *target
     }
 
     /// 係数が目標に落ち着いていて、その目標が素通し(出力 = 入力)か。素通しの間は通さなくても同じ音
     fn idle_at(&self, target: &SvfCoeffs) -> bool {
-        self.settled && self.cur == *target && target.is_identity()
+        self.settled_at(target) && target.is_identity()
+    }
+}
+
+/// 係数の落ち着いた SVF を `L` 本並べて、同時に 1 サンプルずつ進める([`SvfState::process`] を 1 本ずつ
+/// 呼ぶのと同じ結果)。SVF は前のサンプルの結果を待つ計算なので、時間の方向にはまとめられないが、
+/// 左右・帯域を並べればまとめて計算できる
+#[derive(Clone, Copy)]
+pub(crate) struct SvfLanes<const L: usize> {
+    a: [[f32; L]; 3],
+    m: [[f32; L]; 3],
+    ic1: [f32; L],
+    ic2: [f32; L],
+    /// 状態だけを進めて、音はそのまま通す(効かないカット。[`run_svf_chain`] が見る)
+    through: bool,
+}
+
+impl<const L: usize> SvfLanes<L> {
+    pub(crate) const ZERO: Self = SvfLanes {
+        a: [[0.0; L]; 3],
+        m: [[0.0; L]; 3],
+        ic1: [0.0; L],
+        ic2: [0.0; L],
+        through: false,
+    };
+
+    /// 状態を取り出す。どれも係数が目標に落ち着いていること([`SvfState::settled_at`])
+    pub(crate) fn load(st: [&SvfState; L]) -> Self {
+        SvfLanes {
+            a: std::array::from_fn(|k| st.map(|s| s.a[k])),
+            m: [
+                st.map(|s| s.cur.m0),
+                st.map(|s| s.cur.m1),
+                st.map(|s| s.cur.m2),
+            ],
+            ic1: st.map(|s| s.ic1),
+            ic2: st.map(|s| s.ic2),
+            through: false,
+        }
+    }
+
+    pub(crate) fn passing_through(mut self, on: bool) -> Self {
+        self.through = on;
+        self
+    }
+
+    /// 進めた状態を元の所へ書き戻す
+    pub(crate) fn store(&self, st: [&mut SvfState; L]) {
+        for (i, s) in st.into_iter().enumerate() {
+            s.ic1 = self.ic1[i];
+            s.ic2 = self.ic2[i];
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn step(&mut self, x: [f32; L]) -> [f32; L] {
+        let mut y = [0.0f32; L];
+        for i in 0..L {
+            let (ic1, ic2) = (self.ic1[i], self.ic2[i]);
+            let v3 = x[i] - ic2;
+            let v1 = self.a[0][i] * ic1 + self.a[1][i] * v3;
+            let v2 = ic2 + self.a[1][i] * ic1 + self.a[2][i] * v3;
+            self.ic1[i] = 2.0 * v1 - ic1;
+            self.ic2[i] = 2.0 * v2 - ic2;
+            y[i] = self.m[0][i] * x[i] + self.m[1][i] * v1 + self.m[2][i] * v2;
+        }
+        y
+    }
+}
+
+/// 左右の組の SVF を順につないだものに、区間を通す(4 段ずつ)
+pub(crate) fn run_svf_chain(chain: &mut [SvfLanes<2>], l: &mut [f32], r: &mut [f32]) {
+    fn pass<const K: usize>(st: &mut [SvfLanes<2>], l: &mut [f32], r: &mut [f32]) {
+        let mut local: [SvfLanes<2>; K] = std::array::from_fn(|k| st[k]);
+        for (l, r) in l.iter_mut().zip(r) {
+            let mut x = [*l, *r];
+            for s in &mut local {
+                let y = s.step(x);
+                if !s.through {
+                    x = y;
+                }
+            }
+            [*l, *r] = x;
+        }
+        st.copy_from_slice(&local);
+    }
+    for st in chain.chunks_mut(4) {
+        match st.len() {
+            4 => pass::<4>(st, l, r),
+            3 => pass::<3>(st, l, r),
+            2 => pass::<2>(st, l, r),
+            _ => pass::<1>(st, l, r),
+        }
+    }
+}
+
+/// ステレオの区間に 1 サンプルずつの処理を通す
+#[inline(always)]
+pub(crate) fn each(l: &mut [f32], r: &mut [f32], mut f: impl FnMut(f32, f32) -> (f32, f32)) {
+    for (l, r) in l.iter_mut().zip(r) {
+        (*l, *r) = f(*l, *r);
+    }
+}
+
+/// [`each`] の、検出信号も渡す版(無ければ 0)
+#[inline(always)]
+pub(crate) fn each_keyed(
+    l: &mut [f32],
+    r: &mut [f32],
+    key: Option<&[f32]>,
+    mut f: impl FnMut(f32, f32, f32) -> (f32, f32),
+) {
+    match key {
+        Some(key) => {
+            for ((l, r), k) in l.iter_mut().zip(r).zip(key) {
+                (*l, *r) = f(*l, *r, *k);
+            }
+        }
+        None => each(l, r, |l, r| f(l, r, 0.0)),
     }
 }
 
@@ -301,6 +401,11 @@ impl Default for Smoothed {
 }
 
 impl Smoothed {
+    /// 目標に着いている([`Self::next`] は、目標が変わるまで目標そのものを返す)
+    pub(crate) fn settled_at(&self, target: f32) -> bool {
+        self.0 == target
+    }
+
     #[inline]
     pub(crate) fn next(&mut self, target: f32, k: f32) -> f32 {
         if self.0 == target || self.0.is_nan() {
@@ -1140,244 +1245,100 @@ impl EffectState {
         self.buf_dirty = self.buf_dirty.max(used);
     }
 
-    /// 区間をまとめて処理できるエフェクトなら処理して true(今は EQ。1 サンプルずつ通すのと同じ結果)。
-    /// できなければ何もせず false(呼び出し側が [`Self::process`] で 1 サンプルずつ通す)
-    pub fn process_block(&mut self, p: &EffectParams, l: &mut [f32], r: &mut [f32]) -> bool {
-        let EffectParams::Eq(eq) = p else {
-            return false;
-        };
-        for (buf, st) in [l, r].into_iter().zip(self.eq.iter_mut()) {
-            for (b, state) in st.iter_mut().enumerate() {
-                if eq.runs(b, state) {
-                    state.process_block(&eq.bands[b], eq.smooth, buf);
+    /// `p` の処理に要る遅延線を持っていない(素通しにする)
+    fn lacks_buf(&self, p: &EffectParams) -> bool {
+        self.buf.len()
+            < match p {
+                EffectParams::Delay(_)
+                | EffectParams::Chorus(_)
+                | EffectParams::Tape(_)
+                | EffectParams::Pitch(_) => Self::FULL_BUF,
+                EffectParams::Reverb(_) => self.reverb.buf_len(),
+                _ => 0,
+            }
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] で 1 サンプルずつ通すのと、ビット単位で同じ結果)。
+    /// 種類の判定は区間に 1 回で、フィルタの多い種類は左右・帯域を並べて同時に計算する。
+    /// `key` はサイドチェインの検出信号(`l` / `r` と同じ長さ。None なら無音)
+    pub fn process_block(
+        &mut self,
+        p: &EffectParams,
+        l: &mut [f32],
+        r: &mut [f32],
+        key: Option<&[f32]>,
+    ) {
+        if self.lacks_buf(p) {
+            return;
+        }
+        debug_assert!(l.len() == r.len() && key.map_or(true, |k| k.len() == l.len()));
+        match p {
+            EffectParams::External | EffectParams::Convolution(_) => {}
+            EffectParams::Eq(eq) => self.eq_block(eq, l, r),
+            EffectParams::Compressor(c) => each(l, r, |l, r| self.compressor(c, l, r)),
+            EffectParams::Reverb(rv) => self.reverb_block(rv, l, r),
+            EffectParams::Distortion(d) => each(l, r, |l, r| self.distortion(d, l, r)),
+            EffectParams::Amp(a) => {
+                // 左右は互いに関わらないので、片方ずつ
+                for (buf, st) in [l, r].into_iter().zip(&mut self.amp) {
+                    for x in buf {
+                        *x = amp_channel(a, *x, st);
+                    }
                 }
             }
+            EffectParams::Sidechain(sc) => {
+                each_keyed(l, r, key, |l, r, k| self.sidechain(sc, l, r, k))
+            }
+            EffectParams::Delay(d) => each(l, r, |l, r| self.process_delay(d, l, r)),
+            EffectParams::Chorus(c) => each(l, r, |l, r| self.chorus(c, l, r)),
+            EffectParams::Multiband(m) => self.multiband.process_block(m, l, r),
+            EffectParams::Transient(t) => each(l, r, |l, r| self.transient.process(t, l, r)),
+            EffectParams::Limiter(m) => {
+                if let Some(s) = &mut self.limiter {
+                    s.process_block(m, l, r);
+                }
+            }
+            EffectParams::Width(w) => {
+                if let Some(s) = &mut self.width {
+                    each(l, r, |l, r| s.process(w, l, r));
+                }
+            }
+            EffectParams::DynamicEq(d) => {
+                each_keyed(l, r, key, |l, r, k| self.dyn_eq.process(d, l, r, k))
+            }
+            EffectParams::Resonance(rp) => {
+                if let Some(s) = &mut self.resonance {
+                    each(l, r, |l, r| s.process(rp, l, r));
+                }
+            }
+            EffectParams::VirtualBass(vb) => self.virtual_bass.process_block(vb, l, r),
+            EffectParams::Mod(m) => self.modfx.process_block(m, &mut self.buf, l, r),
+            EffectParams::Studio(sp) => self.studio.process_block(sp, l, r, key),
+            EffectParams::Pitch(pp) => each(l, r, |l, r| self.pitch(pp, l, r)),
+            EffectParams::Tape(t) => each(l, r, |l, r| self.tape(t, l, r)),
         }
-        true
     }
 
     /// ステレオ 1 サンプル処理。`key` はサイドチェインの検出信号
     /// (通常はソーストラックのモノ合算。サイドチェイン以外は無視する)。
     pub fn process(&mut self, p: &EffectParams, l: f32, r: f32, key: f32) -> (f32, f32) {
-        if self.buf.len() < Self::FULL_BUF
-            && matches!(
-                p,
-                EffectParams::Delay(_)
-                    | EffectParams::Chorus(_)
-                    | EffectParams::Tape(_)
-                    | EffectParams::Pitch(_)
-            )
-        {
+        if self.lacks_buf(p) {
             return (l, r);
         }
         match p {
-            EffectParams::External => (l, r),
-            EffectParams::Eq(eq) => {
-                let ch = |mut s: f32, st: &mut [SvfState; EQ_BANDS]| {
-                    for (b, state) in st.iter_mut().enumerate() {
-                        if eq.runs(b, state) {
-                            s = state.process(&eq.bands[b], eq.smooth, s);
-                        }
-                    }
-                    s
-                };
-                let [sl, sr] = &mut self.eq;
-                (ch(l, sl), ch(r, sr))
-            }
-            EffectParams::Compressor(c) => {
-                // 先読み: 音は遅らせて出し、検出は今の音で走らせる(減衰が音より先に効き始める)
-                let (xl, xr) = if c.ext.lookahead > 0 && self.buf.len() >= Self::FULL_BUF {
-                    let idx = self.dly_idx;
-                    self.dly_put(idx, l, r);
-                    // オートメーションで途中から先読みが入ったときも、次の種類の前に消せるように
-                    self.buf_dirty = Self::FULL_BUF;
-                    self.dly_idx = (idx + 1) & DLY_MASK;
-                    let back = idx.wrapping_sub(c.ext.lookahead as usize) & DLY_MASK;
-                    (self.buf[back], self.buf[DLY_LEN + back])
-                } else {
-                    (l, r)
-                };
-                // 検出: 検出側のハイパス → 左右の大きい方(ピーク)か、二乗平均(RMS)
-                let (dl, dr) = match &c.sc_hpf {
-                    Some(hp) => (
-                        self.comp_hp[0].process(hp, 1.0, l),
-                        self.comp_hp[1].process(hp, 1.0, r),
-                    ),
-                    None => (l, r),
-                };
-                let level = if c.rms {
-                    let sq = (dl * dl).max(dr * dr);
-                    self.comp_ms = c.rms_coef * self.comp_ms + (1.0 - c.rms_coef) * sq;
-                    self.comp_ms.sqrt()
-                } else {
-                    dl.abs().max(dr.abs())
-                };
-                // ニーより十分小さければ減衰は 0(対数を取らずに判定する)
-                let floor_db = c.threshold_db - 0.5 * c.knee_db;
-                if self.comp_floor.0 != floor_db {
-                    self.comp_floor = (floor_db, 10.0_f32.powf(floor_db / 20.0) * 0.999);
-                }
-                let want = if level < self.comp_floor.1 {
-                    0.0
-                } else {
-                    -c.gain_db(20.0 * level.max(1e-6).log10())
-                };
-                // 減衰量(dB、正)をなめらかで分離したピーク検出で追う
-                self.comp_y1 =
-                    want.max(c.release_coef * self.comp_y1 + (1.0 - c.release_coef) * want);
-                // vca / opto: 長く圧縮していた分だけゆっくり戻る(短いアタックの後は速く戻る)
-                let y = if c.ext.slow_weight > 0.0 {
-                    let k = if want > self.comp_y2 {
-                        c.ext.slow_charge
-                    } else {
-                        c.ext.slow_coef
-                    };
-                    self.comp_y2 = k * self.comp_y2 + (1.0 - k) * want;
-                    self.comp_y1.max(self.comp_y2 * c.ext.slow_weight)
-                } else {
-                    self.comp_y1
-                };
-                self.envelope = c.attack_coef * self.envelope + (1.0 - c.attack_coef) * y;
-                let makeup = self.sm[0].next(c.makeup, c.ext.smooth);
-                // 減衰がほぼ 0(-100dB 未満の差)なら累乗を省く
-                let gain = if self.envelope < 1e-5 {
-                    makeup
-                } else {
-                    10.0_f32.powf(-self.envelope / 20.0) * makeup
-                };
-                if c.ext.character == CompCharacter::Fet {
-                    // FET: 潰すほど奇数次の歪みが乗る(小さい音はほぼそのまま)
-                    let k = 1.0 + self.envelope * (1.0 / 12.0);
-                    let sat = |x: f32| (x * k).tanh() / k;
-                    return (sat(xl * gain), sat(xr * gain));
-                }
-                (xl * gain, xr * gain)
-            }
-            EffectParams::Reverb(rv) => {
-                if self.buf.len() < self.reverb.buf_len() {
-                    return (l, r);
-                }
-                let (mut wl, mut wr) = self.reverb.process(&mut self.buf, rv, l, r);
-                if rv.gate > 0.0 {
-                    // ゲートリバーブ: 入ってくる音が -34dB を下回ってから gate サンプルで残響を閉じる(約 5ms で開閉)
-                    if l.abs().max(r.abs()) > 0.02 {
-                        self.duck_pos = 0.0;
-                    } else {
-                        self.duck_pos += 1.0;
-                    }
-                    let target = if self.duck_pos < rv.gate { 1.0 } else { 0.0 };
-                    self.envelope += (target - self.envelope) * 0.004;
-                    wl *= self.envelope;
-                    wr *= self.envelope;
-                }
-                let mix = self.sm[0].next(rv.mix, rv.smooth);
-                (l * (1.0 - mix) + wl * mix, r * (1.0 - mix) + wr * mix)
-            }
-            EffectParams::Distortion(d) => {
-                let drive = self.sm[0].next(d.drive, d.smooth);
-                let mix = self.sm[1].next(d.mix, d.smooth);
-                let level = self.sm[2].next(d.level, d.smooth);
-                let mut shape = |x: f32, ch: usize| {
-                    // tanh を ADAA で(強く歪ませた高い音の折り返しを減らす。遅れは 0.5 サンプル)
-                    let wet = self.adaa[ch].process(x * drive);
-                    // 歪みで出た高域のギラつきをトーンで丸める(1 次 LP)
-                    self.tone_lp[ch] += (wet - self.tone_lp[ch]) * (1.0 - d.tone_coef);
-                    let toned = self.tone_lp[ch];
-                    (x * (1.0 - mix) + toned * mix) * level
-                };
-                (shape(l, 0), shape(r, 1))
-            }
+            // 畳み込みの本体は、エンジンが(再生データの畳み込みの本体で)通す
+            EffectParams::External | EffectParams::Convolution(_) => (l, r),
+            EffectParams::Eq(eq) => self.eq(eq, l, r),
+            EffectParams::Compressor(c) => self.compressor(c, l, r),
+            EffectParams::Reverb(rv) => self.reverb(rv, l, r),
+            EffectParams::Distortion(d) => self.distortion(d, l, r),
             EffectParams::Amp(a) => {
-                let ch = |x: f32, st: &mut AmpChState| -> f32 {
-                    // DC ブロック
-                    let hp = x - st.dc_in + a.dc_r * st.dc_out;
-                    st.dc_in = x;
-                    st.dc_out = hp;
-                    // プリアンプ 2 段。段間 LP でフィジーさを抑え、
-                    // 2 段目は非対称クリップ(偶数次倍音 = 真空管っぽい太さ)。
-                    // 歪みで出た倍音が折り返さないよう、2 倍のレートで回す(段間 LP の係数も 2 倍レート用)
-                    let AmpChState { os, stage_lp, .. } = st;
-                    let s2 = os.run(hp, |u| {
-                        let s1 = (u * a.gain * 0.5).tanh();
-                        *stage_lp += (s1 - *stage_lp) * a.stage_coef;
-                        (*stage_lp * 2.4 + 0.12).tanh() - 0.119_4
-                    });
-                    // トーン
-                    st.tone_lp += (s2 - st.tone_lp) * (1.0 - a.tone_coef);
-                    let mut y = st.tone_lp;
-                    // プレゼンス(3kHz 以上を足してピッキングの輪郭を立てる)
-                    st.pres_lp += (y - st.pres_lp) * a.pres_coef;
-                    y += (y - st.pres_lp) * a.presence * 1.4;
-                    // キャビネット(HP 80Hz + LP 4.2kHz × 3 の箱鳴り帯域。
-                    // 歪みのフィジーな超高域はスピーカーからはほぼ出ない)
-                    if a.cab {
-                        let c = y - st.cab_hp_in + a.cab_hp_r * st.cab_hp_out;
-                        st.cab_hp_in = y;
-                        st.cab_hp_out = c;
-                        st.cab_lp1 += (c - st.cab_lp1) * a.cab_lp_coef;
-                        st.cab_lp2 += (st.cab_lp1 - st.cab_lp2) * a.cab_lp_coef;
-                        st.cab_lp3 += (st.cab_lp2 - st.cab_lp3) * a.cab_lp_coef;
-                        y = st.cab_lp3;
-                    }
-                    y * a.level
-                };
                 let [sl, sr] = &mut self.amp;
-                (ch(l, sl), ch(r, sr))
+                (amp_channel(a, l, sl), amp_channel(a, r, sr))
             }
-            EffectParams::Sidechain(sc) => {
-                // 検出信号を高速フォロワで整える(生波形の振動でチャタらないように)
-                let level = key.abs();
-                if level > self.envelope {
-                    self.envelope += (level - self.envelope) * 0.3;
-                } else {
-                    self.envelope += (level - self.envelope) * 0.0008; // 約 25ms
-                }
-                // 立ち上がり(下→上のしきい値クロス)でトリガー。キックごとにリトリガー
-                let above = self.envelope > sc.threshold;
-                if above && !self.key_was_above {
-                    self.duck_pos = 0.0;
-                    self.duck_active = true;
-                }
-                self.key_was_above = above;
-
-                let gain = if self.duck_active {
-                    let g = if self.duck_pos < sc.attack_samples {
-                        // 底へ沈む
-                        let t = self.duck_pos / sc.attack_samples.max(1.0);
-                        1.0 + (sc.duck_floor - 1.0) * t
-                    } else {
-                        // キックの余韻に関係なく release_samples かけて浮上
-                        let t = (self.duck_pos - sc.attack_samples) / sc.release_samples.max(1.0);
-                        if t >= 1.0 {
-                            self.duck_active = false;
-                            1.0
-                        } else {
-                            sc.duck_floor + (1.0 - sc.duck_floor) * t
-                        }
-                    };
-                    self.duck_pos += 1.0;
-                    g
-                } else {
-                    1.0
-                };
-                (l * gain, r * gain)
-            }
+            EffectParams::Sidechain(sc) => self.sidechain(sc, l, r, key),
             EffectParams::Delay(d) => self.process_delay(d, l, r),
-            EffectParams::Chorus(c) => {
-                let idx = self.dly_idx;
-                self.dly_put(idx, l, r);
-                let tau = std::f32::consts::TAU;
-                let ph = self.lfo[0];
-                // 左右で LFO を 90° ずらして広がりを出す
-                let ml = (tau * ph).sin();
-                let mr = (tau * (ph + 0.25)).sin();
-                let yl = read_frac(self.dly(0), idx, c.base + c.depth * ml);
-                let yr = read_frac(self.dly(1), idx, c.base + c.depth * mr);
-                self.lfo[0] = (ph + c.rate_inc).fract();
-                self.dly_idx = (idx + 1) & DLY_MASK;
-                let mix = self.sm[0].next(c.mix, c.smooth);
-                (l * (1.0 - mix) + yl * mix, r * (1.0 - mix) + yr * mix)
-            }
+            EffectParams::Chorus(c) => self.chorus(c, l, r),
             EffectParams::Multiband(m) => self.multiband.process(m, l, r),
             EffectParams::Transient(t) => self.transient.process(t, l, r),
             EffectParams::Limiter(m) => match &mut self.limiter {
@@ -1389,8 +1350,6 @@ impl EffectState {
                 None => (l, r),
             },
             EffectParams::DynamicEq(d) => self.dyn_eq.process(d, l, r, key),
-            // 本体はエンジンが(再生データの畳み込みの本体で)通す
-            EffectParams::Convolution(_) => (l, r),
             EffectParams::Resonance(rp) => match &mut self.resonance {
                 Some(s) => s.process(rp, l, r),
                 None => (l, r),
@@ -1398,73 +1357,317 @@ impl EffectState {
             EffectParams::VirtualBass(vb) => self.virtual_bass.process(vb, l, r),
             EffectParams::Mod(m) => self.modfx.process(m, &mut self.buf, l, r),
             EffectParams::Studio(sp) => self.studio.process(sp, l, r, key),
-            EffectParams::Pitch(pp) => {
-                let idx = self.dly_idx;
-                let Some(s) = &mut self.pitch else {
-                    return (l, r);
-                };
-                let (dl, dr) = self.buf[..Self::FULL_BUF].split_at_mut(DLY_LEN);
-                let out = s.process(pp, &mut [dl, dr], idx, l, r);
-                self.dly_idx = (idx + 1) & DLY_MASK;
-                out
+            EffectParams::Pitch(pp) => self.pitch(pp, l, r),
+            EffectParams::Tape(t) => self.tape(t, l, r),
+        }
+    }
+
+    fn eq(&mut self, eq: &EqParams, l: f32, r: f32) -> (f32, f32) {
+        let ch = |mut s: f32, st: &mut [SvfState; EQ_BANDS]| {
+            for (b, state) in st.iter_mut().enumerate() {
+                if eq.runs(b, state) {
+                    s = state.process(&eq.bands[b], eq.smooth, s);
+                }
             }
-            EffectParams::Tape(t) => {
-                let idx = self.dly_idx;
-                self.dly_put(idx, l, r);
-                let tau = std::f32::consts::TAU;
-                // 回転むらは左右共通(テープ全体が揺れる)
-                let delay = t.base
-                    + t.wow_depth * (tau * self.lfo[0]).sin()
-                    + t.flutter_depth * (tau * self.lfo[1]).sin();
-                self.lfo[0] = (self.lfo[0] + t.wow_inc).fract();
-                self.lfo[1] = (self.lfo[1] + t.flutter_inc).fract();
-                self.dly_idx = (idx + 1) & DLY_MASK;
-                // レコードのパチパチ: まれに起きる、ごく短く減衰する鋭い音(左右どちらか・両方)
-                if t.crackle_rate > 0.0 {
-                    let u = self.next_rand();
-                    if u < t.crackle_rate {
-                        let amp = t.crackle_amp * (0.15 + 0.85 * self.next_rand().powi(3));
-                        let sign = if self.next_rand() < 0.5 { -1.0 } else { 1.0 };
-                        let side = self.next_rand();
-                        // 両方 60%・左だけ 20%・右だけ 20%
-                        if side < 0.8 {
-                            self.crackle[0] = amp * sign;
-                        }
-                        if side < 0.6 || side >= 0.8 {
-                            self.crackle[1] = amp * sign;
-                        }
-                    }
-                }
-                let mut out = [0.0f32; 2];
-                for (ch, o) in out.iter_mut().enumerate() {
-                    let x = read_frac(self.dly(ch), idx, delay);
-                    // 飽和(小さい音はほぼ素通し、大きい音ほど丸く潰れる)。折り返さないよう 2 倍のレートで
-                    let drive = t.drive;
-                    let mut y = self.tape_os[ch].run(x, |u| (u * drive).tanh() / drive);
-                    self.tone_lp[ch] += (y - self.tone_lp[ch]) * (1.0 - t.tone_coef);
-                    y = self.tone_lp[ch];
-                    if t.hiss > 0.0 {
-                        y += (self.next_rand() - 0.5) * 2.0 * t.hiss;
-                    }
-                    if self.crackle[ch] != 0.0 {
-                        y += self.crackle[ch];
-                        // 約 0.1ms で消える(次のサンプルでは符号も反転させて「プチッ」とした形に)
-                        self.crackle[ch] *= -0.45;
-                        if self.crackle[ch].abs() < 1e-5 {
-                            self.crackle[ch] = 0.0;
-                        }
-                    }
-                    if t.quant > 0.0 {
-                        y = (y * t.quant).round() / t.quant;
-                    }
-                    *o = y;
-                }
-                (out[0], out[1])
+            s
+        };
+        let [sl, sr] = &mut self.eq;
+        (ch(l, sl), ch(r, sr))
+    }
+
+    /// 係数が動いている間は 1 サンプルずつ、落ち着いたら使うバンドをつないで左右同時に通す
+    fn eq_block(&mut self, eq: &EqParams, l: &mut [f32], r: &mut [f32]) {
+        let mut i = 0;
+        while i < l.len() && !self.eq_settled(eq) {
+            (l[i], r[i]) = self.eq(eq, l[i], r[i]);
+            i += 1;
+        }
+        if i == l.len() {
+            return;
+        }
+        let mut chain = [SvfLanes::ZERO; EQ_BANDS];
+        let mut used = [0usize; EQ_BANDS];
+        let mut n = 0;
+        let [sl, sr] = &mut self.eq;
+        for (b, (a, c)) in sl.iter_mut().zip(sr.iter_mut()).enumerate() {
+            // 左右の係数はいつも同じに動く(どちらも必ず呼んで、素通しなら状態を戻す)
+            if eq.runs(b, a) | eq.runs(b, c) {
+                chain[n] = SvfLanes::load([&*a, &*c]);
+                used[n] = b;
+                n += 1;
+            }
+        }
+        run_svf_chain(&mut chain[..n], &mut l[i..], &mut r[i..]);
+        for (lanes, &b) in chain[..n].iter().zip(&used) {
+            lanes.store([&mut sl[b], &mut sr[b]]);
+        }
+    }
+
+    /// 使うバンドの係数がすべて目標に落ち着いているか
+    fn eq_settled(&self, eq: &EqParams) -> bool {
+        self.eq.iter().all(|ch| {
+            ch.iter()
+                .zip(&eq.bands)
+                .zip(eq.active)
+                .all(|((st, target), on)| !on || st.settled_at(target))
+        })
+    }
+
+    #[inline]
+    fn compressor(&mut self, c: &CompressorParams, l: f32, r: f32) -> (f32, f32) {
+        // 先読み: 音は遅らせて出し、検出は今の音で走らせる(減衰が音より先に効き始める)
+        let (xl, xr) = if c.ext.lookahead > 0 && self.buf.len() >= Self::FULL_BUF {
+            let idx = self.dly_idx;
+            self.dly_put(idx, l, r);
+            // オートメーションで途中から先読みが入ったときも、次の種類の前に消せるように
+            self.buf_dirty = Self::FULL_BUF;
+            self.dly_idx = (idx + 1) & DLY_MASK;
+            let back = idx.wrapping_sub(c.ext.lookahead as usize) & DLY_MASK;
+            (self.buf[back], self.buf[DLY_LEN + back])
+        } else {
+            (l, r)
+        };
+        // 検出: 検出側のハイパス → 左右の大きい方(ピーク)か、二乗平均(RMS)
+        let (dl, dr) = match &c.sc_hpf {
+            Some(hp) => (
+                self.comp_hp[0].process(hp, 1.0, l),
+                self.comp_hp[1].process(hp, 1.0, r),
+            ),
+            None => (l, r),
+        };
+        let level = if c.rms {
+            let sq = (dl * dl).max(dr * dr);
+            self.comp_ms = c.rms_coef * self.comp_ms + (1.0 - c.rms_coef) * sq;
+            self.comp_ms.sqrt()
+        } else {
+            dl.abs().max(dr.abs())
+        };
+        // ニーより十分小さければ減衰は 0(対数を取らずに判定する)
+        let floor_db = c.threshold_db - 0.5 * c.knee_db;
+        if self.comp_floor.0 != floor_db {
+            self.comp_floor = (floor_db, 10.0_f32.powf(floor_db / 20.0) * 0.999);
+        }
+        let want = if level < self.comp_floor.1 {
+            0.0
+        } else {
+            -c.gain_db(20.0 * level.max(1e-6).log10())
+        };
+        // 減衰量(dB、正)をなめらかで分離したピーク検出で追う
+        self.comp_y1 = want.max(c.release_coef * self.comp_y1 + (1.0 - c.release_coef) * want);
+        // vca / opto: 長く圧縮していた分だけゆっくり戻る(短いアタックの後は速く戻る)
+        let y = if c.ext.slow_weight > 0.0 {
+            let k = if want > self.comp_y2 {
+                c.ext.slow_charge
+            } else {
+                c.ext.slow_coef
+            };
+            self.comp_y2 = k * self.comp_y2 + (1.0 - k) * want;
+            self.comp_y1.max(self.comp_y2 * c.ext.slow_weight)
+        } else {
+            self.comp_y1
+        };
+        self.envelope = c.attack_coef * self.envelope + (1.0 - c.attack_coef) * y;
+        let makeup = self.sm[0].next(c.makeup, c.ext.smooth);
+        // 減衰がほぼ 0(-100dB 未満の差)なら累乗を省く
+        let gain = if self.envelope < 1e-5 {
+            makeup
+        } else {
+            10.0_f32.powf(-self.envelope / 20.0) * makeup
+        };
+        if c.ext.character == CompCharacter::Fet {
+            // FET: 潰すほど奇数次の歪みが乗る(小さい音はほぼそのまま)
+            let k = 1.0 + self.envelope * (1.0 / 12.0);
+            let sat = |x: f32| (x * k).tanh() / k;
+            return (sat(xl * gain), sat(xr * gain));
+        }
+        (xl * gain, xr * gain)
+    }
+
+    fn reverb(&mut self, rv: &ReverbParams, l: f32, r: f32) -> (f32, f32) {
+        let (wl, wr) = self.reverb.process(&mut self.buf, rv, l, r);
+        self.reverb_mix(rv, (l, r), (wl, wr))
+    }
+
+    fn reverb_block(&mut self, rv: &ReverbParams, l: &mut [f32], r: &mut [f32]) {
+        const CHUNK: usize = 128;
+        for (l, r) in l.chunks_mut(CHUNK).zip(r.chunks_mut(CHUNK)) {
+            let n = l.len();
+            let (mut wl, mut wr) = ([0.0f32; CHUNK], [0.0f32; CHUNK]);
+            let (wl, wr) = (&mut wl[..n], &mut wr[..n]);
+            self.reverb
+                .process_block(&mut self.buf, rv, (l, r), (wl, wr));
+            for (((l, r), wl), wr) in l.iter_mut().zip(r).zip(wl).zip(wr) {
+                (*l, *r) = self.reverb_mix(rv, (*l, *r), (*wl, *wr));
             }
         }
     }
 
+    /// 残響をゲートで閉じて、原音と混ぜる
+    #[inline]
+    fn reverb_mix(
+        &mut self,
+        rv: &ReverbParams,
+        (l, r): (f32, f32),
+        (mut wl, mut wr): (f32, f32),
+    ) -> (f32, f32) {
+        if rv.gate > 0.0 {
+            // ゲートリバーブ: 入ってくる音が -34dB を下回ってから gate サンプルで残響を閉じる(約 5ms で開閉)
+            if l.abs().max(r.abs()) > 0.02 {
+                self.duck_pos = 0.0;
+            } else {
+                self.duck_pos += 1.0;
+            }
+            let target = if self.duck_pos < rv.gate { 1.0 } else { 0.0 };
+            self.envelope += (target - self.envelope) * 0.004;
+            wl *= self.envelope;
+            wr *= self.envelope;
+        }
+        let mix = self.sm[0].next(rv.mix, rv.smooth);
+        (l * (1.0 - mix) + wl * mix, r * (1.0 - mix) + wr * mix)
+    }
+
+    #[inline]
+    fn distortion(&mut self, d: &DistortionParams, l: f32, r: f32) -> (f32, f32) {
+        let drive = self.sm[0].next(d.drive, d.smooth);
+        let mix = self.sm[1].next(d.mix, d.smooth);
+        let level = self.sm[2].next(d.level, d.smooth);
+        let mut shape = |x: f32, ch: usize| {
+            // tanh を ADAA で(強く歪ませた高い音の折り返しを減らす。遅れは 0.5 サンプル)
+            let wet = self.adaa[ch].process(x * drive);
+            // 歪みで出た高域のギラつきをトーンで丸める(1 次 LP)
+            self.tone_lp[ch] += (wet - self.tone_lp[ch]) * (1.0 - d.tone_coef);
+            let toned = self.tone_lp[ch];
+            (x * (1.0 - mix) + toned * mix) * level
+        };
+        (shape(l, 0), shape(r, 1))
+    }
+
+    #[inline]
+    fn sidechain(&mut self, sc: &SidechainParams, l: f32, r: f32, key: f32) -> (f32, f32) {
+        // 検出信号を高速フォロワで整える(生波形の振動でチャタらないように)
+        let level = key.abs();
+        if level > self.envelope {
+            self.envelope += (level - self.envelope) * 0.3;
+        } else {
+            self.envelope += (level - self.envelope) * 0.0008; // 約 25ms
+        }
+        // 立ち上がり(下→上のしきい値クロス)でトリガー。キックごとにリトリガー
+        let above = self.envelope > sc.threshold;
+        if above && !self.key_was_above {
+            self.duck_pos = 0.0;
+            self.duck_active = true;
+        }
+        self.key_was_above = above;
+
+        let gain = if self.duck_active {
+            let g = if self.duck_pos < sc.attack_samples {
+                // 底へ沈む
+                let t = self.duck_pos / sc.attack_samples.max(1.0);
+                1.0 + (sc.duck_floor - 1.0) * t
+            } else {
+                // キックの余韻に関係なく release_samples かけて浮上
+                let t = (self.duck_pos - sc.attack_samples) / sc.release_samples.max(1.0);
+                if t >= 1.0 {
+                    self.duck_active = false;
+                    1.0
+                } else {
+                    sc.duck_floor + (1.0 - sc.duck_floor) * t
+                }
+            };
+            self.duck_pos += 1.0;
+            g
+        } else {
+            1.0
+        };
+        (l * gain, r * gain)
+    }
+
+    #[inline]
+    fn chorus(&mut self, c: &ChorusParams, l: f32, r: f32) -> (f32, f32) {
+        let idx = self.dly_idx;
+        self.dly_put(idx, l, r);
+        let tau = std::f32::consts::TAU;
+        let ph = self.lfo[0];
+        // 左右で LFO を 90° ずらして広がりを出す
+        let ml = (tau * ph).sin();
+        let mr = (tau * (ph + 0.25)).sin();
+        let yl = read_frac(self.dly(0), idx, c.base + c.depth * ml);
+        let yr = read_frac(self.dly(1), idx, c.base + c.depth * mr);
+        self.lfo[0] = (ph + c.rate_inc).fract();
+        self.dly_idx = (idx + 1) & DLY_MASK;
+        let mix = self.sm[0].next(c.mix, c.smooth);
+        (l * (1.0 - mix) + yl * mix, r * (1.0 - mix) + yr * mix)
+    }
+
+    #[inline]
+    fn pitch(&mut self, pp: &crate::pitch::PitchParams, l: f32, r: f32) -> (f32, f32) {
+        let idx = self.dly_idx;
+        let Some(s) = &mut self.pitch else {
+            return (l, r);
+        };
+        let (dl, dr) = self.buf[..Self::FULL_BUF].split_at_mut(DLY_LEN);
+        let out = s.process(pp, &mut [dl, dr], idx, l, r);
+        self.dly_idx = (idx + 1) & DLY_MASK;
+        out
+    }
+
+    #[inline]
+    fn tape(&mut self, t: &TapeParams, l: f32, r: f32) -> (f32, f32) {
+        let idx = self.dly_idx;
+        self.dly_put(idx, l, r);
+        let tau = std::f32::consts::TAU;
+        // 回転むらは左右共通(テープ全体が揺れる)
+        let delay = t.base
+            + t.wow_depth * (tau * self.lfo[0]).sin()
+            + t.flutter_depth * (tau * self.lfo[1]).sin();
+        self.lfo[0] = (self.lfo[0] + t.wow_inc).fract();
+        self.lfo[1] = (self.lfo[1] + t.flutter_inc).fract();
+        self.dly_idx = (idx + 1) & DLY_MASK;
+        // レコードのパチパチ: まれに起きる、ごく短く減衰する鋭い音(左右どちらか・両方)
+        if t.crackle_rate > 0.0 {
+            let u = self.next_rand();
+            if u < t.crackle_rate {
+                let amp = t.crackle_amp * (0.15 + 0.85 * self.next_rand().powi(3));
+                let sign = if self.next_rand() < 0.5 { -1.0 } else { 1.0 };
+                let side = self.next_rand();
+                // 両方 60%・左だけ 20%・右だけ 20%
+                if side < 0.8 {
+                    self.crackle[0] = amp * sign;
+                }
+                if side < 0.6 || side >= 0.8 {
+                    self.crackle[1] = amp * sign;
+                }
+            }
+        }
+        let mut out = [0.0f32; 2];
+        for (ch, o) in out.iter_mut().enumerate() {
+            let x = read_frac(self.dly(ch), idx, delay);
+            // 飽和(小さい音はほぼ素通し、大きい音ほど丸く潰れる)。折り返さないよう 2 倍のレートで
+            let drive = t.drive;
+            let mut y = self.tape_os[ch].run(x, |u| (u * drive).tanh() / drive);
+            self.tone_lp[ch] += (y - self.tone_lp[ch]) * (1.0 - t.tone_coef);
+            y = self.tone_lp[ch];
+            if t.hiss > 0.0 {
+                y += (self.next_rand() - 0.5) * 2.0 * t.hiss;
+            }
+            if self.crackle[ch] != 0.0 {
+                y += self.crackle[ch];
+                // 約 0.1ms で消える(次のサンプルでは符号も反転させて「プチッ」とした形に)
+                self.crackle[ch] *= -0.45;
+                if self.crackle[ch].abs() < 1e-5 {
+                    self.crackle[ch] = 0.0;
+                }
+            }
+            if t.quant > 0.0 {
+                y = (y * t.quant).round() / t.quant;
+            }
+            *o = y;
+        }
+        (out[0], out[1])
+    }
+
     /// ディレイ(digital / tape / bbd / multitap)
+    #[inline]
     fn process_delay(&mut self, d: &DelayParams, l: f32, r: f32) -> (f32, f32) {
         let idx = self.dly_idx;
         // 長さの目標: テンポに合わせるなら曲の速さから(停止中は最後に合わせた長さ)
@@ -1599,6 +1802,42 @@ impl EffectState {
             r * (1.0 - mix) + er * mix * duck,
         )
     }
+}
+
+/// アンプ 1 チャンネル分
+#[inline]
+fn amp_channel(a: &AmpParams, x: f32, st: &mut AmpChState) -> f32 {
+    // DC ブロック
+    let hp = x - st.dc_in + a.dc_r * st.dc_out;
+    st.dc_in = x;
+    st.dc_out = hp;
+    // プリアンプ 2 段。段間 LP でフィジーさを抑え、
+    // 2 段目は非対称クリップ(偶数次倍音 = 真空管っぽい太さ)。
+    // 歪みで出た倍音が折り返さないよう、2 倍のレートで回す(段間 LP の係数も 2 倍レート用)
+    let AmpChState { os, stage_lp, .. } = st;
+    let s2 = os.run(hp, |u| {
+        let s1 = (u * a.gain * 0.5).tanh();
+        *stage_lp += (s1 - *stage_lp) * a.stage_coef;
+        (*stage_lp * 2.4 + 0.12).tanh() - 0.119_4
+    });
+    // トーン
+    st.tone_lp += (s2 - st.tone_lp) * (1.0 - a.tone_coef);
+    let mut y = st.tone_lp;
+    // プレゼンス(3kHz 以上を足してピッキングの輪郭を立てる)
+    st.pres_lp += (y - st.pres_lp) * a.pres_coef;
+    y += (y - st.pres_lp) * a.presence * 1.4;
+    // キャビネット(HP 80Hz + LP 4.2kHz × 3 の箱鳴り帯域。
+    // 歪みのフィジーな超高域はスピーカーからはほぼ出ない)
+    if a.cab {
+        let c = y - st.cab_hp_in + a.cab_hp_r * st.cab_hp_out;
+        st.cab_hp_in = y;
+        st.cab_hp_out = c;
+        st.cab_lp1 += (c - st.cab_lp1) * a.cab_lp_coef;
+        st.cab_lp2 += (st.cab_lp1 - st.cab_lp2) * a.cab_lp_coef;
+        st.cab_lp3 += (st.cab_lp2 - st.cab_lp3) * a.cab_lp_coef;
+        y = st.cab_lp3;
+    }
+    y * a.level
 }
 
 // ====================== ParamSpec とベイク =============================
@@ -4585,6 +4824,93 @@ mod tests {
             }
         }
         assert!(light * 2 > kinds.len(), "半分以上は 1/10 未満: {light}");
+    }
+
+    /// どの種類も、つまみをいろいろに変え、途中でつまみが動き、区間の長さがまちまちでも、
+    /// 区間の処理は 1 サンプルずつの処理とビット単位で同じ
+    #[test]
+    fn blocks_match_single_samples_for_every_effect() {
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut kinds = 0;
+        for info in effect_catalog() {
+            let specs = effect_params_spec(info.name).unwrap();
+            // 0 番は既定のつまみ、あとは乱数。`keyed` は別のトラックの音で検出する
+            let mut make = |random: bool, keyed: bool| {
+                let mut e = effect(info.name, &[]);
+                for s in specs.iter().filter(|_| random) {
+                    let v = match &s.range {
+                        ParamRange::Float { min, max, .. } => {
+                            ParamValue::Float(min + (max - min) * rnd())
+                        }
+                        ParamRange::Int { min, max, .. } => {
+                            ParamValue::Int(min + ((max - min) as f64 * rnd()) as i64)
+                        }
+                        ParamRange::Bool { .. } => ParamValue::Bool(rnd() < 0.6),
+                        ParamRange::Enum { choices, .. } => {
+                            let Some(c) = choices.get((rnd() * choices.len() as f64) as usize)
+                            else {
+                                continue;
+                            };
+                            ParamValue::Enum((*c).to_owned())
+                        }
+                    };
+                    e.params.insert(s.name.into(), v);
+                }
+                if keyed {
+                    e.params
+                        .insert("source".into(), ParamValue::Enum("trk_a".into()));
+                }
+                bake_effect(&e, 48_000.0, &|_| Some(0))
+            };
+            for variant in 0..10 {
+                let (random, keyed) = (variant > 0, variant % 3 == 2);
+                let (Some(a), Some(b)) = (make(random, keyed), make(random, keyed)) else {
+                    continue;
+                };
+                kinds += usize::from(variant == 0);
+                let (mut block, mut single) = (EffectState::default(), EffectState::default());
+                let mut at = 0usize;
+                // つまみを動かして、戻す
+                for p in [&a, &b, &a] {
+                    block.ensure_kind(p);
+                    single.ensure_kind(p);
+                    for (k, len) in [128usize, 1, 37, 512, 0, 64, 300, 5]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        // 大きい音・ほとんど無音・検出信号の有無が入れ替わる
+                        let gain = if (at / 1500) % 3 == 2 { 1e-4 } else { 0.8 };
+                        let wave = |i: usize, f: f32| (((at + i) as f32) * f).sin() * gain;
+                        let l: Vec<f32> = (0..len).map(|i| wave(i, 0.05) + wave(i, 0.9)).collect();
+                        let r: Vec<f32> = (0..len).map(|i| wave(i, 0.031)).collect();
+                        let key: Vec<f32> = (0..len).map(|i| wave(i, 0.02)).collect();
+                        let key = (k % 3 != 1).then_some(&key[..]);
+                        block.set_clock(at as f64 * 0.04, 0.04);
+                        single.set_clock(at as f64 * 0.04, 0.04);
+                        let (mut bl, mut br) = (l.clone(), r.clone());
+                        block.process_block(p, &mut bl, &mut br, key);
+                        for i in 0..len {
+                            let want = single.process(p, l[i], r[i], key.map_or(0.0, |k| k[i]));
+                            assert!(
+                                (bl[i], br[i]) == want,
+                                "{} #{variant} の {} サンプル目: {:?} / {want:?}",
+                                info.name,
+                                at + i,
+                                (bl[i], br[i])
+                            );
+                        }
+                        at += len;
+                    }
+                }
+            }
+        }
+        assert!(kinds >= 31, "{kinds}");
     }
 
     /// 先読みがオートメーションで途中から入っても、前の種類の残りや、その後の種類に音が漏れない

@@ -592,9 +592,14 @@ pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
             }
             None => cell.insert(glaux_dsp::EffectState::for_params(&p)),
         };
-        for v in x.iter_mut() {
-            let (l, r) = st.process(&p, *v, *v, 0.0);
-            *v = (l + r) * 0.5;
+        let mut r = [0.0f32; 256];
+        for l in x.chunks_mut(r.len()) {
+            let r = &mut r[..l.len()];
+            r.copy_from_slice(l);
+            st.process_block(&p, l, r, None);
+            for (l, r) in l.iter_mut().zip(r) {
+                *l = (*l + *r) * 0.5;
+            }
         }
     });
 }

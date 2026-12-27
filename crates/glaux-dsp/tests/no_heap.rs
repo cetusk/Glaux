@@ -1,0 +1,95 @@
+//! 内蔵エフェクトと畳み込みリバーブの処理は、オーディオスレッドで呼ばれるのでヒープを使わない。
+
+use glaux_core::{Effect, FxId};
+use glaux_dsp::convolver::ConvEngine;
+use glaux_dsp::{bake_effect, effect_catalog, EffectState};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// 数えている間の、このスレッドの確保と解放の回数
+struct Counting;
+thread_local! {
+    static WATCH: Cell<bool> = const { Cell::new(false) };
+    static COUNT: Cell<usize> = const { Cell::new(0) };
+}
+fn note_heap_use() {
+    if WATCH.try_with(Cell::get).unwrap_or(false) {
+        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    }
+}
+// 確保と解放は System にそのまま任せ、回数だけ数える
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        note_heap_use();
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        note_heap_use();
+        System.dealloc(p, l)
+    }
+}
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// `f` の間にこのスレッドがヒープを使った回数
+fn heap_uses(f: impl FnOnce()) -> usize {
+    COUNT.with(|c| c.set(0));
+    WATCH.with(|w| w.set(true));
+    f();
+    WATCH.with(|w| w.set(false));
+    COUNT.with(Cell::get)
+}
+
+fn noise(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
+        .collect()
+}
+
+#[test]
+fn convolution_never_touches_the_heap_after_it_is_built() {
+    assert!(heap_uses(|| drop(vec![1u8; 64])) >= 2, "数えられている");
+    // 段が 1 つ・2 つ・3 つになる長さ
+    for len in [400, 10_000, 384_000] {
+        let ir = noise(len);
+        let eng = ConvEngine::new(&ir, &ir, 48_000.0, 48_000.0, 1.0);
+        let other = eng.fresh();
+        let (mut l, mut r) = (noise(60_000), noise(60_000));
+        for e in [&eng, &other] {
+            // 作った後の最初の 1 回から
+            let n = heap_uses(|| {
+                for (l, r) in l.chunks_mut(300).zip(r.chunks_mut(300)) {
+                    e.process_block(l, r, 0.4, 1.0);
+                }
+                e.clear();
+                e.process_block(&mut l, &mut r, 0.4, 1.0);
+            });
+            assert_eq!(n, 0, "IR {len}");
+        }
+    }
+}
+
+#[test]
+fn no_effect_touches_the_heap_while_processing() {
+    let mut st = EffectState::default();
+    let (mut l, mut r) = (noise(48_000), noise(48_000));
+    let key = noise(512);
+    for info in effect_catalog() {
+        let Some(p) = bake_effect(&Effect::builtin(FxId::new(), info.name), 48_000.0, &|_| {
+            Some(0)
+        }) else {
+            continue;
+        };
+        // 種類の切り替えも含めて
+        let n = heap_uses(|| {
+            st.ensure_kind(&p);
+            for (l, r) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                st.set_clock(0.0, 0.04);
+                let key = &key[..l.len()];
+                st.process_block(&p, l, r, Some(key));
+            }
+            st.flush(&p);
+        });
+        assert_eq!(n, 0, "{}", info.name);
+    }
+}

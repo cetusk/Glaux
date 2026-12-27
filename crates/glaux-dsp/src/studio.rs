@@ -10,7 +10,10 @@
 //!
 //! 状態は固定長で、オーディオスレッドでは確保しない。
 
-use crate::effects::{smooth_coef, time_coef, Smoothed, SvfCoeffs, SvfState};
+use crate::effects::{
+    each, each_keyed, run_svf_chain, smooth_coef, time_coef, Smoothed, SvfCoeffs, SvfLanes,
+    SvfState,
+};
 use crate::modfx::{choice, e, f, get};
 use crate::oversample::Halfband;
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
@@ -338,45 +341,137 @@ impl Eq8State {
         }
     }
 
+    /// 1 バンドをステレオの 1 サンプルに通す(`update` = ダイナミックの係数を求め直す回)
+    #[inline]
+    fn band(
+        st: &mut Eq8BandState,
+        b: &Eq8Band,
+        p: &Eq8Params,
+        l: f32,
+        r: f32,
+        update: bool,
+    ) -> (f32, f32) {
+        match b.raw.stereo {
+            BandStereo::Stereo => {
+                if b.dynamic {
+                    Self::detect(st, b, p, 0.5 * (l + r), update);
+                }
+                (
+                    Self::run_band(st, b, p.smooth, 0, l),
+                    Self::run_band(st, b, p.smooth, 1, r),
+                )
+            }
+            BandStereo::Mid | BandStereo::Side => {
+                let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
+                let mid = b.raw.stereo == BandStereo::Mid;
+                let x = if mid { m } else { s };
+                if b.dynamic {
+                    Self::detect(st, b, p, x, update);
+                }
+                let y = Self::run_band(st, b, p.smooth, 0, x);
+                let (m, s) = if mid { (y, s) } else { (m, y) };
+                (m + s, m - s)
+            }
+        }
+    }
+
+    /// バンドを使うか。使い始めなら、止まっていた間の古い状態を使わない
+    #[inline]
+    fn begin(st: &mut Eq8BandState, b: &Eq8Band) -> bool {
+        if !b.raw.on {
+            st.active = false;
+        } else if !st.active {
+            *st = Eq8BandState {
+                active: true,
+                ..Default::default()
+            };
+        }
+        b.raw.on
+    }
+
     pub fn process(&mut self, p: &Eq8Params, mut l: f32, mut r: f32) -> (f32, f32) {
         let update = self.count == 0;
         self.count = (self.count + 1) % DYN_UPDATE;
         for (b, st) in p.bands.iter().zip(self.bands.iter_mut()) {
-            if !b.raw.on {
-                st.active = false;
-                continue;
-            }
-            if !st.active {
-                // 止まっていた間の古い状態を使わない
-                *st = Eq8BandState {
-                    active: true,
-                    ..Default::default()
-                };
-            }
-            match b.raw.stereo {
-                BandStereo::Stereo => {
-                    if b.dynamic {
-                        Self::detect(st, b, p, 0.5 * (l + r), update);
-                    }
-                    l = Self::run_band(st, b, p.smooth, 0, l);
-                    r = Self::run_band(st, b, p.smooth, 1, r);
-                }
-                BandStereo::Mid | BandStereo::Side => {
-                    let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
-                    let mid = b.raw.stereo == BandStereo::Mid;
-                    let x = if mid { m } else { s };
-                    if b.dynamic {
-                        Self::detect(st, b, p, x, update);
-                    }
-                    let y = Self::run_band(st, b, p.smooth, 0, x);
-                    let (m, s) = if mid { (y, s) } else { (m, y) };
-                    l = m + s;
-                    r = m - s;
-                }
+            if Self::begin(st, b) {
+                (l, r) = Self::band(st, b, p, l, r, update);
             }
         }
         let g = self.out.next(p.output, p.smooth);
         (l * g, r * g)
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)。
+    /// バンドは前から順に掛かるだけなので、バンドごとに区間を通す。係数の落ち着いたふつうのバンドは、
+    /// 続いている分をつないで左右同時に通す
+    pub fn process_block(&mut self, p: &Eq8Params, l: &mut [f32], r: &mut [f32]) {
+        if l.is_empty() {
+            return;
+        }
+        let count = self.count as usize;
+        const STAGES: usize = EQ8_BANDS * 2;
+        // まとめて通すのを待っている段と、その (バンド, 段)
+        let mut chain = [SvfLanes::ZERO; STAGES];
+        let mut from = [(0usize, 0usize); STAGES];
+        let mut n = 0;
+        let flush = |bands: &mut [Eq8BandState; EQ8_BANDS],
+                     chain: &mut [SvfLanes<2>],
+                     from: &[(usize, usize)],
+                     l: &mut [f32],
+                     r: &mut [f32]| {
+            run_svf_chain(chain, l, r);
+            for (lanes, &(b, stage)) in chain.iter().zip(from) {
+                let [a, c] = &mut bands[b].f;
+                lanes.store([&mut a[stage], &mut c[stage]]);
+            }
+        };
+        for (k, b) in p.bands.iter().enumerate() {
+            let st = &mut self.bands[k];
+            if !Self::begin(st, b) {
+                continue;
+            }
+            let stages = if b.two_stages { 2 } else { 1 };
+            // 効かない 1 段のカットは、状態だけ進めて通す(2 段のものは段の間をつなぐのでここでは扱わない)
+            let plain =
+                b.raw.stereo == BandStereo::Stereo && !b.dynamic && !(b.bypass && b.two_stages);
+            let settled = |st: &Eq8BandState| {
+                st.f.iter().all(|ch| {
+                    ch.iter()
+                        .zip(&b.c)
+                        .take(stages)
+                        .all(|(s, c)| s.settled_at(c))
+                })
+            };
+            if plain && settled(st) {
+                for stage in 0..stages {
+                    chain[n] = SvfLanes::load([&st.f[0][stage], &st.f[1][stage]])
+                        .passing_through(b.bypass);
+                    from[n] = (k, stage);
+                    n += 1;
+                }
+                continue;
+            }
+            // 係数が動くもの・ミッド / サイドは 1 サンプルずつ(その前に、待っている分を通す)
+            flush(&mut self.bands, &mut chain[..n], &from[..n], l, r);
+            n = 0;
+            let st = &mut self.bands[k];
+            for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+                let update = (count + i) % DYN_UPDATE as usize == 0;
+                (*l, *r) = Self::band(st, b, p, *l, *r, update);
+            }
+        }
+        flush(&mut self.bands, &mut chain[..n], &from[..n], l, r);
+        self.count = ((count + l.len()) % DYN_UPDATE as usize) as u32;
+        if self.out.settled_at(p.output) {
+            for x in l.iter_mut().chain(r) {
+                *x *= p.output;
+            }
+        } else {
+            each(l, r, |l, r| {
+                let g = self.out.next(p.output, p.smooth);
+                (l * g, r * g)
+            });
+        }
     }
 }
 
@@ -461,6 +556,18 @@ pub struct SaturationState {
 
 impl SaturationState {
     pub fn process(&mut self, p: &SaturationParams, l: f32, r: f32) -> (f32, f32) {
+        self.step(p, l, r, &mut (f32::NAN, 0.0))
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)
+    pub fn process_block(&mut self, p: &SaturationParams, l: &mut [f32], r: &mut [f32]) {
+        let mut tilt = (f32::NAN, 0.0);
+        each(l, r, |l, r| self.step(p, l, r, &mut tilt));
+    }
+
+    /// `tilt` は、直前のトーンの値と、その高域のゲイン(トーンが動いていない間、累乗を省く)
+    #[inline]
+    fn step(&mut self, p: &SaturationParams, l: f32, r: f32, tilt: &mut (f32, f32)) -> (f32, f32) {
         let drive = self.drive.next(p.drive, p.smooth);
         let tone = self.tone.next(p.tone, p.smooth);
         let mix = self.mix.next(p.mix, p.smooth);
@@ -468,7 +575,10 @@ impl SaturationState {
         // 小さい音はほぼ同じ大きさのまま、大きい音ほど潰れる(ドライブで音量が跳ね上がらない)
         let inv = 1.0 / drive;
         // トーン: 1.2kHz を境に ±6dB 傾ける
-        let gh = 2.0_f32.powf(tone);
+        if tilt.0 != tone {
+            *tilt = (tone, 2.0_f32.powf(tone));
+        }
+        let gh = tilt.1;
         let gl = 1.0 / gh;
         let mode = p.mode;
         let dc_r = 1.0 - std::f32::consts::TAU * 15.0 / p.sr;
@@ -748,6 +858,22 @@ impl StudioState {
             StudioParams::Saturation(s) => self.sat.process(s, l, r),
             StudioParams::Deesser(d) => self.deesser.process(d, l, r),
             StudioParams::Gate(g) => self.gate.process(g, l, r, key),
+        }
+    }
+
+    /// 区間をまとめて処理する([`Self::process`] を 1 サンプルずつ呼ぶのと同じ結果)
+    pub fn process_block(
+        &mut self,
+        p: &StudioParams,
+        l: &mut [f32],
+        r: &mut [f32],
+        key: Option<&[f32]>,
+    ) {
+        match p {
+            StudioParams::Eq8(q) => self.eq8.process_block(q, l, r),
+            StudioParams::Saturation(s) => self.sat.process_block(s, l, r),
+            StudioParams::Deesser(d) => each(l, r, |l, r| self.deesser.process(d, l, r)),
+            StudioParams::Gate(g) => each_keyed(l, r, key, |l, r, k| self.gate.process(g, l, r, k)),
         }
     }
 }

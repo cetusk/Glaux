@@ -604,3 +604,66 @@ fn vst3_effect_passes_audio() {
     assert!(out > 1e-3, "音が通る: {out}");
     plugin.deactivate(proc);
 }
+
+/// 音が消えて待ち時間を過ぎると処理を休み、次のノートですぐ鳴る(休む前と同じ大きさで)
+#[test]
+fn vst3_instrument_rests_in_silence_and_plays_again() {
+    let Some(path) = test_vst3("GLAUX_TEST_VST3") else {
+        eprintln!("GLAUX_TEST_VST3 が未設定のためスキップ");
+        return;
+    };
+    let info = describe(&path)
+        .expect("記述子を読める")
+        .into_iter()
+        .find(|p| p.is_instrument())
+        .expect("音源が入っている");
+    let mut plugin = ClapPlugin::new(&path, &info.id).expect("生成できる");
+    let mut proc = plugin.activate(48_000.0).expect("起動できる");
+    // 起動中に届いた「変わった」の知らせを片付ける(エンジンではプラグインのスレッドが回す)
+    plugin.poll();
+    let (proc, first, second, awake, resting) = std::thread::spawn(move || {
+        let mut note = || {
+            let on = NoteMsg::On {
+                time: 0,
+                key: 60,
+                velocity: 0.9,
+                note_id: Some(1),
+            };
+            let mut loud = 0.0f32;
+            for b in 0..20 {
+                proc.process(
+                    480,
+                    if b == 0 {
+                        std::slice::from_ref(&on)
+                    } else {
+                        &[]
+                    },
+                );
+                loud = loud.max(rms(&proc.output().unwrap().0[..480]));
+            }
+            proc.process(480, &[NoteMsg::AllOff { time: 0 }]);
+            // 音の余韻が消えるのを待ってから、1 秒ずつ測る
+            let mut secs = Vec::new();
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                for _ in 0..100 {
+                    proc.process(480, &[]);
+                }
+                secs.push(t.elapsed());
+            }
+            (loud, secs)
+        };
+        // 起動直後の 1 音目だけは、休ませなくても立ち上がりの大きさが毎回変わる(Surge XT)ので比べない
+        note();
+        let (first, secs) = note();
+        let (second, _) = note();
+        (proc, first, second, secs[2], secs[19])
+    })
+    .join()
+    .unwrap();
+    eprintln!("1 秒ぶんの処理: 起きている間 {awake:?} / 休んでいる間 {resting:?}");
+    assert!(first > 1e-3, "{first}");
+    assert!((second / first - 1.0).abs() < 0.1, "{first} → {second}");
+    assert!(resting < awake / 2, "{awake:?} → {resting:?}");
+    plugin.deactivate(proc);
+}

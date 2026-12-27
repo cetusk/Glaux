@@ -5,6 +5,7 @@
 //! - パラメータは正規化値(0〜1)をそのまま「プラグインの単位」として扱う
 //! - 画面での操作(performEdit)はホストが処理側へ渡す決まりなので、ロックの無い輪状の列でオーディオスレッドへ送る
 //! - オーディオスレッドでは確保しない(イベント列・パラメータの列・バッファは起動時に確保して使い回す)
+//! - 入力も出力も無音が続き、送るノート・パラメータも無いあいだは処理を休む([`Idle`])。CLAP の `Sleep` に当たる
 //! - Linux の画面は X11 に埋め込み、プラグインが頼む fd とタイマー(Linux::IRunLoop)をプラグインのスレッドで回す
 
 // VST3 の列挙の型は OS で違う(Windows は i32、ほかは u32)ので、同じ型への変換も残しておく
@@ -303,6 +304,57 @@ struct Shared {
     restart: AtomicBool,
     /// プラグインが頼んだ画面の大きさ(幅 << 32 | 高さ。0 = なし)
     requested_size: AtomicU64,
+    /// 画面を開いている(画面の鍵盤はホストを通らずに鳴り、処理が来ないと固まるものもあるので、休ませない)
+    gui: AtomicBool,
+    /// 休ませない操作(状態の読み書き)の最中の数
+    holds: AtomicU32,
+    /// 休んでいたら起こす(操作のあと、処理側が読んで消す)
+    wake: AtomicBool,
+    /// プラグインが申告した残響の長さ(`getTailSamples`。0 = なし・未申告、`kInfiniteTail` = 終わらない)。
+    /// オーディオスレッドから尋ねないよう、プラグインのスレッドで読んでおく
+    tail: AtomicU32,
+    /// パラメータを送ったので残響の長さを読み直す(読み直すまでは休ませない)
+    tail_stale: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            edits: ParamRing::new(),
+            dirty: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
+            requested_size: AtomicU64::new(0),
+            gui: AtomicBool::new(false),
+            holds: AtomicU32::new(0),
+            wake: AtomicBool::new(false),
+            tail: AtomicU32::new(0),
+            tail_stale: AtomicBool::new(false),
+        }
+    }
+
+    /// 戻り値を持っているあいだ、処理を休ませない
+    fn keep_awake(&self) -> KeepAwake<'_> {
+        self.holds.fetch_add(1, Ordering::AcqRel);
+        KeepAwake(self)
+    }
+}
+
+struct KeepAwake<'a>(&'a Shared);
+
+impl Drop for KeepAwake<'_> {
+    fn drop(&mut self) {
+        self.0.wake.store(true, Ordering::Release);
+        self.0.holds.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 残響の長さを尋ねて覚える(プラグインのスレッドで呼ぶ)
+fn read_tail(processor: &ComPtr<IAudioProcessor>, shared: &Shared) {
+    // 尋ねている間に送ったパラメータは、次の読み直しで拾う
+    shared.tail_stale.store(false, Ordering::Release);
+    // SAFETY: 読み取りだけ
+    let tail = unsafe { processor.getTailSamples() };
+    shared.tail.store(tail, Ordering::Release);
 }
 
 // ---- ホスト側の COM のオブジェクト ----
@@ -424,6 +476,9 @@ impl IComponentHandlerTrait for HostContext {
 
     unsafe fn restartComponent(&self, flags: int32) -> tresult {
         let f = flags as u32;
+        // 中身が変わった知らせなので、休んでいたら起こして残響の長さも読み直す
+        self.shared.tail_stale.store(true, Ordering::Release);
+        self.shared.wake.store(true, Ordering::Release);
         let restart = (RestartFlags_::kLatencyChanged
             | RestartFlags_::kReloadComponent
             | RestartFlags_::kIoChanged) as u32;
@@ -971,12 +1026,7 @@ impl Vst3Plugin {
         crate::host::mark_main_thread();
         let module = load_module(path)?;
         let cid = parse_id(id).ok_or_else(|| err(&format!("ID の形が違います: {id}")))?;
-        let shared = Arc::new(Shared {
-            edits: ParamRing::new(),
-            dirty: AtomicBool::new(false),
-            restart: AtomicBool::new(false),
-            requested_size: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::new());
         let host = ComWrapper::new(HostContext {
             shared: shared.clone(),
         });
@@ -1171,6 +1221,7 @@ impl Vst3Plugin {
             }
             self.active = true;
             let latency = self.processor.getLatencySamples();
+            read_tail(&self.processor, &self.shared);
             // MIDI のコントローラー(ペダル・ベンドなど)が割り当てられたパラメータ
             let mut midi_map = [u32::MAX; 130];
             if let Some(mm) = self
@@ -1269,6 +1320,7 @@ impl Vst3Plugin {
 
     /// 状態: `GV3S` + 音声の部分の長さ(u32 LE)+ 中身 + 編集の部分の長さ + 中身
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapError> {
+        let _awake = self.shared.keep_awake();
         // SAFETY: 自前の流れに書いてもらう
         unsafe {
             let comp = ComWrapper::new(MemStream::default());
@@ -1291,6 +1343,7 @@ impl Vst3Plugin {
     }
 
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), ClapError> {
+        let _awake = self.shared.keep_awake();
         let (comp, ctrl) = split_state(bytes);
         // SAFETY: 自前の流れから読んでもらう
         unsafe {
@@ -1310,6 +1363,7 @@ impl Vst3Plugin {
             }
         }
         self.shared.dirty.store(false, Ordering::Release);
+        self.shared.tail_stale.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1342,7 +1396,12 @@ impl Vst3Plugin {
             .controller
             .clone()
             .ok_or_else(|| ClapError::Gui("このプラグインには画面がありません".into()))?;
-        self.open_gui_platform(&ctrl, title)?;
+        // 画面を作る前から処理を続けさせる(作る間に処理を待つプラグインがある)
+        self.shared.gui.store(true, Ordering::Release);
+        if let Err(e) = self.open_gui_platform(&ctrl, title) {
+            self.shared.gui.store(false, Ordering::Release);
+            return Err(e);
+        }
         self.gui_open = true;
         Ok(())
     }
@@ -1436,6 +1495,8 @@ impl Vst3Plugin {
             self.window = None;
         }
         self.gui_open = false;
+        self.shared.wake.store(true, Ordering::Release);
+        self.shared.gui.store(false, Ordering::Release);
     }
 
     pub fn gui_tick(&mut self) -> GuiEvent {
@@ -1486,8 +1547,11 @@ impl Vst3Plugin {
         GuiEvent::None
     }
 
-    /// プラグインが頼んだタイマーと fd の見張り(Linux)を回す
+    /// 残響の長さの読み直しと、プラグインが頼んだタイマーと fd の見張り(Linux)を回す
     pub fn poll(&mut self) {
+        if self.active && self.shared.tail_stale.load(Ordering::Acquire) {
+            read_tail(&self.processor, &self.shared);
+        }
         #[cfg(target_os = "linux")]
         {
             use Linux::{IEventHandlerTrait, ITimerHandlerTrait};
@@ -1591,6 +1655,51 @@ impl Drop for Vst3Plugin {
 
 // ---- 処理窓口(オーディオスレッド側) ----
 
+/// これより小さい音は無音とみなす(CLAP の側と同じ。約 -140dB)
+const QUIET: f32 = 1e-7;
+/// 残響の長さが未申告(0)のときや短いときも、これだけ無音が続くまでは休ませない(秒)
+const IDLE_GRACE_SECS: f64 = 4.0;
+/// 残響が「終わらない」と申告したときの待ち時間(秒)
+const IDLE_ENDLESS_SECS: f64 = 10.0;
+/// 休んでいる間も、この間隔で 1 ブロックだけ処理を呼ぶ(秒)。処理が来ないと固まるプラグインへの備えと、
+/// ホストの知らないところで鳴り出した音を拾うため
+const IDLE_BEAT_SECS: f64 = 0.1;
+/// 曲の位置がこれより大きくずれたら「飛んだ」とみなす(拍)
+const JUMP_BEATS: f64 = 0.05;
+
+/// 処理を休むかどうかの判断。入力も出力も無音で、送るものも無い時間を数え、
+/// 残響の長さ(と安全側の待ち時間)を過ぎたら休む。送るものができたブロックから処理に戻る
+struct Idle {
+    /// 何も起きず無音だった長さ(サンプル)
+    quiet: u64,
+    /// 休んでから、最後に処理を呼んでからの長さ(サンプル)
+    since_beat: u64,
+    asleep: bool,
+    /// 前のブロックの (再生中か, このブロックの頭にいるはずの拍)
+    song: (bool, f64),
+}
+
+impl Idle {
+    fn new() -> Self {
+        Idle {
+            quiet: 0,
+            since_beat: 0,
+            asleep: false,
+            song: (false, 0.0),
+        }
+    }
+
+    fn wake(&mut self) {
+        self.quiet = 0;
+        self.asleep = false;
+    }
+}
+
+fn is_quiet(x: &[f32]) -> bool {
+    // NaN は無音とみなさない
+    x.iter().all(|v| v.abs() < QUIET)
+}
+
 pub struct Vst3Processor {
     processor: ComPtr<IAudioProcessor>,
     shared: Arc<Shared>,
@@ -1615,6 +1724,7 @@ pub struct Vst3Processor {
     held: [bool; 128],
     /// MIDI のコントローラー番号(0〜127、128 = アフタータッチ、129 = ピッチベンド)→ パラメータ(u32::MAX = なし)
     midi_map: [u32; 130],
+    idle: Idle,
 }
 
 // SAFETY: 処理窓口はオーディオスレッドへ渡して 1 つのスレッドからだけ使う(COM の参照の数は原子的に数える)
@@ -1681,6 +1791,7 @@ impl Vst3Processor {
             failed: false,
             held: [false; 128],
             midi_map,
+            idle: Idle::new(),
         }
     }
 
@@ -1839,6 +1950,10 @@ impl Vst3Processor {
                     ch[..frames].fill(0.0);
                 }
             }
+            if self.rest(frames) {
+                self.steady += frames as u64;
+                return;
+            }
             self.fill_context();
             let mut data = ProcessData {
                 processMode: ProcessModes_::kRealtime as int32,
@@ -1871,12 +1986,111 @@ impl Vst3Processor {
                 outputEvents: std::ptr::null_mut(),
                 processContext: &mut self.context,
             };
-            for b in self.out_bus.iter_mut().chain(self.in_bus.iter_mut()) {
-                b.silenceFlags = 0;
-            }
             let _ = self.processor.process(&mut data);
         }
+        // パラメータで残響の長さが変わりうるので、プラグインが受け取ったあとに読み直してもらう
+        if self.params.used.get() > 0 {
+            self.shared.tail_stale.store(true, Ordering::Release);
+        }
+        self.listen_for_silence(frames);
         self.steady += frames as u64;
+    }
+
+    /// 入力の無音の印(`silenceFlags`)を付け、処理を休んでよいブロックなら true(確保しない)。
+    /// ノートとパラメータを積んだあとに呼ぶ
+    fn rest(&mut self, frames: usize) -> bool {
+        for b in self.out_bus.iter_mut() {
+            b.silenceFlags = 0;
+        }
+        let mut silent = true;
+        for (bus, b) in self.in_bufs.iter().zip(self.in_bus.iter_mut()) {
+            b.silenceFlags = 0;
+            for (c, ch) in bus.iter().enumerate() {
+                // 印は「本当に 0」のときだけ(決まりでは、印を付けたバッファの中身も 0 でなければならない)
+                if ch[..frames].iter().all(|v| *v == 0.0) {
+                    if c < 64 {
+                        b.silenceFlags |= 1 << c;
+                    }
+                } else {
+                    silent &= is_quiet(&ch[..frames]);
+                }
+            }
+        }
+        let params = self.params.used.get() > 0;
+        // 短絡で読み飛ばさないよう、状態を持つものは先に見る
+        let moved = self.song_moved(frames);
+        let woken = self.shared.wake.load(Ordering::Acquire)
+            && self.shared.wake.swap(false, Ordering::AcqRel);
+        if moved
+            || woken
+            || params
+            || !silent
+            || !self.events.events.borrow().is_empty()
+            || self.held.contains(&true)
+            || self.shared.gui.load(Ordering::Acquire)
+            || self.shared.holds.load(Ordering::Acquire) > 0
+        {
+            self.idle.wake();
+        }
+        if !self.idle.asleep {
+            return false;
+        }
+        self.idle.since_beat += frames as u64;
+        if self.idle.since_beat < (IDLE_BEAT_SECS * self.sample_rate) as u64 {
+            return true;
+        }
+        self.idle.since_beat = 0;
+        false
+    }
+
+    /// 再生の開始・停止か、(音源なら)再生中に曲の位置が飛んだか。曲に合わせて自分で鳴る音源があるため
+    fn song_moved(&mut self, frames: usize) -> bool {
+        let Some(t) = self.transport else {
+            return std::mem::replace(&mut self.idle.song, (false, 0.0)).0;
+        };
+        let (playing, expected) = self.idle.song;
+        let step = if t.playing {
+            frames as f64 / self.sample_rate * t.tempo / 60.0
+        } else {
+            0.0
+        };
+        self.idle.song = (t.playing, t.beats + step);
+        t.playing != playing
+            || (self.layout.events && t.playing && (t.beats - expected).abs() > JUMP_BEATS)
+    }
+
+    /// 処理したブロックの出力を見て、無音が十分に続いたら次のブロックから休む
+    fn listen_for_silence(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        if !self
+            .out_bufs
+            .iter()
+            .flatten()
+            .all(|ch| is_quiet(&ch[..frames]))
+        {
+            self.idle.wake();
+            return;
+        }
+        self.idle.quiet = self.idle.quiet.saturating_add(frames as u64);
+        if self.idle.asleep || self.shared.tail_stale.load(Ordering::Acquire) {
+            return;
+        }
+        let secs = |s: f64| (s * self.sample_rate) as u64;
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        let wait = if tail != kInfiniteTail {
+            u64::from(tail).max(secs(IDLE_GRACE_SECS))
+        } else if self.layout.events && self.idle.song.0 {
+            // 終わらないと言う音源は、再生中はいつ鳴り出してもおかしくない
+            return;
+        } else {
+            secs(IDLE_ENDLESS_SECS)
+        };
+        if self.idle.quiet >= wait + u64::from(self.latency) {
+            self.idle.asleep = true;
+            self.idle.since_beat = 0;
+        }
     }
 
     fn fill_context(&mut self) {
@@ -1930,6 +2144,7 @@ impl Vst3Processor {
             }
             self.processing = false;
         }
+        self.idle = Idle::new();
     }
 
     pub fn input_mut(&mut self) -> Option<(&mut [f32], Option<&mut [f32]>)> {
@@ -2007,6 +2222,369 @@ mod tests {
         s.extend_from_slice(b"xy");
         assert_eq!(split_state(&s), (&b"abc"[..], &b"xy"[..]));
         assert_eq!(split_state(b"raw"), (&b"raw"[..], &b""[..]));
+    }
+
+    // ---- 無音のあいだ処理を休む ----
+
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 480;
+
+    /// 偽のプラグイン: 入力をそのまま通し、ノート・パラメータを受け取ると、
+    /// `gap` サンプルの無音のあと `ring` サンプルのあいだ 0.5 を足す
+    #[derive(Default)]
+    struct Fake {
+        calls: AtomicUsize,
+        tail: AtomicU32,
+        gap: AtomicUsize,
+        ring: AtomicUsize,
+        /// 鳴り出すまで・鳴り終わるまでの残り
+        wait: AtomicUsize,
+        left: AtomicUsize,
+        /// ホストの知らないところで鳴らす(画面の鍵盤の代わり)
+        poke: AtomicBool,
+        /// 最後に受け取った入力の無音の印
+        flags: AtomicU64,
+        notes: AtomicUsize,
+        params: AtomicUsize,
+    }
+
+    impl Class for Fake {
+        type Interfaces = (IAudioProcessor,);
+    }
+
+    impl IAudioProcessorTrait for Fake {
+        unsafe fn setBusArrangements(
+            &self,
+            _: *mut SpeakerArrangement,
+            _: int32,
+            _: *mut SpeakerArrangement,
+            _: int32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            _: BusDirection,
+            _: int32,
+            _: *mut SpeakerArrangement,
+        ) -> tresult {
+            kResultFalse
+        }
+        unsafe fn canProcessSampleSize(&self, _: int32) -> tresult {
+            kResultOk
+        }
+        unsafe fn getLatencySamples(&self) -> uint32 {
+            0
+        }
+        unsafe fn setupProcessing(&self, _: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn getTailSamples(&self) -> uint32 {
+            self.tail.load(Ordering::Relaxed)
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            const R: Ordering = Ordering::Relaxed;
+            self.calls.fetch_add(1, R);
+            let d = &*data;
+            let mut hit = None;
+            if let Some(ev) = ComRef::from_raw(d.inputEvents) {
+                for i in 0..ev.getEventCount() {
+                    let mut e: Event = std::mem::zeroed();
+                    ev.getEvent(i, &mut e);
+                    if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
+                        hit = Some(e.sampleOffset as usize);
+                    }
+                    self.notes.fetch_add(1, R);
+                }
+            }
+            if let Some(ch) = ComRef::from_raw(d.inputParameterChanges) {
+                if ch.getParameterCount() > 0 {
+                    self.params.fetch_add(1, R);
+                    hit = hit.or(Some(0));
+                }
+            }
+            if self.poke.swap(false, R) {
+                hit = Some(0);
+            }
+            let input = &*d.inputs;
+            self.flags.store(input.silenceFlags as u64, R);
+            let (ib, ob) = (
+                input.__field0.channelBuffers32,
+                (*d.outputs).__field0.channelBuffers32,
+            );
+            for f in 0..d.numSamples as usize {
+                if hit == Some(f) {
+                    self.wait.store(self.gap.load(R), R);
+                    self.left.store(self.ring.load(R), R);
+                }
+                let mut add = 0.0;
+                if self.wait.load(R) > 0 {
+                    self.wait.fetch_sub(1, R);
+                } else if self.left.load(R) > 0 {
+                    self.left.fetch_sub(1, R);
+                    add = 0.5;
+                }
+                for c in 0..2 {
+                    *(*ob.add(c)).add(f) = *(*ib.add(c)).add(f) + add;
+                }
+            }
+            kResultOk
+        }
+    }
+
+    struct Rig {
+        fake: ComWrapper<Fake>,
+        ptr: ComPtr<IAudioProcessor>,
+        shared: Arc<Shared>,
+        p: Vst3Processor,
+    }
+
+    impl Rig {
+        fn new(events: bool, tail: u32) -> Rig {
+            let fake = ComWrapper::new(Fake::default());
+            fake.tail.store(tail, Ordering::Relaxed);
+            fake.ring.store(1000, Ordering::Relaxed);
+            let ptr = fake.to_com_ptr::<IAudioProcessor>().unwrap();
+            let shared = Arc::new(Shared::new());
+            read_tail(&ptr, &shared);
+            let layout = Layout {
+                ins: vec![2],
+                outs: vec![2],
+                main_in: Some(0),
+                main_out: 0,
+                events,
+            };
+            let p = Vst3Processor::new(ptr.clone(), shared.clone(), layout, SR, 0, [u32::MAX; 130]);
+            Rig {
+                fake,
+                ptr,
+                shared,
+                p,
+            }
+        }
+
+        /// 1 ブロック進め、左の出力を返す
+        fn block(&mut self, input: f32, notes: &[NoteMsg]) -> Vec<f32> {
+            if let Some((l, r)) = self.p.input_mut() {
+                l[..BLOCK].fill(input);
+                if let Some(r) = r {
+                    r[..BLOCK].fill(input);
+                }
+            }
+            self.p.process(BLOCK, notes);
+            self.p.output().unwrap().0[..BLOCK].to_vec()
+        }
+
+        /// 無音で進め、その間に処理が呼ばれた回数を返す
+        fn silence(&mut self, secs: f64) -> usize {
+            let before = self.calls();
+            for _ in 0..(secs * SR) as usize / BLOCK {
+                self.block(0.0, &[]);
+            }
+            self.calls() - before
+        }
+
+        fn calls(&self) -> usize {
+            self.fake.calls.load(Ordering::Relaxed)
+        }
+
+        fn asleep(&self) -> bool {
+            self.p.idle.asleep
+        }
+    }
+
+    fn on(time: u32) -> NoteMsg {
+        NoteMsg::On {
+            time,
+            key: 60,
+            velocity: 0.8,
+            note_id: None,
+        }
+    }
+
+    fn song(playing: bool, beats: f64) -> Option<HostTransport> {
+        Some(HostTransport {
+            playing,
+            tempo: 120.0,
+            beats,
+            seconds: beats / 2.0,
+            numerator: 4,
+            denominator: 4,
+            bar_start: 0.0,
+            bar_number: 0,
+            loop_beats: None,
+            loop_seconds: None,
+            sample_rate: SR,
+        })
+    }
+
+    #[test]
+    fn silence_puts_the_plugin_to_sleep_and_input_wakes_it_without_loss() {
+        let mut rig = Rig::new(false, 0);
+        assert_eq!(rig.block(0.25, &[]), vec![0.25; BLOCK]);
+        assert_eq!(rig.fake.flags.load(Ordering::Relaxed), 0);
+        // 待ち時間(4 秒)のあいだは毎ブロック処理する。無音の印も渡す
+        assert_eq!(rig.silence(3.9), 390);
+        assert_eq!(rig.fake.flags.load(Ordering::Relaxed), 0b11);
+        assert!(!rig.asleep());
+        rig.silence(0.2);
+        assert!(rig.asleep());
+        // 休んでいる間は約 0.1 秒に 1 回だけ。処理したフレーム数は進み続ける
+        let steady = rig.p.steady;
+        let calls = rig.silence(10.0);
+        assert!((99..=101).contains(&calls), "{calls} 回");
+        assert_eq!(rig.p.steady - steady, 480_000);
+        assert!(rig.block(0.0, &[]).iter().all(|v| *v == 0.0));
+        // 音が来たブロックの最初のサンプルから鳴る
+        assert_eq!(rig.block(0.25, &[]), vec![0.25; BLOCK]);
+        assert!(!rig.asleep());
+        assert_eq!(rig.silence(1.0), 100);
+    }
+
+    #[test]
+    fn only_true_zero_is_flagged_as_silent() {
+        let mut rig = Rig::new(false, 0);
+        rig.block(1e-9, &[]);
+        assert_eq!(rig.fake.flags.load(Ordering::Relaxed), 0);
+        // 聞こえない大きさの残りかすが続いても休める
+        for _ in 0..450 {
+            rig.block(1e-9, &[]);
+        }
+        assert!(rig.asleep());
+        rig.block(f32::NAN, &[]);
+        assert!(!rig.asleep());
+    }
+
+    #[test]
+    fn notes_params_and_edits_wake_it_in_the_same_block() {
+        let mut rig = Rig::new(true, 0);
+        rig.silence(5.0);
+        assert!(rig.asleep());
+        // ノート: 書いた位置のサンプルから鳴る
+        let out = rig.block(0.0, &[on(100)]);
+        assert!(out[..100].iter().all(|v| *v == 0.0) && out[100..].iter().all(|v| *v == 0.5));
+        // 押したままの間は、無音が続いても休まない
+        rig.silence(8.0);
+        assert!(!rig.asleep());
+        rig.block(0.0, &[NoteMsg::AllOff { time: 0 }]);
+        assert_eq!(rig.fake.notes.load(Ordering::Relaxed), 2);
+        rig.silence(5.0);
+        assert!(rig.asleep());
+        // パラメータ
+        let msg = NoteMsg::Param {
+            time: 0,
+            id: 3,
+            value: 0.5,
+        };
+        assert_eq!(rig.block(0.0, &[msg]), vec![0.5; BLOCK]);
+        assert_eq!(rig.fake.params.load(Ordering::Relaxed), 1);
+        // 残響の長さを読み直すまでは休まない
+        rig.silence(8.0);
+        assert!(!rig.asleep());
+        read_tail(&rig.ptr, &rig.shared);
+        rig.silence(0.1);
+        assert!(rig.asleep());
+        // 画面での操作
+        rig.shared.edits.push(3, 0.7);
+        assert_eq!(rig.block(0.0, &[]), vec![0.5; BLOCK]);
+        assert_eq!(rig.fake.params.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_declared_tail_is_played_to_the_end() {
+        // 6 秒の無音のあとに鳴るエコー。残響の長さ 7 秒を申告しているので最後まで待つ
+        let mut rig = Rig::new(true, (7.0 * SR) as u32);
+        rig.fake.gap.store((6.0 * SR) as usize, Ordering::Relaxed);
+        rig.block(0.0, &[on(0), NoteMsg::AllOff { time: 10 }]);
+        let mut heard = 0;
+        for _ in 0..700 {
+            heard += rig.block(0.0, &[]).iter().filter(|v| **v == 0.5).count();
+        }
+        assert_eq!(heard, 1000);
+        rig.silence(6.9);
+        assert!(rig.asleep());
+    }
+
+    #[test]
+    fn an_endless_tail_waits_longer_and_never_sleeps_a_playing_instrument() {
+        let mut fx = Rig::new(false, kInfiniteTail);
+        fx.silence(9.0);
+        assert!(!fx.asleep());
+        fx.silence(1.1);
+        assert!(fx.asleep());
+        let mut inst = Rig::new(true, kInfiniteTail);
+        let step = BLOCK as f64 / SR * 2.0;
+        for i in 0..1500 {
+            inst.p.set_transport(song(true, i as f64 * step));
+            inst.block(0.0, &[]);
+        }
+        assert!(!inst.asleep());
+        inst.p.set_transport(song(false, 0.0));
+        inst.silence(10.1);
+        assert!(inst.asleep());
+    }
+
+    #[test]
+    fn transport_changes_wake_it() {
+        let mut rig = Rig::new(true, 0);
+        let step = BLOCK as f64 / SR * 2.0;
+        rig.p.set_transport(song(false, 0.0));
+        rig.silence(5.0);
+        assert!(rig.asleep());
+        for i in 0..500 {
+            rig.p.set_transport(song(true, i as f64 * step));
+            rig.block(0.0, &[]);
+            assert!(i > 0 || !rig.asleep(), "再生の開始で起きる");
+        }
+        assert!(rig.asleep(), "曲が進むだけなら休める");
+        rig.p.set_transport(song(true, 0.0));
+        rig.block(0.0, &[]);
+        assert!(!rig.asleep(), "位置が飛んだら起きる");
+    }
+
+    #[test]
+    fn an_open_window_and_state_access_keep_it_awake() {
+        let mut rig = Rig::new(true, 0);
+        rig.shared.gui.store(true, Ordering::Release);
+        assert_eq!(rig.silence(6.0), 600);
+        rig.shared.gui.store(false, Ordering::Release);
+        rig.silence(4.1);
+        assert!(rig.asleep());
+        let shared = rig.shared.clone();
+        {
+            let _awake = shared.keep_awake();
+            assert_eq!(rig.silence(6.0), 600);
+        }
+        // 終わったあとも、待ち時間のあいだは処理する
+        assert_eq!(rig.silence(3.9), 390);
+        rig.silence(0.2);
+        assert!(rig.asleep());
+    }
+
+    #[test]
+    fn a_sound_the_host_did_not_ask_for_wakes_it() {
+        let mut rig = Rig::new(true, 0);
+        rig.fake.ring.store(4800, Ordering::Relaxed);
+        rig.silence(5.0);
+        rig.fake.poke.store(true, Ordering::Relaxed);
+        let mut heard = 0;
+        for _ in 0..30 {
+            heard += rig.block(0.0, &[]).iter().filter(|v| **v == 0.5).count();
+        }
+        assert_eq!(heard, 4800);
+        assert!(!rig.asleep());
+    }
+
+    #[test]
+    fn stopping_forgets_the_sleep() {
+        let mut rig = Rig::new(true, 0);
+        rig.silence(5.0);
+        assert!(rig.asleep());
+        rig.p.stop();
+        assert_eq!(rig.silence(3.9), 390);
     }
 
     #[test]

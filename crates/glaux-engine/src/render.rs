@@ -1004,6 +1004,8 @@ pub struct Renderer {
     /// エフェクトのつながり(分岐・合流)用: 入力と各エフェクトの出力(ステレオ)。起動時に確保
     graph_bufs: Vec<[ZeroBuf; 2]>,
     fx_r: Vec<f32>,
+    /// サイドチェインの検出信号(足し合わせが要るときだけ使う)
+    fx_key: Vec<f32>,
     mix_l: Vec<f32>,
     mix_r: Vec<f32>,
     /// バスの入力(このブロックで受けた音。まだ処理していないバスは前のブロックの音。サイドチェインのキーにも使う)
@@ -1537,6 +1539,7 @@ impl Renderer {
             fx_l: vec![0.0; MAX_FRAMES],
             graph_bufs: Vec::new(),
             fx_r: vec![0.0; MAX_FRAMES],
+            fx_key: vec![0.0; MAX_FRAMES],
             mix_l: vec![0.0; MAX_FRAMES],
             mix_r: vec![0.0; MAX_FRAMES],
             bus_l: Vec::new(),
@@ -3101,7 +3104,7 @@ impl Renderer {
         true
     }
 
-    /// エフェクトチェーンをブロック単位で通す。内蔵エフェクトはサンプルごと、CLAP エフェクトは
+    /// エフェクトチェーンをブロック単位で通す。CLAP エフェクトは
     /// 入力口に書いてブロックごと処理する(まだ届いていないプラグインは素通し)。
     fn run_chain(
         &mut self,
@@ -3171,7 +3174,7 @@ impl Renderer {
         self.graph_bufs = bufs;
     }
 
-    /// エフェクト 1 つを通す(内蔵はサンプルごと、CLAP はブロックごと)
+    /// エフェクト 1 つをブロックに通す
     fn run_effect(
         &mut self,
         fx: &crate::data::BakedEffect,
@@ -3233,25 +3236,33 @@ impl Renderer {
             let key_plugin = key_track
                 .filter(|t| !data.tracks[*t].is_bus)
                 .and_then(|t| self.track_plugin[t]);
-            let state = &mut self.effect_states[slot];
-            // まとめて通せるエフェクト(EQ)はブロックで処理する
-            if state.process_block(&params, &mut fl[..frames], &mut fr[..frames]) {
-                return;
-            }
-            state.set_clock(self.blk_tick, self.blk_tps);
-            for f in 0..frames {
-                let key = match (key_track, key_bus) {
-                    (_, Some(b)) => (self.bus_l[b][f] + self.bus_r[b][f]) * 0.5,
-                    (Some(t), None) => {
-                        self.blk_mono[t][f]
-                            + key_plugin.map_or(0.0, |s| {
-                                (self.plugin_out[s][0][f] + self.plugin_out[s][1][f]) * 0.5
-                            })
+            let key = match (key_track, key_bus) {
+                (None, _) => None,
+                (Some(_), Some(b)) => {
+                    let bus = self.bus_l[b][..frames].iter().zip(&self.bus_r[b][..frames]);
+                    for (k, (l, r)) in self.fx_key.iter_mut().zip(bus) {
+                        *k = (l + r) * 0.5;
                     }
-                    (None, None) => 0.0,
-                };
-                (fl[f], fr[f]) = state.process(&params, fl[f], fr[f], key);
-            }
+                    Some(&self.fx_key[..frames])
+                }
+                (Some(t), None) => {
+                    let mono = &self.blk_mono[t][..frames];
+                    match key_plugin {
+                        Some(s) => {
+                            let [l, r] = &self.plugin_out[s];
+                            let out = l[..frames].iter().zip(&r[..frames]);
+                            for ((k, m), (l, r)) in self.fx_key.iter_mut().zip(mono).zip(out) {
+                                *k = m + (l + r) * 0.5;
+                            }
+                            Some(&self.fx_key[..frames])
+                        }
+                        None => Some(mono),
+                    }
+                }
+            };
+            let state = &mut self.effect_states[slot];
+            state.set_clock(self.blk_tick, self.blk_tps);
+            state.process_block(&params, &mut fl[..frames], &mut fr[..frames], key);
         }
     }
 
