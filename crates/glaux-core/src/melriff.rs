@@ -14,7 +14,9 @@
 
 use crate::chord::parse_note;
 use crate::melody::MelNote;
-use crate::melplan::{PhraseSkeleton, RealizeInput, Realized};
+use crate::melplan::{
+    check_peak, lower_under_peak, peak_section, PhraseSkeleton, RealizeInput, Realized,
+};
 use crate::plan::RiffPlan;
 use crate::time::PPQ;
 
@@ -91,7 +93,68 @@ fn nearest_index(l: &[i32], p: f64) -> usize {
 }
 
 /// 計画の riff から音を作る。`Realized.accents` にアクセントの音の位置、`statements` にリフの 1 回ごとの頭を入れる
+///
+/// 山の区間(盛り上がりが最大)がはっきりしている曲では、山の区間が曲の最高音を持つようにする: ほかの区間のリフが
+/// 山の高さまで届いたら、その区間のオクターブ上をやめ、それでも届くなら基準の音を下げて作り直す
+/// (リフの形とリズムは保つ)。計画でリフの基準の音(anchor)を決めているときは動かさない
 pub fn realize_riff(inp: &RealizeInput) -> Result<Realized, String> {
+    let sections = inp.plan.sections.len();
+    let mut lower = vec![Lower::default(); sections];
+    let mut out = realize_once(inp, &lower)?;
+    let Some((pi, true)) = peak_section(&inp.plan.sections) else {
+        return Ok(out);
+    };
+    if inp.plan.riffs.iter().any(|r| r.anchor.is_some()) {
+        return Ok(out);
+    }
+    for _ in 0..12 {
+        let Some(c) = check_peak(inp, pi, &out).filter(|c| c.others) else {
+            break;
+        };
+        // 区間ごとに、山からはみ出した半音の数(いちばん高い音)
+        let mut over = vec![0i32; sections];
+        for &i in &c.over {
+            let n = &out.notes[i];
+            let sec = out
+                .skeletons
+                .iter()
+                .rev()
+                .find(|s| s.first <= n.pos && n.pos < s.first + s.len)
+                .map(|s| s.section);
+            if let Some(si) = sec.filter(|&si| si != pi) {
+                over[si] = over[si].max(n.pitch as i32 - c.top as i32 + 1);
+            }
+        }
+        for (si, &d) in over.iter().enumerate().filter(|x| *x.1 > 0) {
+            let octave = inp.plan.sections[si]
+                .phrases
+                .iter()
+                .any(|p| p.transform.iter().any(|t| t == "octave"));
+            if octave && !lower[si].no_octave {
+                lower[si].no_octave = true;
+            } else {
+                lower[si].semitones += d;
+            }
+        }
+        out = realize_once(inp, &lower)?;
+    }
+    if let Some(c) = check_peak(inp, pi, &out) {
+        lower_under_peak(inp, &c, &mut out);
+    }
+    Ok(out)
+}
+
+/// 山の区間より高くならないように、区間のリフを下げる量
+#[derive(Clone, Copy, Default)]
+struct Lower {
+    /// 句のオクターブ上をやめる(代わりに 1 段上げる)
+    no_octave: bool,
+    /// 基準の音を下げる半音の数
+    semitones: i32,
+}
+
+/// [`realize_riff`] の 1 回ぶん
+fn realize_once(inp: &RealizeInput, lower: &[Lower]) -> Result<Realized, String> {
     let plan = inp.plan;
     if plan.riffs.is_empty() {
         return Err("計画に riffs がありません(style: riff には riffs が要ります)".to_owned());
@@ -198,6 +261,7 @@ pub fn realize_riff(inp: &RealizeInput) -> Result<Realized, String> {
             let has = |t: &str| ph.transform.iter().any(|x| x == t);
             // オクターブ上は音域の上限を超えるなら使わない(代わりに 1 段上げる)
             let octave_wanted = has("octave");
+            let octave_ok = !lower[si].no_octave;
             let reps = ((p_end - p_start) as f64 / rlen as f64).round().max(1.0) as u64;
             // 句ごとの変え方の選び方(2 つ前の句と同じ変え方にしない)
             let rnd = mix(inp.seed ^ ((si as u64) << 32)).wrapping_add(k as u64);
@@ -216,10 +280,15 @@ pub fn realize_riff(inp: &RealizeInput) -> Result<Realized, String> {
                     .as_deref()
                     .and_then(parse_note)
                     .map(|a| a as f64)
-                    .unwrap_or_else(|| center_at(bar_at + (st - p_start) as f64 / 3840.0));
+                    .unwrap_or_else(|| {
+                        center_at(bar_at + (st - p_start) as f64 / 3840.0)
+                            - lower[si].semitones as f64
+                    });
                 let mut shift = if has("shift") { 1 } else { 0 };
                 // オクターブ上は音域の上限か E6 を超えるなら使わない(甲高くなる)
-                let octave = if octave_wanted && anchor + 12.0 <= (inp.high as f64 + 2.0).min(88.0)
+                let octave = if octave_wanted
+                    && octave_ok
+                    && anchor + 12.0 <= (inp.high as f64 + 2.0).min(88.0)
                 {
                     12
                 } else {

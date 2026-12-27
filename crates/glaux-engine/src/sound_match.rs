@@ -5,10 +5,13 @@
 //! スペクトル収束度)と「音量の包絡(5ms ごとの dB)の差」の和。
 //! 窓の長さは秒で決めるので、サンプルレートの違う音どうしも比べられる。
 //!
-//! 自動合わせ(`fit_instrument`。subtractive / fm、リバーブ込みも)は Instrumental(2026)の構成に倣い、
+//! 自動合わせ(`fit_instrument`。歪み・コーラス・リバーブ込みも)は Instrumental(2026)の構成に倣い、
 //! CMA-ES(微分を使わない進化的な最適化)で音源の連続つまみを探す。初期値は音の記述子(立ち上がり・減衰・明るさ・
 //! ノイズっぽさ・波形の推定)から決め、波形(4 種)は有望な 2 つだけを探す。候補の音はボイスを直接
-//! 鳴らして作る(エフェクト・トラック音量は通さない)ので 1 回数 ms で済み、CMA-ES の 1 世代を並列に評価する。
+//! 鳴らして作る(トラックのエフェクト・音量は通さない)ので 1 回数 ms で済み、CMA-ES の 1 世代を並列に評価する。
+//!
+//! 音源も選ぶとき(`fit_auto`)は 2 段階: まず全部の音源を短く探し、近い音源に残りの時間を寄せて続きから探す。
+//! 時間はどれも評価の回数に換算して配るので、同じ入力・同じ seed なら結果は同じ。
 
 use crate::timbre::SoundDescriptors;
 use glaux_core::{Device, ParamMap, ParamValue};
@@ -566,30 +569,41 @@ pub fn render_subtractive(
     render_instrument("subtractive", params, pitch, hold, len, sr)
 }
 
-thread_local! {
-    /// [`apply_reverb`] の状態の使い回し(遅延線が約 320 KiB あり、自動合わせでは数千回通すため)
-    static REVERB_STATE: std::cell::RefCell<Option<glaux_dsp::EffectState>> =
-        const { std::cell::RefCell::new(None) };
+/// 自動合わせで使い回す内蔵エフェクト 1 つ(つまみの入れ物と、鳴らす状態)。遅延線が数百 KiB あり、
+/// 数千回通すので、スレッドごとに 1 つを、鳴り残りを消して使い回す(毎回作り直したのと同じ音になる)
+struct FxSlot {
+    effect: glaux_core::Effect,
+    state: Option<glaux_dsp::EffectState>,
 }
 
-/// 内蔵リバーブ(mix / size)を通す(モノラル → 左右の平均)。
-/// 状態はスレッドごとに 1 つを、鳴り残りを消して使い回す(毎回作り直したのと同じ音になる)
-pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
-    let mut e = glaux_core::Effect::builtin(glaux_core::FxId::new(), "reverb");
-    e.params.insert("mix".into(), ParamValue::Float(mix as f64));
-    e.params
-        .insert("size".into(), ParamValue::Float(size as f64));
-    let Some(p) = glaux_dsp::bake_effect(&e, sr, &|_| None) else {
-        return;
-    };
-    REVERB_STATE.with_borrow_mut(|cell| {
-        // 使い回しは消してから。最初の 1 回だけ作る
-        let st = match cell {
+impl FxSlot {
+    fn new(name: &str) -> FxSlot {
+        FxSlot {
+            effect: glaux_core::Effect::builtin(glaux_core::FxId::new(), name),
+            state: None,
+        }
+    }
+
+    /// つまみを決めて音に通す(モノラル → 左右の平均)。最初の 1 回のほかはメモリを確保しない
+    fn apply(&mut self, params: [(&str, f32); 2], x: &mut [f32], sr: f32) {
+        for (name, v) in params {
+            let v = ParamValue::Float(v as f64);
+            match self.effect.params.get_mut(name) {
+                Some(p) => *p = v,
+                None => {
+                    self.effect.params.insert(name.to_owned(), v);
+                }
+            }
+        }
+        let Some(p) = glaux_dsp::bake_effect(&self.effect, sr, &|_| None) else {
+            return;
+        };
+        let st = match &mut self.state {
             Some(st) => {
                 st.flush(&p);
                 st
             }
-            None => cell.insert(glaux_dsp::EffectState::for_params(&p)),
+            None => self.state.insert(glaux_dsp::EffectState::for_params(&p)),
         };
         let mut r = [0.0f32; 256];
         for l in x.chunks_mut(r.len()) {
@@ -600,7 +614,125 @@ pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
                 *l = (*l + *r) * 0.5;
             }
         }
-    });
+    }
+}
+
+thread_local! {
+    static DISTORTION_STATE: std::cell::RefCell<FxSlot> =
+        std::cell::RefCell::new(FxSlot::new("distortion"));
+    static CHORUS_STATE: std::cell::RefCell<FxSlot> =
+        std::cell::RefCell::new(FxSlot::new("chorus"));
+    static REVERB_STATE: std::cell::RefCell<FxSlot> =
+        std::cell::RefCell::new(FxSlot::new("reverb"));
+}
+
+/// 内蔵の歪み(drive_db / tone Hz)を通す。ほかのつまみは既定(mix 1)
+pub fn apply_distortion(x: &mut [f32], drive_db: f32, tone_hz: f32, sr: f32) {
+    DISTORTION_STATE
+        .with_borrow_mut(|s| s.apply([("drive_db", drive_db), ("tone", tone_hz)], x, sr));
+}
+
+/// 内蔵コーラス(mix / depth_ms)を通す。ほかのつまみは既定(揺れの速さ 0.8Hz・ずれ 12ms)
+pub fn apply_chorus(x: &mut [f32], mix: f32, depth_ms: f32, sr: f32) {
+    CHORUS_STATE.with_borrow_mut(|s| s.apply([("mix", mix), ("depth_ms", depth_ms)], x, sr));
+}
+
+/// 内蔵リバーブ(mix / size)を通す
+pub fn apply_reverb(x: &mut [f32], mix: f32, size: f32, sr: f32) {
+    REVERB_STATE.with_borrow_mut(|s| s.apply([("mix", mix), ("size", size)], x, sr));
+}
+
+/// 音源の後ろに通すエフェクト(歪み → コーラス → リバーブの順)。None は通さない
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FitFx {
+    /// (drive_db, tone Hz)
+    distortion: Option<(f32, f32)>,
+    /// (mix, depth_ms)
+    chorus: Option<(f32, f32)>,
+    /// (mix, size)
+    reverb: Option<(f32, f32)>,
+}
+
+/// 歪みのトーンの範囲(Hz。内蔵 distortion の tone と同じ)
+const TONE_HZ: (f64, f64) = (500.0, 12_000.0);
+/// 歪みの深さの上限(dB。内蔵 distortion の drive_db と同じ)
+const DRIVE_MAX_DB: f64 = 40.0;
+/// コーラスの揺れの深さの上限(ms。内蔵 chorus の depth_ms と同じ)
+const CHORUS_MAX_MS: f64 = 8.0;
+
+impl FitFx {
+    fn apply(&self, x: &mut [f32], sr: f32) {
+        if let Some((drive, tone)) = self.distortion {
+            apply_distortion(x, drive, tone, sr);
+        }
+        if let Some((mix, depth)) = self.chorus {
+            apply_chorus(x, mix, depth, sr);
+        }
+        if let Some((mix, size)) = self.reverb {
+            apply_reverb(x, mix, size, sr);
+        }
+    }
+
+    /// 探索空間の、音源のつまみの後ろの部分(使うものだけ 2 次元ずつ。リバーブ・歪み・コーラスの順)→ つまみの値
+    fn from_space(x: &[f64], opts: &FitOptions) -> FitFx {
+        let mut rest = x
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| c.map(|v| v.clamp(0.0, 1.0)));
+        let mut take = |on: bool| if on { rest.next() } else { None };
+        let reverb = take(opts.reverb).map(|[m, s]| (m as f32, s as f32));
+        let distortion = take(opts.distortion).map(|[d, t]| {
+            (
+                (d * DRIVE_MAX_DB) as f32,
+                log_map(t, TONE_HZ.0, TONE_HZ.1) as f32,
+            )
+        });
+        let chorus = take(opts.chorus).map(|[m, d]| (m as f32, (d * CHORUS_MAX_MS) as f32));
+        FitFx {
+            distortion,
+            chorus,
+            reverb,
+        }
+    }
+
+    /// 記述子から [`Self::from_space`] の部分の初期値を決める
+    fn initial_guess(d: &SoundDescriptors, opts: &FitOptions) -> Vec<f64> {
+        let mut v = Vec::new();
+        if opts.reverb {
+            // 余韻が長い音はリバーブ多めから
+            let wet = if d.envelope.release_ms > 600.0 {
+                0.3
+            } else {
+                0.1
+            };
+            v.extend([wet, 0.5]);
+        }
+        if opts.distortion {
+            // 倍音の減り方がノコギリ・矩形(約 -6 dB/oct)より緩いか、高い倍音が多いか、ざらついていれば深めから
+            let rich = d
+                .harmonics
+                .as_ref()
+                .is_some_and(|h| h.slope_db_per_octave > -5.0 || h.tristimulus[2] > 0.5);
+            let drive_db = if rich || d.spectrum.flatness > 0.15 {
+                18.0
+            } else {
+                6.0
+            };
+            // トーンは、エネルギーの 85% が収まる高さの少し上から
+            let tone = (d.spectrum.rolloff_hz as f64 * 1.5).max(1500.0);
+            v.extend([drive_db / DRIVE_MAX_DB, inv_log(tone, TONE_HZ.0, TONE_HZ.1)]);
+        }
+        if opts.chorus {
+            // 音程の揺れが少しあるか、スペクトルが揺れていれば多めから。どちらにしても控えめに始める
+            let moving = d
+                .pitch
+                .as_ref()
+                .is_some_and(|p| (3.0..40.0).contains(&p.vibrato_depth_cents));
+            v.extend([if moving { 0.4 } else { 0.2 }, 2.5 / CHORUS_MAX_MS]);
+        }
+        v
+    }
 }
 
 /// 評価回数の目安: 1 秒あたりに鳴らせる目標の長さ(秒)。これと max_seconds・目標の長さから
@@ -621,6 +753,10 @@ pub struct FitOptions {
     pub seed: u64,
     /// リバーブ(mix / size)も一緒に探す
     pub reverb: bool,
+    /// 歪み(drive_db / tone)も一緒に探す
+    pub distortion: bool,
+    /// コーラス(mix / depth_ms)も一緒に探す
+    pub chorus: bool,
 }
 
 impl Default for FitOptions {
@@ -631,6 +767,8 @@ impl Default for FitOptions {
             max_seconds: 20.0,
             seed: 1,
             reverb: false,
+            distortion: false,
+            chorus: false,
         }
     }
 }
@@ -643,6 +781,10 @@ pub struct FitResult {
     pub params: ParamMap,
     /// リバーブも探したとき: (mix, size)
     pub reverb: Option<(f32, f32)>,
+    /// 歪みも探して、効きがあったとき: (drive_db, tone Hz)
+    pub distortion: Option<(f32, f32)>,
+    /// コーラスも探して、効きがあったとき: (mix, depth_ms)
+    pub chorus: Option<(f32, f32)>,
     pub distance: Distance,
     /// 初期値(記述子からの推定)での距離
     pub initial_distance: Distance,
@@ -651,6 +793,325 @@ pub struct FitResult {
     pub evaluations: usize,
     pub seconds: f32,
 }
+
+/// 1 位の取り分(0〜1)。2 位との距離の比が 1(拮抗)なら `even`、比が `clear` 以上(1 位が明らかに近い)なら `max`、
+/// 間は連続に変わる
+fn first_share(first: f64, second: f64, even: f64, max: f64, clear: f64) -> f64 {
+    let ratio = second / first.max(1e-6);
+    even + (max - even) * ((ratio - 1.0) / (clear - 1.0)).clamp(0.0, 1.0)
+}
+
+/// 距離の近い順の候補(波形など)の上位 2 つに配る割合: 拮抗なら 55 / 45、1 位が 1.5 倍以上近ければ 75 / 25
+fn variant_share(first: f64, second: f64) -> f64 {
+    first_share(first, second, 0.55, 0.75, 1.5)
+}
+
+/// 音源どうし(と、絞り込んだ後の候補どうし)に配る割合: 拮抗なら 60 / 40、1 位が 1.4 倍以上近ければ全部
+fn focus_share(first: f64, second: f64) -> f64 {
+    first_share(first, second, 0.6, 1.0, 1.4)
+}
+
+/// 音源を選ぶとき、全部の音源を短く探すのに使う時間の割合。18 種の音で 0.42・0.56 とも比べ、増やしても取り違える音が
+/// 入れ替わるだけだった。全体の評価が 7000 回ほど(0.8 秒の音に 5 秒)だと、合うはずの音源をここで落とすことがある
+/// (比 2 の FM を subtractive と取り違えた)。既定の 30 秒なら、目標は 3 秒までなので 12000 回以上ある
+const SCREENING: f64 = 0.28;
+
+/// 音源の候補(波形・比の出発点・テーブル)1 つと、今までの最良の点
+struct Found {
+    variant: &'static str,
+    x: Vec<f64>,
+    /// 目的関数の値(距離 + 範囲の外の罰則)
+    value: f64,
+    /// 探索した(初期値で比べただけではない)
+    searched: bool,
+}
+
+/// 音源 1 つの自動合わせの途中(続きから探せる)
+struct Search<'a> {
+    instrument: FitInstrument,
+    opts: FitOptions,
+    d: &'a SoundDescriptors,
+    target: &'a Features,
+    sr: f32,
+    f_max: f32,
+    len: usize,
+    pitch: u8,
+    hold: f32,
+    /// 距離の近い順
+    found: Vec<Found>,
+    initial_distance: Distance,
+    evaluations: usize,
+    /// max_seconds ぶんの評価の回数
+    total_evals: f64,
+}
+
+/// [`Search::run`] の 1 回ぶんの探し方
+struct RunPlan {
+    /// 評価の回数(2 つの候補を合わせて)
+    evals: f64,
+    /// 候補 1 つあたりの世代数の上限(平均)
+    generations: usize,
+    /// 最初の広がり
+    sigma: f64,
+    seed: u64,
+    /// 1 位の候補の取り分を、2 つの距離から決める
+    share: fn(f64, f64) -> f64,
+    /// 回数が余ったときに、初期値から探し直す回数の上限
+    restarts: usize,
+}
+
+/// これより近ければ探し直さない(ほぼ同じ音)
+const CLOSE_ENOUGH: f64 = 0.03;
+
+/// 目標の音の用意(1 つの目標に複数の音源を合わせるときは使い回す)
+struct Target {
+    features: Features,
+    len: usize,
+    f_max: f32,
+}
+
+impl Target {
+    fn new(target: &[f32], sr: f32) -> Target {
+        let target = trim_onset(target, sr);
+        let f_max = (sr / 2.0 * 0.9).min(16_000.0);
+        Target {
+            features: features(target, sr, f_max),
+            len: target.len().max(1),
+            f_max,
+        }
+    }
+
+    /// 時間の目安(秒)→ 評価の回数(目標が長いほど 1 回が重いので減らす)
+    fn evals(&self, seconds: f32, sr: f32) -> f64 {
+        let target_seconds = (self.len as f32 / sr).max(0.05);
+        (seconds * AUDIO_SECONDS_PER_SECOND / target_seconds) as f64
+    }
+}
+
+impl<'a> Search<'a> {
+    /// 候補ごとに、記述子からの初期値で比べる
+    fn start(
+        target: &'a Target,
+        sr: f32,
+        pitch: u8,
+        hold: f32,
+        d: &'a SoundDescriptors,
+        instrument: FitInstrument,
+        opts: FitOptions,
+    ) -> Search<'a> {
+        let mut s = Search {
+            instrument,
+            opts,
+            d,
+            target: &target.features,
+            sr,
+            f_max: target.f_max,
+            len: target.len,
+            pitch,
+            hold,
+            found: vec![],
+            initial_distance: Distance::default(),
+            evaluations: 0,
+            total_evals: target.evals(opts.max_seconds, sr),
+        };
+        for (i, variant) in instrument.variants(d).into_iter().enumerate() {
+            let x = s.initial(variant);
+            let dist = s.eval(&x, variant);
+            if i == 0 {
+                s.initial_distance = dist;
+            }
+            s.evaluations += 1;
+            s.found.push(Found {
+                variant,
+                x,
+                value: dist.total as f64,
+                searched: false,
+            });
+        }
+        s.sort();
+        s
+    }
+
+    /// 記述子からの初期値(音源のつまみ + エフェクト)
+    fn initial(&self, variant: &str) -> Vec<f64> {
+        let mut x = self.instrument.initial_guess(self.d, variant);
+        x.extend(FitFx::initial_guess(self.d, &self.opts));
+        x
+    }
+
+    fn sort(&mut self) {
+        self.found.sort_by(|a, b| a.value.total_cmp(&b.value));
+    }
+
+    /// 今までの最良の距離
+    fn best(&self) -> f64 {
+        self.found.first().map_or(f64::MAX, |f| f.value)
+    }
+
+    fn fx_of(&self, x: &[f64]) -> FitFx {
+        FitFx::from_space(&x[self.instrument.dim()..], &self.opts)
+    }
+
+    /// 音源を鳴らし、エフェクトを通して、目標と比べる
+    fn measure(&self, params: &ParamMap, fx: &FitFx) -> Distance {
+        let mut y = render_instrument(
+            self.instrument.name(),
+            params,
+            self.pitch,
+            self.hold,
+            self.len,
+            self.sr,
+        );
+        fx.apply(&mut y, self.sr);
+        distance(
+            self.target,
+            &features(trim_onset(&y, self.sr), self.sr, self.f_max),
+        )
+    }
+
+    fn eval(&self, x: &[f64], variant: &str) -> Distance {
+        self.measure(&self.instrument.to_params(x, variant), &self.fx_of(x))
+    }
+
+    /// 近い 2 つの候補を、それぞれの最良の点から探す。評価の回数・世代の上限・時間の上限は取り分で配る
+    /// (世代の平均が `generations`)
+    fn run(&mut self, plan: RunPlan) {
+        let first = match &self.found[..] {
+            [a, b, ..] => (plan.share)(a.value, b.value),
+            _ => 1.0,
+        };
+        for (k, part) in [first, 1.0 - first].into_iter().enumerate() {
+            if k >= self.found.len() || part <= 0.02 {
+                break;
+            }
+            let generations = ((plan.generations as f64 * 2.0 * part).round() as usize).max(1);
+            let floor = self.opts.population * 5;
+            let mut left = ((plan.evals * part) as usize).max(floor);
+            let mut start = (self.found[k].x.clone(), plan.sigma);
+            for round in 0..=plan.restarts {
+                let used = self.descend(
+                    k,
+                    &start,
+                    left,
+                    generations,
+                    plan.seed.wrapping_add(round as u64),
+                );
+                left = left.saturating_sub(used);
+                // 収まった後に回数が残っていれば、初期値から広めに探し直す(近くの谷にはまっていないか)
+                if left < floor * 4 || self.found[k].value < CLOSE_ENOUGH {
+                    break;
+                }
+                start = (self.initial(self.found[k].variant), 0.3);
+            }
+            self.found[k].searched = true;
+        }
+        self.sort();
+    }
+
+    /// 候補 `k` を CMA-ES で 1 回探し、今までより良ければ替える。使った評価の回数を返す
+    fn descend(
+        &mut self,
+        k: usize,
+        (x, sigma): &(Vec<f64>, f64),
+        evals: usize,
+        generations: usize,
+        seed: u64,
+    ) -> usize {
+        use cmaes::{CMAESOptions, DVector};
+        // 範囲外に出た分は罰則(CMA-ES は制約なしなので、0〜1 に引き戻す)
+        let penalty = |x: &[f64]| -> f64 {
+            x.iter()
+                .map(|v| (v - v.clamp(0.0, 1.0)).powi(2))
+                .sum::<f64>()
+                * 10.0
+        };
+        let variant = self.found[k].variant;
+        let this = &*self;
+        let objective = |x: &DVector<f64>| -> f64 {
+            this.eval(x.as_slice(), variant).total as f64 + penalty(x.as_slice())
+        };
+        // 時間の上限は安全のため(ふつうは評価の回数で止まる)
+        let share = evals as f64 / self.total_evals.max(1.0);
+        let cap = self.opts.max_seconds * TIME_CAP_FACTOR * share.clamp(0.02, 1.0) as f32;
+        let mut cma = match CMAESOptions::new(x.clone(), *sigma)
+            .population_size(self.opts.population)
+            .max_generations(generations)
+            .max_function_evals(evals)
+            .max_time(std::time::Duration::from_secs_f32(cap))
+            .seed(seed)
+            .build(objective)
+        {
+            Ok(c) => c,
+            Err(_) => return evals,
+        };
+        // 既定の rayon の組は全コアを使うので、再生用のコアを空けた専用の組で
+        let r = crate::budget::in_rayon_pool(|| cma.run_parallel());
+        let used = cma.function_evals();
+        drop(cma);
+        self.evaluations += used;
+        let f = &mut self.found[k];
+        if let Some(b) = r.overall_best.filter(|b| b.value < f.value) {
+            f.value = b.value;
+            f.x = b.point.as_slice().to_vec();
+        }
+        used
+    }
+
+    /// 最良の点を結果にする。歪み・コーラスは、外しても距離がほとんど変わらなければ外す(効いていないものを挿さない)
+    fn finish(mut self, started: std::time::Instant) -> FitResult {
+        // 探した候補のうちの最良(初期値で比べただけの候補は、探した候補がすべて失敗したときだけ)
+        let best = self
+            .found
+            .iter()
+            .find(|f| f.searched)
+            .unwrap_or(&self.found[0]);
+        let params = self.instrument.to_params(&best.x, best.variant);
+        let mut fx = self.fx_of(&best.x);
+        let mut distance = self.measure(&params, &fx);
+        let without = [
+            fx.distortion.map(|_| FitFx {
+                distortion: None,
+                ..fx
+            }),
+            fx.chorus.map(|_| FitFx { chorus: None, ..fx }),
+        ];
+        let mut evaluations = self.evaluations + 1;
+        for (i, less) in without.into_iter().enumerate() {
+            let Some(mut less) = less else { continue };
+            // 歪みを外した後なら、コーラスは歪みなしのまま確かめる
+            if i == 1 {
+                less.distortion = fx.distortion;
+            }
+            let d = self.measure(&params, &less);
+            evaluations += 1;
+            if d.total <= distance.total * FX_WORTH {
+                fx = less;
+                distance = d;
+            }
+        }
+        self.evaluations = evaluations;
+        FitResult {
+            instrument: self.instrument,
+            params,
+            reverb: fx.reverb,
+            distortion: fx.distortion,
+            chorus: fx.chorus,
+            distance,
+            initial_distance: self.initial_distance,
+            tried: self
+                .found
+                .iter()
+                .filter(|f| f.searched)
+                .map(|f| (f.variant.to_owned(), f.value as f32))
+                .collect(),
+            evaluations: self.evaluations,
+            seconds: started.elapsed().as_secs_f32(),
+        }
+    }
+}
+
+/// 歪み・コーラスを外したときの距離が、この倍率までしか増えないなら外す
+const FX_WORTH: f32 = 1.02;
 
 /// 目標の音(モノラル、`sr`)に内蔵音源のつまみを合わせる。`pitch` は目標の音の高さ、
 /// `hold` は鍵盤を押している秒数、`d` は目標の記述子(初期値に使う)。
@@ -663,113 +1124,76 @@ pub fn fit_instrument(
     instrument: FitInstrument,
     opts: FitOptions,
 ) -> FitResult {
-    use cmaes::{CMAESOptions, DVector};
     let _job = crate::budget::heavy();
     let started = std::time::Instant::now();
-    let target = trim_onset(target, sr);
-    let len = target.len().max(1);
-    let f_max = (sr / 2.0 * 0.9).min(16_000.0);
-    let tf = features(target, sr, f_max);
-    let dim = instrument.dim();
-    // リバーブの 2 次元(mix, size)は音源のつまみの後ろ
-    let reverb_of = |x: &[f64]| -> Option<(f32, f32)> {
-        opts.reverb.then(|| {
-            (
-                x[dim].clamp(0.0, 1.0) as f32,
-                x[dim + 1].clamp(0.0, 1.0) as f32,
-            )
-        })
-    };
-    let eval = |x: &[f64], variant: &str| -> Distance {
-        let mut y = render_instrument(
-            instrument.name(),
-            &instrument.to_params(x, variant),
-            pitch,
-            hold,
-            len,
-            sr,
-        );
-        if let Some((mix, size)) = reverb_of(x) {
-            apply_reverb(&mut y, mix, size, sr);
-        }
-        distance(&tf, &features(trim_onset(&y, sr), sr, f_max))
-    };
-    // 範囲外に出た分は罰則(CMA-ES は制約なしなので、0〜1 に引き戻す)
-    let penalty = |x: &[f64]| -> f64 {
-        x.iter()
-            .map(|v| (v - v.clamp(0.0, 1.0)).powi(2))
-            .sum::<f64>()
-            * 10.0
-    };
-    let variants = instrument.variants(d);
-    let init_for = |variant: &str| -> Vec<f64> {
-        let mut v = instrument.initial_guess(d, variant);
-        if opts.reverb {
-            // 余韻が長い音はリバーブ多めから
-            let wet = if d.envelope.release_ms > 600.0 {
-                0.3
-            } else {
-                0.1
-            };
-            v.extend([wet, 0.5]);
-        }
-        v
-    };
-    let initial_distance = eval(&init_for(variants[0]), variants[0]);
-    // 候補ごとに初期値で評価し、有望な 2 つを探す
-    let mut first: Vec<(&str, f32)> = variants
+    let target = Target::new(target, sr);
+    let mut s = Search::start(&target, sr, pitch, hold, d, instrument, opts);
+    s.run(RunPlan {
+        evals: target.evals(opts.max_seconds, sr),
+        generations: opts.generations,
+        sigma: 0.2,
+        seed: opts.seed,
+        share: variant_share,
+        restarts: 0,
+    });
+    s.finish(started)
+}
+
+/// 音源も選びながら合わせる。全部の `instruments` を短く探し(時間の [`SCREENING`])、近い音源に残りを寄せて
+/// 続きから探す([`focus_share`]: 拮抗なら 1 位 6 割・2 位 4 割、1 位が明らかに近ければ全部)。
+/// `opts.max_seconds` は全体の時間。結果は距離の近い順(続きを探さなかった音源も、短く探した結果を入れる)
+pub fn fit_auto(
+    target: &[f32],
+    sr: f32,
+    pitch: u8,
+    hold: f32,
+    d: &SoundDescriptors,
+    instruments: &[FitInstrument],
+    opts: FitOptions,
+) -> Vec<FitResult> {
+    if let [only] = instruments {
+        return vec![fit_instrument(target, sr, pitch, hold, d, *only, opts)];
+    }
+    let _job = crate::budget::heavy();
+    let started = std::time::Instant::now();
+    let target = Target::new(target, sr);
+    let evals = target.evals(opts.max_seconds, sr);
+    let mut all: Vec<Search> = instruments
         .iter()
-        .map(|w| (*w, eval(&init_for(w), w).total))
+        .map(|&i| {
+            let mut s = Search::start(&target, sr, pitch, hold, d, i, opts);
+            s.run(RunPlan {
+                evals: evals * SCREENING / instruments.len() as f64,
+                generations: opts.generations,
+                sigma: 0.2,
+                seed: opts.seed,
+                share: variant_share,
+                restarts: 0,
+            });
+            s
+        })
         .collect();
-    first.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let mut evaluations = variants.len() + 1;
-    let mut best: (f64, Vec<f64>, &str) = (f64::MAX, init_for(first[0].0), first[0].0);
-    let mut tried = Vec::new();
-    let per_variant = opts.max_seconds / 2.0;
-    // 評価回数の上限(目標が長いほど 1 回が重いので減らす)。世代数の上限とどちらか小さい方で止まる
-    let target_seconds = (len as f32 / sr).max(0.05);
-    let max_evals = ((per_variant * AUDIO_SECONDS_PER_SECOND / target_seconds) as usize)
-        .max(opts.population * 5);
-    for (variant, _) in first.iter().take(2) {
-        let init = init_for(variant);
-        let objective = |x: &DVector<f64>| -> f64 {
-            eval(x.as_slice(), variant).total as f64 + penalty(x.as_slice())
-        };
-        let mut cma = match CMAESOptions::new(init.clone(), 0.2)
-            .population_size(opts.population)
-            .max_generations(opts.generations)
-            .max_function_evals(max_evals)
-            .max_time(std::time::Duration::from_secs_f32(
-                per_variant * TIME_CAP_FACTOR,
-            ))
-            .seed(opts.seed)
-            .build(objective)
-        {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        // 既定の rayon の組は全コアを使うので、再生用のコアを空けた専用の組で
-        let r = crate::budget::in_rayon_pool(|| cma.run_parallel());
-        evaluations += cma.function_evals();
-        if let Some(b) = r.overall_best {
-            tried.push((variant.to_string(), b.value as f32));
-            if b.value < best.0 {
-                best = (b.value, b.point.as_slice().to_vec(), variant);
-            }
+    all.sort_by(|a, b| a.best().total_cmp(&b.best()));
+    let first = match &all[..] {
+        [a, b, ..] => focus_share(a.best(), b.best()),
+        _ => 1.0,
+    };
+    for (s, part) in all.iter_mut().zip([first, 1.0 - first]) {
+        if part > 0.02 {
+            // 最良の点の近くから、範囲は最初より狭く
+            s.run(RunPlan {
+                evals: evals * (1.0 - SCREENING) * part,
+                generations: opts.generations,
+                sigma: 0.1,
+                seed: opts.seed.wrapping_add(1),
+                share: focus_share,
+                restarts: 2,
+            });
         }
     }
-    let params = instrument.to_params(&best.1, best.2);
-    let distance = eval(&best.1, best.2);
-    FitResult {
-        instrument,
-        params,
-        reverb: reverb_of(&best.1),
-        distance,
-        initial_distance,
-        tried,
-        evaluations,
-        seconds: started.elapsed().as_secs_f32(),
-    }
+    let mut out: Vec<FitResult> = all.into_iter().map(|s| s.finish(started)).collect();
+    out.sort_by(|a, b| a.distance.total.total_cmp(&b.distance.total));
+    out
 }
 
 /// subtractive に合わせる([`fit_instrument`] の短縮形)。
@@ -1022,6 +1446,198 @@ mod tests {
             assert!(reused == fresh, "mix {mix} size {size} {sr}Hz");
             assert!(reused != input);
         }
+    }
+
+    #[test]
+    fn reused_distortion_and_chorus_states_sound_exactly_like_fresh_ones() {
+        let input: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * 0.05).sin() * (-(i as f32) / 6000.0).exp())
+            .collect();
+        let run = |x: &mut [f32], a: f32, b: f32, sr: f32| {
+            apply_distortion(x, a * 40.0, 500.0 + b * 11_500.0, sr);
+            apply_chorus(x, a, b * 8.0, sr);
+        };
+        for (a, b, sr) in [
+            (0.9f32, 1.0f32, 48_000.0f32),
+            (0.2, 0.3, 48_000.0),
+            (0.5, 0.6, 44_100.0),
+            (0.9, 1.0, 48_000.0),
+        ] {
+            let mut reused = input.clone();
+            run(&mut reused, a, b, sr);
+            let mut fresh = input.clone();
+            std::thread::scope(|s| {
+                s.spawn(|| run(&mut fresh, a, b, sr));
+            });
+            assert!(reused == fresh, "{a} {b} {sr}Hz");
+            assert!(reused != input);
+        }
+    }
+
+    #[test]
+    fn the_budget_leans_to_the_clearly_closer_candidate() {
+        // 拮抗なら 60 / 40、1.4 倍以上近ければ全部。間は連続で、差が開くほど 1 位へ
+        assert!((focus_share(0.5, 0.5) - 0.6).abs() < 1e-9);
+        assert_eq!(focus_share(0.5, 0.7001), 1.0);
+        assert_eq!(focus_share(0.0, 0.5), 1.0);
+        assert!((variant_share(0.4, 0.4) - 0.55).abs() < 1e-9);
+        assert!((variant_share(0.4, 4.0) - 0.75).abs() < 1e-9);
+        for share in [focus_share, variant_share] {
+            let v: Vec<f64> = (0..40).map(|i| share(0.5, 0.5 + 0.01 * i as f64)).collect();
+            assert!(v.windows(2).all(|w| w[0] <= w[1] && w[1] - w[0] < 0.05));
+        }
+    }
+
+    /// 音源・設定を変えて、効果を探す場合と探さない場合を比べる
+    fn fit_with_and_without(
+        target: &[f32],
+        pitch: u8,
+        hold: f32,
+        fx: FitOptions,
+    ) -> (FitResult, FitResult) {
+        let sr = 32_000.0;
+        let d = crate::timbre::describe(target, sr, None);
+        let plain = FitOptions {
+            distortion: false,
+            chorus: false,
+            ..fx
+        };
+        (
+            fit_subtractive(target, sr, pitch, hold, &d, plain),
+            fit_subtractive(target, sr, pitch, hold, &d, fx),
+        )
+    }
+
+    #[test]
+    fn distortion_is_found_when_the_target_has_it() {
+        let _one = one_at_a_time();
+        let sr = 32_000.0;
+        // 正弦波を深く歪ませた音(ノコギリ・矩形のフィルタだけでは倍音の並びが合わない)
+        let dry = param(&[
+            ("waveform", ParamValue::Enum("sine".into())),
+            ("cutoff", ParamValue::Float(9000.0)),
+            ("decay", ParamValue::Float(0.6)),
+            ("sustain", ParamValue::Float(0.3)),
+            ("release", ParamValue::Float(0.1)),
+        ]);
+        let mut target = render_subtractive(&dry, 50, 0.5, (sr * 0.7) as usize, sr);
+        apply_distortion(&mut target, 24.0, 2500.0, sr);
+        let opts = FitOptions {
+            max_seconds: 4.0,
+            generations: 60,
+            distortion: true,
+            ..Default::default()
+        };
+        let (without, with) = fit_with_and_without(&target, 50, 0.5, opts);
+        eprintln!(
+            "歪みなし {:?} / あり {:?} {:?}",
+            without.distance, with.distance, with.distortion
+        );
+        assert!(without.distortion.is_none());
+        assert!(with.distance.total < without.distance.total * 0.8);
+        assert!(with.distortion.is_some_and(|(drive, _)| drive > 8.0));
+    }
+
+    #[test]
+    fn chorus_is_found_when_the_target_has_it() {
+        let _one = one_at_a_time();
+        let sr = 32_000.0;
+        let dry = param(&[
+            ("waveform", ParamValue::Enum("saw".into())),
+            ("cutoff", ParamValue::Float(3000.0)),
+            ("sustain", ParamValue::Float(0.8)),
+            ("release", ParamValue::Float(0.1)),
+        ]);
+        let mut target = render_subtractive(&dry, 57, 0.9, (sr * 1.1) as usize, sr);
+        apply_chorus(&mut target, 0.5, 3.0, sr);
+        let opts = FitOptions {
+            max_seconds: 5.0,
+            generations: 60,
+            chorus: true,
+            ..Default::default()
+        };
+        let (without, with) = fit_with_and_without(&target, 57, 0.9, opts);
+        eprintln!(
+            "コーラスなし {:?} / あり {:?} {:?}",
+            without.distance, with.distance, with.chorus
+        );
+        assert!(without.chorus.is_none());
+        assert!(with.distance.total < without.distance.total * 0.8);
+        assert!(with.chorus.is_some_and(|(mix, _)| mix > 0.15));
+    }
+
+    #[test]
+    fn auto_screens_every_instrument_and_spends_the_rest_on_the_closest() {
+        let _one = one_at_a_time();
+        let sr = 32_000.0;
+        let ep = param(&[
+            ("ratio", ParamValue::Float(2.0)),
+            ("index", ParamValue::Float(3.0)),
+            ("index_decay", ParamValue::Float(0.4)),
+            ("index_sustain", ParamValue::Float(0.2)),
+            ("decay", ParamValue::Float(0.8)),
+            ("sustain", ParamValue::Float(0.2)),
+            ("release", ParamValue::Float(0.2)),
+        ]);
+        let target = render_instrument("fm", &ep, 60, 0.35, (sr * 0.5) as usize, sr);
+        let d = crate::timbre::describe(&target, sr, None);
+        let opts = FitOptions {
+            // 0.5 秒の音で評価 14400 回
+            max_seconds: 6.0,
+            ..Default::default()
+        };
+        let all = [
+            FitInstrument::Subtractive,
+            FitInstrument::Fm,
+            FitInstrument::Wavetable,
+        ];
+        let a = fit_auto(&target, sr, 60, 0.35, &d, &all, opts);
+        let evals: Vec<usize> = a.iter().map(|r| r.evaluations).collect();
+        eprintln!(
+            "{:?} {evals:?}",
+            a.iter()
+                .map(|r| (r.instrument.name(), r.distance.total))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0].instrument, FitInstrument::Fm);
+        assert!(a
+            .windows(2)
+            .all(|w| w[0].distance.total <= w[1].distance.total));
+        // 残りの時間は選んだ音源に寄る。全体の回数は時間の目安(評価回数)に収まる
+        assert!(evals[0] > evals[1] + evals[2], "{evals:?}");
+        let budget = opts.max_seconds * AUDIO_SECONDS_PER_SECOND / 0.5;
+        assert!(
+            (evals.iter().sum::<usize>() as f32) < budget * 1.1,
+            "{evals:?} / {budget}"
+        );
+        // 時間を等分して 1 つずつ合わせるより近い
+        let even = fit_instrument(
+            &target,
+            sr,
+            60,
+            0.35,
+            &d,
+            FitInstrument::Fm,
+            FitOptions {
+                max_seconds: opts.max_seconds / 3.0,
+                ..opts
+            },
+        );
+        eprintln!(
+            "等分 {:.4} / 2 段階 {:.4}",
+            even.distance.total, a[0].distance.total
+        );
+        assert!(a[0].distance.total <= even.distance.total * 1.02);
+        // 同じ入力なら同じ結果
+        let b = fit_auto(&target, sr, 60, 0.35, &d, &all, opts);
+        assert_eq!(a[0].params, b[0].params);
+        assert_eq!(evals, b.iter().map(|r| r.evaluations).collect::<Vec<_>>());
+        // 候補が 1 つなら、その音源だけに合わせるのと同じ
+        let one = fit_auto(&target, sr, 60, 0.35, &d, &all[1..2], opts);
+        let direct = fit_instrument(&target, sr, 60, 0.35, &d, FitInstrument::Fm, opts);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].params, direct.params);
     }
 
     #[test]

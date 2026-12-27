@@ -630,7 +630,15 @@ pub fn compare(a: &LoadedSound, b: &LoadedSound) -> Result<serde_json::Value, St
     Ok(v)
 }
 
-/// 目標の音に内蔵 subtractive を合わせた結果。
+/// 音色合わせで、音源と一緒に探すエフェクト(歪み → コーラス → リバーブの順に通す)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchFx {
+    pub distortion: bool,
+    pub chorus: bool,
+    pub reverb: bool,
+}
+
+/// 目標の音に内蔵音源を合わせた結果。
 pub struct MatchOutcome {
     pub fit: glaux_engine::sound_match::FitResult,
     /// 目標の音の高さ(MIDI)と、鍵盤を押しておく秒数
@@ -665,20 +673,20 @@ pub fn match_subtractive(target: &LoadedSound, max_seconds: f32) -> MatchOutcome
     match_sound(
         target,
         Some(glaux_engine::sound_match::FitInstrument::Subtractive),
-        false,
+        MatchFx::default(),
         max_seconds,
     )
 }
 
 /// 目標の音に内蔵音源のつまみを合わせる(CMA-ES)。`instrument` が None なら subtractive / fm / wavetable を
-/// 時間を等分して探して最も近いもの、`reverb` ならリバーブ(mix / size)も一緒に探す。
+/// 短く探してから近い音源に時間を寄せ、最も近いものを採る。`fx` のエフェクトも一緒に探す。
 pub fn match_sound(
     target: &LoadedSound,
     instrument: Option<glaux_engine::sound_match::FitInstrument>,
-    reverb: bool,
+    fx: MatchFx,
     max_seconds: f32,
 ) -> MatchOutcome {
-    use glaux_engine::sound_match::{fit_instrument, FitInstrument, FitOptions};
+    use glaux_engine::sound_match::{fit_auto, FitInstrument, FitOptions};
     let d = describe(target);
     let pitch = target_pitch(target, &d);
     let hold = estimate_hold(&d);
@@ -692,25 +700,21 @@ pub fn match_sound(
         ],
     };
     let opts = FitOptions {
-        max_seconds: secs / candidates.len() as f32,
-        reverb,
+        max_seconds: secs,
+        distortion: fx.distortion,
+        chorus: fx.chorus,
+        reverb: fx.reverb,
         ..Default::default()
     };
-    let mut results: Vec<glaux_engine::sound_match::FitResult> = candidates
-        .iter()
-        .map(|i| {
-            fit_instrument(
-                &target.frames,
-                target.sample_rate,
-                pitch,
-                hold,
-                &d,
-                *i,
-                opts,
-            )
-        })
-        .collect();
-    results.sort_by(|a, b| a.distance.total.total_cmp(&b.distance.total));
+    let mut results = fit_auto(
+        &target.frames,
+        target.sample_rate,
+        pitch,
+        hold,
+        &d,
+        &candidates,
+        opts,
+    );
     let mut fit = results.remove(0);
     // 自動選択のとき: 比べた音源ごとの距離も残す
     for other in &results {
@@ -729,6 +733,7 @@ pub fn match_sound(
 }
 
 /// 合わせた結果の内蔵音源の Device(同じ音源の今の gain_db があれば保つ)。
+/// 歪みを挿すときは、gain_db を既定に戻す(歪みの深さは入る音の大きさで変わるので、合わせたときと同じ大きさで入れる)。
 pub fn matched_device(
     outcome: &MatchOutcome,
     current: Option<&glaux_core::Device>,
@@ -736,7 +741,8 @@ pub fn matched_device(
     let name = outcome.fit.instrument.name();
     let mut device = glaux_core::Device::builtin(name);
     device.params = outcome.fit.params.clone();
-    let keep_gain = current.and_then(|d| match &d.source {
+    let keep_gain = current.filter(|_| outcome.fit.distortion.is_none());
+    let keep_gain = keep_gain.and_then(|d| match &d.source {
         glaux_core::PluginSource::Builtin { name: n } if n == name => {
             d.params.get("gain_db").cloned()
         }
@@ -748,22 +754,47 @@ pub fn matched_device(
     device
 }
 
+/// 内蔵エフェクトを、つまみの値を決めて作る(小数 3 桁)
+fn fitted_effect(name: &str, params: [(&str, f32); 2]) -> glaux_core::Effect {
+    let mut e = glaux_core::Effect::builtin(glaux_core::FxId::new(), name);
+    for (k, v) in params {
+        e.params.insert(
+            k.into(),
+            glaux_core::ParamValue::Float((v as f64 * 1000.0).round() / 1000.0),
+        );
+    }
+    e
+}
+
+/// 合わせた歪みを挿すエフェクト(歪みも探して、効きがあるときだけ。浅くてトーンも開いていれば挿さない)。
+pub fn matched_distortion(outcome: &MatchOutcome) -> Option<glaux_core::Effect> {
+    let (drive, tone) = outcome.fit.distortion?;
+    (drive >= 1.0 || tone < 8000.0)
+        .then(|| fitted_effect("distortion", [("drive_db", drive), ("tone", tone)]))
+}
+
+/// 合わせたコーラスを挿すエフェクト(コーラスも探して、効きがあるときだけ)。
+pub fn matched_chorus(outcome: &MatchOutcome) -> Option<glaux_core::Effect> {
+    let (mix, depth) = outcome.fit.chorus?;
+    (mix >= 0.03).then(|| fitted_effect("chorus", [("mix", mix), ("depth_ms", depth)]))
+}
+
 /// 合わせたリバーブを挿すエフェクト(リバーブも探して、効きがあるときだけ)。
 pub fn matched_reverb(outcome: &MatchOutcome) -> Option<glaux_core::Effect> {
     let (mix, size) = outcome.fit.reverb?;
-    if mix < 0.03 {
-        return None;
-    }
-    let mut e = glaux_core::Effect::builtin(glaux_core::FxId::new(), "reverb");
-    e.params.insert(
-        "mix".into(),
-        glaux_core::ParamValue::Float((mix as f64 * 1000.0).round() / 1000.0),
-    );
-    e.params.insert(
-        "size".into(),
-        glaux_core::ParamValue::Float((size as f64 * 1000.0).round() / 1000.0),
-    );
-    Some(e)
+    (mix >= 0.03).then(|| fitted_effect("reverb", [("mix", mix), ("size", size)]))
+}
+
+/// 合わせたエフェクトを、挿す順(歪み → コーラス → リバーブ)に。
+pub fn matched_effects(outcome: &MatchOutcome) -> Vec<glaux_core::Effect> {
+    [
+        matched_distortion(outcome),
+        matched_chorus(outcome),
+        matched_reverb(outcome),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// 合わせた結果を AI・UI 向けの JSON にする。
@@ -786,6 +817,8 @@ pub fn match_json(o: &MatchOutcome) -> serde_json::Value {
     serde_json::json!({
         "instrument": o.fit.instrument.name(),
         "params": params,
+        "distortion": o.fit.distortion.map(|(drive, tone)| serde_json::json!({ "drive_db": r3(drive), "tone": r3(tone) })),
+        "chorus": o.fit.chorus.map(|(mix, depth)| serde_json::json!({ "mix": r3(mix), "depth_ms": r3(depth) })),
         "reverb": o.fit.reverb.map(|(mix, size)| serde_json::json!({ "mix": r3(mix), "size": r3(size) })),
         "pitch": o.pitch,
         "hold_seconds": r3(o.hold),
@@ -825,14 +858,16 @@ pub fn match_clip_commands(
         .find_map(|(i, t)| t.clips.iter().find(|c| &c.id == clip_id).map(|c| (i, c)))
         .ok_or_else(|| format!("クリップが見つかりません: {clip_id}"))?;
     let target = load(project, dir, &SoundSource::Clip(clip_id.clone()))?;
-    let outcome = match_sound(&target, None, true, max_seconds);
+    let fx = MatchFx {
+        reverb: true,
+        ..Default::default()
+    };
+    let outcome = match_sound(&target, None, fx, max_seconds);
     let track_id = TrackId::new();
     let track_name = format!("{} の再現", clip.name);
     let mut track = Track::new(track_id.clone(), track_name.clone(), TrackKind::Midi);
     track.device = Some(matched_device(&outcome, None));
-    if let Some(rv) = matched_reverb(&outcome) {
-        track.effects.push(rv);
-    }
+    track.effects.extend(matched_effects(&outcome));
     let tm = &project.tempo_map;
     let start_sec = tm.tick_to_seconds(clip.start);
     let end = tm.seconds_to_tick(start_sec + outcome.hold as f64);

@@ -152,6 +152,9 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   人が「手直しも含めて」と言ったときだけ overwrite_edits: true。ほかの道具でも、手で直した小節は消さずに避けて書く。\n\
 - 作る道具(write_bassline / write_chords / write_arpeggio / write_melody / write_drums)は、トラックに採用済みのパートの計画があれば\n\
   目安にする: 鳴らさない区間・固定の区間には書かず、区間ごとに音域の帯へ寄せる(range を省くと帯で作る)。合わせた所は応答の plan。\n\
+  強さも合わせる: 存在の段階(支え 3 が基準。気配 0.5 倍 〜 主役 1.25 倍)と、区間の盛り上がりの形(set_song_plan の curve。\n\
+  パートの計画が無くても効く)。応答の velocity_scale が平均の倍率、velocity_curve が形に沿わせた印。後から同じ強弱を重ねない。\n\
+  段階の差は強さだけでは出し切れない(前後はトラックの音量・音の数でも付ける)。write_drums は intensity を省くと区間の energy から決める。\n\
   計画を見ずに作るときだけ follow_plan: false。\n\
 - 案(枝): 好みが分かれる・大きく変える直しは、曲を直接変えずに propose_design で案として出す(元の計画と、案の音になる編集の列)。\n\
   人が設計画面で聴き比べて「採用」すると曲に当たる。出したら「案を出したので聴き比べて」と伝えて待つ。\n\
@@ -602,7 +605,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
         "- 音色を確かめる: analyze_sound(track_id + pitch でトラックの 1 音、clip_id / file でサンプル)。数値に加えて words\n\
   (楽器らしさ・明るさ・質感の言葉)が返る。words は目安なので、数値(明るさ・包絡・倍音)と食い違えば数値を優先。\n\
 - 「このサンプルに似た音を作って」: analyze_sound で目標を把握 →\n\
-  (1) シンセらしい単音なら match_sound(内蔵 subtractive / fm / wavetable を自動で選んでつまみを合わせる。reverb: true でリバーブも。30 秒ほど)、\n\
+  (1) シンセらしい単音なら match_sound(内蔵 subtractive / fm / wavetable を自動で選んでつまみを合わせる。distortion / chorus / reverb: true でエフェクトも。30 秒ほど)、\n\
   (2) 複雑な音・生楽器寄りなら CLAP のトラックで find_similar_presets → load_plugin_preset → refine_plugin_params、\n\
   仕上げは compare_sounds(a = 目標、b = トラックの音)の differences を見てつまみ・エフェクトで詰める。\n\
 - distance が 0.35 未満なら「よく似ている」、0.7 以上は別物。結果は数値で報告し、最後は人間の耳で確かめてもらう。\n\
@@ -613,7 +616,12 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   多さ)・slope_db_per_octave(倍音の減り方)・inharmonicity(金属っぽさ)・hnr_db(倍音とノイズの比)・waveform_guess。\n\
   words は各 3 語で、z が 2 以上ならかなり当てはまり、1 未満なら弱い(モデル未取得なら null)。\n\
 - distance は total のほかに spectral(音色)と envelope(音量の時間変化)。0.15 未満ならほぼ同じ。clap_similarity(-1〜1)は聴いた印象の近さ。\n\
-- match_sound が使い分ける音源: subtractive(ふつうのシンセ音)/ fm(エレピ・ベル・金属的な音)/ wavetable(母音のような音・シンクのギラつき・パルス)。",
+- match_sound が使い分ける音源: subtractive(ふつうのシンセ音)/ fm(エレピ・ベル・金属的な音)/ wavetable(母音のような音・シンクのギラつき・パルス)。\n\
+  auto は全部を短く試してから近い音源に時間を寄せる(max_seconds を短くすると音源を取り違えやすい)。どの音源か見当が付くなら instrument で指定する方が近づく。\n\
+- match_sound のエフェクト: 歪んだ・ざらついた・飽和した音なら distortion(drive_db と tone)、揺れて厚い・二重に聞こえる音なら chorus(mix と\n\
+  depth_ms)、余韻や空間があるなら reverb(mix と size)を true に。歪み → コーラス → リバーブの順に挿し、外しても変わらないものは挿さない(match の値が null)。\n\
+  要ると思うものだけ true にする(増やすほど探す範囲が広がり、同じ時間では合いにくい。3 つ使うなら max_seconds を 40 以上に)。\n\
+  トラックに前からあるエフェクトは残る(前の結果の歪みなどを重ねない。verified_distance が distance より大きく離れたら疑う)。",
     ),
     (
         "clap",

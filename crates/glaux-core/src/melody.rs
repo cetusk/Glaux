@@ -883,12 +883,14 @@ pub fn critique(notes: &[MelNote], ctx: &Context) -> MelodyCritique {
     // 旋律が山の区間まで届かないとき(ヴァースだけ書いたとき)は比べられないので見ない
     let mel_end = notes.iter().map(|n| n.pos + n.dur).max().unwrap_or(0);
     if let Some(ps) = peak_sec.filter(|ps| mel_end > ps.start) {
-        if first_peak < ps.start {
-            let sec = ctx
-                .sections
-                .iter()
-                .find(|s| s.start <= first_peak && first_peak < s.end)
-                .map_or("前の区間".to_owned(), |s| format!("「{}」", s.name));
+        let at_peak = ctx
+            .sections
+            .iter()
+            .find(|s| s.start <= first_peak && first_peak < s.end);
+        // 山と同じ盛り上がりの区間(サビ1 とサビ2 など)で先に出るのは、山の中で出たのと同じ
+        let same = at_peak.is_some_and(|s| s.energy.is_some() && s.energy >= ps.energy);
+        if first_peak < ps.start && !same {
+            let sec = at_peak.map_or("前の区間".to_owned(), |s| format!("「{}」", s.name));
             warn(
                 "warn",
                 format!(
@@ -1417,6 +1419,14 @@ pub(crate) mod tests {
             c.findings
                 .iter()
                 .any(|f| f.what.contains("山の区間「chorus」より前")),
+            "{:?}",
+            c.findings
+        );
+        // 山と同じ盛り上がりの区間(サビ1 = サビ2)で先に出るのは指摘しない
+        cx.sections[0].energy = Some(8.0);
+        let c = critique(&w, &cx);
+        assert!(
+            c.findings.iter().all(|f| !f.what.contains("より前")),
             "{:?}",
             c.findings
         );

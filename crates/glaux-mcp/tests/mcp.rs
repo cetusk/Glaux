@@ -3043,7 +3043,11 @@ async fn real_instruments_fit_report() {
         let t = glaux_core::TrackId::parse(&tid).unwrap();
         let target =
             glaux_mcp::sound::render_note(&project, &fx.dir, &t, *pitch, 100, 1.0).unwrap();
-        let o = glaux_mcp::sound::match_sound(&target, None, true, 20.0);
+        let fx_opts = glaux_mcp::sound::MatchFx {
+            reverb: true,
+            ..Default::default()
+        };
+        let o = glaux_mcp::sound::match_sound(&target, None, fx_opts, 20.0);
         let words = if glaux_ml::clap::available() {
             let e = glaux_mcp::sound::embedding(&target).unwrap();
             let w = glaux_ml::clap::describe(&e, 2);
@@ -3439,6 +3443,209 @@ async fn match_sound_picks_fm_for_a_bell_and_adds_reverb() {
     ok_json(&call(&fx, "undo", json!({})).await);
     let (project, _) = fx.handle.get_project().await.unwrap();
     assert!(project.tracks[0].effects.is_empty());
+}
+
+/// 歪み・コーラスも一緒に探し、歪み → コーラス → リバーブの順に挿す(1 回の undo で全部戻る)
+#[tokio::test]
+async fn match_sound_adds_distortion_before_chorus_and_reverb() {
+    let fx = setup().await;
+    ok_json(&call(&fx, "apply_commands", add_track_args("trk_dst001", "Lead")).await);
+    // 今の音源の gain_db は、歪みを挿すなら引き継がない(歪みの深さが変わってしまう)
+    ok_json(
+        &call(
+            &fx,
+            "apply_commands",
+            json!({ "label": "音源", "commands": [{ "op": "set_device", "track": "trk_dst001",
+                "device": { "type": "builtin", "name": "subtractive", "params": { "gain_db": -20.0 } } }] }),
+        )
+        .await,
+    );
+    use glaux_core::ParamValue;
+    let mut p = glaux_core::ParamMap::new();
+    p.insert("waveform".into(), ParamValue::Enum("sine".into()));
+    p.insert("cutoff".into(), ParamValue::Float(9000.0));
+    p.insert("sustain".into(), ParamValue::Float(0.7));
+    p.insert("release".into(), ParamValue::Float(0.1));
+    let mut y = glaux_engine::sound_match::render_subtractive(&p, 57, 0.9, 48_000, 44_100.0);
+    glaux_engine::sound_match::apply_distortion(&mut y, 26.0, 3000.0, 44_100.0);
+    glaux_engine::sound_match::apply_chorus(&mut y, 0.5, 3.0, 44_100.0);
+    let path = fx.dir.join("dist.wav");
+    write_mono_wav(&path, &y, 44_100);
+    let v = ok_json(
+        &call(
+            &fx,
+            "match_sound",
+            json!({ "file": path.to_string_lossy(), "track_id": "trk_dst001", "instrument": "subtractive",
+                    "distortion": true, "chorus": true, "reverb": true, "max_seconds": 8 }),
+        )
+        .await,
+    );
+    let m = &v["match"];
+    eprintln!("{m} {}", v["verified_distance"]);
+    assert!(m["distortion"]["drive_db"].as_f64().unwrap() > 3.0, "{m}");
+    let (project, _) = fx.handle.get_project().await.unwrap();
+    let t = &project.tracks[0];
+    let names: Vec<&str> = t
+        .effects
+        .iter()
+        .filter_map(|e| match &e.source {
+            glaux_core::PluginSource::Builtin { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    // 挿したものは、この順の中の並びになっている
+    let order = ["distortion", "chorus", "reverb"];
+    let want: Vec<&str> = order.into_iter().filter(|n| names.contains(n)).collect();
+    assert_eq!(names, want, "{m}");
+    assert_eq!(names[0], "distortion");
+    assert!(!t.device.as_ref().unwrap().params.contains_key("gain_db"));
+    // トラックで鳴らしても、合わせたときの距離に近い(歪みに入る大きさが同じ)
+    let (d, verified) = (
+        m["distance"].as_f64().unwrap(),
+        v["verified_distance"].as_f64().unwrap(),
+    );
+    assert!((verified - d).abs() < 0.25, "{d} / {verified}");
+    ok_json(&call(&fx, "undo", json!({})).await);
+    let (project, _) = fx.handle.get_project().await.unwrap();
+    assert!(project.tracks[0].effects.is_empty());
+}
+
+/// 作る道具が、存在の段階と区間の盛り上がりの形を強さに写す(パートの計画が無くても形は効く)
+#[tokio::test]
+async fn write_tools_follow_presence_and_the_section_curve() {
+    let fx = setup().await;
+    ok_json(
+        &call(
+            &fx,
+            "set_song_plan",
+            json!({ "sections": [
+                { "name": "Intro", "bars": 4, "energy": 2 },
+                { "name": "Build", "bars": 4, "curve": [[0, 2], [1, 9]] },
+                { "name": "Chorus", "bars": 4, "energy": 9 } ] }),
+        )
+        .await,
+    );
+    ok_json(
+        &call(
+            &fx,
+            "apply_commands",
+            json!({ "label": "トラック", "commands": [
+                { "op": "add_track", "track": { "id": "trk_dyc001", "name": "Keys", "kind": "midi" } },
+                { "op": "add_track", "track": { "id": "trk_dyn001", "name": "Free", "kind": "midi" } },
+                { "op": "add_track", "track": { "id": "trk_dyd001", "name": "Drums", "kind": "midi",
+                  "device": { "type": "builtin", "name": "drum" } } } ] }),
+        )
+        .await,
+    );
+    let (proj, _) = fx.handle.get_project().await.unwrap();
+    let ids: Vec<String> = proj
+        .sections
+        .iter()
+        .map(|s| s.id.as_ref().unwrap().to_string())
+        .collect();
+    ok_json(
+        &call(
+            &fx,
+            "save_plan",
+            json!({ "name": "Keys", "kind": "part", "why": "計画",
+                    "body": { "track": "trk_dyc001", "function": "harmony", "sections": [
+                        { "section": ids[0], "presence": 1 },
+                        { "section": ids[1], "presence": 3 },
+                        { "section": ids[2], "presence": 5 } ] } }),
+        )
+        .await,
+    );
+    // 区間ごとの平均の強さと、真ん中の区間の前半・後半
+    let levels = |v: &Value| {
+        let h = fx.handle.clone();
+        let clip = v["clip_id"].as_str().unwrap().to_owned();
+        async move {
+            let (p, _) = h.get_project().await.unwrap();
+            let (_, c) = p.clip(&clip.parse().unwrap()).unwrap();
+            let mean = |a: u64, b: u64| {
+                let v: Vec<f64> = c
+                    .notes()
+                    .unwrap()
+                    .iter()
+                    .filter(|n| (a * 3840..b * 3840).contains(&(c.start.0 + n.pos.0)))
+                    .map(|n| n.vel as f64)
+                    .collect();
+                v.iter().sum::<f64>() / v.len().max(1) as f64
+            };
+            [mean(0, 4), mean(4, 6), mean(6, 8), mean(8, 12)]
+        }
+    };
+    let chords = "Am | F | C | G";
+    let tools = [
+        ("write_chords", json!({ "chords": chords, "repeat": 3 })),
+        ("write_arpeggio", json!({ "chords": chords, "repeat": 3 })),
+        ("write_bassline", json!({ "chords": chords, "repeat": 3 })),
+        (
+            "write_melody",
+            json!({ "chords": chords, "bars": 12, "key": "A minor" }),
+        ),
+    ];
+    for (tool, args) in tools {
+        let with = |track: &str, extra: Value| {
+            let mut a = args.clone();
+            a["track_id"] = json!(track);
+            for (k, v) in extra.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            a
+        };
+        let v = ok_json(&call(&fx, tool, with("trk_dyc001", json!({}))).await);
+        let [intro, b1, b2, chorus] = levels(&v).await;
+        assert!(
+            intro * 1.6 < chorus && b1 + 5.0 < b2,
+            "{tool}: {intro} {b1} {b2} {chorus}"
+        );
+        assert_eq!(v["plan"]["sections"][1]["velocity_curve"], true, "{tool}");
+        // パートの計画の無いトラック: 形の区間だけ変わり、計画を促す知らせも出る
+        let v = ok_json(&call(&fx, tool, with("trk_dyn001", json!({}))).await);
+        let [intro, b1, b2, chorus] = levels(&v).await;
+        assert!(
+            b1 + 5.0 < b2 && (intro - chorus).abs() < 12.0,
+            "{tool}: {intro} {b1} {b2} {chorus}"
+        );
+        assert_eq!(v["plan"]["sections"].as_array().unwrap().len(), 1, "{tool}");
+        assert!(v["plan"].get("plan_id").is_none() && v["plan_hint"].is_string());
+        // follow_plan: false なら何も変えない
+        let v = ok_json(
+            &call(
+                &fx,
+                tool,
+                with("trk_dyn001", json!({ "follow_plan": false })),
+            )
+            .await,
+        );
+        assert!(v.get("plan").is_none(), "{tool}");
+    }
+    // ドラム: intensity を省くと区間の盛り上がりから。指定があればそのまま
+    let drums = |extra: Value| {
+        let mut a = json!({ "track_id": "trk_dyd001", "style": "house", "bars": 4 });
+        for (k, v) in extra.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        a
+    };
+    let quiet = ok_json(&call(&fx, "write_drums", drums(json!({ "bar": 1 }))).await);
+    let loud = ok_json(&call(&fx, "write_drums", drums(json!({ "bar": 9 }))).await);
+    assert_eq!(quiet["planned_intensity"], 0.42);
+    assert_eq!(loud["planned_intensity"], 0.84);
+    assert!(quiet["notes"].as_u64() < loud["notes"].as_u64());
+    let v = ok_json(
+        &call(
+            &fx,
+            "write_drums",
+            drums(json!({ "bar": 1, "intensity": 0.9 })),
+        )
+        .await,
+    );
+    assert!(v.get("planned_intensity").is_none());
+    assert_eq!(v["notes"], loud["notes"]);
+    let build = ok_json(&call(&fx, "write_drums", drums(json!({ "bar": 5 }))).await);
+    assert_eq!(build["plan"]["sections"][0]["velocity_curve"], true);
 }
 
 /// CLAP 音源のつまみを目標の音に合わせる(`GLAUX_TEST_CLAP`)。

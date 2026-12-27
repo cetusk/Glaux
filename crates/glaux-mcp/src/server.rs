@@ -520,6 +520,12 @@ pub struct MatchSoundParams {
     /// リバーブの量と広さも探し、効きがあれば足す(既定 false)。
     #[serde(default)]
     pub reverb: Option<bool>,
+    /// 歪みの深さとトーンも探し、効きがあれば足す(既定 false)。
+    #[serde(default)]
+    pub distortion: Option<bool>,
+    /// コーラスの量と深さも探し、効きがあれば足す(既定 false)。
+    #[serde(default)]
+    pub chorus: Option<bool>,
     /// 探す時間の上限(秒。既定は instrument が auto なら 30、それ以外 20。最大 120)。長いほど近づく。
     #[serde(default)]
     pub max_seconds: Option<f32>,
@@ -925,8 +931,8 @@ pub struct WriteChordsParams {
     /// 和音の音すべてに付ける奏法: palm_mute(刻み)/ staccato(カッティング)/ accent / legato / portamento / vibrato / bend。省略で通常。
     #[serde(default)]
     pub articulation: Option<String>,
-    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
-    /// false で計画を見ない
+    /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
+    /// 寄せる(応答の plan)。false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -989,8 +995,8 @@ pub struct WriteArpeggioParams {
     /// クリップの名前(既定 "Arp")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
-    /// false で計画を見ない
+    /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
+    /// 寄せる(応答の plan)。false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1036,8 +1042,8 @@ pub struct WriteBasslineParams {
     /// クリップの名前(既定 "Bass")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
-    /// false で計画を見ない
+    /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
+    /// 寄せる(応答の plan)。false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1053,7 +1059,8 @@ pub struct WriteDrumsParams {
     pub bar: Option<u32>,
     /// 型: house / techno / trap / hiphop / lofi / funk / rock / pop / dnb / disco / reggaeton / halftime / 2step。
     pub style: String,
-    /// 音の多さ 0〜1(既定 0.6。ハットの細かさとオープンハット)。静かな区間は 0.3、山は 0.8〜1。
+    /// 音の多さ 0〜1(ハットの細かさとオープンハット)。静かな区間は 0.3、山は 0.8〜1。省くと区間の energy とパートの計画を
+    /// 目安に決める(どちらも無ければ 0.6)。
     #[serde(default)]
     pub intensity: Option<f64>,
     /// 小節ごとの変化 0〜1(既定 0.3)。
@@ -1088,8 +1095,8 @@ pub struct WriteDrumsParams {
     /// クリップの名前(既定 "Drums")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
-    /// false で計画を見ない
+    /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
+    /// 寄せる(応答の plan)。false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -1517,8 +1524,8 @@ pub struct WriteMelodyParams {
     /// クリップの名前(既定 "Melody")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 採用済みのパートの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ寄せる(応答の plan)。
-    /// false で計画を見ない
+    /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
+    /// 寄せる(応答の plan)。false で計画を見ない
     #[serde(default)]
     pub follow_plan: Option<bool>,
 }
@@ -2654,6 +2661,26 @@ fn measure_melody(
         summary: st.summary,
         strengths: crit.strengths,
         expression: u,
+    }
+}
+
+/// 作る道具の音を計画に合わせる: パートの計画があればそれに(書かない区間・音域・強さ)、無ければ曲の区間の
+/// 盛り上がりの形(curve)に強さだけ。follow_plan: false なら何もしない
+fn fit_to_plan(
+    project: &glaux_core::Project,
+    part: &Option<(glaux_core::plan::Plan, glaux_core::plan::PartPlan)>,
+    follow: Option<bool>,
+    clip_start: u64,
+    notes: &mut Vec<glaux_core::Note>,
+    register: bool,
+) -> Option<glaux_core::planfit::PlanFit> {
+    use glaux_core::planfit;
+    match part {
+        Some((pl, pp)) => Some(planfit::fit_notes(
+            project, pl, pp, clip_start, notes, register,
+        )),
+        None if follow == Some(false) => None,
+        None => planfit::fit_curves(project, clip_start, notes),
     }
 }
 
@@ -6302,7 +6329,7 @@ impl GlauxServer {
 
     #[tool(
         description = "目標の音(音声クリップ・音声ファイル)に似せて、MIDI トラックの内蔵シンセ(subtractive / fm / wavetable。auto \
-        は最も近いものを採る)のつまみを自動で合わせる(20〜30 秒)。reverb: true でリバーブも探す。返り値: instrument・\
+        は最も近いものを採る)のつまみを自動で合わせる(20〜30 秒)。distortion・chorus・reverb: true でそのエフェクトも探す。返り値: instrument・\
         params・distance(compare_sounds と同じ目安)・verified_distance(トラックのエフェクトも通した距離)・\
         variants_tried。生楽器・サンプル特有の質感は近づくが一致しない(続け方は get_guide sound_match)。音源がこの 3 \
         つ以外のトラックでは replace_device: true が必要。"
@@ -6355,7 +6382,11 @@ impl GlauxServer {
                 })?,
             ),
         };
-        let reverb = p.reverb.unwrap_or(false);
+        let match_fx = crate::sound::MatchFx {
+            distortion: p.distortion.unwrap_or(false),
+            chorus: p.chorus.unwrap_or(false),
+            reverb: p.reverb.unwrap_or(false),
+        };
         let current = track.device.clone();
         let track_name = track.name.clone();
         let dir = self.handle.project_dir().await?;
@@ -6370,7 +6401,7 @@ impl GlauxServer {
                 let target = crate::sound::load(&project, std::path::Path::new(&dir), &source)?;
                 let label = target.label.clone();
                 Ok((
-                    crate::sound::match_sound(&target, instrument, reverb, max_seconds),
+                    crate::sound::match_sound(&target, instrument, match_fx, max_seconds),
                     label,
                 ))
             }
@@ -6382,10 +6413,10 @@ impl GlauxServer {
             track: track_id.clone(),
             device: Some(device),
         }];
-        if let Some(rv) = crate::sound::matched_reverb(&outcome) {
+        for effect in crate::sound::matched_effects(&outcome) {
             cmds.push(glaux_core::Command::AddEffect {
                 track: track_id.clone(),
-                effect: rv,
+                effect,
                 index: None,
             });
         }
@@ -8845,9 +8876,7 @@ impl GlauxServer {
                 })
                 .collect();
             ns.sort_by(|a, b| (a.pos, a.pitch, &a.id).cmp(&(b.pos, b.pitch, &b.id)));
-            plan_fit = part.as_ref().map(|(pl, pp)| {
-                glaux_core::planfit::fit_notes(&project, pl, pp, clip_start, ns, true)
-            });
+            plan_fit = fit_to_plan(&project, &part, p.follow_plan, clip_start, ns, true);
         }
         // 返り値: 各和音の実際の音
         let mut summary = Vec::new();
@@ -8885,7 +8914,8 @@ impl GlauxServer {
         let mut out = mutated_json(&m);
         if let Some(f) = &plan_fit {
             out["plan"] = json!(f);
-        } else if no_part_plan {
+        }
+        if no_part_plan {
             out["plan_hint"] = json!(NO_PART_PLAN_HINT);
         }
         out["entry_id"] = json!(entry_id);
@@ -9062,9 +9092,7 @@ impl GlauxServer {
                 })
                 .collect();
             ns.sort_by(|a, b| (a.pos, a.pitch, &a.id).cmp(&(b.pos, b.pitch, &b.id)));
-            plan_fit = part.as_ref().map(|(pl, pp)| {
-                glaux_core::planfit::fit_notes(&project, pl, pp, clip_start, ns, true)
-            });
+            plan_fit = fit_to_plan(&project, &part, p.follow_plan, clip_start, ns, true);
         }
         // 返り値: 和音ごとの最初の 8 音
         let summary: Vec<Value> = spans
@@ -9093,7 +9121,8 @@ impl GlauxServer {
         let mut out = mutated_json(&m);
         if let Some(f) = &plan_fit {
             out["plan"] = json!(f);
-        } else if no_part_plan {
+        }
+        if no_part_plan {
             out["plan_hint"] = json!(NO_PART_PLAN_HINT);
         }
         out["entry_id"] = json!(entry_id);
@@ -9252,9 +9281,7 @@ impl GlauxServer {
                 })
                 .collect();
             ns.sort_by(|a, b| (a.pos, a.pitch, &a.id).cmp(&(b.pos, b.pitch, &b.id)));
-            plan_fit = part.as_ref().map(|(pl, pp)| {
-                glaux_core::planfit::fit_notes(&project, pl, pp, clip_start, ns, true)
-            });
+            plan_fit = fit_to_plan(&project, &part, p.follow_plan, clip_start, ns, true);
         }
         let summary: Vec<Value> = spans
             .iter()
@@ -9272,7 +9299,8 @@ impl GlauxServer {
         let mut out = mutated_json(&m);
         if let Some(f) = &plan_fit {
             out["plan"] = json!(f);
-        } else if no_part_plan {
+        }
+        if no_part_plan {
             out["plan_hint"] = json!(NO_PART_PLAN_HINT);
         }
         out["entry_id"] = json!(entry_id);
@@ -9352,8 +9380,23 @@ impl GlauxServer {
                     .ok_or("小節を数えられません")
             })
             .collect::<Result<_, _>>()?;
+        // 音の多さの指定が無ければ、区間の盛り上がりとパートの計画の存在の段階を目安に
+        let planned_intensity = (p.intensity.is_none() && p.follow_plan != Some(false))
+            .then(|| {
+                glaux_core::planfit::intensity_for_range(
+                    &project,
+                    part.as_ref().map(|(_, pp)| pp),
+                    clip_start,
+                    clip_start + clip_len,
+                )
+            })
+            .flatten();
         let opts = drums::Options {
-            intensity: p.intensity.unwrap_or(0.6).clamp(0.0, 1.0),
+            intensity: p
+                .intensity
+                .or(planned_intensity)
+                .unwrap_or(0.6)
+                .clamp(0.0, 1.0),
             variation: p.variation.unwrap_or(0.3).clamp(0.0, 1.0),
             fill,
             fill_every: p.fill_every.unwrap_or(8),
@@ -9411,9 +9454,7 @@ impl GlauxServer {
                 })
                 .collect();
             ns.sort_by(|a, b| (a.pos, a.pitch, &a.id).cmp(&(b.pos, b.pitch, &b.id)));
-            plan_fit = part.as_ref().map(|(pl, pp)| {
-                glaux_core::planfit::fit_notes(&project, pl, pp, clip_start, ns, false)
-            });
+            plan_fit = fit_to_plan(&project, &part, p.follow_plan, clip_start, ns, false);
         }
         let fills: Vec<u32> = if fill == drums::Fill::None || opts.fill_every == 0 {
             vec![]
@@ -9435,13 +9476,17 @@ impl GlauxServer {
         let mut out = mutated_json(&m);
         if let Some(f) = &plan_fit {
             out["plan"] = json!(f);
-        } else if no_part_plan {
+        }
+        if no_part_plan {
             out["plan_hint"] = json!(NO_PART_PLAN_HINT);
         }
         out["entry_id"] = json!(entry_id);
         out["clip_id"] = json!(clip_id);
         out["bars"] = json!(p.bars);
         out["notes"] = json!(hits.len());
+        if let Some(i) = planned_intensity {
+            out["planned_intensity"] = json!(i);
+        }
         out["style"] = json!({ "name": style.name, "bpm": style.bpm, "note": style.note });
         out["fill_bars"] = json!(fills);
         Ok(JsonText(out))
@@ -11076,10 +11121,10 @@ impl GlauxServer {
         for (i, c) in cands.iter().take(place).enumerate() {
             let mut clip = melody_clip(&c.out, clip_start, clip_len, bar_len, vel, name.clone());
             // パートの計画に合わせる(並べる案はどれも同じパートの案)
-            if let (Some((pl, pp)), Some(ns)) = (&part, clip.notes_mut()) {
-                let f = glaux_core::planfit::fit_notes(&project, pl, pp, clip_start, ns, true);
+            if let Some(ns) = clip.notes_mut() {
+                let f = fit_to_plan(&project, &part, p.follow_plan, clip_start, ns, true);
                 if i == 0 {
-                    plan_fit = Some(f);
+                    plan_fit = f;
                 }
             }
             let clip_id = clip.id.clone();
@@ -11135,7 +11180,8 @@ impl GlauxServer {
         let mut v = mutated_json(&m);
         if let Some(f) = &plan_fit {
             v["plan"] = json!(f);
-        } else if no_part_plan {
+        }
+        if no_part_plan {
             v["plan_hint"] = json!(NO_PART_PLAN_HINT);
         }
         v["entry_id"] = json!(entry_id);

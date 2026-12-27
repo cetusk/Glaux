@@ -607,7 +607,141 @@ fn section_range(reg: &[(f64, f64, f64)], inp: &RealizeInput) -> (u8, u8) {
     (l as u8, h as u8)
 }
 
+/// 曲の山の区間の番号(盛り上がりが最大。同じなら後ろ)と、山がはっきりしているか(盛り上がりが 1 以上低い区間がある)
+pub(crate) fn peak_section(sections: &[SectionPlan]) -> Option<(usize, bool)> {
+    let (pi, pe) = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((i, s.energy?)))
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))?;
+    let clear = sections
+        .iter()
+        .filter_map(|s| s.energy)
+        .any(|e| e <= pe - 1.0);
+    Some((pi, clear))
+}
+
+/// 山の区間の最高音と、それを超えてはいけない音(ほかの区間の音と、山の区間へ入る弱起)
+pub(crate) struct PeakCheck {
+    /// 山の区間の実際の最高音
+    pub(crate) top: u8,
+    /// 山の区間の頭より前か、ほかの区間にある、`top` 以上の音の番号([`Realized::notes`] の)
+    pub(crate) over: Vec<usize>,
+    /// `over` のうち、ほかの区間の音がある(上限を下げて作り直せば直る)
+    pub(crate) others: bool,
+}
+
+/// 作った旋律で、山の区間が曲の最高音を持っているかを調べる。計画に書かれた骨格の音は動かさないので数えない。
+/// 山の区間を作っていないとき(`only`)は、計画に書き戻された骨格から山の最高音を知る(無ければ調べない)
+pub(crate) fn check_peak(inp: &RealizeInput, pi: usize, out: &Realized) -> Option<PeakCheck> {
+    let sec = &inp.plan.sections[pi];
+    let start = inp.grid.get(sec.start_bar.max(1) as usize - 1)?.0;
+    let phrase_of = |t: u64| {
+        out.skeletons
+            .iter()
+            .rev()
+            .find(|s| s.first <= t && t < s.first + s.len)
+    };
+    let in_peak = |t: u64| t >= start && phrase_of(t).is_some_and(|s| s.section == pi);
+    let top = out
+        .notes
+        .iter()
+        .filter(|n| in_peak(n.pos))
+        .map(|n| n.pitch)
+        .max()
+        .or_else(|| {
+            sec.phrases
+                .iter()
+                .filter_map(|p| parse_skeleton(&p.skeleton).ok())
+                .flatten()
+                .map(|x| x.1)
+                .max()
+        })?;
+    let fixed = |t: u64| {
+        !inp.regenerate_skeleton
+            && phrase_of(t).is_some_and(|s| {
+                let p = &inp.plan.sections[s.section].phrases[s.phrase];
+                parse_skeleton(&p.skeleton)
+                    .is_ok_and(|a| a.iter().any(|&(at, _)| s.first + at == t))
+            })
+    };
+    let mut others = false;
+    let over: Vec<usize> = (0..out.notes.len())
+        .filter(|&i| {
+            let n = &out.notes[i];
+            let hit = n.pitch >= top && !in_peak(n.pos) && !fixed(n.pos);
+            others |= hit && phrase_of(n.pos).is_some_and(|s| s.section != pi);
+            hit
+        })
+        .collect();
+    Some(PeakCheck { top, over, others })
+}
+
+/// 計画から音を作る。山の区間(盛り上がりが最大)がはっきりしている曲では、山の区間が曲の最高音を持つようにする:
+/// 山の句の頂点を区間の音域の上へ寄せて作り、それでもほかの区間が同じ高さまで届いたら、
+/// ほかの区間の上限を山の実際の最高音より下げて作り直す(和音・音程の費用は同じ計算を通る)。
+/// 残った音(弱起など)だけを音階の中で下げる
 pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
+    let peak = peak_section(&inp.plan.sections);
+    let mut out = realize_once(inp, peak, None)?;
+    let Some((pi, true)) = peak else {
+        return Ok(out);
+    };
+    let mut cap = u8::MAX;
+    for _ in 0..4 {
+        let Some(c) = check_peak(inp, pi, &out).filter(|c| c.others) else {
+            break;
+        };
+        // まず 2 半音下まで。2 回目からは 1 半音ずつ(山の側も前の区間に合わせて動くことがある)
+        let next = c.top.saturating_sub(2).min(cap.saturating_sub(1));
+        if next < inp.low.saturating_add(5) {
+            break;
+        }
+        cap = next;
+        out = realize_once(inp, peak, Some(cap))?;
+    }
+    if let Some(c) = check_peak(inp, pi, &out) {
+        lower_under_peak(inp, &c, &mut out);
+    }
+    Ok(out)
+}
+
+/// 山の最高音に届いている音を、その下の音階の音へ下げる(和音の音が近くにあれば和音の音へ)。骨格にも写す
+pub(crate) fn lower_under_peak(inp: &RealizeInput, c: &PeakCheck, out: &mut Realized) {
+    let scale = Scale::new(inp.key);
+    for &i in &c.over {
+        let n = &mut out.notes[i];
+        let below = |ok: &dyn Fn(i32) -> bool, reach: i32| {
+            (1..=reach)
+                .map(|d| c.top as i32 - d)
+                .find(|&p| p >= 0 && ok(p))
+        };
+        let chord = (inp.chord_at)(n.pos).and_then(|pcs| {
+            below(
+                &|p| scale.contains(p) && pcs.contains(&(p.rem_euclid(12) as u8)),
+                4,
+            )
+        });
+        if let Some(p) = chord.or_else(|| below(&|p| scale.contains(p), 12)) {
+            n.pitch = p as u8;
+        }
+        let (pos, pitch) = (n.pos, n.pitch);
+        for s in &mut out.skeletons {
+            let mut anchors = parse_skeleton(&s.skeleton).unwrap_or_default();
+            if let Some(a) = anchors.iter_mut().find(|a| s.first + a.0 == pos) {
+                a.1 = pitch;
+                s.skeleton = format_skeleton(&anchors, s.len);
+            }
+        }
+    }
+}
+
+/// [`realize`] の 1 回ぶん。`cap` は山の区間以外の音の上限(山の区間の実際の最高音から決める)
+fn realize_once(
+    inp: &RealizeInput,
+    peak: Option<(usize, bool)>,
+    cap: Option<u8>,
+) -> Result<Realized, String> {
     if let Some(s) = inp
         .plan
         .sections
@@ -644,19 +778,13 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
     // 作った区間の句(後の区間が like で写す)
     let mut made_sections: Vec<(String, Vec<Made>)> = Vec::new();
     // 山の区間(盛り上がりが最大。同じなら後ろ)の最高音より、ほかの区間は低く(山で新しい高さを出す)
-    let peak = inp
-        .plan
-        .sections
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.energy.is_some())
-        .max_by(|a, b| {
-            a.1.energy
-                .unwrap_or(0.0)
-                .total_cmp(&b.1.energy.unwrap_or(0.0))
-                .then(a.0.cmp(&b.0))
-        })
-        .map(|(i, s)| (i, section_range(&register_points(s), inp).1));
+    let clear_peak = peak.filter(|p| p.1).map(|p| p.0);
+    let peak = peak.map(|(i, _)| {
+        (
+            i,
+            section_range(&register_points(&inp.plan.sections[i]), inp).1,
+        )
+    });
     // 区間ごとの最初の音(次の区間が弱起で入るとき、前の句の終わりを早める)
     let section_first: Vec<u64> = inp
         .plan
@@ -680,10 +808,15 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
         let reg = register_points(sec);
         let next_section_first = section_first.get(si + 1).copied().unwrap_or(u64::MAX);
         let mid = (inp.low as f64 + inp.high as f64) / 2.0;
-        let (sec_low, mut sec_high) = section_range(&reg, inp);
+        let (mut sec_low, mut sec_high) = section_range(&reg, inp);
         if let Some((pi, top)) = peak {
             if pi != si {
                 sec_high = sec_high.min(top.saturating_sub(2)).max(sec_low + 5);
+                if let Some(cap) = cap.filter(|&c| c < sec_high) {
+                    sec_high = cap;
+                    // 下げた分は下へ広げる(終止の音が入る 1 オクターブを残す)
+                    sec_low = sec_low.min(cap.saturating_sub(11)).max(inp.low);
+                }
             }
         }
         let sec_inp = RealizeInput {
@@ -718,6 +851,12 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
             starts.push((at, nominal, first));
             at += p.bars;
         }
+        // 山の区間の頂点: 音域の軌跡がいちばん高い所(軌跡が無ければ 3/4)。そこを含む句で音域の上へ届かせる
+        let climax_bar: Option<f64> = (clear_peak == Some(si)).then(|| {
+            reg.iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.total_cmp(&a.0)))
+                .map_or(0.75 * sec.bars as f64, |r| r.0)
+        });
         let mut made: Vec<(String, Made)> = Vec::new();
         for (k, p) in sec.phrases.iter().enumerate() {
             let (bar_at, _, first) = starts[k];
@@ -790,6 +929,38 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
                 .ending_degree
                 .and_then(|d| degrees.get(d.saturating_sub(1) as usize).copied())
                 .unwrap_or(inp.key.tonic % 12);
+            // 頂点を含む句なら、頂点に近い骨格の音(終止の最後の音は除く)と、目指す高さ
+            let climax_x = climax_bar
+                .map(|b| (b - bar_at) / p.bars.max(0.25))
+                .filter(|x| (0.0..1.0).contains(x) || (*x == 1.0 && k + 1 == n))
+                .filter(|_| p.contour.as_deref() != Some("valley"));
+            let climax_for = |times: &[u64]| -> Option<(usize, i32)> {
+                let at = climax_x? * len as f64;
+                // 句の最初の音(弱起のことがある)と最後の音(終止)のあいだから
+                let i = (1..times.len().saturating_sub(1)).min_by(|&a, &b| {
+                    let d = |i: usize| (times[i] as f64 - at).abs();
+                    d(a).total_cmp(&d(b))
+                })?;
+                let pcs = (inp.chord_at)(first + times[i]);
+                // 次が終止の音なら、終止へ大きく落ちない高さまで(山の直後の 10 半音の跳躍を作らない)
+                let before_end = i + 2 == times.len();
+                let lands = |q: i32| {
+                    !before_end
+                        || (q - 7..=q)
+                            .any(|e| e >= inp.low as i32 && e.rem_euclid(12) as u8 == ending_pc)
+                };
+                let near = |ok: &dyn Fn(i32) -> bool| {
+                    (0..=4)
+                        .map(|d| inp.high as i32 - d)
+                        .find(|&q| sorted.contains(q) && lands(q) && ok(q))
+                };
+                near(&|q| {
+                    pcs.as_ref()
+                        .is_some_and(|v| v.contains(&(q.rem_euclid(12) as u8)))
+                })
+                .or_else(|| near(&|_| true))
+                .map(|goal| (i, goal))
+            };
             // 写した骨格の音の数(A′ で元の句と同じ所。表面の音も写す)
             let mut copied_upto = 0usize;
             let anchors: Vec<(u64, u8)> = match (given, &reference) {
@@ -839,7 +1010,15 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
                     } else {
                         1
                     };
-                    let keep = v.len().saturating_sub(tail);
+                    let mut keep = v.len().saturating_sub(tail);
+                    // 頂点の句が写しで山に届かないなら、頂点から後ろを作り直す(区間ごとの写しはそのまま)
+                    let all: Vec<u64> = v.iter().map(|a| a.0).collect();
+                    let climax = climax_for(&all).filter(|_| !by_section);
+                    if let Some((i, goal)) = climax {
+                        if i < keep && v.iter().all(|a| (a.1 as i32) < goal - 1) {
+                            keep = i;
+                        }
+                    }
                     copied_upto = keep;
                     let fixed: Vec<(u64, u8)> = v[..keep].to_vec();
                     let times: Vec<u64> = v[keep..].iter().map(|a| a.0).collect();
@@ -848,6 +1027,7 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
                         first,
                         len,
                         fixed.last().map(|a| a.1).or(prev_pitch),
+                        climax.and_then(|(i, goal)| Some((i.checked_sub(keep)?, goal))),
                         &target,
                         span,
                         ending_pc,
@@ -863,7 +1043,16 @@ pub fn realize(inp: &RealizeInput) -> Result<Realized, String> {
                 (None, None) => {
                     let times = anchor_times(first, len, family, &bar_of, &mut rng);
                     let ps = choose_pitches(
-                        &times, first, len, prev_pitch, &target, span, ending_pc, inp, &sorted,
+                        &times,
+                        first,
+                        len,
+                        prev_pitch,
+                        climax_for(&times),
+                        &target,
+                        span,
+                        ending_pc,
+                        inp,
+                        &sorted,
                         &bar_of,
                     );
                     times.into_iter().zip(ps).collect()
@@ -1062,13 +1251,15 @@ fn anchor_times(
     w
 }
 
-/// 骨格の音の高さ: 目標の高さ(音域の軌跡 + 句の輪郭)・和音・音程の費用の動的計画法。最後の音は終止の音
+/// 骨格の音の高さ: 目標の高さ(音域の軌跡 + 句の輪郭)・和音・音程の費用の動的計画法。最後の音は終止の音。
+/// `climax` は (頂点にする骨格の音の番号, 目指す高さ)
 #[allow(clippy::too_many_arguments)]
 fn choose_pitches(
     times: &[u64],
     first: u64,
     len: u64,
     prev: Option<u8>,
+    climax: Option<(usize, i32)>,
     target: &dyn Fn(f64) -> f64,
     span: f64,
     ending_pc: u8,
@@ -1092,6 +1283,14 @@ fn choose_pitches(
         let x = t as f64 / len.max(1) as f64;
         let d = (p as f64 - target(x)) / half;
         let mut c = 3.5 * d * d;
+        // 頂点の音は目指す高さへ引き上げ、ほかの音は同じ高さに並べない(山は 1 回)
+        if let Some((i, goal)) = climax {
+            if i == j {
+                c += 1.5 * (goal - p).max(0) as f64;
+            } else if p >= goal {
+                c += 0.8;
+            }
+        }
         let (bs, bl) = bar_of(abs);
         let strong = (abs - bs) % (bl / 2).max(1) == 0;
         match (inp.chord_at)(abs) {
@@ -1527,5 +1726,320 @@ mod tests {
             .filter(|(x, y)| (**x - **y).abs() <= 1)
             .count();
         assert!(same * 3 >= a.len().min(b.len()) * 2, "{a:?} {b:?}");
+    }
+
+    /// 旋律の山を確かめる曲の形: (名前, 区間〈名前・小節・盛り上がり〉, 山の区間の番号)
+    type Form = (&'static str, Vec<(&'static str, u32, f32)>, usize);
+
+    fn forms() -> Vec<Form> {
+        vec![
+            (
+                "Intro/Verse/Pre/Chorus",
+                vec![
+                    ("Intro", 4, 3.0),
+                    ("Verse", 8, 4.0),
+                    ("Pre", 4, 6.0),
+                    ("Chorus", 8, 9.0),
+                ],
+                3,
+            ),
+            (
+                "Aメロ/Bメロ/サビ",
+                vec![("Aメロ", 8, 4.0), ("Bメロ", 4, 6.0), ("サビ", 8, 8.0)],
+                2,
+            ),
+            (
+                "差が小さい",
+                vec![("Verse", 8, 5.0), ("Pre", 4, 6.0), ("Chorus", 8, 7.0)],
+                2,
+            ),
+            (
+                "短い山",
+                vec![("Verse", 16, 5.0), ("Pre", 8, 7.5), ("Chorus", 4, 8.0)],
+                2,
+            ),
+            (
+                "山の後に区間",
+                vec![
+                    ("Verse", 8, 5.0),
+                    ("Pre", 8, 7.0),
+                    ("Chorus", 8, 8.0),
+                    ("Outro", 4, 3.0),
+                ],
+                2,
+            ),
+            (
+                "サビ2 が山",
+                vec![
+                    ("Verse", 8, 4.0),
+                    ("サビ1", 8, 8.0),
+                    ("Bridge", 4, 5.0),
+                    ("サビ2", 8, 10.0),
+                ],
+                3,
+            ),
+        ]
+    }
+
+    fn form_plan(f: &Form, low: u8, high: u8, breath: bool, key: Key, seed: u64) -> MelodyPlan {
+        let mut start = 1;
+        let specs: Vec<SectionSpec> =
+            f.1.iter()
+                .map(|&(name, bars, e)| {
+                    let s = SectionSpec {
+                        name: name.into(),
+                        start_bar: start,
+                        bars,
+                        energy: Some(e),
+                        busy: None,
+                    };
+                    start += bars;
+                    s
+                })
+                .collect();
+        MelodyPlan {
+            sections: propose(&specs, low, high, breath, Some(key), seed),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn realize_form(
+        plan: &MelodyPlan,
+        only: Option<&[String]>,
+        low: u8,
+        high: u8,
+        breath: bool,
+        key: Key,
+        chords: &[&str],
+        seed: u64,
+    ) -> Realized {
+        let g = grid(64);
+        let f = |t: u64| {
+            crate::chord::parse(chords[((t / 3840) as usize) % chords.len()])
+                .ok()
+                .flatten()
+                .map(|c| c.pitch_classes())
+        };
+        realize(&RealizeInput {
+            plan,
+            only,
+            grid: &g,
+            chord_at: &f,
+            key,
+            low,
+            high,
+            max_width: if breath { 17 } else { 14 },
+            seed,
+            breath: if breath { PPQ } else { PPQ / 2 },
+            step: if breath { 480 } else { 240 },
+            regenerate_skeleton: false,
+        })
+        .unwrap()
+    }
+
+    /// 区間ごとの最高音
+    fn tops(plan: &MelodyPlan, notes: &[MelNote]) -> Vec<Option<u8>> {
+        plan.sections
+            .iter()
+            .map(|s| {
+                let a = (s.start_bar as u64 - 1) * 3840;
+                let b = a + s.bars as u64 * 3840;
+                notes
+                    .iter()
+                    .filter(|n| (a..b).contains(&n.pos))
+                    .map(|n| n.pitch)
+                    .max()
+            })
+            .collect()
+    }
+
+    /// (音域の下, 上, 息継ぎを取るか, キー, 和音)
+    type Setting = (u8, u8, bool, &'static str, [&'static str; 4]);
+    const SETTINGS: [Setting; 6] = [
+        (64, 79, true, "C major", ["C", "G", "Am", "F"]),
+        (60, 76, true, "A minor", ["Am", "F", "C", "G"]),
+        (69, 86, false, "E minor", ["Em", "C", "G", "D"]),
+        (64, 79, true, "F major", ["Bb", "C", "Dm", "F"]),
+        (60, 84, true, "D minor", ["Bbmaj7", "C", "Dm7", "Am7"]),
+        (62, 74, true, "G major", ["Em", "D", "C", "Am"]),
+    ];
+
+    /// 山の区間が曲の最高音を持ち、最初に出るのも山の区間の中(点検 `melody::critique` と同じ見方)
+    fn assert_peak_leads(plan: &MelodyPlan, notes: &[MelNote], peak: usize, at: &str) {
+        let t = tops(plan, notes);
+        let p = t[peak].unwrap();
+        for (i, o) in t.iter().enumerate().filter(|x| x.0 != peak) {
+            if let Some(o) = *o {
+                assert!(
+                    o < p,
+                    "{at}: 「{}」の最高音 {o} が山「{}」の {p} に届いている({t:?})",
+                    plan.sections[i].name,
+                    plan.sections[peak].name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_peak_section_holds_the_highest_note_of_the_song() {
+        // 直す前は 2160 曲のうち 36 曲で、山の前の区間が山と同じ高さか、それより上まで出ていた
+        let mut wide = 0;
+        let mut notes = 0;
+        for f in forms() {
+            for (low, high, breath, key, chords) in SETTINGS {
+                let key = Key::parse(key).unwrap();
+                for seed in 0..60 {
+                    let plan = form_plan(&f, low, high, breath, key, seed);
+                    let r = realize_form(&plan, None, low, high, breath, key, &chords, seed);
+                    let at = format!("{} {low}〜{high} seed {seed}", f.0);
+                    assert_peak_leads(&plan, &r.notes, f.2, &at);
+                    // 音階・音域の中に収まり、骨格の音は旋律の中にある(下げた音も骨格に写っている)
+                    let scale = Scale::new(key);
+                    assert!(
+                        r.notes
+                            .iter()
+                            .all(|n| scale.contains(n.pitch as i32)
+                                && (low..=high).contains(&n.pitch)),
+                        "{at}"
+                    );
+                    for sk in &r.skeletons {
+                        for (t, p) in parse_skeleton(&sk.skeleton).unwrap() {
+                            assert!(
+                                r.notes
+                                    .iter()
+                                    .all(|n| n.pos != sk.first + t || n.pitch == p),
+                                "{at}"
+                            );
+                        }
+                    }
+                    notes += r.notes.len();
+                    wide += r
+                        .notes
+                        .windows(2)
+                        .filter(|w| w[0].pitch.abs_diff(w[1].pitch) > 9)
+                        .count();
+                }
+            }
+        }
+        // 山へ寄せても大きな跳躍を増やさない(直す前と同じ割合)
+        assert!(wide * 250 < notes, "10 半音以上の跳躍 {wide} / {notes} 音");
+    }
+
+    #[test]
+    fn the_peak_still_leads_when_only_other_sections_are_remade() {
+        for f in forms() {
+            let (low, high, breath, key, chords) = SETTINGS[0];
+            let key = Key::parse(key).unwrap();
+            for seed in 0..20 {
+                let mut plan = form_plan(&f, low, high, breath, key, seed);
+                let first = realize_form(&plan, None, low, high, breath, key, &chords, seed);
+                let peak_top = tops(&plan, &first.notes)[f.2].unwrap();
+                // 山の区間の骨格だけ書き戻して、ほかの区間を別の種で作り直す
+                for sk in first.skeletons.iter().filter(|s| s.section == f.2) {
+                    plan.sections[sk.section].phrases[sk.phrase].skeleton = sk.skeleton.clone();
+                }
+                let names: Vec<String> = plan
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter(|x| x.0 != f.2)
+                    .map(|x| x.1.name.clone())
+                    .collect();
+                let r = realize_form(
+                    &plan,
+                    Some(&names),
+                    low,
+                    high,
+                    breath,
+                    key,
+                    &chords,
+                    seed + 100,
+                );
+                assert!(!r.notes.is_empty());
+                assert!(
+                    r.notes.iter().all(|n| n.pitch < peak_top),
+                    "{} seed {seed}: 山 {peak_top}",
+                    f.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_written_skeleton_is_kept_even_above_the_peak() {
+        let f = &forms()[1];
+        let (low, high, breath, key, chords) = SETTINGS[0];
+        let key = Key::parse(key).unwrap();
+        for seed in 0..10 {
+            let mut plan = form_plan(f, low, high, breath, key, seed);
+            // A メロの最初の句に、音域の上の端の音を人が書いた
+            plan.sections[0].phrases[0].skeleton = vec!["C5:h G5:h E5:h".into()];
+            let r = realize_form(&plan, None, low, high, breath, key, &chords, seed);
+            let sk = r
+                .skeletons
+                .iter()
+                .find(|s| s.section == 0 && s.phrase == 0)
+                .unwrap();
+            assert_eq!(
+                parse_skeleton(&sk.skeleton)
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.1)
+                    .collect::<Vec<_>>(),
+                vec![72, 79, 76],
+                "seed {seed}"
+            );
+            // 人が書いた音のほかは、山の高さに並ばない
+            let top = tops(&plan, &r.notes)[2].unwrap();
+            let same = r
+                .notes
+                .iter()
+                .filter(|n| n.pos < 12 * 3840 && n.pitch >= top)
+                .count();
+            assert!(same <= 1, "seed {seed}: {same}");
+        }
+    }
+
+    #[test]
+    fn riffs_stay_under_the_peak_section_too() {
+        // 直す前は 2160 曲のうち 739 曲で、山でない区間のリフが山と同じ高さか、それより上まで出ていた
+        for f in forms() {
+            for (low, high, _, key, chords) in SETTINGS {
+                let key = Key::parse(key).unwrap();
+                for seed in 0..60 {
+                    let mut plan = form_plan(&f, low, high, false, key, seed);
+                    plan.riffs = vec![
+                        crate::melriff::make_riff("A", 1, 1.6, seed),
+                        crate::melriff::make_riff("B", 1, 1.1, seed + 17),
+                    ];
+                    crate::melriff::riff_phrases(&mut plan.sections, Some(key));
+                    let g = grid(64);
+                    let chord_at = |t: u64| {
+                        crate::chord::parse(chords[((t / 3840) as usize) % chords.len()])
+                            .ok()
+                            .flatten()
+                            .map(|c| c.pitch_classes())
+                    };
+                    let r = crate::melriff::realize_riff(&RealizeInput {
+                        plan: &plan,
+                        only: None,
+                        grid: &g,
+                        chord_at: &chord_at,
+                        key,
+                        low,
+                        high,
+                        max_width: 14,
+                        seed,
+                        breath: PPQ / 2,
+                        step: 240,
+                        regenerate_skeleton: false,
+                    })
+                    .unwrap();
+                    let at = format!("リフ {} {low}〜{high} seed {seed}", f.0);
+                    assert_peak_leads(&plan, &r.notes, f.2, &at);
+                }
+            }
+        }
     }
 }
