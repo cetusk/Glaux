@@ -556,6 +556,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   キーを確認し、前後と 12 半音ずれた短い音(オクターブ誤検出)や外れた音を整えてから報告する。ベースだけなら分離 → 譜起こし。\n\
 - テンポを変えるときは、音声クリップに set_clip_stretch(follow、original_bpm = 録音時のテンポ)を付けると拍がずれない。\n\
   元のテンポが分からなければ analyze_beats(bpm・拍子・最初の小節頭)。\n\
+- 音声クリップの中身は replace_clip で非破壊に変える(クリップ全体を渡す): offset_samples(読み始め)・gain_db・fade_in_ms・fade_out_ms・\n\
+  reverse(true で逆再生。リバースシンバル・吸い込み)・pitch_semitones(-24〜24 半音。長さは変わらない)。\n\
 - MIDI の読み込み(import_midi)・譜面の読み込み(import_musicxml): 音色は GM の分類で内蔵の楽器を選ぶ(soundfont を渡すとその SoundFont)。\n\
   テンポと拍子は、set_tempo を省略すると、プロジェクトにクリップが無いときだけ使う。\n\
   MusicXML(partwise・timewise、圧縮の .mxl、UTF-8 / UTF-16)で移るもの: 強弱記号・松葉 → 強さ、スタッカート・アクセント → 奏法、\n\

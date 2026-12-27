@@ -4,6 +4,7 @@
 import { clearAutomationLanes } from "./automationLanes.svelte";
 import { peakCache } from "./peakCache";
 import { clearReferenceFailures } from "./reference.svelte";
+import { clearSfzInfo } from "./sfzInfo";
 import { forgetSong } from "./soundEditor/core.svelte";
 import { clearTrackParams } from "./trackParams";
 
@@ -12,5 +13,6 @@ export function clearSongCaches(): void {
   clearTrackParams();
   clearReferenceFailures();
   forgetSong();
+  clearSfzInfo();
   clearAutomationLanes();
 }

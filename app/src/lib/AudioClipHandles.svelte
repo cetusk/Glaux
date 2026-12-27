@@ -13,6 +13,7 @@
     pxPerTick,
     transcribing,
     onTranscribe,
+    onGainDrag,
   }: {
     project: Project;
     clip: Clip;
@@ -20,6 +21,8 @@
     /// 譜起こし中のクリップ(どれかが譜起こし中ならボタンを押せなくする)
     transcribing: string | null;
     onTranscribe: (mode: "melody" | "poly") => void;
+    /// ドラッグ中の音量(dB)を波形の高さに映す。null = 元の音量に戻す
+    onGainDrag?: (db: number | null) => void;
   } = $props();
 
   /// ドラッグ中のフェード・音量(離すまで表示と試聴だけ)
@@ -75,10 +78,10 @@
     if (!h) return;
     let v: number;
     if (h.which === "gain") {
-      // 上へ 1px = +0.1dB(Shift で細かく)。-36〜+12 dB
+      // 上へ 1px = +0.1dB(Shift で細かく)。-36〜+12 dB(ノーマライズでそれより上げてあれば、そこまで)
       const per = e.shiftKey ? 0.02 : 0.1;
       v = Math.round((h.orig - (e.clientY - h.startY) * per) * 10) / 10;
-      v = Math.min(12, Math.max(-36, v));
+      v = Math.min(Math.max(12, h.orig), Math.max(Math.min(-36, h.orig), v));
     } else {
       const other = fadeMs(h.clip, h.which === "in" ? "out" : "in");
       const dx = (e.clientX - h.startX) * (h.which === "in" ? 1 : -1);
@@ -89,6 +92,7 @@
     }
     if (v === h.value) return;
     h.value = v;
+    if (h.which === "gain") onGainDrag?.(v);
     api.previewEdit([handleCommand(h)]);
   }
 
@@ -96,7 +100,10 @@
     const h = clipHandle;
     if (!h) return;
     clipHandle = null;
-    if (h.value === h.orig) return;
+    if (h.value === h.orig) {
+      if (h.which === "gain") onGainDrag?.(null);
+      return;
+    }
     const label =
       h.which === "gain"
         ? tr(
@@ -107,7 +114,16 @@
             `${h.clip.name} のフェード${h.which === "in" ? "イン" : "アウト"}を ${Math.round(h.value)}ms に`,
             `Set ${h.clip.name} fade ${h.which === "in" ? "in" : "out"} to ${Math.round(h.value)}ms`,
           );
-    api.applyEdit([handleCommand(h)], label).catch(() => {});
+    api.applyEdit([handleCommand(h)], label).catch(() => onGainDrag?.(null));
+  }
+
+  /** ドラッグを取り消された(試聴の音も元に戻す) */
+  function onHandleCancel() {
+    const h = clipHandle;
+    clipHandle = null;
+    if (!h || h.value === h.orig) return;
+    if (h.which === "gain") onGainDrag?.(null);
+    api.previewEdit([{ op: "replace_clip", id: h.clip.id, clip: h.clip }]);
   }
 
   /** つまみのダブルクリックで元に戻す(フェードなし / 0 dB) */
@@ -144,7 +160,7 @@
   onpointerdown={(e) => onHandleDown(e, "in")}
   onpointermove={onHandleMove}
   onpointerup={onHandleUp}
-  onpointercancel={() => (clipHandle = null)}
+  onpointercancel={onHandleCancel}
   ondblclick={(e) => {
     e.stopPropagation();
     resetHandle("in");
@@ -162,7 +178,7 @@
   onpointerdown={(e) => onHandleDown(e, "out")}
   onpointermove={onHandleMove}
   onpointerup={onHandleUp}
-  onpointercancel={() => (clipHandle = null)}
+  onpointercancel={onHandleCancel}
   ondblclick={(e) => {
     e.stopPropagation();
     resetHandle("out");
@@ -177,7 +193,7 @@
   onpointerdown={(e) => onHandleDown(e, "gain")}
   onpointermove={onHandleMove}
   onpointerup={onHandleUp}
-  onpointercancel={() => (clipHandle = null)}
+  onpointercancel={onHandleCancel}
   ondblclick={(e) => {
     e.stopPropagation();
     resetHandle("gain");

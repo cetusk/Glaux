@@ -272,23 +272,30 @@ fn app_info(state: State<'_, AppState>) -> Value {
 
 // ---- プロジェクト管理 ------------------------------------------------------
 
-#[tauri::command]
-fn list_recent_projects(state: State<'_, AppState>) -> Value {
-    let current = state.project_dir();
-    let list: Vec<Value> = projects::load_recent()
-        .into_iter()
-        .map(|r| {
-            let exists = std::path::Path::new(&r.path).join("project.json").exists();
-            json!({
-                "path": r.path,
-                "title": r.title,
-                "last_opened": r.last_opened,
-                "exists": exists,
-                "current": r.path == current,
-            })
+/// 最近開いた曲の一覧(1 つずつファイルの有無を見る。外れたドライブで待たされることがあるので別のスレッドで)
+#[tauri::command(async)]
+async fn list_recent_projects(state: State<'_, AppState>) -> Result<Value, String> {
+    guard::catching("list_recent_projects", async move {
+        let current = state.project_dir();
+        off_thread(move || {
+            let list: Vec<Value> = projects::load_recent()
+                .into_iter()
+                .map(|r| {
+                    let exists = std::path::Path::new(&r.path).join("project.json").exists();
+                    json!({
+                        "path": r.path,
+                        "title": r.title,
+                        "last_opened": r.last_opened,
+                        "exists": exists,
+                        "current": r.path == current,
+                    })
+                })
+                .collect();
+            json!({ "recent": list, "default_dir": projects::default_projects_dir() })
         })
-        .collect();
-    json!({ "recent": list, "default_dir": projects::default_projects_dir() })
+        .await
+    })
+    .await
 }
 
 /// 同期のコマンドは画面のスレッドで動くので、ファイルを読む重い処理は別のスレッドで行う
@@ -960,6 +967,33 @@ async fn clip_peaks(
     .await
 }
 
+/// 音声クリップの今鳴る範囲のピークを `target_db`(dBFS)にそろえるクリップの音量(dB)を求める。
+/// 曲は変えない(画面が、この値を入れた replace_clip を 1 回の編集として適用する)。
+#[tauri::command(async)]
+async fn clip_normalize_gain(
+    state: State<'_, AppState>,
+    clip_id: String,
+    target_db: f32,
+) -> Result<Value, String> {
+    guard::catching("clip_normalize_gain", async move {
+        let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
+        let (project, _) = state.handle.get_project_shared().await?;
+        let dir = state.project_dir();
+        let gain_db = tokio::task::spawn_blocking(move || {
+            glaux_mcp::transcribe::clip_normalize_gain(
+                &project,
+                std::path::Path::new(&dir),
+                &cid,
+                target_db,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(json!({ "gain_db": gain_db }))
+    })
+    .await
+}
+
 /// 音声クリップの音に似せた内蔵シンセ(subtractive)のトラックを作る(つまみは自動で探す。履歴 1 件)。
 #[tauri::command]
 async fn match_clip_sound(state: State<'_, AppState>, clip_id: String) -> Result<Value, String> {
@@ -1109,15 +1143,23 @@ async fn download_clap_model(app: tauri::AppHandle) -> Result<Value, String> {
 }
 
 /// 初回の案内の確認: 音の出力・AI の CLI(Claude Code / Codex CLI / Gemini CLI)・SoundFont のライブラリ。
-#[tauri::command]
-fn setup_status(state: State<'_, AppState>) -> Value {
-    json!({
-        "audio_output": state.engine.as_ref().map(|e| e.output_device()),
-        "claude": chat::find_cli(chat::Provider::Claude),
-        "codex": chat::find_cli(chat::Provider::Codex),
-        "gemini": chat::find_cli(chat::Provider::Gemini),
-        "soundfont": glaux_mcp::models::soundfont_status(),
+/// (PATH とライブラリのフォルダを探すので別のスレッドで)
+#[tauri::command(async)]
+async fn setup_status(state: State<'_, AppState>) -> Result<Value, String> {
+    guard::catching("setup_status", async move {
+        let engine = state.engine.clone();
+        off_thread(move || {
+            json!({
+                "audio_output": engine.as_ref().map(|e| e.output_device()),
+                "claude": chat::find_cli(chat::Provider::Claude),
+                "codex": chat::find_cli(chat::Provider::Codex),
+                "gemini": chat::find_cli(chat::Provider::Gemini),
+                "soundfont": glaux_mcp::models::soundfont_status(),
+            })
+        })
+        .await
     })
+    .await
 }
 
 /// GM 音源一式の SoundFont(GeneralUser GS、約 32MB)をライブラリへ取得する。
@@ -1806,13 +1848,20 @@ fn bar_ticks_at(project: &glaux_core::Project, at: Tick) -> u64 {
 
 // ---- MIDI キーボード ----
 
-/// MIDI 入力ポートの一覧と接続中のポート。
-#[tauri::command]
-fn midi_inputs(state: State<'_, AppState>) -> Value {
-    json!({
-        "inputs": glaux_engine::list_midi_inputs(),
-        "current": state.engine.as_ref().and_then(|e| e.midi_input()),
+/// MIDI 入力ポートの一覧と接続中のポート(ドライバへの問い合わせなので別のスレッドで)。
+#[tauri::command(async)]
+async fn midi_inputs(state: State<'_, AppState>) -> Result<Value, String> {
+    guard::catching("midi_inputs", async move {
+        let engine = state.engine.clone();
+        off_thread(move || {
+            json!({
+                "inputs": glaux_engine::list_midi_inputs(),
+                "current": engine.as_ref().and_then(|e| e.midi_input()),
+            })
+        })
+        .await
     })
+    .await
 }
 
 /// MIDI 入力に接続する(name 省略・空 = 切断)。
@@ -2101,15 +2150,23 @@ async fn record_stop(
 
 // ---- オーディオデバイス ----------------------------------------------------
 
-/// 認識しているデバイスの一覧と、使用中の出力・入力。
-#[tauri::command]
-fn audio_devices(state: State<'_, AppState>) -> Value {
+/// 認識しているデバイスの一覧と、使用中の出力・入力(ドライバへの問い合わせなので別のスレッドで)。
+#[tauri::command(async)]
+async fn audio_devices(state: State<'_, AppState>) -> Result<Value, String> {
+    guard::catching("audio_devices", async move {
+        let engine = state.engine.clone();
+        off_thread(move || audio_devices_json(engine.as_ref())).await
+    })
+    .await
+}
+
+fn audio_devices_json(engine: Option<&EngineHandle>) -> Value {
     let list = glaux_engine::list_devices();
-    let (output, input, sample_rate) = match &state.engine {
+    let (output, input, sample_rate) = match engine {
         Some(e) => (Some(e.output_device()), e.input_device(), e.sample_rate()),
         None => (None, list.default_input.clone(), 0.0),
     };
-    let buffer = state.engine.as_ref().map(|e| {
+    let buffer = engine.map(|e| {
         let b = e.buffer_info();
         json!({
             "requested": b.requested,
@@ -4977,6 +5034,7 @@ fn main() -> Result<()> {
             export_audio,
             import_audio_clip,
             clip_peaks,
+            clip_normalize_gain,
             transcribe_clip,
             swing_clip,
             detect_clip_tempo,

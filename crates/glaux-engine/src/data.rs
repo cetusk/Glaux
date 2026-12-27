@@ -273,7 +273,7 @@ pub struct AudioEvent {
     pub track: u32,
     /// モノラル化済みの波形(ネイティブレート)
     pub data: Arc<SampleData>,
-    /// 波形内の再生開始位置(ネイティブレートのフレーム)
+    /// 波形内の再生開始位置(ネイティブレートのフレーム)。負なら、波形の頭に届くまで無音
     pub offset: f64,
     /// 1 出力サンプルあたりの進み(ネイティブレート / エンジンレート)
     pub rate: f64,
@@ -439,7 +439,7 @@ pub struct RefClip {
     pub start: u64,
     pub end: u64,
     pub data: Arc<SampleData>,
-    /// 素材の読み始め(素材のサンプル)
+    /// 素材の読み始め(素材のサンプル)。負なら、素材の頭に届くまで無音
     pub offset: f64,
     /// 素材のサンプルレート ÷ 再生のサンプルレート
     pub rate: f64,
@@ -454,6 +454,9 @@ impl RefClip {
             return (0.0, 0.0);
         }
         let x = self.offset + (pos - self.start) as f64 * self.rate;
+        if x < 0.0 {
+            return (0.0, 0.0);
+        }
         let i = x as usize;
         let t = (x - i as f64) as f32;
         let m = &self.data.frames;
@@ -713,9 +716,9 @@ pub struct SampleBank {
     >,
     /// SFZ の切り出した波形(楽器の間で共有する)
     sfz_waves: crate::sfz::WaveCache,
-    /// テンポ追従クリップの伸縮済み波形(クリップ ID → (条件のハッシュ, 波形))。
-    /// 波形はクリップ先頭から末尾までで、素材のサンプルレートのまま
-    stretched: HashMap<glaux_core::ClipId, (u64, Arc<SampleData>)>,
+    /// 作り直した波形で鳴らす音声クリップ(テンポ追従・逆再生・音程のずらし)の波形
+    /// (クリップ ID → (条件のハッシュ, 波形))。波形は素材のサンプルレートのまま
+    stretched: HashMap<glaux_core::ClipId, (u64, ClipWave)>,
     /// テンポ追従するサンプラー(元のテンポ orig_bpm)の伸縮済み波形
     /// ((素材, 元のテンポ) → (曲のテンポ, 波形))。曲の頭のテンポに合わせる
     sampler_stretched: HashMap<(AssetId, u64), (u64, Arc<SampleData>)>,
@@ -725,6 +728,14 @@ pub struct SampleBank {
     pub plugin_slots: HashMap<crate::plugins::PluginOwner, (u32, u64)>,
     /// 畳み込みリバーブの本体の使い回し(複製には渡さない)
     conv: ConvCache,
+}
+
+/// 音声クリップを、テンポ追従・逆再生・音程のずらしを済ませた波形([`render_clip_wave`])
+#[derive(Clone, Debug)]
+pub struct ClipWave {
+    pub data: Arc<SampleData>,
+    /// クリップの頭で読む位置(`data` のフレーム)。負なら、その長さだけ無音から始まる
+    pub offset: f64,
 }
 
 /// 使われなくなっても残しておく SoundFont の数。大きなものは 1 つで 150〜250MB あるので 1 つだけ
@@ -797,12 +808,9 @@ impl SampleBank {
         self.map.get(id)
     }
 
-    /// テンポ追従クリップの伸縮済み波形(条件が変わっていれば None)。
-    pub fn get_stretched(
-        &self,
-        project: &Project,
-        clip: &glaux_core::Clip,
-    ) -> Option<&Arc<SampleData>> {
+    /// 作り直した波形で鳴らす音声クリップ(テンポ追従・逆再生・音程のずらし)の波形。
+    /// 素材をそのまま鳴らすクリップと、まだ用意していない(条件が変わった)ときは None
+    pub fn get_stretched(&self, project: &Project, clip: &glaux_core::Clip) -> Option<&ClipWave> {
         let key = stretch_key(project, clip)?;
         self.stretched
             .get(&clip.id)
@@ -967,8 +975,8 @@ impl SampleBank {
             }
         }
 
-        // テンポ追従クリップ: 条件(テンポ・位置・長さ・元テンポ等)が変わったものだけ伸縮し直す。
-        // クリップごとの伸縮は互いに独立なので並列に(最大 8 スレッド。数は crate::budget に従う)
+        // テンポ追従・逆再生・音程のずらしのあるクリップ: 条件(テンポ・位置・長さ・元テンポ等)が変わったものだけ
+        // 作り直す。クリップごとの処理は互いに独立なので並列に(最大 8 スレッド。数は crate::budget に従う)
         let mut used_clips = std::collections::HashSet::new();
         let mut todo: Vec<(&glaux_core::Clip, u64, &SampleData)> = Vec::new();
         for clip in project.tracks.iter().flat_map(|t| t.clips.iter()) {
@@ -989,19 +997,10 @@ impl SampleBank {
         }
         let done = crate::budget::par_map(todo.len(), 8, |i| {
             let (clip, key, src) = todo[i];
-            let ClipContent::Audio {
-                offset_samples,
-                stretch,
-                ..
-            } = &clip.content
-            else {
-                return None;
-            };
-            let data = render_follow(project, clip, src, *offset_samples, stretch);
-            Some((clip.id.clone(), key, data))
+            Some((clip.id.clone(), key, render_clip_wave(project, clip, src)?))
         });
-        for (id, key, data) in done.into_iter().flatten() {
-            self.stretched.insert(id, (key, Arc::new(data)));
+        for (id, key, wave) in done.into_iter().flatten() {
+            self.stretched.insert(id, (key, wave));
         }
         if evict {
             self.stretched.retain(|id, _| used_clips.contains(id));
@@ -1291,13 +1290,9 @@ impl SampleBank {
     }
 }
 
-/// テンポ追従クリップの伸縮条件のハッシュ。伸縮が要らない(追従しない、または
-/// クリップ全体でテンポが元テンポと同じ)なら None。
-fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
+/// クリップを伸縮する元のテンポ。伸縮が要らない(追従しない、またはクリップ全体でテンポが元テンポと同じ)なら None
+fn follow_tempo(project: &Project, clip: &glaux_core::Clip) -> Option<f64> {
     let ClipContent::Audio {
-        asset,
-        offset_samples,
         stretch: glaux_core::Stretch::Follow { original_bpm },
         ..
     } = &clip.content
@@ -1311,12 +1306,40 @@ fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
             .events()
             .iter()
             .all(|e| e.tick <= clip.start || e.tick >= end || e.bpm == *original_bpm);
-    if same_tempo {
+    (!same_tempo).then_some(*original_bpm)
+}
+
+/// 波形を作り直す条件のハッシュ。素材をそのまま鳴らせる(伸縮・逆再生・音程のずらしが無い)なら None。
+fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let ClipContent::Audio {
+        asset,
+        offset_samples,
+        reverse,
+        pitch_semitones,
+        ..
+    } = &clip.content
+    else {
+        return None;
+    };
+    let tm = &project.tempo_map;
+    let end = clip.start + clip.length;
+    let follow = follow_tempo(project, clip);
+    if follow.is_none() && !reverse && *pitch_semitones == 0.0 {
         return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     asset.as_str().hash(&mut h);
     offset_samples.hash(&mut h);
+    reverse.hash(&mut h);
+    pitch_semitones.to_bits().hash(&mut h);
+    let Some(original_bpm) = follow else {
+        // 伸縮しないクリップの波形は、鳴る秒数だけで決まる(動かしただけでは作り直さない)
+        (tm.tick_to_seconds(end) - tm.tick_to_seconds(clip.start))
+            .to_bits()
+            .hash(&mut h);
+        return Some(h.finish());
+    };
     clip.start.0.hash(&mut h);
     clip.length.0.hash(&mut h);
     original_bpm.to_bits().hash(&mut h);
@@ -1333,56 +1356,168 @@ fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
     Some(h.finish())
 }
 
-/// テンポ追従クリップを伸縮する(音程は保つ。素材に合わせて WSOLA かフェーズボコーダ)。戻り値はクリップ先頭から末尾までの
-/// 波形(素材のサンプルレート)。出力の各時刻 → テンポマップで tick → 元テンポで素材の位置。
-fn render_follow(
+/// `range` の中で `reached` が初めて真になる所(単調に偽 → 真と変わるもの。無ければ終わり)
+fn first_reached(range: std::ops::Range<usize>, reached: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (range.start, range.end);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if reached(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// 音声クリップを、鳴らす形の波形にする: テンポ追従の伸縮(音程は保つ)・逆再生・音程のずらし(長さは保つ)。
+/// 波形は素材のサンプルレートで、音量とフェードは掛けない。素材をそのまま鳴らせるクリップは写しを返す。
+/// 音声クリップでなければ None。
+///
+/// 出力の各時刻 → テンポマップで tick → 元テンポで素材の位置(追従しなければ時刻がそのまま素材の位置)。
+/// 逆再生は、裏返した素材を頭から読むのと同じ
+pub fn render_clip_wave(
     project: &Project,
     clip: &glaux_core::Clip,
     src: &SampleData,
-    offset_samples: u64,
-    stretch: &glaux_core::Stretch,
-) -> SampleData {
+) -> Option<ClipWave> {
+    let ClipContent::Audio {
+        offset_samples,
+        stretch,
+        reverse,
+        pitch_semitones,
+        ..
+    } = &clip.content
+    else {
+        return None;
+    };
     let tm = &project.tempo_map;
     let sr = src.sample_rate as f64;
     let start_sec = tm.tick_to_seconds(clip.start);
-    let end_sec = tm.tick_to_seconds(clip.start + clip.length);
-    let mut out_len = ((end_sec - start_sec) * sr).max(0.0) as usize;
+    let secs = tm.tick_to_seconds(clip.start + clip.length) - start_sec;
     let start_tick = clip.start.0 as f64;
-    let src_pos = |i: usize| {
-        let rel = tm.seconds_to_tick_f64(start_sec + i as f64 / sr) - start_tick;
-        offset_samples as f64 + stretch.follow_seconds(rel).unwrap_or(0.0) * sr
-    };
-    // 素材が尽きた先は無音なので作らない(クリップだけ長くすると、その長さの確保で落ちていた。編集のたびに通るので、
-    // 開き直しても落ち続ける)。素材の位置は時間とともに増えるので、尽きる所を二分探索で探す
-    let src_len = src.frames.len() as f64;
-    if out_len > 0 && src_pos(out_len - 1) >= src_len {
-        let (mut lo, mut hi) = (0usize, out_len - 1);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if src_pos(mid) >= src_len {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
+    let follow = follow_tempo(project, clip).is_some();
+    // クリップの頭から `t` サンプル後に読む素材の位置(読み始めから)
+    let material = |t: f64| {
+        if follow {
+            let rel = tm.seconds_to_tick_f64(start_sec + t / sr) - start_tick;
+            stretch.follow_seconds(rel).unwrap_or(0.0) * sr
+        } else {
+            t
         }
-        out_len = lo + 1;
+    };
+    // 読み始めの位置。逆再生は裏返した素材での位置(素材の終わりを越えて指していれば負 = 先頭が無音)
+    let src_len = src.frames.len();
+    let base = if *reverse {
+        let span = if follow {
+            stretch.follow_seconds(clip.length.0 as f64).unwrap_or(0.0) * sr
+        } else {
+            secs * sr
+        };
+        src_len as f64 - *offset_samples as f64 - span
+    } else {
+        *offset_samples as f64
+    };
+    let flip = |x: &[f32]| -> Vec<f32> { x.iter().rev().copied().collect() };
+    let make = |mut out: Vec<Vec<f32>>, offset: f64| {
+        let side = (out.len() > 1).then(|| out.remove(1));
+        ClipWave {
+            data: Arc::new(SampleData {
+                frames: out.pop().unwrap_or_default(),
+                sample_rate: src.sample_rate,
+                side,
+                mips: Default::default(),
+            }),
+            offset,
+        }
+    };
+    // ステレオは左右差成分も同じ位置で処理する(位置は M で決める)
+    let sources = || std::iter::once(&src.frames).chain(&src.side);
+    let shift = pitch_semitones.clamp(
+        *glaux_core::PITCH_SEMITONES_RANGE.start(),
+        *glaux_core::PITCH_SEMITONES_RANGE.end(),
+    );
+
+    if !follow && shift == 0.0 {
+        // 速さも音程も変えない: 読む範囲を切り出すだけ(補間のために前後 1 サンプル余分に持つ)
+        let from = (base.max(0.0) as usize).saturating_sub(1).min(src_len);
+        let to = ((base + secs * sr).max(0.0).ceil() as usize)
+            .saturating_add(2)
+            .clamp(from, src_len);
+        let cut = |x: &Vec<f32>| {
+            if *reverse {
+                flip(&x[x.len() - to..x.len() - from])
+            } else {
+                x[from..to].to_vec()
+            }
+        };
+        return Some(make(sources().map(cut).collect(), base - from as f64));
     }
-    // ステレオは左右差成分も同じ位置で伸縮する(位置は M で決める)
-    let mut channels: Vec<&[f32]> = vec![&src.frames];
-    if let Some(side) = &src.side {
-        channels.push(side);
-    }
+
+    let src_pos = |t: f64| base + material(t);
+    // 素材の外は無音なので作らない(クリップだけ長くすると、その長さの確保で落ちていた。編集のたびに通るので、
+    // 開き直しても落ち続ける)。素材の位置は時間とともに増えるので、頭と尽きる所を二分探索で探す
+    let out_len = (secs * sr).max(0.0) as usize;
+    let first = first_reached(0..out_len, |i| src_pos(i as f64) >= 0.0);
+    let last = first_reached(first..out_len, |i| src_pos(i as f64) >= src_len as f64);
+    let out_len = (last + 1).min(out_len) - first;
     // 素材に合わせて方法を選ぶ(和音・持続音はフェーズボコーダ、打楽器は WSOLA)
-    let mut out =
-        glaux_dsp::stretch::stretch_channels(&channels, src.sample_rate, out_len, src_pos);
-    let side = (out.len() > 1).then(|| out.remove(1));
-    let frames = out.remove(0);
-    SampleData {
-        frames,
-        sample_rate: src.sample_rate,
-        side,
-        mips: Default::default(),
+    let out = if !*reverse && shift == 0.0 {
+        let channels: Vec<&[f32]> = sources().map(|x| x.as_slice()).collect();
+        glaux_dsp::stretch::stretch_channels(&channels, src.sample_rate, out_len, |i| {
+            src_pos((first + i) as f64)
+        })
+    } else {
+        // 伸縮は 1 フレーム(4096 点)より短い素材を扱えず、終わりぎわも読み残すので、後ろに無音を足す
+        let padded: Vec<Vec<f32>> = sources()
+            .map(|x| {
+                let mut x = if *reverse { flip(x) } else { x.clone() };
+                x.resize(x.len() + 4096, 0.0);
+                x
+            })
+            .collect();
+        let channels: Vec<&[f32]> = padded.iter().map(|x| x.as_slice()).collect();
+        if shift == 0.0 {
+            glaux_dsp::stretch::stretch_channels(&channels, src.sample_rate, out_len, |i| {
+                src_pos((first + i) as f64)
+            })
+        } else {
+            let ratio = 2f64.powf(shift as f64 / 12.0);
+            glaux_dsp::stretch::pitch_shift_channels(
+                &channels,
+                src.sample_rate,
+                ratio,
+                out_len,
+                |t| src_pos(first as f64 + t),
+            )
+        }
+    };
+    Some(make(out, -(first as f64)))
+}
+
+/// 音声クリップの逆再生と音程のずらしを、切り出した素材に掛ける(テンポ追従の伸縮はしない。解析用)。
+/// `channels` は同じ長さの、中央(M)と、あれば左右差(S)
+pub fn reverse_and_shift(
+    channels: Vec<Vec<f32>>,
+    sample_rate: f32,
+    reverse: bool,
+    semitones: f32,
+) -> Vec<Vec<f32>> {
+    let mut channels = channels;
+    if reverse {
+        channels.iter_mut().for_each(|x| x.reverse());
     }
+    let len = channels.first().map_or(0, Vec::len);
+    if semitones == 0.0 || len == 0 {
+        return channels;
+    }
+    for x in &mut channels {
+        // 短い素材・終わりぎわのため、後ろに無音を足す(render_clip_wave と同じ)
+        x.resize(len + 4096, 0.0);
+    }
+    let refs: Vec<&[f32]> = channels.iter().map(|x| x.as_slice()).collect();
+    let ratio = 2f64.powf(semitones as f64 / 12.0);
+    glaux_dsp::stretch::pitch_shift_channels(&refs, sample_rate, ratio, len, |t| t)
 }
 
 /// 素材を、元のテンポ `orig` から曲のテンポ `song` の速さに伸縮する(音程は保つ)
@@ -2783,18 +2918,26 @@ fn build_inner(
                     asset,
                     offset_samples,
                     gain_db,
+                    reverse,
+                    pitch_semitones,
                     ..
                 } = &clip.content
                 {
                     let Some(data) = bank.get(asset) else {
                         continue;
                     };
+                    // 逆再生・音程のずらしは作り直した波形で(テンポ追従だけなら、参考曲は元の速さのまま)
+                    let plain = !reverse && *pitch_semitones == 0.0;
+                    let (data, offset) = match bank.get_stretched(project, clip) {
+                        Some(w) if !plain => (&w.data, w.offset),
+                        _ => (data, *offset_samples as f64),
+                    };
                     let start = to_sample(clip.start);
                     reference.push(RefClip {
                         start,
                         end: to_sample(clip.start + clip.length).max(start + 1),
                         data: data.clone(),
-                        offset: *offset_samples as f64,
+                        offset,
                         rate: data.sample_rate as f64 / sample_rate,
                         gain: db_to_amp(*gain_db) * db_to_amp(track.volume_db),
                     });
@@ -2816,9 +2959,9 @@ fn build_inner(
                     tracing::warn!("音声クリップの波形が未読込のため鳴らしません: {asset}");
                     continue;
                 };
-                // テンポ追従: 伸縮済み波形をクリップ先頭から鳴らす
+                // テンポ追従・逆再生・音程のずらし: 作り直した波形をクリップ先頭から鳴らす
                 let (data, offset) = match bank.get_stretched(project, clip) {
-                    Some(stretched) => (stretched, 0.0),
+                    Some(w) => (&w.data, w.offset),
                     None => (data, *offset_samples as f64),
                 };
                 let start = to_sample(clip.start);
@@ -5103,6 +5246,227 @@ mod tests {
             48_000,
             "元の素材をそのまま使う"
         );
+    }
+
+    /// 0 秒から 1 秒まで 440Hz、だんだん大きくなる(前後の向きが音量で分かる)素材を置いたプロジェクト
+    fn swell_project(dir: &std::path::Path, clip_len: u64) -> Project {
+        let project = audio_clip_project(dir, 0, clip_len);
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(dir.join("audio/tone.wav"), spec).unwrap();
+        for i in 0..48_000 {
+            let t = i as f32 / 48_000.0;
+            let s = (t * 440.0 * std::f32::consts::TAU).sin() * t;
+            w.write_sample((s * 20_000.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        project
+    }
+
+    /// 音声クリップの逆再生・音程・テンポ追従・読み始めを変える
+    fn set_audio(clip: &mut Clip, rev: bool, semitones: f32, follow: Option<f64>, from: u64) {
+        let ClipContent::Audio {
+            reverse,
+            pitch_semitones,
+            stretch,
+            offset_samples,
+            ..
+        } = &mut clip.content
+        else {
+            panic!("音声クリップのはず")
+        };
+        *reverse = rev;
+        *pitch_semitones = semitones;
+        *offset_samples = from;
+        *stretch = follow.map_or(glaux_core::Stretch::None, |original_bpm| {
+            glaux_core::Stretch::Follow { original_bpm }
+        });
+    }
+
+    /// 書き出した左チャンネル
+    fn left_of(project: &Project, dir: &std::path::Path) -> Vec<f32> {
+        let bank = SampleBank::load(project, dir);
+        crate::export::render_project(project, 48_000.0, &bank)
+            .unwrap()
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect()
+    }
+
+    fn rms_of(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn pitch_of(x: &[f32]) -> f32 {
+        let up: Vec<usize> = (1..x.len())
+            .filter(|&i| x[i - 1] < 0.0 && x[i] >= 0.0)
+            .collect();
+        (up.len() - 1) as f32 * 48_000.0 / (up[up.len() - 1] - up[0]) as f32
+    }
+
+    #[test]
+    fn reversed_clip_plays_its_slice_backwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 0.25 秒から 0.5 秒ぶん(120BPM で 960 tick)
+        let mut project = swell_project(tmp.path(), 960);
+        set_audio(&mut project.tracks[0].clips[0], false, 0.0, None, 12_000);
+        let forward = left_of(&project, tmp.path());
+        set_audio(&mut project.tracks[0].clips[0], true, 0.0, None, 12_000);
+        let backward = left_of(&project, tmp.path());
+        // 逆再生は、同じ範囲を裏返したもの(24000 サンプル。補間の端は除く)
+        for i in 10..23_990 {
+            assert!(
+                (backward[i] - forward[23_999 - i]).abs() < 1e-3,
+                "{i}: {} / {}",
+                backward[i],
+                forward[23_999 - i]
+            );
+        }
+        // フェードインは再生の時間に掛かる(逆再生の頭が静かになる)
+        if let ClipContent::Audio { fade_in_ms, .. } = &mut project.tracks[0].clips[0].content {
+            *fade_in_ms = 100.0;
+        }
+        let faded = left_of(&project, tmp.path());
+        assert!(rms_of(&faded[..480]) < rms_of(&backward[..480]) * 0.2);
+        assert!((faded[10_000] - backward[10_000]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn reversed_clip_longer_than_its_source_starts_silent_and_resumes_after_seek() {
+        use crate::render::{Renderer, Shared};
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().unwrap();
+        // 1 秒の素材を 2 秒のクリップに: 前半は無音、1 秒から大きい方が先に鳴る
+        let mut project = swell_project(tmp.path(), 3840);
+        set_audio(&mut project.tracks[0].clips[0], true, 0.0, None, 0);
+        let out = left_of(&project, tmp.path());
+        assert!(rms_of(&out[..47_900]) < 1e-5, "前半は無音");
+        assert!(rms_of(&out[48_100..60_000]) > rms_of(&out[80_000..95_000]) * 2.0);
+        // 無音の間へシークしても、鳴り出しがそろう
+        let bank = SampleBank::load(&project, tmp.path());
+        let shared = Arc::new(Shared::new(build_playback_data(&project, 48_000.0, &bank)));
+        let mut r = Renderer::new(shared.clone());
+        shared.seek.store(40_000, Ordering::Release);
+        shared.playing.store(true, Ordering::Release);
+        let mut buf = vec![0.0f32; 7_000 * 2];
+        r.process(&mut buf, 2);
+        assert!(rms_of(&buf) < 1e-5, "まだ無音");
+        r.process(&mut buf, 2);
+        assert!(rms_of(&buf[4_000..]) > 0.1, "素材の終わりから鳴る");
+    }
+
+    #[test]
+    fn pitched_clip_keeps_its_length() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut project = audio_clip_project(tmp.path(), 0, 1920);
+        for (semitones, rev) in [(12.0f32, false), (-7.0, false), (3.0, true)] {
+            set_audio(&mut project.tracks[0].clips[0], rev, semitones, None, 0);
+            let out = left_of(&project, tmp.path());
+            let body = &out[6_000..42_000];
+            let want = 440.0 * 2f32.powf(semitones / 12.0);
+            let f = pitch_of(body);
+            assert!((f - want).abs() < want * 0.01, "{semitones}: {f} / {want}");
+            assert!(rms_of(body) > 0.2, "長さいっぱい鳴る");
+        }
+    }
+
+    #[test]
+    fn pitch_and_reverse_work_with_tempo_follow() {
+        use glaux_core::{TempoEvent, TempoMap};
+        let tmp = tempfile::tempdir().unwrap();
+        // 120BPM の 1 秒の素材(2 拍)を 60BPM で → 2 秒。1 オクターブ上で逆再生
+        let mut project = swell_project(tmp.path(), 1920);
+        project.tempo_map = TempoMap::new(vec![TempoEvent {
+            tick: Tick(0),
+            bpm: 60.0,
+        }])
+        .unwrap();
+        set_audio(&mut project.tracks[0].clips[0], true, 12.0, Some(120.0), 0);
+        let out = left_of(&project, tmp.path());
+        let f = pitch_of(&out[10_000..40_000]);
+        assert!((f - 880.0).abs() < 9.0, "{f}");
+        // だんだん大きくなる素材の逆なので、だんだん小さくなる
+        assert!(rms_of(&out[8_000..20_000]) > rms_of(&out[70_000..82_000]) * 2.0);
+    }
+
+    #[test]
+    fn splitting_a_reversed_clip_sounds_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 素材より長いクリップ(先頭が無音)を、無音の中・音の中で分ける
+        for at in [700u64, 2400, 3000] {
+            let mut project = swell_project(tmp.path(), 3840);
+            set_audio(&mut project.tracks[0].clips[0], true, 0.0, None, 4_800);
+            let whole = left_of(&project, tmp.path());
+            let id = project.tracks[0].clips[0].id.clone();
+            project
+                .apply(&glaux_core::Command::SplitClip {
+                    id,
+                    at: Tick(at),
+                    new_id: ClipId::new(),
+                })
+                .unwrap();
+            let split = left_of(&project, tmp.path());
+            // 分け目(1 サンプルの補間の端)の周りだけ除いて同じ
+            let cut = (at * 25) as usize;
+            for (i, (a, b)) in whole.iter().zip(&split).enumerate() {
+                if i.abs_diff(cut) > 4 {
+                    assert!((a - b).abs() < 2e-3, "{at} tick, {i}: {a} / {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_waves_are_rebuilt_only_when_the_sound_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut project = audio_clip_project(tmp.path(), 0, 1920);
+        let mut bank = SampleBank::default();
+        let mut wave = |p: &Project| {
+            bank.sync(p, tmp.path());
+            bank.get_stretched(p, &p.tracks[0].clips[0])
+                .map(|w| w.data.clone())
+        };
+        assert!(wave(&project).is_none(), "そのまま鳴らすクリップは作らない");
+        set_audio(&mut project.tracks[0].clips[0], true, 0.0, None, 0);
+        let rev = wave(&project).unwrap();
+        // 動かす・音量やフェードを変えるだけでは作り直さない
+        project.tracks[0].clips[0].start = Tick(9600);
+        if let ClipContent::Audio { gain_db, .. } = &mut project.tracks[0].clips[0].content {
+            *gain_db = -6.0;
+        }
+        assert!(Arc::ptr_eq(&rev, &wave(&project).unwrap()));
+        // 音程・向き・読み始めを変えたら別の波形
+        set_audio(&mut project.tracks[0].clips[0], true, 2.0, None, 0);
+        let pitched = wave(&project).unwrap();
+        assert!(!Arc::ptr_eq(&rev, &pitched));
+        set_audio(&mut project.tracks[0].clips[0], false, 2.0, None, 0);
+        assert!(!Arc::ptr_eq(&pitched, &wave(&project).unwrap()));
+        set_audio(&mut project.tracks[0].clips[0], false, 0.0, None, 0);
+        assert!(wave(&project).is_none());
+    }
+
+    /// 逆再生・音程のずらしのクリップだけを長くしても、素材の外は作らない
+    #[test]
+    fn long_reversed_and_pitched_clips_do_not_allocate_the_silence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut project = audio_clip_project(tmp.path(), 0, 380_000_000);
+        for (rev, semitones) in [(true, 0.0), (true, 5.0), (false, -5.0)] {
+            set_audio(&mut project.tracks[0].clips[0], rev, semitones, None, 0);
+            let bank = SampleBank::load(&project, tmp.path());
+            let data = build_playback_data(&project, 48_000.0, &bank);
+            let ev = &data.audio_events[0];
+            assert!(
+                (47_990..=48_010).contains(&ev.data.frames.len()),
+                "{}",
+                ev.data.frames.len()
+            );
+            assert_eq!(ev.offset < 0.0, rev, "逆再生は先頭が無音");
+        }
     }
 
     #[test]

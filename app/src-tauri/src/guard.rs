@@ -108,10 +108,16 @@ mod tests {
     fn every_async_command_is_wrapped() {
         let src = include_str!("main.rs");
         let mut n = 0;
-        for (i, _) in src.match_indices("#[tauri::command]") {
+        // `#[tauri::command]` と `#[tauri::command(async)]` の両方
+        for (i, _) in src.match_indices("#[tauri::command") {
             let rest = &src[i..];
             let head = &rest[..rest.find('{').unwrap_or(0) + 1];
             if !head.contains("async fn") {
+                // 同期の関数を (async) で別のスレッドに回すと、panic が guarded にも catching にも届かない
+                assert!(
+                    !head.starts_with("#[tauri::command(async)]"),
+                    "(async) のコマンドは async fn にして catching で包む: {head}"
+                );
                 continue;
             }
             let name = head

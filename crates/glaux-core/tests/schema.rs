@@ -89,6 +89,16 @@ const FIXTURE: &str = r##"{
           "gain_db": 0.0,
           "fade_in_ms": 10.0, "fade_out_ms": 50.0,
           "stretch": { "mode": "none" }
+        },
+        {
+          "id": "clp_rev001",
+          "name": "swell",
+          "start": 23040,
+          "length": 3840,
+          "kind": "audio",
+          "asset": "sha256:ab12cd34",
+          "reverse": true,
+          "pitch_semitones": -3.5
         }
       ]
     },
@@ -160,6 +170,19 @@ fn fixture_parses_and_roundtrips() {
 
     let (_, vocal_clip) = p.clip(&"clp_7w6v5u".parse().unwrap()).unwrap();
     assert!(!vocal_clip.is_midi());
+    // 逆再生・音程のずらし(省略で前から・0。既定の値は書き出さない)
+    let audio = |id: &str| match &p.clip(&id.parse().unwrap()).unwrap().1.content {
+        ClipContent::Audio {
+            reverse,
+            pitch_semitones,
+            ..
+        } => (*reverse, *pitch_semitones),
+        _ => panic!("音声クリップのはず"),
+    };
+    assert_eq!(audio("clp_7w6v5u"), (false, 0.0));
+    assert_eq!(audio("clp_rev001"), (true, -3.5));
+    let plain = serde_json::to_string(vocal_clip).unwrap();
+    assert!(!plain.contains("reverse") && !plain.contains("pitch_semitones"));
 
     // 曲の計画書の項目(無い区間は今までどおり tick と name だけ)
     assert_eq!(p.sections[0].energy, Some(3.0));

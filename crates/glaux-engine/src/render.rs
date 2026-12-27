@@ -656,7 +656,7 @@ fn legato_continue(
 #[derive(Clone, Copy)]
 struct AudioVoice {
     idx: usize,
-    /// 波形内の再生位置(ネイティブレートのフレーム、小数)
+    /// 波形内の再生位置(ネイティブレートのフレーム、小数。負なら波形の頭に届くまで無音)
     pos: f64,
 }
 
@@ -1009,6 +1009,13 @@ impl Segment<'_> {
                 .iter_mut()
                 .zip(&mut self.scratch.1[..b - a]),
         ) {
+            // 読む位置が負 = まだ波形の頭に届いていない(逆再生で、素材の終わりより長く取ったクリップの先頭)
+            if v.pos < 0.0 && pos < ev.end {
+                (*m, *s) = (0.0, 0.0);
+                v.pos += ev.rate;
+                n += 1;
+                continue;
+            }
             let i0 = v.pos as usize;
             if pos >= ev.end || i0 + 1 >= frames.len() {
                 break;

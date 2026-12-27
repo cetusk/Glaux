@@ -154,7 +154,8 @@ pub fn asset_peaks(
         Some((a, b)) => crate::peaks::Span::Secs(a, b),
         None => crate::peaks::Span::All,
     };
-    let found = crate::peaks::peaks(project, project_dir, asset, span, buckets)?;
+    let shape = crate::peaks::Shape::default();
+    let found = crate::peaks::peaks(project, project_dir, asset, span, shape, buckets)?;
     Ok((found.peaks.clone(), found.secs))
 }
 

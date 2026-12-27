@@ -363,8 +363,8 @@
             {#if (sfFiles ?? []).length === 0}
               <div class="note">
                 {tr(
-                  "まだ .sf2 がありません。設定 → 表示 →「はじめの確認」の「GM 音源を取得」か、手持ちの .sf2 を「追加」から登録すると、ピアノ・ストリングス等の GM 音源一式が使えます。",
-                  "No .sf2 yet. Use Get GM sounds in Settings → View → First-run check, or register your own .sf2 with Add, to get a full GM set (piano, strings, etc.).",
+                  "まだ .sf2 がありません。設定 → 一般 →「はじめの確認」の「GM 音源を取得」か、手持ちの .sf2 を「追加」から登録すると、ピアノ・ストリングス等の GM 音源一式が使えます。",
+                  "No .sf2 yet. Use Get GM sounds in Settings → General → Setup check, or register your own .sf2 with Add, to get a full GM set (piano, strings, etc.).",
                 )}
               </div>
             {/if}

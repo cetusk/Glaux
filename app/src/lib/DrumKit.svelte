@@ -1,12 +1,20 @@
 <script lang="ts">
-  import { DRUM_PIECES, type DrumPiece } from "./drumMap";
+  import { DRUM_PIECES, type DrumPiece, type ExtraPad } from "./drumMap";
   import { tr } from "./i18n.svelte";
+  import { noteName } from "./pianoRollOps";
 
   let {
     highlight = null,
+    active = new Set(),
+    pads = [],
     onHit,
   }: {
+    /// 選んでいる(最後に叩いた)鍵盤。縁の色で示す
     highlight?: number | null;
+    /// 再生で今鳴ったばかりの鍵盤。面を一瞬光らせる
+    active?: Set<number>;
+    /// 絵に無い鍵盤のパッド(キットの絵の下に並べる)
+    pads?: ExtraPad[];
     onHit: (pitch: number) => void;
   } = $props();
 
@@ -44,6 +52,7 @@
       <g
         class="piece"
         class:hl={highlight === p.pitch}
+        class:lit={active.has(p.pitch)}
         onpointerdown={() => onHit(p.pitch)}
         role="button"
         tabindex="-1"
@@ -92,12 +101,36 @@
           {/each}
           <text class={p.pitch === 36 ? "" : "t-dark"} x={p.cx} y={p.cy + 4}>{p.short}</text>
         {/if}
+        <!-- 再生で鳴った瞬間の光(選んでいる印の縁とは別に、面を塗る) -->
+        {#if p.kind === "pad"}
+          <rect class="glow" x={p.cx - p.r - 4} y={p.cy - p.r * 0.8} width={(p.r + 4) * 2} height={p.r * 1.6} rx="6" />
+        {:else}
+          <circle class="glow" cx={p.cx} cy={p.cy} r={p.r} />
+        {/if}
         <title
           >{tr(`${p.name}(ノート ${p.pitch})— クリックで挿入カーソル位置に打ち込み`, `${p.name} (note ${p.pitch}) — click to enter at the insert cursor`)}</title
         >
       </g>
     {/each}
   </svg>
+  {#if pads.length > 0}
+    <div class="pads" role="group" aria-label={tr("そのほかの鍵盤", "Other keys")}>
+      {#each pads as p (p.pitch)}
+        <button
+          class="pad-btn"
+          class:hl={highlight === p.pitch}
+          class:lit={active.has(p.pitch)}
+          type="button"
+          title={tr(`${p.name}(ノート ${p.pitch})— クリックで挿入カーソル位置に打ち込み`, `${p.name} (note ${p.pitch}) — click to enter at the insert cursor`)}
+          aria-label={tr(`${p.name}(ノート ${p.pitch})`, `${p.name} (note ${p.pitch})`)}
+          onpointerdown={(e) => e.button === 0 && onHit(p.pitch)}
+          onclick={(e) => e.detail === 0 && onHit(p.pitch)}
+        >
+          <span class="pad-name">{p.name}</span><small>{noteName(p.pitch)}</small>
+        </button>
+      {/each}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -144,6 +177,68 @@
   .piece.hl .sel {
     stroke: var(--accent);
     stroke-width: 2.5;
+  }
+
+  /* 鳴った瞬間はすぐ光り、ゆっくり消える */
+  .glow {
+    fill: var(--accent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.28s ease-out;
+  }
+
+  .piece.lit .glow {
+    opacity: 0.6;
+    transition: none;
+  }
+
+  /* 絵に無い鍵盤のパッド。多いキットでもピアノロールを押し下げすぎないよう、中でスクロール */
+  .pads {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+    gap: 4px;
+    max-height: 84px;
+    margin-top: 4px;
+    overflow-y: auto;
+  }
+
+  .pad-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+    padding: 3px 6px;
+    border: 1px solid var(--kit-pad-edge);
+    border-radius: var(--r-sm);
+    background: var(--kit-pad);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    transition: background-color 0.28s ease-out;
+  }
+
+  .pad-btn small {
+    flex-shrink: 0;
+    color: var(--text-dim);
+  }
+
+  .pad-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pad-btn.hl {
+    border-color: var(--accent);
+  }
+
+  .pad-btn.lit {
+    background: color-mix(in srgb, var(--accent) 60%, var(--kit-pad));
+    transition: none;
+  }
+
+  .pad-btn.lit small {
+    color: var(--text);
   }
 
   .piece text {

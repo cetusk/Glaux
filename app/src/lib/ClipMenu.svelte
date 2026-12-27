@@ -1,8 +1,9 @@
 <script lang="ts">
-  // クリップの右クリックメニュー: ループ・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
+  // クリップの右クリックメニュー: ループ・音声の音量・逆再生・音程・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
+  import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import TimelineMenu from "./TimelineMenu.svelte";
-  import { bpmAt, followBpm, type ClipMenuAction } from "./timelineOps";
+  import { PITCH_LIMIT, bpmAt, followBpm, semitoneText, type ClipMenuAction } from "./timelineOps";
   import type { Clip, Project } from "./types";
   import { tr } from "./i18n.svelte";
 
@@ -17,6 +18,7 @@
     separating,
     matching,
     onAction,
+    onPitch,
     onClose,
   }: {
     project: Project;
@@ -32,9 +34,55 @@
     separating: boolean;
     matching: boolean;
     onAction: (action: ClipMenuAction) => void;
+    /// 音程(半音)を決めた
+    onPitch: (clipId: string, semitones: number) => void;
     onClose: () => void;
   } = $props();
+
+  // ---- 音程: 続けて押せるように表示はすぐ変え、手が止まったら 1 回の編集にする(閉じる・ほかの項目を押す前にも) ----
+
+  // 閉じるときには props が読めなくなっていることがあるので、開いたときのものを控えておく
+  // svelte-ignore state_referenced_locally
+  const target = clip;
+  // svelte-ignore state_referenced_locally
+  const commitPitch = onPitch;
+  const original = target.kind === "audio" ? (target.pitch_semitones ?? 0) : 0;
+  let pitch = $state(original);
+  // 確定に使う値は $state にしない(破棄の最中に読む $state は、書き換える前の値を返すことがある)
+  let wanted = original;
+  let sent = original;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function setPitch(v: number) {
+    wanted = Math.min(PITCH_LIMIT, Math.max(-PITCH_LIMIT, v));
+    pitch = wanted;
+    clearTimeout(timer);
+    timer = setTimeout(flushPitch, 400);
+  }
+
+  function flushPitch() {
+    clearTimeout(timer);
+    if (wanted === sent) return;
+    sent = wanted;
+    commitPitch(target.id, wanted);
+  }
+  onDestroy(flushPitch);
+
+  function act(action: ClipMenuAction) {
+    flushPitch();
+    onAction(action);
+  }
 </script>
+
+{#snippet step(d: number)}
+  <button
+    class="step"
+    disabled={d < 0 ? pitch <= -PITCH_LIMIT : pitch >= PITCH_LIMIT}
+    onclick={() => setPitch(wanted + d)}
+    title={tr(`音程を ${semitoneText(d)} 半音(長さは変わらない)`, `Pitch ${semitoneText(d)} semitones (length stays the same)`)}
+    aria-label={tr(`音程を ${semitoneText(d)} 半音`, `Pitch ${semitoneText(d)} semitones`)}>{semitoneText(d)}</button
+  >
+{/snippet}
 
 <TimelineMenu {x} {y} extraClass="clip-menu" {onClose}>
   {#if selectedCount > 1}
@@ -42,15 +90,15 @@
   {/if}
   {#if clip.kind === "midi"}
     {#if clip.loop && clip.loop_len}
-      <button onclick={() => onAction("loop-off")}><Icon name="infinity" />{tr("ループを解除", "Turn off loop")}</button>
-      <button onclick={() => onAction("expand")} title={tr(
+      <button onclick={() => act("loop-off")}><Icon name="infinity" />{tr("ループを解除", "Turn off loop")}</button>
+      <button onclick={() => act("expand")} title={tr(
           "繰り返しをノートに書き出して、1 回ずつ個別に編集できるようにする",
           "Write the repeats out as notes so each pass can be edited separately",
         )}
         ><Icon name="infinity" />{tr("繰り返しをノートに展開", "Expand loop to notes")}</button
       >
     {:else}
-      <button onclick={() => onAction("loop-on")} title={tr(
+      <button onclick={() => act("loop-on")} title={tr(
           "今の長さを繰り返す。右端を伸ばすと、その分だけ繰り返し鳴る",
           "Repeat the current length. Drag the right edge to extend the repeats",
         )}
@@ -59,14 +107,41 @@
     {/if}
     <div class="menu-sep"></div>
   {:else}
+    <button onclick={() => act("normalize")} title={tr(
+        "鳴っている範囲のいちばん大きい所が −1 dB になるように、クリップの音量を決める",
+        "Set the clip gain so the loudest point of the playing range peaks at −1 dB",
+      )}
+      ><Icon name="audio-lines" />{tr("音量を揃える(ノーマライズ −1 dB)", "Normalize (−1 dB)")}</button
+    >
+    <button onclick={() => act("reverse")} aria-pressed={!!clip.reverse} title={tr(
+        "クリップの音を終わりから頭へ鳴らす。もう一度押すと元に戻る",
+        "Play the clip from end to start. Press again to restore",
+      )}
+      ><Icon name="rewind" />{tr("逆再生(リバース)", "Reverse")}{#if clip.reverse}<span class="key"><Icon name="check" size={13} /></span>{/if}</button
+    >
+    <div class="pitch-row" role="group" aria-label={tr("ピッチシフト(半音)", "Pitch shift (semitones)")}>
+      <Icon name="music" size={15} />
+      <span class="pitch-label">{tr("ピッチシフト(±24 半音)", "Pitch shift (±24 st)")}</span>
+      {#each [-12, -1] as d (d)}{@render step(d)}{/each}
+      <output class="pitch-now" class:on={pitch !== 0}>{semitoneText(pitch)}</output>
+      {#each [1, 12] as d (d)}{@render step(d)}{/each}
+      <button
+        class="step"
+        disabled={pitch === 0}
+        onclick={() => setPitch(0)}
+        title={tr("音程を元に戻す(0)", "Reset the pitch (0)")}
+        aria-label={tr("音程を元に戻す", "Reset the pitch")}>0</button
+      >
+    </div>
+    <div class="menu-sep"></div>
     {#if followBpm(clip) !== null}
-      <button onclick={() => onAction("follow-off")} title={tr(`今は ${followBpm(clip)} BPM の素材として伸縮中`, `Currently stretched as ${followBpm(clip)} BPM material`)}
+      <button onclick={() => act("follow-off")} title={tr(`今は ${followBpm(clip)} BPM の素材として伸縮中`, `Currently stretched as ${followBpm(clip)} BPM material`)}
         ><Icon name="move-horizontal" />{tr("テンポ追従を解除", "Turn off tempo follow")}</button
       >
     {:else}
       <button
         class="rich"
-        onclick={() => onAction("follow-on")}
+        onclick={() => act("follow-on")}
         title={tr(
           "テンポを変えても拍がずれないよう、音程を保ったまま伸縮する",
           "Time-stretch without changing pitch so beats stay aligned when the tempo changes",
@@ -77,7 +152,7 @@
           ></span
         ></button
       >
-      <button class="rich" onclick={() => onAction("follow-detect")} disabled={detectingTempo}
+      <button class="rich" onclick={() => act("follow-detect")} disabled={detectingTempo}
         ><Icon name="move-horizontal" /><span
           >{tr("テンポに追従させる", "Follow tempo")}<small
             >{tr(
@@ -88,19 +163,19 @@
         ></button
       >
     {/if}
-    <button class="rich" onclick={() => onAction("sep-builtin")} disabled={separating}
+    <button class="rich" onclick={() => act("sep-builtin")} disabled={separating}
       ><Icon name="layers" /><span
         >{tr("パートに分ける: 打楽器 / 音程楽器", "Separate: drums / pitched")}<small>{tr("内蔵。すぐ終わる", "Built-in. Quick")}</small></span
       ></button
     >
-    <button class="rich" onclick={() => onAction("sep-demucs")} disabled={separating}
+    <button class="rich" onclick={() => act("sep-demucs")} disabled={separating}
       ><Icon name="layers" /><span
         >{tr("パートに分ける: ボーカル / ドラム / ベース / その他", "Separate: vocals / drums / bass / other")}<small
           >{tr("Demucs(要インストール)。数分かかる", "Demucs (install required). Takes a few minutes")}</small
         ></span
       ></button
     >
-    <button class="rich" onclick={() => onAction("match")} disabled={matching}
+    <button class="rich" onclick={() => act("match")} disabled={matching}
       ><Icon name="wand-sparkles" /><span
         >{tr("この音に似せたシンセのトラックを作る", "Create a synth track matching this sound")}<small
           >{tr(
@@ -110,7 +185,7 @@
         ></span
       ></button
     >
-    <button class="rich" onclick={() => onAction("similar")}
+    <button class="rich" onclick={() => act("similar")}
       ><Icon name="search" /><span
         >{tr("この音に近い CLAP のプリセットを探す…", "Find similar CLAP presets…")}<small
           >{tr("Surge XT など。読み込んでつまみも自動で詰められる", "Surge XT etc. Load one and fine-tune its knobs automatically")}</small
@@ -119,14 +194,14 @@
     >
     <div class="menu-sep"></div>
   {/if}
-  <button onclick={() => onAction("split")}><Icon name="scissors" />{tr(`ここで分割(${atLabel})`, `Split here (${atLabel})`)}</button>
-  <button onclick={() => onAction("split-head")}><Icon name="scissors" />{tr("再生ヘッドで分割", "Split at playhead")}<span class="key">S</span></button>
+  <button onclick={() => act("split")}><Icon name="scissors" />{tr(`ここで分割(${atLabel})`, `Split here (${atLabel})`)}</button>
+  <button onclick={() => act("split-head")}><Icon name="scissors" />{tr("再生ヘッドで分割", "Split at playhead")}<span class="key">S</span></button>
   <div class="menu-sep"></div>
-  <button onclick={() => onAction("dup")}><Icon name="copy" />{tr("複製(直後に並べる)", "Duplicate (place after)")}<span class="key">Ctrl+D</span></button>
-  <button onclick={() => onAction("copy")}><span class="ic-space"></span>{tr("コピー", "Copy")}<span class="key">Ctrl+C</span></button>
-  <button onclick={() => onAction("cut")}><span class="ic-space"></span>{tr("切り取り", "Cut")}<span class="key">Ctrl+X</span></button>
+  <button onclick={() => act("dup")}><Icon name="copy" />{tr("複製(直後に並べる)", "Duplicate (place after)")}<span class="key">Ctrl+D</span></button>
+  <button onclick={() => act("copy")}><span class="ic-space"></span>{tr("コピー", "Copy")}<span class="key">Ctrl+C</span></button>
+  <button onclick={() => act("cut")}><span class="ic-space"></span>{tr("切り取り", "Cut")}<span class="key">Ctrl+X</span></button>
   <div class="menu-sep"></div>
-  <button class="danger" onclick={() => onAction("delete")}><Icon name="trash-2" />{tr("削除", "Delete")}<span class="key">Delete</span></button>
+  <button class="danger" onclick={() => act("delete")}><Icon name="trash-2" />{tr("削除", "Delete")}<span class="key">Delete</span></button>
   <div class="menu-note">
     {tr(
       "貼り付け(Ctrl+V)は再生ヘッドの位置・元のトラックに置かれます",
@@ -140,6 +215,50 @@
   :global(.track-menu) button.rich span {
     display: flex;
     flex-direction: column;
+  }
+
+  /* 音程の行: 見出しと小さなボタン(メニューの項目の見た目を上書きする) */
+  .pitch-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+  }
+
+  .pitch-row > :global(.icon) {
+    color: var(--text-dim);
+  }
+
+  .pitch-label {
+    margin: 0 auto 0 6px;
+    padding-right: 10px;
+    white-space: nowrap;
+  }
+
+  :global(.track-menu) .pitch-row button.step {
+    justify-content: center;
+    min-width: 30px;
+    padding: 2px 5px;
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    font-family: var(--mono);
+    font-size: var(--fs-xs);
+  }
+
+  :global(.track-menu) .pitch-row button.step:hover:not(:disabled) {
+    border-color: var(--accent-dim);
+    background: color-mix(in srgb, var(--accent) 15%, var(--bg-raised));
+  }
+
+  .pitch-now {
+    min-width: 34px;
+    text-align: center;
+    font-family: var(--mono);
+    color: var(--text-dim);
+  }
+
+  .pitch-now.on {
+    color: var(--accent);
   }
 
   /* このメニューの削除は警告の色(トラックのメニューの削除より控えめ)。箱(.clip-menu)は TimelineMenu のもの */

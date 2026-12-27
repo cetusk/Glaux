@@ -58,8 +58,8 @@ pub use analyze::{
     MaskingIssue, MixAnalysis, TrackAnalysis,
 };
 pub use data::{
-    build_playback_data, build_playback_data_cached, load_wav, load_wav_mono, wave_peaks,
-    PlaybackData, SampleBank,
+    build_playback_data, build_playback_data_cached, load_wav, load_wav_mono, render_clip_wave,
+    reverse_and_shift, wave_peaks, ClipWave, PlaybackData, SampleBank,
 };
 pub use export::{
     export_audio, export_wav, limit_peaks, note_harmonics, render, render_project,

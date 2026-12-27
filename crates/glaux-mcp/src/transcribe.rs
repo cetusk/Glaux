@@ -58,6 +58,8 @@ pub fn transcribe_clip_commands(
         asset,
         offset_samples,
         stretch,
+        reverse,
+        pitch_semitones,
         ..
     } = &src_clip.content
     else {
@@ -86,8 +88,17 @@ pub fn transcribe_clip_commands(
     let from = (*offset_samples as usize).min(data.frames.len());
     let to = (from + (secs * data.sample_rate as f64) as usize).min(data.frames.len());
     data.frames = data.frames[from..to].to_vec();
+    if *reverse {
+        data.frames.reverse();
+        // 素材の終わりより長いクリップの逆再生は、足りないぶん無音から始まる(10 分まで)
+        let short = (secs * data.sample_rate as f64) as usize - (to - from);
+        let lead = short.min((data.sample_rate * 600.0) as usize);
+        if lead > 0 {
+            data.frames.splice(0..0, std::iter::repeat_n(0.0, lead));
+        }
+    }
 
-    let clip_notes = match mode {
+    let mut clip_notes = match mode {
         TranscribeMode::Melody => {
             let notes = transcribe_mono(&data, opts);
             to_clip_notes(
@@ -125,6 +136,15 @@ pub fn transcribe_clip_commands(
             )
         }
     };
+    // 音程をずらしたクリップは、聞こえている高さで書く(半音に丸める)
+    let shift = pitch_semitones.round() as i32;
+    clip_notes.retain_mut(|n| match u8::try_from(n.pitch as i32 + shift) {
+        Ok(p) if p <= 127 => {
+            n.pitch = p;
+            true
+        }
+        _ => false,
+    });
     let note_count = clip_notes.len();
     if note_count == 0 {
         return Err("音程のある音を検出できませんでした(音量が小さい、または無音)".to_owned());
@@ -176,7 +196,68 @@ pub fn transcribe_clip_commands(
     })
 }
 
+/// 音声クリップのピークを `target_db`(dBFS)にそろえるクリップの音量(dB)。
+/// 測るのは今鳴る範囲(読み始め・長さ・テンポ追従・逆再生・音程のずらしを済ませた波形)で、今の音量とフェードは
+/// 掛ける前。左右のある素材は大きい方のチャンネル。目標を超えないよう 0.01 dB 単位で切り捨てる
+pub fn clip_normalize_gain(
+    project: &Project,
+    project_dir: &Path,
+    clip_id: &ClipId,
+    target_db: f32,
+) -> Result<f32, String> {
+    if !(-60.0..=0.0).contains(&target_db) {
+        return Err(glaux_core::tr!(
+            "そろえる音量は -60〜0 dBFS で指定してください: {target_db}",
+            "The target level must be between -60 and 0 dBFS: {target_db}"
+        ));
+    }
+    let clip = project
+        .tracks
+        .iter()
+        .find_map(|t| t.clips.iter().find(|c| &c.id == clip_id))
+        .ok_or_else(|| format!("クリップが見つかりません: {clip_id}"))?;
+    let glaux_core::ClipContent::Audio { asset, .. } = &clip.content else {
+        return Err(format!("{clip_id} は音声クリップではありません"));
+    };
+    let src = match glaux_engine::SampleBank::cached_sample(asset) {
+        Some(d) => d,
+        None => {
+            let meta = project
+                .assets
+                .get(asset)
+                .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+            std::sync::Arc::new(glaux_engine::load_wav(&project_dir.join(&meta.path))?)
+        }
+    };
+    let wave = glaux_engine::render_clip_wave(project, clip, &src)
+        .ok_or_else(|| format!("{clip_id} は音声クリップではありません"))?;
+    let frames = &wave.data.frames;
+    let secs = project.tempo_map.tick_to_seconds(clip.start + clip.length)
+        - project.tempo_map.tick_to_seconds(clip.start);
+    let end = wave.offset + secs * wave.data.sample_rate as f64;
+    let from = (wave.offset.max(0.0) as usize).min(frames.len());
+    let to = (end.max(0.0).ceil() as usize).clamp(from, frames.len());
+    let peak = match &wave.data.side {
+        // L = M + S、R = M − S の大きい方 = |M| + |S|
+        Some(side) => frames[from..to]
+            .iter()
+            .zip(&side[from.min(side.len())..])
+            .fold(0.0f32, |p, (m, s)| p.max(m.abs() + s.abs())),
+        None => frames[from..to].iter().fold(0.0f32, |p, m| p.max(m.abs())),
+    };
+    // -80 dBFS より小さければ無音とみなす(雑音を持ち上げるだけになる)
+    if peak < 1e-4 {
+        return Err(glaux_core::tr!(
+            "「{}」の鳴る範囲に音がないので、音量をそろえられません",
+            "\"{}\" is silent, so its level can't be normalized",
+            clip.name
+        ));
+    }
+    Ok(((target_db - 20.0 * peak.log10()) * 100.0).floor() / 100.0)
+}
+
 /// 音声クリップの波形ピーク(表示用)。クリップが参照している範囲を `buckets` 個に分ける。
+/// クリップの音量を掛けた後の大きさ・逆再生なら裏返した並びで返す(1.0 を超えた所は画面が警告の色で見せる)。
 pub fn clip_peaks(
     project: &Project,
     project_dir: &Path,
@@ -193,12 +274,13 @@ pub fn clip_peaks(
         offset_samples,
         gain_db,
         stretch,
+        reverse,
+        pitch_semitones,
         ..
     } = &clip.content
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
-    let gain = 10f32.powf(gain_db / 20.0);
     // テンポ追従中は素材の秒数が tick に比例する(タイムライン上の見た目と一致)
     let secs = stretch
         .follow_seconds(clip.length.0 as f64)
@@ -210,14 +292,13 @@ pub fn clip_peaks(
         offset: *offset_samples,
         secs,
     };
-    let found = crate::peaks::peaks(project, project_dir, asset, span, buckets)?;
-    // 表示はクリップの音量(自動音量調整を含む)を掛けた後の大きさにする
-    // (覚えておくのは掛ける前なので、音量を変えても求め直さない)
-    Ok(found
-        .peaks
-        .iter()
-        .map(|(lo, hi)| ((lo * gain).max(-1.0), (hi * gain).min(1.0)))
-        .collect())
+    let shape = crate::peaks::Shape {
+        gain_db: *gain_db,
+        reverse: *reverse,
+        pitch_semitones: *pitch_semitones,
+    };
+    let found = crate::peaks::peaks(project, project_dir, asset, span, shape, buckets)?;
+    Ok(found.peaks.clone())
 }
 
 #[cfg(test)]
@@ -301,6 +382,112 @@ mod tests {
                 .unwrap_or_else(|| panic!("{p} が無い: {notes:?}"));
             assert_eq!(n.pos, Tick(0), "和音は同時に始まる");
             assert!(n.dur.0 >= 1920, "和音の音は重なったまま残る: {n:?}");
+        }
+    }
+
+    /// 音声クリップの設定を変える
+    fn edit_audio(project: &mut Project, id: &ClipId, f: impl FnOnce(&mut Clip)) {
+        let mut clip = project.clip(id).unwrap().1.clone();
+        f(&mut clip);
+        project
+            .apply(&Command::ReplaceClip {
+                id: id.clone(),
+                clip,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn normalizing_brings_the_heard_peak_to_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, id) = chord_project(tmp.path());
+        // 逆再生・音程のずらし・頭を切った範囲でも、鳴る波形のピークが目標にそろう
+        for (rev, semitones, offset) in [
+            (false, 0.0, 0),
+            (true, 0.0, 0),
+            (true, 0.0, 22_050),
+            (false, -5.0, 0),
+        ] {
+            edit_audio(&mut project, &id, |c| {
+                if let ClipContent::Audio {
+                    reverse,
+                    pitch_semitones,
+                    offset_samples,
+                    gain_db,
+                    ..
+                } = &mut c.content
+                {
+                    *reverse = rev;
+                    *pitch_semitones = semitones;
+                    *offset_samples = offset;
+                    *gain_db = 3.0; // 今の音量は結果に効かない
+                }
+            });
+            let gain = clip_normalize_gain(&project, tmp.path(), &id, -1.0).unwrap();
+            edit_audio(&mut project, &id, |c| {
+                if let ClipContent::Audio { gain_db, .. } = &mut c.content {
+                    *gain_db = gain;
+                }
+            });
+            let bank = glaux_engine::SampleBank::load(&project, tmp.path());
+            let data = glaux_engine::build_playback_data(&project, 44_100.0, &bank);
+            let ev = &data.audio_events[0];
+            let peak = ev.data.frames.iter().fold(0.0f32, |p, v| p.max(v.abs())) * ev.gain;
+            let db = 20.0 * peak.log10();
+            // 切り出しの範囲の外にもっと大きい音があることもあるので、範囲を絞らない版だけ等号で見る
+            if offset == 0 {
+                assert!((db + 1.0).abs() < 0.05, "{rev} {semitones}: {db} dB");
+            } else {
+                assert!(gain > 0.0 && db.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn normalizing_silence_and_bad_targets_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, id) = chord_project(tmp.path());
+        assert!(clip_normalize_gain(&project, tmp.path(), &id, 3.0).is_err());
+        assert!(clip_normalize_gain(&project, tmp.path(), &id, f32::NAN).is_err());
+        assert!(clip_normalize_gain(&project, tmp.path(), &ClipId::new(), -1.0).is_err());
+        // 1.2 秒より後ろは無音
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio { offset_samples, .. } = &mut c.content {
+                *offset_samples = 60_000;
+            }
+        });
+        let e = clip_normalize_gain(&project, tmp.path(), &id, -1.0).unwrap_err();
+        assert!(e.contains("音がない"), "{e}");
+    }
+
+    #[test]
+    fn transcribing_follows_the_clip_pitch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, id) = chord_project(tmp.path());
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio {
+                pitch_semitones, ..
+            } = &mut c.content
+            {
+                *pitch_semitones = 5.0;
+            }
+        });
+        let t = transcribe_clip_commands(
+            &project,
+            tmp.path(),
+            &id,
+            None,
+            240,
+            &TranscribeOptions::default(),
+            TranscribeMode::Poly,
+        )
+        .unwrap();
+        for c in &t.commands {
+            project.apply(c).unwrap();
+        }
+        let notes = project.clip(&t.clip_id).unwrap().1.notes().unwrap();
+        for p in [65, 69, 72] {
+            assert!(notes.iter().any(|n| n.pitch == p), "{p} が無い: {notes:?}");
         }
     }
 

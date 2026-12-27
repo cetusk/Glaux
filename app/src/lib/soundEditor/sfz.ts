@@ -6,6 +6,7 @@ import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { instrumentPickerStore } from "../selection.svelte";
 import { LruMap } from "../fetchUtil";
+import { sfzInfo } from "../sfzInfo";
 import { draw as drawAll, onForgetSong, playNotes, register, setSel, type Data, type Loaded } from "./core.svelte";
 import { byId, clamp, css, ctx2d, drawAudio, el, noteName, timeRuler, ecol } from "./dom";
 import { canEdit, cur, editHead, knob, knobLabel, legendRow, pane, pushHist, rerender, saveBox, shelfList, shown, specBox, state, toolSeg, ui } from "./parts";
@@ -83,7 +84,7 @@ const SFZ: any = {
     const instrument: string = dv.instrument ?? "";
     // 調べられなかったときは覚えたままにせず、次に開いたときに調べ直す(音源パックを取り込んでいる最中など)
     const known = infos.get(instrument);
-    if (instrument && (!known || "error" in known)) infos.set(instrument, await api.sfzInspect(instrument, {}).catch((e) => ({ error: String(e) })));
+    if (instrument && (!known || "error" in known)) infos.set(instrument, await sfzInfo(instrument).catch((e) => ({ error: String(e) })));
     if (!sfzDir)
       api
         .listSoundfonts()

@@ -11,7 +11,9 @@
   import { barAtTick, buildBars, groupHeads } from "./barMap";
   import DrumKit from "./DrumKit.svelte";
   import Fretboard from "./Fretboard.svelte";
-  import { drumName } from "./drumMap";
+  import { drumName, extraPads } from "./drumMap";
+  import { sfzInfo } from "./sfzInfo";
+  import { bpmAt } from "./timelineOps";
   import { newNoteId } from "./ids";
   import PianoRollHeader from "./PianoRollHeader.svelte";
   import VelocityLane from "./VelocityLane.svelte";
@@ -271,6 +273,61 @@
   let showKit = $state(true);
   let showFret = $state(true);
   let drumHighlight = $state<number | null>(null);
+
+  // ---- ドラムキットの絵: 再生で鳴った所の光と、絵に無い鍵盤のパッド ----
+
+  /// 再生位置の直前のこの長さ(秒)に始まったノートを「今鳴った」とみなす(再生位置は 0.1 秒ほどの間隔で届く)
+  const HIT_SEC = 0.14;
+
+  /// `from` 以上 `to` 以下に始まるノートの鍵盤を足す(ノートは位置の順に並んでいる)
+  function hitsBetween(notes: Note[], from: number, to: number, out: Set<number>) {
+    let lo = 0;
+    let hi = notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (notes[mid].pos < from) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < notes.length && notes[i].pos <= to; i++) out.add(notes[i].pitch);
+  }
+
+  /// 今鳴った鍵盤(文字列にして、変わったときだけ絵を描き直す)
+  const activeKey = $derived.by(() => {
+    if (!playing || !isDrum || !showKit || !clip) return "";
+    const rel = relTick(clip);
+    if (rel < 0) return "";
+    const span = (HIT_SEC * bpmAt(project, playheadTick) * project.ppq) / 60;
+    const len = lenOf(clip);
+    const out = new Set<number>();
+    hitsBetween(clip.notes, rel - span, Math.min(rel, len - 1), out);
+    // ループの継ぎ目: 前の回の終わりの方も見る
+    if (rel < span && playheadTick - clip.start >= len) hitsBetween(clip.notes, len + rel - span, len - 1, out);
+    return [...out].sort((a, b) => a - b).join(",");
+  });
+  const activePitches = $derived(new Set(activeKey ? activeKey.split(",").map(Number) : []));
+
+  /// SFZ のキットの鍵盤 → 録音のファイル(ほかの音源では空)
+  let sfzKeys = $state.raw<Map<number, string>>(new Map());
+  const sfzKit = $derived(isDrum && showKit && deviceRaw?.type === "sfz" ? String(deviceRaw.instrument ?? "") : "");
+  $effect(() => {
+    const instrument = sfzKit;
+    sfzKeys = new Map();
+    if (!instrument) return;
+    let stale = false;
+    sfzInfo(instrument)
+      .then((info) => {
+        if (!stale) sfzKeys = new Map(info.keys.map((k) => [k.key, k.layers[0]?.samples[0] ?? ""]));
+      })
+      .catch(() => {}); // 読めないときは、クリップのノートの分だけ出す
+    return () => (stale = true);
+  });
+
+  /// キットの絵に無い鍵盤のパッド。内蔵の drum は絵がすべてなので出さない
+  const kitPads = $derived(
+    isDrum && showKit && clip && (deviceRaw?.type === "sfz" || deviceRaw?.type === "sf2")
+      ? extraPads(sfzKeys, clip.notes.map((n) => n.pitch))
+      : [],
+  );
 
   let snapTicks = $state(240); // 1/16(Alt を押しながらの操作はスナップなし)
 
@@ -1262,9 +1319,10 @@
     const dur = Math.min(Math.max(snapTicks / 2, 120), lenOf(currentClip) - pos);
     const id = newNoteId();
     selected = new Set([id]);
+    const name = drumName(pitch)?.name ?? kitPads.find((p) => p.pitch === pitch)?.name ?? pitch;
     applyEdit(
       [{ op: "add_notes", clip: currentClip.id, notes: [{ id, pos, dur, pitch, vel: 100 }] }],
-      tr(`ドラムを打ち込み(${drumName(pitch)?.name ?? pitch})`, `Enter drum hit (${drumName(pitch)?.name ?? pitch})`),
+      tr(`ドラムを打ち込み(${name})`, `Enter drum hit (${name})`),
     );
   }
 
@@ -1578,7 +1636,7 @@
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     {#if isDrum && showKit}
-      <DrumKit highlight={drumHighlight} onHit={hitDrum} />
+      <DrumKit highlight={drumHighlight} active={activePitches} pads={kitPads} onHit={hitDrum} />
     {/if}
     {#if isFrettable && showFret}
       <Fretboard highlight={drumHighlight} onHit={hitFret} tuning={fretTuning} />

@@ -675,6 +675,23 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                 let Some(c) = audio.choose(rng) else {
                     continue;
                 };
+                // 逆再生・音程のずらしは replace_clip で変える
+                if rng.gen_bool(0.5) {
+                    let mut clip = (*c).clone();
+                    if let ClipContent::Audio {
+                        reverse,
+                        pitch_semitones,
+                        ..
+                    } = &mut clip.content
+                    {
+                        *reverse = rng.gen();
+                        *pitch_semitones = *[0.0, -24.0, -3.0, 0.5, 7.0, 24.0].choose(rng).unwrap();
+                    }
+                    return Command::ReplaceClip {
+                        id: c.id.clone(),
+                        clip,
+                    };
+                }
                 let stretch = if rng.gen_bool(0.7) {
                     Stretch::Follow {
                         original_bpm: rng.gen_range(60.0..180.0),
@@ -1275,6 +1292,144 @@ fn split_midi_clip_moves_and_truncates_notes() {
     assert_eq!(p.clip(&cid).unwrap().1.notes().unwrap().len(), 3);
     assert!(p.clip(&new_id).is_none());
     assert_ne!(p, snapshot_after_split);
+}
+
+/// 音声クリップの (読み始め, 長さの秒, 逆再生, 音程)
+fn audio_of(p: &Project, id: &ClipId) -> (u64, f64, bool, f32) {
+    let (_, c) = p.clip(id).unwrap();
+    let ClipContent::Audio {
+        offset_samples,
+        stretch,
+        reverse,
+        pitch_semitones,
+        ..
+    } = &c.content
+    else {
+        panic!("音声クリップのはず")
+    };
+    let secs = stretch
+        .follow_seconds(c.length.0 as f64)
+        .unwrap_or_else(|| {
+            p.tempo_map.tick_to_seconds(c.end()) - p.tempo_map.tick_to_seconds(c.start)
+        });
+    (*offset_samples, secs, *reverse, *pitch_semitones)
+}
+
+/// 逆再生のクリップを分けると、前半が素材の後ろ側・後半が前側を持ち、続けて鳴らすと元と同じ所を読む
+#[test]
+fn splitting_a_reversed_audio_clip_keeps_the_same_material() {
+    for stretch in [
+        Stretch::None,
+        Stretch::Follow {
+            original_bpm: 100.0,
+        },
+    ] {
+        let mut p = seed_project();
+        let track = p
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap();
+        let mut clip = track.clips[0].clone();
+        let (cid, new_id) = (clip.id.clone(), ClipId::new());
+        let ClipContent::Audio {
+            asset,
+            offset_samples,
+            reverse,
+            pitch_semitones,
+            stretch: st,
+            ..
+        } = &mut clip.content
+        else {
+            panic!("音声クリップのはず")
+        };
+        let sr = p.assets[&*asset].sample_rate as f64;
+        *offset_samples = 1000;
+        *reverse = true;
+        *pitch_semitones = -3.0;
+        *st = stretch;
+        p.apply(&Command::ReplaceClip {
+            id: cid.clone(),
+            clip,
+        })
+        .unwrap();
+        let before = p.clone();
+        let whole = audio_of(&p, &cid);
+        let start = p.clip(&cid).unwrap().1.start;
+        let split = p
+            .apply(&Command::SplitClip {
+                id: cid.clone(),
+                at: start + Tick(1920),
+                new_id: new_id.clone(),
+            })
+            .unwrap();
+        let (left, right) = (audio_of(&p, &cid), audio_of(&p, &new_id));
+        assert!(left.2 && right.2, "どちらも逆再生のまま");
+        assert_eq!((left.3, right.3), (-3.0, -3.0));
+        assert_eq!(right.0, 1000, "後半は素材の前側(読み始めはそのまま)");
+        // 前半の範囲の頭 = 後半の範囲の終わり、前半の終わり = 元の終わり(丸めの 1 サンプルまで)
+        let end = |a: (u64, f64, bool, f32)| a.0 as f64 + a.1 * sr;
+        assert!((left.0 as f64 - end(right)).abs() <= 1.0);
+        assert!((end(left) - end(whole)).abs() <= 1.0);
+        p.apply(&split.inverse).unwrap();
+        assert_eq!(p, before);
+    }
+}
+
+#[test]
+fn audio_pitch_outside_the_range_is_rejected() {
+    let mut p = seed_project();
+    let before = p.clone();
+    let (track, base) = p
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Audio)
+        .map(|t| (t.id.clone(), t.clips[0].clone()))
+        .unwrap();
+    let with = |semitones: f32, id: ClipId| {
+        let mut c = base.clone();
+        c.id = id;
+        if let ClipContent::Audio {
+            pitch_semitones, ..
+        } = &mut c.content
+        {
+            *pitch_semitones = semitones;
+        }
+        c
+    };
+    for bad in [24.1, -25.0, f32::NAN, f32::INFINITY] {
+        let replace = Command::ReplaceClip {
+            id: base.id.clone(),
+            clip: with(bad, base.id.clone()),
+        };
+        let add = Command::AddClip {
+            track: track.clone(),
+            clip: with(bad, ClipId::new()),
+        };
+        for cmd in [replace, add] {
+            assert!(
+                matches!(p.apply(&cmd), Err(CoreError::OutOfRange(_))),
+                "{bad} は範囲の外"
+            );
+        }
+        assert_eq!(p, before, "失敗したら何も変わらない");
+    }
+    for ok in [-24.0, 0.0, 24.0] {
+        p.apply(&Command::ReplaceClip {
+            id: base.id.clone(),
+            clip: with(ok, base.id.clone()),
+        })
+        .unwrap();
+        assert!(p.is_valid());
+    }
+    // 外から来たファイルの範囲外は検証で見つかる
+    let t = p
+        .tracks
+        .iter_mut()
+        .find(|t| t.kind == TrackKind::Audio)
+        .unwrap();
+    t.clips[0] = with(99.0, base.id.clone());
+    assert!(!p.is_valid());
 }
 
 #[test]

@@ -46,6 +46,9 @@
     focusSelect,
     followBpm,
     planText,
+    resizeRight,
+    semitoneText,
+    trimLeft,
     type ClipMenuAction,
     type Marker,
     type RulerMenuState,
@@ -136,10 +139,17 @@
     return `left:${left}px;width:${width}px`;
   }
 
-  /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
+  /// 端をドラッグしている間、波形を元の位置と幅のまま置く(枠だけが動いて、音の位置は動かないように見せる)
+  function waveFrame(clip: Clip): { left: number; width: number } | null {
+    const d = clipDrag;
+    if (!d?.moved || d.clip.id !== clip.id || d.mode === "move") return null;
+    return { left: (d.clip.start - d.previewStart) * pxPerTick, width: Math.max(d.clip.length * pxPerTick, 8) };
+  }
+
+  /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・逆再生・音程・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
   const tempoSig = $derived(JSON.stringify(project.tempo_map));
   function peakVariant(c: AudioClip): string {
-    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${followBpm(c) ?? tempoSig}`;
+    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${c.reverse ? 1 : 0}:${c.pitch_semitones ?? 0}:${followBpm(c) ?? tempoSig}`;
   }
 
   /** 見出しの音量(dB は title で。幅を取らないよう数字だけ) */
@@ -561,17 +571,21 @@
       .catch(() => {});
   }
 
-  // ---- クリップのドラッグ編集(本体で移動、右端でリサイズ) ----
+  // ---- クリップのドラッグ編集(本体で移動、右端でリサイズ、音声クリップは左端でトリム) ----
 
   let clipDrag = $state<{
     clip: Clip;
     trackId: string;
-    mode: "move" | "resize";
+    mode: "move" | "resize" | "trim";
     startX: number;
     startY: number;
     moved: boolean;
     previewStart: number;
     previewLength: number;
+    /// 音声クリップの端を動かした後の使い始め(offset_samples)
+    previewOffset: number;
+    /// 端を動かした後の音を試聴に送ったか(取り消し・元の位置に戻したときに、音も元へ戻す)
+    previewed: boolean;
     previewTrackId: string;
     /// 一緒に動かす選択中のクリップ(掴んだクリップを含む)
     group: Set<string>;
@@ -590,7 +604,8 @@
       return;
     }
     if (!selectedClips.has(clip.id)) selectedClips = new Set([clip.id]);
-    const mode = (e.target as HTMLElement).classList.contains("clip-resize") ? "resize" : "move";
+    const grabbed = (e.target as HTMLElement).classList;
+    const mode = grabbed.contains("clip-resize") ? "resize" : grabbed.contains("clip-trim-left") ? "trim" : "move";
     clipDrag = {
       clip,
       trackId: track.id,
@@ -600,6 +615,8 @@
       moved: false,
       previewStart: clip.start,
       previewLength: clip.length,
+      previewOffset: clip.kind === "audio" ? (clip.offset_samples ?? 0) : 0,
+      previewed: false,
       previewTrackId: track.id,
       group: new Set(selectedClips),
     };
@@ -615,7 +632,20 @@
     d.moved = true;
     const snap = e.altKey ? 1 : project.ppq; // 1 拍スナップ(Alt で解除)
     const dxTick = (e.clientX - d.startX) / pxPerTick;
-    if (d.mode === "resize") {
+    if (d.mode === "trim" || (d.mode === "resize" && d.clip.kind === "audio" && d.clip.reverse)) {
+      if (d.clip.kind !== "audio") return;
+      // 使い始めも一緒に動く編集(左端のトリムと、逆再生のクリップの右端)
+      const edge =
+        d.mode === "trim"
+          ? trimLeft(project, d.clip, Math.round((d.clip.start + dxTick) / snap) * snap)
+          : resizeRight(project, d.clip, Math.round((d.clip.length + dxTick) / snap) * snap);
+      if (edge.start === d.previewStart && edge.length === d.previewLength) return;
+      d.previewStart = edge.start;
+      d.previewLength = edge.length;
+      d.previewOffset = edge.offset_samples;
+      d.previewed = true;
+      api.previewEdit([{ op: "replace_clip", id: d.clip.id, clip: { ...d.clip, ...edge } }]);
+    } else if (d.mode === "resize") {
       const raw = d.clip.length + dxTick;
       d.previewLength = Math.max(240, Math.round(raw / snap) * snap);
     } else {
@@ -642,6 +672,13 @@
     }
   }
 
+  /// ドラッグを取り消された: 試聴の音も元に戻す
+  function onClipCancel() {
+    const d = clipDrag;
+    clipDrag = null;
+    if (d?.previewed) api.previewEdit([{ op: "replace_clip", id: d.clip.id, clip: d.clip }]);
+  }
+
   function onClipUp() {
     const d = clipDrag;
     clipDrag = null;
@@ -664,7 +701,23 @@
     }
     suppressOpen = true;
     setTimeout(() => (suppressOpen = false), 400);
-    if (d.mode === "resize") {
+    if (d.previewed) {
+      if (d.previewStart === d.clip.start && d.previewLength === d.clip.length) {
+        // 元の位置に戻して離した: 編集にはせず、試聴の音だけ戻す
+        api.previewEdit([{ op: "replace_clip", id: d.clip.id, clip: d.clip }]);
+        return;
+      }
+      const edge = { start: d.previewStart, length: d.previewLength, offset_samples: d.previewOffset };
+      const bars = (d.previewLength / (project.ppq * 4)).toFixed(2);
+      api
+        .applyEdit(
+          [{ op: "replace_clip", id: d.clip.id, clip: { ...(clipNow(d.clip.id) ?? d.clip), ...edge } }],
+          d.mode === "trim"
+            ? tr(`${d.clip.name} の左端をトリム(長さ ${bars} 小節相当)`, `Trim the start of ${d.clip.name} (${bars} bars long)`)
+            : tr(`${d.clip.name} の長さを ${bars} 小節相当に変更`, `Resize ${d.clip.name} to ${bars} bars`),
+        )
+        .catch(() => {});
+    } else if (d.mode === "resize") {
       if (d.previewLength !== d.clip.length) {
         api
           .applyEdit(
@@ -676,7 +729,7 @@
           )
           .catch(() => {});
       }
-    } else if (d.previewStart !== d.clip.start || d.previewTrackId !== d.trackId) {
+    } else if (d.mode === "move" && (d.previewStart !== d.clip.start || d.previewTrackId !== d.trackId)) {
       const cmd: Record<string, unknown> = {
         op: "move_clip",
         id: d.clip.id,
@@ -743,6 +796,116 @@
 
   function allClips(): { track: Track; clip: Clip }[] {
     return project.tracks.flatMap((track) => track.clips.map((clip) => ({ track, clip })));
+  }
+
+  /// 今の曲の中のクリップ(消えていれば undefined)
+  function clipNow(id: string): Clip | undefined {
+    for (const t of project.tracks) {
+      const c = t.clips.find((c) => c.id === id);
+      if (c) return c;
+    }
+    return undefined;
+  }
+
+  // ---- 音声クリップの音の設定(音程・逆再生・ノーマライズ) ----
+  // どれもクリップ全体を置き換えるので、続けて押しても前の変更を古い値で消さないよう、
+  // 1 つずつ順に行い、変わった曲が画面に届いてから次へ進む
+
+  let audioQueue: Promise<void> = Promise.resolve();
+  let projectWaiters: (() => void)[] = [];
+  /// 音量のつまみをドラッグしている間の音量(波形の高さに映す。編集が曲に入ったら消す)
+  let gainLive = $state<{ id: string; db: number } | null>(null);
+  $effect(() => {
+    void project;
+    untrack(() => {
+      gainLive = null;
+      const waiting = projectWaiters;
+      projectWaiters = [];
+      for (const done of waiting) done();
+    });
+  });
+
+  function queueAudio(job: () => Promise<void>) {
+    audioQueue = audioQueue.then(job).catch(() => {});
+  }
+
+  /// 操作の対象の音声クリップ: `id` が選択の中なら選んだ音声クリップ全部、そうでなければそのクリップだけ
+  function audioTargets(id: string): AudioClip[] {
+    const ids = selectedClips.has(id) ? selectedClips : new Set([id]);
+    return allClips().flatMap(({ clip }) => (clip.kind === "audio" && ids.has(clip.id) ? [clip] : []));
+  }
+
+  /// 音声クリップの設定を 1 回の編集で変え、変わった曲が画面に届くまで待つ
+  async function patchAudio(patches: { clip: AudioClip; patch: Partial<AudioClip> }[], label: string) {
+    if (patches.length === 0) return;
+    const before = project;
+    await api.applyEdit(
+      patches.map(({ clip, patch }) => ({ op: "replace_clip", id: clip.id, clip: { ...clip, ...patch } })),
+      label,
+    );
+    if (project !== before) return;
+    await new Promise<void>((done) => {
+      projectWaiters.push(done);
+      setTimeout(done, 1500); // 通知を取りこぼしても止まらないように
+    });
+  }
+
+  const clipsText = (list: AudioClip[]) =>
+    list.length === 1 ? list[0].name : tr(`音声クリップ ${list.length} 個`, `${list.length} audio clips`);
+
+  function setPitch(id: string, semitones: number) {
+    queueAudio(async () => {
+      const list = audioTargets(id).filter((c) => (c.pitch_semitones ?? 0) !== semitones);
+      if (list.length === 0) return;
+      const label =
+        semitones === 0
+          ? tr(`${clipsText(list)} の音程を元に戻す`, `Reset the pitch of ${clipsText(list)}`)
+          : tr(`${clipsText(list)} の音程を ${semitoneText(semitones)} 半音に`, `Shift the pitch of ${clipsText(list)} to ${semitoneText(semitones)} st`);
+      await patchAudio(list.map((clip) => ({ clip, patch: { pitch_semitones: semitones } })), label);
+    });
+  }
+
+  function toggleReverse(id: string) {
+    queueAudio(async () => {
+      const clip = clipNow(id);
+      if (clip?.kind !== "audio") return;
+      const reverse = !clip.reverse;
+      const list = audioTargets(id).filter((c) => (c.reverse ?? false) !== reverse);
+      await patchAudio(
+        list.map((c) => ({ clip: c, patch: { reverse } })),
+        reverse ? tr(`${clipsText(list)} を逆再生にする`, `Reverse ${clipsText(list)}`) : tr(`${clipsText(list)} の逆再生を解除`, `Stop reversing ${clipsText(list)}`),
+      );
+    });
+  }
+
+  /// ノーマライズの目標(dBFS)
+  const NORMALIZE_DB = -1;
+  /// ピークを測っているクリップ
+  let normalizing = $state<string | null>(null);
+
+  function normalizeClips(id: string) {
+    queueAudio(async () => {
+      const patches: { clip: AudioClip; patch: Partial<AudioClip> }[] = [];
+      const list = audioTargets(id);
+      try {
+        for (const clip of list) {
+          normalizing = clip.id;
+          try {
+            const gain_db = await api.clipNormalizeGain(clip.id, NORMALIZE_DB);
+            if (gain_db !== (clip.gain_db ?? 0)) patches.push({ clip, patch: { gain_db } });
+          } catch (e) {
+            showError(tr(`${clip.name} の音量を揃えられませんでした`, `Couldn't normalize ${clip.name}`), e);
+          }
+        }
+      } finally {
+        normalizing = null;
+      }
+      const done = patches.map((p) => p.clip);
+      await patchAudio(
+        patches,
+        tr(`${clipsText(done)} の音量を揃える(ピーク ${NORMALIZE_DB} dB)`, `Normalize ${clipsText(done)} (peak ${NORMALIZE_DB} dB)`),
+      );
+    });
   }
 
   // 消えたクリップ(undo・AI の削除)を選択から外す。
@@ -1015,11 +1178,16 @@
     clipMenu = { x: e.clientX, y: e.clientY, clip, at };
   }
 
-  function menuAction(action: ClipMenuAction) {
-    const m = clipMenu;
+  async function menuAction(action: ClipMenuAction) {
+    const menu = clipMenu;
     clipMenu = null;
-    if (!m) return;
-    const targets = selectedClips.has(m.clip.id) ? selectedList().map((c) => c.clip) : [m.clip];
+    if (!menu) return;
+    // メニューで変えた音程などが曲に入ってから(古い中身のまま分割・複製しない)
+    await audioQueue;
+    const clip = clipNow(menu.clip.id);
+    if (!clip) return;
+    const m = { ...menu, clip };
+    const targets = selectedClips.has(clip.id) ? selectedList().map((c) => c.clip) : [clip];
     switch (action) {
       case "split":
         splitClips(targets, m.at);
@@ -1056,6 +1224,12 @@
         break;
       case "follow-off":
         setFollow(targets, false);
+        break;
+      case "normalize":
+        normalizeClips(clip.id);
+        break;
+      case "reverse":
+        toggleReverse(clip.id);
         break;
       case "sep-builtin":
         separate(m.clip, "builtin");
@@ -1712,21 +1886,26 @@
             class:ai-changed={aiHighlight.clips.has(clip.id)}
             style={clipStyle(clip)}
             title={tr(
-              `${clip.name} (${clip.id})${clip.kind === "midi" ? " — ダブルクリックでピアノロール" : ""} / クリックで選択(Ctrl・Shift で複数)/ ドラッグで移動(Alt でスナップ解除)/ 右端で長さ変更 / 右クリックで分割・複製・削除 / S: 再生ヘッドで分割、Delete: 削除、Ctrl+C/X/V/D`,
-              `${clip.name} (${clip.id})${clip.kind === "midi" ? " — double-click for the piano roll" : ""} / click to select (Ctrl/Shift for multiple) / drag to move (Alt to disable snap) / right edge to resize / right-click to split, duplicate or delete / S: split at playhead, Delete: delete, Ctrl+C/X/V/D`,
+              `${clip.name} (${clip.id})${clip.kind === "midi" ? " — ダブルクリックでピアノロール" : ""} / クリックで選択(Ctrl・Shift で複数)/ ドラッグで移動(Alt でスナップ解除)/ ${clip.kind === "audio" ? "左端で頭をトリム / " : ""}右端で長さ変更 / 右クリックで分割・複製・削除 / S: 再生ヘッドで分割、Delete: 削除、Ctrl+C/X/V/D`,
+              `${clip.name} (${clip.id})${clip.kind === "midi" ? " — double-click for the piano roll" : ""} / click to select (Ctrl/Shift for multiple) / drag to move (Alt to disable snap) / ${clip.kind === "audio" ? "left edge to trim the start / " : ""}right edge to resize / right-click to split, duplicate or delete / S: split at playhead, Delete: delete, Ctrl+C/X/V/D`,
             )}
             ondblclick={(e) => openPianoRoll(track, clip, e)}
             oncontextmenu={(e) => onClipContext(e, clip)}
             onpointerdown={(e) => onClipDown(e, track, clip)}
             onpointermove={onClipDragMove}
             onpointerup={onClipUp}
-            onpointercancel={() => (clipDrag = null)}
+            onpointercancel={onClipCancel}
           >
             <span class="clip-name"
               >{#if clip.kind === "audio"}<Icon name="audio-lines" size={12} />{:else if clip.loop && clip.loop_len}<span
                   title={tr("ループのクリップ", "Loop clip")}><Icon name="infinity" size={12} /></span
                 >{/if}{clip.name}{#if followBpm(clip) !== null}<span class="follow" title={tr("テンポに追従中(元の素材の BPM)", "Following tempo (original BPM of the source)")}
                   ><Icon name="move-horizontal" size={12} />{followBpm(clip)}</span
+                >{/if}{#if clip.kind === "audio" && clip.reverse}<span class="clip-tag" title={tr("逆再生(素材を終わりから頭へ鳴らす)", "Reversed (plays the audio from end to start)")}>⇄ Rev</span
+                >{/if}{#if clip.kind === "audio" && clip.pitch_semitones}<span
+                  class="clip-tag"
+                  title={tr(`音程を ${semitoneText(clip.pitch_semitones)} 半音ずらしている(長さは同じ)`, `Pitch shifted by ${semitoneText(clip.pitch_semitones)} semitones (same length)`)}
+                  >{semitoneText(clip.pitch_semitones)} st</span
                 >{/if}
               {#if designStore.clips[clip.id]}
                 {@const st = designStore.clips[clip.id]}
@@ -1755,6 +1934,9 @@
                 start={clip.start}
                 length={clip.length}
                 variant={peakVariant(clip)}
+                gainDb={clip.gain_db ?? 0}
+                liveGainDb={gainLive?.id === clip.id ? gainLive.db : null}
+                frame={waveFrame(clip)}
               />
               <AudioClipHandles
                 {project}
@@ -1762,7 +1944,9 @@
                 {pxPerTick}
                 {transcribing}
                 onTranscribe={(mode) => transcribe(track, clip, mode)}
+                onGainDrag={(db) => (gainLive = db === null ? null : { id: clip.id, db })}
               />
+              <div class="clip-trim-left"></div>
             {/if}
             {#if separating === clip.id}
               <div class="clip-busy">{tr("パートに分離中…", "Separating parts…")}</div>
@@ -1770,6 +1954,8 @@
               <div class="clip-busy">{tr("テンポを検出中…", "Detecting tempo…")}</div>
             {:else if matching === clip.id}
               <div class="clip-busy">{tr("音色を合わせています…", "Matching the sound…")}</div>
+            {:else if normalizing === clip.id}
+              <div class="clip-busy">{tr("音量を測っています…", "Measuring the level…")}</div>
             {/if}
             <div class="clip-resize"></div>
           </div>
@@ -1801,13 +1987,14 @@
       {project}
       x={clipMenu.x}
       y={clipMenu.y}
-      clip={clipMenu.clip}
+      clip={clipNow(clipMenu.clip.id) ?? clipMenu.clip}
       atLabel={barLabel(clipMenu.at)}
       selectedCount={selectedClips.size}
       detectingTempo={detectingTempo !== null}
       separating={separating !== null}
       matching={matching !== null}
       onAction={menuAction}
+      onPitch={setPitch}
       onClose={() => (clipMenu = null)}
     />
   {/if}
@@ -2330,6 +2517,21 @@
     z-index: 2;
   }
 
+  /* 音声クリップの左端: 頭のトリム */
+  .clip-trim-left {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: ew-resize;
+    z-index: 2;
+  }
+
+  .clip-trim-left:hover {
+    background: color-mix(in srgb, var(--white) 25%, transparent);
+  }
+
   .clip-busy {
     position: absolute;
     inset: 0;
@@ -2399,6 +2601,16 @@
     align-items: center;
     gap: 2px;
     opacity: 0.85;
+  }
+
+  /* 見出しの小さな札(逆再生・音程) */
+  .clip-tag {
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 10px;
+    line-height: 13px;
+    color: var(--white);
+    background: var(--shade-50);
   }
 
   .empty {

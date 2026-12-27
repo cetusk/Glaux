@@ -410,7 +410,22 @@ pub enum ClipContent {
         fade_out_ms: f32,
         #[serde(default)]
         stretch: Stretch,
+        /// 逆再生。クリップの区間が指す素材の範囲(`offset_samples` から再生長ぶん)を、終わりから頭へ読む。
+        /// 範囲が素材の終わりを越えるときは、越えたぶんが先頭の無音になる(前から鳴らしたときの後ろの無音が
+        /// 裏返る)。フェードは再生の時間に掛かる。省略で前から
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+        /// 音程のずらし(半音、[`PITCH_SEMITONES_RANGE`])。長さ(テンポ)は変えない。省略で 0
+        #[serde(default, skip_serializing_if = "is_zero_f32")]
+        pitch_semitones: f32,
     },
+}
+
+/// 音声クリップの音程のずらしの範囲(半音)
+pub const PITCH_SEMITONES_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -457,7 +472,21 @@ impl Clip {
                 fade_in_ms: 0.0,
                 fade_out_ms: 0.0,
                 stretch: Stretch::None,
+                reverse: false,
+                pitch_semitones: 0.0,
             },
+        }
+    }
+
+    /// 音声クリップの値の範囲を確かめる(今は音程のずらし。NaN もはじく)
+    pub fn check_audio(&self) -> Result<(), String> {
+        match &self.content {
+            ClipContent::Audio {
+                pitch_semitones: p, ..
+            } if !PITCH_SEMITONES_RANGE.contains(p) => {
+                Err(format!("pitch_semitones は -24〜24(半音): {p}"))
+            }
+            _ => Ok(()),
         }
     }
 

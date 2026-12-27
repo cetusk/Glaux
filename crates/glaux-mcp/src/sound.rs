@@ -96,6 +96,8 @@ pub fn load_stereo_source(
                 asset,
                 offset_samples,
                 stretch,
+                reverse,
+                pitch_semitones,
                 ..
             } = &clip.content
             else {
@@ -116,7 +118,27 @@ pub fn load_stereo_source(
                 (*offset_samples as f64 * RENDER_RATE / meta.sample_rate.max(1) as f64) as usize;
             let from = (from * 2).min(all.len());
             let to = (from + (secs * RENDER_RATE) as usize * 2).min(all.len());
-            Ok(all[from..to].to_vec())
+            if !reverse && *pitch_semitones == 0.0 {
+                return Ok(all[from..to].to_vec());
+            }
+            // 逆再生・音程のずらしを済ませた音にする(左右の定位を保つため M と S で)
+            let (m, s): (Vec<f32>, Vec<f32>) = all[from..to]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[l, r]| ((l + r) * 0.5, (l - r) * 0.5))
+                .unzip();
+            let done = glaux_engine::reverse_and_shift(
+                vec![m, s],
+                RENDER_RATE as f32,
+                *reverse,
+                *pitch_semitones,
+            );
+            Ok(done[0]
+                .iter()
+                .zip(&done[1])
+                .flat_map(|(m, s)| [m + s, m - s])
+                .collect())
         }
         SoundSource::TrackNote { .. } => {
             Err("参考曲には音声クリップか音声ファイルを指定してください".to_owned())
@@ -138,6 +160,8 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
         asset,
         offset_samples,
         stretch,
+        reverse,
+        pitch_semitones,
         ..
     } = &clip.content
     else {
@@ -156,8 +180,15 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
         });
     let from = (*offset_samples as usize).min(data.frames.len());
     let to = (from + (secs * data.sample_rate as f64) as usize).min(data.frames.len());
+    let frames = glaux_engine::reverse_and_shift(
+        vec![data.frames[from..to].to_vec()],
+        data.sample_rate,
+        *reverse,
+        *pitch_semitones,
+    )
+    .remove(0);
     Ok(LoadedSound {
-        frames: data.frames[from..to].to_vec(),
+        frames,
         sample_rate: data.sample_rate,
         label: glaux_core::tr!("音声クリップ「{}」", "audio clip \"{}\"", clip.name),
     })

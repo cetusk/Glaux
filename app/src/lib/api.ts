@@ -430,6 +430,12 @@ export function clipPeaks(clipId: string, buckets: number): Promise<{ peaks: [nu
   return invoke("clip_peaks", { clipId, buckets });
 }
 
+/** 音声クリップの今鳴る範囲のピークを `targetDb`(dBFS)にそろえるクリップの音量(dB、小数 2 桁)を求める。曲は変えない */
+export async function clipNormalizeGain(clipId: string, targetDb: number): Promise<number> {
+  const r = await invoke<{ gain_db: number }>("clip_normalize_gain", { clipId, targetDb });
+  return Math.round(r.gain_db * 100) / 100;
+}
+
 /** 音声クリップの音に似せた内蔵シンセのトラックを作る(つまみは自動で探す。約 20 秒。履歴 1 件)。 */
 export function matchClipSound(clipId: string): Promise<{
   track_id: string;

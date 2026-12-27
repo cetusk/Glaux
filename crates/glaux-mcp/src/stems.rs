@@ -85,6 +85,8 @@ pub fn separate_clip_commands(
         fade_in_ms,
         fade_out_ms,
         stretch,
+        reverse,
+        pitch_semitones,
     } = &clip.content
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
@@ -167,7 +169,7 @@ pub fn separate_clip_commands(
             &format!("{} ({label})", clip.name),
         )?;
         for mut c in cmds {
-            // 元クリップと同じ長さ・音量・フェード・テンポ追従で置く
+            // 元クリップと同じ長さ・音量・フェード・テンポ追従・逆再生・音程で置く
             if let Command::AddClip { clip: new, .. } = &mut c {
                 new.length = clip.length;
                 if let ClipContent::Audio {
@@ -175,6 +177,8 @@ pub fn separate_clip_commands(
                     fade_in_ms: fi,
                     fade_out_ms: fo,
                     stretch: st,
+                    reverse: rev,
+                    pitch_semitones: pitch,
                     ..
                 } = &mut new.content
                 {
@@ -182,6 +186,8 @@ pub fn separate_clip_commands(
                     *fi = *fade_in_ms;
                     *fo = *fade_out_ms;
                     *st = stretch.clone();
+                    *rev = *reverse;
+                    *pitch = *pitch_semitones;
                 }
             }
             view.apply(&c).map_err(|e| e.to_string())?;

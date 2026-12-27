@@ -20,6 +20,22 @@ function git(args: string): string {
 const build = git("rev-list --count HEAD");
 const commit = git("rev-parse --short HEAD");
 
+// 出力を分ける塊。1 つの大きなファイル(500 kB 超)にしない。どれも起動時に読む(開くときの待ちも、読み損ねも無い)。
+// 塊は必ず下から上へ一方向に使う(vendor ← core ← 各画面 ← index)。輪になると、読み込みの途中で
+// まだ用意のできていない物を使って起動時に落ちる。songCaches.ts は音色エディタを使うので core に入れない
+function chunkOf(id: string): string | undefined {
+  const p = id.replaceAll("\\", "/");
+  if (p.includes("/node_modules/")) return "vendor";
+  const file = p.split("/src/lib/")[1]?.split("?")[0];
+  if (!file) return undefined;
+  if (file.startsWith("soundEditor/") || file === "SoundEditor.svelte") return "sound-editor";
+  if (/^(PianoRoll\w*|VelocityLane|DrumKit|Fretboard)\.svelte$/.test(file)) return "piano-roll";
+  if (/^(DesignView|DesignProposals|DesignDetail|PlanHistoryPanel)\.svelte$/.test(file)) return "design";
+  if (/^(SettingsPanel|ExportDialog|WelcomeDialog|ReconView)\.svelte$/.test(file)) return "dialogs";
+  if (/^[^/]+\.ts$/.test(file) && file !== "songCaches.ts") return "core";
+  return undefined;
+}
+
 // Tauri のテンプレートに準拠: ポート固定、src-tauri は監視対象外
 export default defineConfig({
   plugins: [svelte()],
@@ -29,6 +45,11 @@ export default defineConfig({
     __APP_COMMIT__: JSON.stringify(commit),
   },
   clearScreen: false,
+  build: {
+    // CSS は 1 つのまま(分けると読み込む順で重なりの優先が変わりうる)
+    cssCodeSplit: false,
+    rollupOptions: { output: { manualChunks: chunkOf } },
+  },
   server: {
     port: 1420,
     strictPort: true,

@@ -169,6 +169,9 @@ impl Project {
                                 c.id, asset
                             )));
                         }
+                        if let Err(msg) = c.check_audio() {
+                            issues.push(Issue::error(format!("clip {}: {msg}", c.id)));
+                        }
                     }
                     _ => issues.push(Issue::error(format!(
                         "clip {} kind does not match track {}",

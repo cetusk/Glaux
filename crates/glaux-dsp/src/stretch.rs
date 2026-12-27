@@ -384,6 +384,70 @@ pub fn stretch_channels(
     }
 }
 
+/// 読み替えの窓付き sinc の片側の山の数と、表の細かさ(山 1 つあたりの点の数)
+const SINC_ZEROS: usize = 16;
+const SINC_RES: usize = 512;
+
+/// `x` を 1 サンプルごとに `step` ずつ進みながら読み、`out_len` サンプルの波形を作る(速さと音程が一緒に変わる)。
+/// 窓付き sinc で読み、`step` > 1(縮める)ときは折り返さないように帯域を狭める。`x` の外は無音。
+/// オフライン処理(オーディオスレッドでは使わない)
+pub fn resample_step(x: &[f32], step: f64, out_len: usize) -> Vec<f32> {
+    if !(step.is_finite() && step > 0.0) {
+        return vec![0.0; out_len];
+    }
+    let table: Vec<f32> = (0..=SINC_ZEROS * SINC_RES + 1)
+        .map(|i| {
+            let u = i as f64 / SINC_RES as f64;
+            if u == 0.0 {
+                return 1.0;
+            }
+            if u >= SINC_ZEROS as f64 {
+                return 0.0;
+            }
+            let a = std::f64::consts::PI * u;
+            // Blackman 窓(中央で 1、端で 0)
+            let t = std::f64::consts::PI * u / SINC_ZEROS as f64;
+            (a.sin() / a * (0.42 + 0.5 * t.cos() + 0.08 * (2.0 * t).cos())) as f32
+        })
+        .collect();
+    let cut = (1.0 / step).min(1.0);
+    let half = SINC_ZEROS as f64 / cut;
+    let scale = cut * SINC_RES as f64;
+    (0..out_len)
+        .map(|k| {
+            let p = k as f64 * step;
+            let from = (p - half).ceil().max(0.0) as usize;
+            let to = ((p + half).floor() as usize + 1).min(x.len());
+            let mut sum = 0.0f32;
+            for (i, v) in x.iter().enumerate().take(to).skip(from) {
+                let u = (i as f64 - p).abs() * scale;
+                let j = (u as usize).min(table.len() - 2);
+                let f = (u - j as f64) as f32;
+                sum += v * (table[j] + (table[j + 1] - table[j]) * f);
+            }
+            sum * cut as f32
+        })
+        .collect()
+}
+
+/// 音程を `ratio` 倍にして `out_len` サンプルの波形を作る(長さは `src_pos` の写像のまま)。
+/// `src_pos(t)` は出力の位置 `t`(サンプル、小数可)に対応する入力上の位置。
+/// `ratio` 倍の長さに伸縮([`stretch_channels`])してから、`ratio` 倍の速さで読む
+pub fn pitch_shift_channels(
+    channels: &[&[f32]],
+    sample_rate: f32,
+    ratio: f64,
+    out_len: usize,
+    src_pos: impl Fn(f64) -> f64,
+) -> Vec<Vec<f32>> {
+    // 読み替えの窓が終わりの先も読むので、その分だけ長めに作る
+    let len = (out_len as f64 * ratio).ceil() as usize + 2 * SINC_ZEROS * ratio.ceil() as usize;
+    stretch_channels(channels, sample_rate, len, |i| src_pos(i as f64 / ratio))
+        .iter()
+        .map(|x| resample_step(x, ratio, out_len))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +589,40 @@ mod tests {
             assert!((f - 440.0).abs() < 3.0, "音程は変わらない(×{factor}): {f}");
             assert!(rms(body) > 0.3, "音量も保つ(×{factor}): {}", rms(body));
         }
+    }
+
+    #[test]
+    fn pitch_shift_moves_the_pitch_and_keeps_the_length() {
+        let x = sine(440.0, 1.0);
+        for semitones in [-24.0f64, -7.0, 3.0, 12.0, 24.0] {
+            let ratio = 2f64.powf(semitones / 12.0);
+            let y = pitch_shift_channels(&[&x], SR, ratio, x.len(), |t| t).remove(0);
+            assert_eq!(y.len(), x.len());
+            let body = &y[6_000..40_000];
+            let (f, want) = (freq_of(body), 440.0 * ratio as f32);
+            assert!(
+                (f - want).abs() < want * 0.01,
+                "{semitones} 半音: {f} Hz(期待 {want} Hz)"
+            );
+            assert!(
+                (rms(body) - rms(&x)).abs() < 0.06,
+                "音量も保つ({semitones} 半音): {}",
+                rms(body)
+            );
+        }
+    }
+
+    #[test]
+    fn resampling_faster_does_not_alias() {
+        // 15kHz を 2 倍の速さで読むと 30kHz(ナイキストの外)。折り返して 18kHz に出ないこと
+        let y = resample_step(&sine(15_000.0, 0.5), 2.0, 12_000);
+        assert!(rms(&y[200..11_800]) < 1e-3, "{}", rms(&y[200..11_800]));
+        // 等倍はそのまま
+        let x = sine(1_000.0, 0.1);
+        let same = resample_step(&x, 1.0, x.len());
+        assert!(x.iter().zip(&same).all(|(a, b)| (a - b).abs() < 1e-5));
+        // 壊れた速さは無音
+        assert_eq!(resample_step(&x, f64::NAN, 3), vec![0.0; 3]);
     }
 
     #[test]

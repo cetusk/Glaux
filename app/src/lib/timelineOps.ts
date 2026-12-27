@@ -2,7 +2,7 @@
 // 画面の状態に触れないので、Timeline と子のメニューから共通に使う
 import { tr } from "./i18n.svelte";
 import { newClipId, newNoteId } from "./ids";
-import type { Clip, Project } from "./types";
+import type { AudioClip, Clip, Project } from "./types";
 
 /// `tick` の位置のテンポ(BPM)
 export function bpmAt(project: Project, tick: number): number {
@@ -107,6 +107,86 @@ export function followBpm(clip: Clip): number | null {
   return clip.kind === "audio" && clip.stretch?.mode === "follow" ? clip.stretch.original_bpm : null;
 }
 
+// ---- 音声クリップの端の編集(素材の使い始め offset_samples との連動) ----
+
+/// クリップの長さの下限(tick)
+export const MIN_CLIP_TICKS = 240;
+
+/// 曲の頭から `tick` までの秒数(途中のテンポ変更を含む)
+function secondsAt(project: Project, tick: number): number {
+  let sec = 0;
+  let from = 0;
+  let bpm = project.tempo_map[0]?.bpm ?? 120;
+  for (const e of project.tempo_map) {
+    if (e.tick >= tick) break;
+    sec += ((e.tick - from) * 60) / (bpm * project.ppq);
+    from = e.tick;
+    bpm = e.bpm;
+  }
+  return sec + ((tick - from) * 60) / (bpm * project.ppq);
+}
+
+/// 曲の `from`〜`to`(tick)の間に、クリップが素材を読み進めるサンプル数(from > to なら負)。
+/// テンポに追従するクリップは素材の元のテンポで、しないクリップは曲のテンポで秒数が決まる
+export function sourceSamples(project: Project, clip: AudioClip, from: number, to: number): number {
+  const rate = (project.assets[clip.asset] as { sample_rate?: number } | undefined)?.sample_rate ?? 48000;
+  const bpm = followBpm(clip);
+  const secs = bpm !== null ? ((to - from) * 60) / (bpm * project.ppq) : secondsAt(project, to) - secondsAt(project, from);
+  return secs * rate;
+}
+
+/// `lo`〜`hi`(整数)のうち `ok` が真になる最小の値(偽 → 真と 1 度だけ変わるもの。`hi` では真とみなす)
+function firstOk(lo: number, hi: number, ok: (v: number) => boolean): number {
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (ok(mid)) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+/// 端を動かした後の、クリップの置き方
+export interface ClipEdge {
+  start: number;
+  length: number;
+  offset_samples: number;
+}
+
+/// 左端のトリム: 終わりの位置と、残る部分の音の位置を変えずに、始まりを `wantStart` に近づける。
+/// 素材の頭より前へは伸ばせない。逆再生のクリップは素材を終わりから読むので、左端は素材の後ろ側に当たり、使い始めは変わらない
+export function trimLeft(project: Project, clip: AudioClip, wantStart: number): ClipEdge {
+  const end = clip.start + clip.length;
+  const offset = clip.offset_samples ?? 0;
+  const maxStart = end - Math.min(MIN_CLIP_TICKS, clip.length);
+  let start = Math.min(maxStart, Math.max(0, Math.round(wantStart)));
+  if (clip.reverse) return { start, length: end - start, offset_samples: offset };
+  const at = (s: number) => Math.round(offset + sourceSamples(project, clip, clip.start, s));
+  if (start < clip.start) start = firstOk(start, clip.start, (s) => at(s) >= 0);
+  return { start, length: end - start, offset_samples: start === clip.start ? offset : Math.max(0, at(start)) };
+}
+
+/// 右端の長さ変更。逆再生のクリップは右端が素材の頭の側なので、鳴っている音の位置が動かないように使い始めも動かす
+/// (素材の頭より前へは伸ばせない)。それ以外は長さだけが変わる
+export function resizeRight(project: Project, clip: AudioClip, wantLength: number): ClipEdge {
+  const offset = clip.offset_samples ?? 0;
+  let length = Math.max(MIN_CLIP_TICKS, Math.round(wantLength));
+  if (!clip.reverse || length === clip.length) return { start: clip.start, length, offset_samples: offset };
+  const end = clip.start + clip.length;
+  const at = (l: number) => Math.round(offset - sourceSamples(project, clip, end, clip.start + l));
+  // 伸ばせる最大の長さ(使い始めが 0 に届く所)
+  if (length > clip.length) length = Math.max(clip.length, firstOk(clip.length, length + 1, (l) => l > length || at(l) < 0) - 1);
+  return { start: clip.start, length, offset_samples: length === clip.length ? offset : Math.max(0, at(length)) };
+}
+
+/// 音程のずれの表示(+2 / -3 / 0)
+export function semitoneText(semitones: number): string {
+  const v = Math.round(semitones * 100) / 100;
+  return v > 0 ? `+${v}` : `${v}`;
+}
+
+/// 音程をずらせる幅(半音。glaux-core の PITCH_SEMITONES_RANGE と同じ)
+export const PITCH_LIMIT = 24;
+
 /// クリップの右クリックメニューの項目
 export type ClipMenuAction =
   | "split"
@@ -121,6 +201,8 @@ export type ClipMenuAction =
   | "follow-on"
   | "follow-detect"
   | "follow-off"
+  | "normalize"
+  | "reverse"
   | "sep-builtin"
   | "sep-demucs"
   | "match"

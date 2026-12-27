@@ -85,6 +85,7 @@ impl Project {
                     if self.clip_location(&c.id).is_some() {
                         return Err(CoreError::DuplicateId(c.id.to_string()));
                     }
+                    c.check_audio().map_err(CoreError::OutOfRange)?;
                 }
                 let idx = index.unwrap_or(self.tracks.len());
                 check_index(idx, self.tracks.len() + 1)?;
@@ -212,6 +213,7 @@ impl Project {
                     | (TrackKind::Audio, ClipContent::Audio { .. }) => {}
                     _ => return Err(CoreError::ClipKindMismatch),
                 }
+                clip.check_audio().map_err(CoreError::OutOfRange)?;
                 let mut c = clip.clone();
                 if let Some(notes) = c.notes_mut() {
                     sort_notes(notes);
@@ -248,6 +250,7 @@ impl Project {
                         got: clip.id.to_string(),
                     });
                 }
+                clip.check_audio().map_err(CoreError::OutOfRange)?;
                 let (ti, ci) = self
                     .clip_location(id)
                     .ok_or_else(|| CoreError::ClipNotFound(id.clone()))?;
@@ -416,13 +419,16 @@ impl Project {
                     }
                     (
                         ClipContent::Audio {
-                            fade_out_ms: lfo, ..
+                            fade_out_ms: lfo,
+                            offset_samples: left_offset,
+                            ..
                         },
                         ClipContent::Audio {
                             asset,
                             offset_samples,
                             fade_in_ms: rfi,
                             stretch,
+                            reverse,
                             ..
                         },
                     ) => {
@@ -432,13 +438,23 @@ impl Project {
                             .ok_or_else(|| CoreError::AssetNotFound(asset.clone()))?
                             .sample_rate;
                         // テンポ追従中は素材の秒数が tick に比例する
-                        let secs = stretch
-                            .follow_seconds(left_len.0 as f64)
-                            .unwrap_or_else(|| {
-                                self.tempo_map.tick_to_seconds(*at)
-                                    - self.tempo_map.tick_to_seconds(original.start)
-                            });
-                        *offset_samples += (secs * sr as f64).round() as u64;
+                        let frames = |from: Tick, to: Tick| -> u64 {
+                            let secs =
+                                stretch
+                                    .follow_seconds((to - from).0 as f64)
+                                    .unwrap_or_else(|| {
+                                        self.tempo_map.tick_to_seconds(to)
+                                            - self.tempo_map.tick_to_seconds(from)
+                                    });
+                            (secs * sr as f64).round() as u64
+                        };
+                        if *reverse {
+                            // 逆再生は素材の後ろから読む: 前半が素材の後ろ側、後半が前側(offset のまま)
+                            *left_offset = left_offset.saturating_add(frames(*at, original.end()));
+                        } else {
+                            *offset_samples =
+                                offset_samples.saturating_add(frames(original.start, *at));
+                        }
                         *lfo = 0.0;
                         *rfi = 0.0;
                     }

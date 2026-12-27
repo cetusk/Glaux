@@ -55,6 +55,50 @@ impl Span {
         let from = from.min(n);
         from..to.min(n).max(from)
     }
+
+    /// `buckets` 個のうち、素材のある所(`len` フレーム)が占める数。クリップが素材の終わりより長いとき、
+    /// 波形を引き伸ばさず後ろを無音にするため
+    fn filled(self, len: usize, sr: f64, buckets: usize) -> usize {
+        let Span::From { secs, .. } = self else {
+            return buckets;
+        };
+        let want = secs * sr;
+        // 長さの丸め(1 フレーム未満〜数フレーム)では分けない
+        if len == 0 || want <= len as f64 + 2.0 {
+            return buckets;
+        }
+        ((len as f64 / want * buckets as f64).round() as usize).clamp(1, buckets)
+    }
+}
+
+/// 波形の見せ方(クリップの設定)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Shape {
+    /// 音量(dB)。掛けた後の大きさにする(1.0 を超えてもそのまま返す)
+    pub gain_db: f32,
+    /// 逆再生。左右を裏返す
+    pub reverse: bool,
+    /// 音程のずらし(半音)。長さは変わらないので絵の形には効かないが、設定が違えば別のものとして覚える
+    pub pitch_semitones: f32,
+}
+
+impl Shape {
+    fn key(self) -> (u32, bool, u32) {
+        (
+            self.gain_db.to_bits(),
+            self.reverse,
+            self.pitch_semitones.to_bits(),
+        )
+    }
+
+    fn apply(self, peaks: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let gain = 10f32.powf(self.gain_db / 20.0);
+        let mut out: Vec<(f32, f32)> = peaks.iter().map(|(a, b)| (a * gain, b * gain)).collect();
+        if self.reverse {
+            out.reverse();
+        }
+        out
+    }
 }
 
 /// 求めた波形の絵
@@ -73,6 +117,8 @@ struct Key {
     size: u64,
     modified: Option<SystemTime>,
     span: (u8, u64, u64),
+    /// 音量・逆再生・音程のずらし
+    shape: (u32, bool, u32),
     buckets: usize,
 }
 
@@ -138,21 +184,25 @@ fn asset_path(project: &Project, project_dir: &Path, asset: &AssetId) -> Result<
     Ok(project_dir.join(&meta.path))
 }
 
-/// 素材の `span` を `buckets` 個に分けた最小・最大
+/// 素材の `span` を `buckets` 個に分けた最小・最大(`shape` の音量と向きで)
 pub(crate) fn peaks(
     project: &Project,
     project_dir: &Path,
     asset: &AssetId,
     span: Span,
+    shape: Shape,
     buckets: usize,
 ) -> Result<Arc<Peaks>, String> {
     let path = asset_path(project, project_dir, asset)?;
-    peaks_with(&path, span, buckets, || SampleBank::cached_sample(asset))
+    peaks_with(&path, span, shape, buckets, || {
+        SampleBank::cached_sample(asset)
+    })
 }
 
 fn peaks_with(
     path: &Path,
     span: Span,
+    shape: Shape,
     buckets: usize,
     loaded: impl FnOnce() -> Option<Arc<SampleData>>,
 ) -> Result<Arc<Peaks>, String> {
@@ -162,6 +212,7 @@ fn peaks_with(
         size: m.len(),
         modified: m.modified().ok(),
         span: span.key(),
+        shape: shape.key(),
         buckets,
     });
     if let Some(key) = &key {
@@ -171,13 +222,27 @@ fn peaks_with(
         }
     }
     // 読み込みと計算はロックの外で
-    let data = load(path, loaded)?;
-    let sr = data.sample_rate.max(1.0) as f64;
-    let range = span.frames(data.frames.len(), sr);
-    let out = Arc::new(Peaks {
-        peaks: glaux_engine::wave_peaks(&data.frames[range], buckets),
-        secs: data.frames.len() as f64 / sr,
-    });
+    let out = if shape == Shape::default() {
+        let data = load(path, loaded)?;
+        let sr = data.sample_rate.max(1.0) as f64;
+        let range = span.frames(data.frames.len(), sr);
+        let filled = span.filled(range.len(), sr, buckets);
+        let mut peaks = glaux_engine::wave_peaks(&data.frames[range], filled);
+        if !peaks.is_empty() {
+            peaks.resize(buckets, (0.0, 0.0));
+        }
+        Arc::new(Peaks {
+            peaks,
+            secs: data.frames.len() as f64 / sr,
+        })
+    } else {
+        // 音量・向きは、素のままの絵(これも覚えておく)から作る。設定を変えるたびに素材を読み直さない
+        let plain = peaks_with(path, span, Shape::default(), buckets, loaded)?;
+        Arc::new(Peaks {
+            peaks: shape.apply(&plain.peaks),
+            secs: plain.secs,
+        })
+    };
     if let Some(key) = key {
         CACHE
             .lock()
@@ -211,28 +276,101 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("a.wav");
         write_wav(&wav, 1000, 16384);
-        let first = peaks_with(&wav, Span::All, 10, || None).unwrap();
+        let plain = Shape::default();
+        let first = peaks_with(&wav, Span::All, plain, 10, || None).unwrap();
         assert_eq!(first.peaks.len(), 10);
         assert_eq!(first.secs, 1.0);
-        let again = peaks_with(&wav, Span::All, 10, || panic!("読み直してはいけない")).unwrap();
+        let again = peaks_with(&wav, Span::All, plain, 10, || {
+            panic!("読み直してはいけない")
+        })
+        .unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         // 範囲・細かさが違えば別のもの
-        let part = peaks_with(&wav, Span::Secs(0.0, 0.5), 10, || None).unwrap();
+        let part = peaks_with(&wav, Span::Secs(0.0, 0.5), plain, 10, || None).unwrap();
         assert!(!Arc::ptr_eq(&first, &part));
         // ファイルが変わったら求め直す
         write_wav(&wav, 2000, 8192);
-        let changed = peaks_with(&wav, Span::All, 10, || None).unwrap();
+        let changed = peaks_with(&wav, Span::All, plain, 10, || None).unwrap();
         assert_eq!(changed.secs, 2.0);
+    }
+
+    #[test]
+    fn gain_and_reverse_make_their_own_picture_without_rereading() {
+        // だんだん大きくなる波形(0 → 1)
+        let ramp: Vec<f32> = (0..1000).map(|i| i as f32 / 1000.0).collect();
+        let data = Arc::new(SampleData::mono(ramp, 1000.0));
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("ramp.wav");
+        write_wav(&wav, 1000, 1); // 覚えるにはファイルが要る(中身は渡した波形を使う)
+        let get = |shape| peaks_with(&wav, Span::All, shape, 10, || Some(data.clone())).unwrap();
+        let plain = get(Shape::default());
+        let reversed = get(Shape {
+            reverse: true,
+            ..Default::default()
+        });
+        let mut want = plain.peaks.clone();
+        want.reverse();
+        assert_eq!(reversed.peaks, want, "逆再生は左右が裏返る");
+        // +6.02 dB は 2 倍。1.0 を超えても切らない(画面が警告の色で見せる)
+        let loud = Shape {
+            gain_db: 20.0 * 2f32.log10(),
+            ..Default::default()
+        };
+        assert!((get(loud).peaks[9].1 - plain.peaks[9].1 * 2.0).abs() < 1e-4);
+        assert!(get(loud).peaks[9].1 > 1.5);
+        // 設定ごとに別に覚え、素の絵があれば素材は読まない
+        let pitched = Shape {
+            pitch_semitones: 3.0,
+            ..Default::default()
+        };
+        let p = peaks_with(&wav, Span::All, pitched, 10, || {
+            panic!("読み直してはいけない")
+        })
+        .unwrap();
+        assert!(!Arc::ptr_eq(&p, &plain));
+        assert!(Arc::ptr_eq(&p, &get(pitched)));
+        assert_eq!(p.peaks, plain.peaks);
+    }
+
+    #[test]
+    fn a_span_past_the_end_is_silent_there() {
+        // 1 秒の素材を 2 秒のクリップに: 前半だけに波形、逆再生なら後半だけ
+        let data = Arc::new(SampleData::mono(vec![0.5; 100], 100.0));
+        let span = Span::From {
+            offset: 0,
+            secs: 2.0,
+        };
+        let get = |reverse| {
+            let shape = Shape {
+                reverse,
+                ..Default::default()
+            };
+            peaks_with(Path::new("無い.wav"), span, shape, 8, || {
+                Some(data.clone())
+            })
+            .unwrap()
+            .peaks
+            .iter()
+            .map(|p| p.1 > 0.0)
+            .collect::<Vec<_>>()
+        };
+        let (on, off) = ([true; 4], [false; 4]);
+        assert_eq!(get(false), [on, off].concat());
+        assert_eq!(get(true), [off, on].concat());
     }
 
     #[test]
     fn a_loaded_sample_is_used_without_reading_the_file() {
         // ファイルが無くても、エンジンが持っている波形で描ける
         let data = Arc::new(SampleData::mono(vec![0.25; 100], 100.0));
-        let p = peaks_with(Path::new("無い.wav"), Span::All, 4, || Some(data.clone())).unwrap();
+        let plain = Shape::default();
+        let p = peaks_with(Path::new("無い.wav"), Span::All, plain, 4, || {
+            Some(data.clone())
+        })
+        .unwrap();
         assert_eq!(p.secs, 1.0);
         assert!(p.peaks.iter().all(|(lo, hi)| *lo == 0.25 && *hi == 0.25));
-        assert!(peaks_with(Path::new("無い.wav"), Span::All, 4, || None).is_err());
+        assert!(peaks_with(Path::new("無い.wav"), Span::All, plain, 4, || None).is_err());
     }
 
     #[test]

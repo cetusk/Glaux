@@ -85,6 +85,10 @@ export interface AudioClip {
   asset: string;
   offset_samples?: number;
   gain_db?: number;
+  /** 逆再生: 使う範囲(offset_samples から鳴る長さ分)を、終わりから頭へ鳴らす。省略 = しない */
+  reverse?: boolean;
+  /** 長さを保ったまま音程をずらす量(半音、-24〜24)。省略 = 0 */
+  pitch_semitones?: number;
   /** フェードイン / アウトの長さ(ミリ秒) */
   fade_in_ms?: number;
   fade_out_ms?: number;
