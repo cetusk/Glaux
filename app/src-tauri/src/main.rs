@@ -15,6 +15,7 @@
 
 mod chat;
 mod guard;
+mod latest;
 mod logging;
 mod projects;
 
@@ -48,6 +49,11 @@ struct AppState {
     chat: Arc<ChatManager>,
     /// オーディオデバイスが無い環境では None(再生なしで動作を続ける)
     engine: Option<EngineHandle>,
+    /// 聴き比べの用意の番号(新しい聴き比べ・片付け・曲の切り替えで進む。古い用意の結果は使わない)
+    ab_gen: Arc<latest::Latest>,
+    /// 音色エディタの倍音の測定の番号と、1 つずつ行うためのロック
+    harmonics_gen: Arc<latest::Latest>,
+    harmonics_run: Arc<std::sync::Mutex<()>>,
     /// 遅延の較正中の状態(元の再生位置と、録音先頭からの各拍の時刻)
     calib: std::sync::Mutex<Option<(Tick, Vec<f64>)>>,
 }
@@ -59,6 +65,15 @@ impl AppState {
 }
 
 impl AppState {
+    /// 聴き比べの音を片付け、用意の途中のものも使わないようにする
+    fn clear_ab(&self) {
+        self.ab_gen.cancel(|| {
+            if let Some(engine) = &self.engine {
+                engine.set_ab_clip(None);
+            }
+        });
+    }
+
     fn engine(&self) -> Result<&EngineHandle, String> {
         self.engine.as_ref().ok_or_else(|| {
             t(
@@ -2129,12 +2144,12 @@ async fn set_output_device(
                 .await
                 .map_err(|e| e.to_string())?
         };
-        let (project, _) = state.handle.get_project_shared().await?;
-        let dir = state.project_dir();
+        // 切り替えの後の曲を取る(切り替えの前のレートで作っている最中の曲より古くならないように)
+        let s = state.handle.get_snapshot().await?;
         {
             let engine = engine.clone();
             tokio::task::spawn_blocking(move || {
-                engine.set_project(&project, std::path::Path::new(&dir))
+                engine.set_project_versioned(&s.project, std::path::Path::new(&s.dir), s.stamp)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -2634,9 +2649,12 @@ async fn open_project(
         if let Some(engine) = &state.engine {
             engine.stop();
             engine.clear_loop(); // ループ区間は前のプロジェクトの tick なので持ち越さない
-            engine.set_ab_clip(None); // 聴き比べも前のプロジェクトのもの
         }
+        // 聴き比べも前のプロジェクトのもの(用意の途中のものも使わない)
+        state.clear_ab();
         let (title, version) = state.handle.switch_project(path.clone()).await?;
+        // 切り替えを待つ間に、前の曲で用意し始めたものも
+        state.clear_ab();
         state.chat.switch_project(path.clone());
         *state.project_dir.lock().expect("project_dir lock") = path.clone();
         projects::push_recent(&path, &title);
@@ -2894,7 +2912,8 @@ async fn set_listen(state: State<'_, AppState>, commands: Vec<Value>) -> Result<
 async fn preview_edit(state: State<'_, AppState>, commands: Vec<Value>) -> Result<(), String> {
     guard::catching("preview_edit", async move {
         let engine = state.engine()?.clone();
-        let (mut project, _) = state.handle.get_project().await?;
+        let s = state.handle.get_snapshot().await?;
+        let mut project = Arc::unwrap_or_clone(s.project);
         for (i, value) in commands.into_iter().enumerate() {
             let cmd: Command = serde_json::from_value(value).map_err(|e| {
                 glaux_core::tr!(
@@ -2904,9 +2923,9 @@ async fn preview_edit(state: State<'_, AppState>, commands: Vec<Value>) -> Resul
             })?;
             project.apply(&cmd).map_err(|e| e.to_string())?;
         }
-        let dir = state.project_dir();
+        // 作っている間に新しい曲が反映されていれば捨てられる(確定した編集を、前の曲の試聴で上書きしない)
         tokio::task::spawn_blocking(move || {
-            engine.set_project(&project, std::path::Path::new(&dir))
+            engine.set_preview_project(&project, std::path::Path::new(&s.dir), s.stamp);
         })
         .await
         .map_err(|e| e.to_string())
@@ -3568,6 +3587,43 @@ fn transport_spectrum(state: State<'_, AppState>) -> Result<Value, String> {
 /// 聴き比べる範囲の上限(秒)。音の数だけ書き出すので、長すぎると待たされる
 const AB_MAX_SECS: f64 = 90.0;
 
+/// 聴き比べの音を `make` で用意して、エンジンに置く(B を鳴らす状態にする)。待っている間に新しい聴き比べを
+/// 始めた・片付けた・曲を切り替えたときは、結果(失敗も)を捨てて None を返す
+async fn place_ab<T: Send + 'static>(
+    engine: EngineHandle,
+    gen: Arc<latest::Latest>,
+    ticket: u64,
+    make: impl FnOnce() -> Result<(glaux_engine::ab::AbClip, T), glaux_engine::ExportError>
+        + Send
+        + 'static,
+) -> Result<Option<T>, String> {
+    let made = {
+        let gen = gen.clone();
+        tokio::task::spawn_blocking(move || {
+            // ほかの書き出しを待っている間に古くなったものは、描き出さずにやめる
+            let _job = glaux_engine::budget::heavy();
+            gen.is_current(ticket).then(make)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let (clip, info) = match made {
+        Some(Ok(v)) => v,
+        Some(Err(e)) if gen.is_current(ticket) => {
+            return Err(glaux_core::tr!(
+                "聴き比べを用意できません: {e}",
+                "Can't prepare the comparison: {e}"
+            ))
+        }
+        _ => return Ok(None),
+    };
+    Ok(gen.commit(ticket, || {
+        engine.set_ab_clip(Some(clip));
+        engine.set_ab_side(glaux_engine::ab::AbSide::B);
+        info
+    }))
+}
+
 /// 案(設計データの枝)の聴き比べを用意する: A = 今の曲、B・C … = 今の曲にそれぞれの案の音を当てたもの
 /// (いちばん小さい音量にそろえる。案は 4 つまで)。用意できたら B(最初の案)を鳴らす状態にする
 #[tauri::command]
@@ -3588,6 +3644,7 @@ async fn ab_prepare_proposals(
                 glaux_engine::ab::MAX_TAKES - 1
             ));
         }
+        let ticket = state.ab_gen.begin();
         // 曲は 1 回だけ取り、どの案も同じ曲に当てる(取る合間に曲が変わって、A と B・C の元が食い違わないように)
         let (now, alts) =
             glaux_mcp::plan_view::proposal_projects_many(&state.handle, &plan_ids).await?;
@@ -3600,7 +3657,8 @@ async fn ab_prepare_proposals(
             .tick_to_seconds(Tick(end_tick))
             .min(from + AB_MAX_SECS);
         let end_tick = now.tempo_map.seconds_to_tick(to).0;
-        let (clip, info) = tokio::task::spawn_blocking(move || {
+        let count = alts.len() + 1;
+        let info = place_ab(engine, state.ab_gen.clone(), ticket, move || {
             let dir = std::path::Path::new(&dir);
             let songs: Vec<glaux_core::Project> = std::iter::once(now).chain(alts).collect();
             let banks: Vec<glaux_engine::SampleBank> = songs
@@ -3610,17 +3668,19 @@ async fn ab_prepare_proposals(
             let pairs: Vec<_> = songs.iter().zip(banks.iter()).collect();
             glaux_engine::ab::prepare_many(&pairs, sr, from, to)
         })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| {
-            glaux_core::tr!(
-                "聴き比べを用意できません: {e}",
-                "Can't prepare the comparison: {e}"
-            )
-        })?;
-        engine.set_ab_clip(Some(clip));
-        engine.set_ab_side(glaux_engine::ab::AbSide::B);
-        let mut v = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+        .await?;
+        let mut v = match info {
+            Some(info) => serde_json::to_value(&info).map_err(|e| e.to_string())?,
+            // 使わなかった(エラーではない)。画面は superseded を見て何もしない
+            None => json!({
+                "lufs": vec![Value::Null; count],
+                "gains_db": vec![0.0; count],
+                "from_secs": from,
+                "to_secs": to,
+                "first_diff_secs": vec![Value::Null; count],
+                "superseded": true,
+            }),
+        };
         v["end_tick"] = json!(end_tick);
         v["plan_ids"] = json!(plan_ids);
         Ok(v)
@@ -3754,6 +3814,7 @@ async fn ab_prepare(
         if end_tick <= start_tick {
             return Err(t("聴き比べる範囲がありません", "No range to compare").into());
         }
+        let ticket = state.ab_gen.begin();
         let (before, after, _version, back) = state
             .handle
             .project_at(point)
@@ -3775,23 +3836,27 @@ async fn ab_prepare(
             .tick_to_seconds(Tick(end_tick))
             .min(from + AB_MAX_SECS);
         let end_tick = after.tempo_map.seconds_to_tick(to).0;
-        let (clip, info) = tokio::task::spawn_blocking(move || {
+        let info = place_ab(engine, state.ab_gen.clone(), ticket, move || {
             let dir = std::path::Path::new(&dir);
             let bank_a = glaux_engine::SampleBank::for_offline(&before, dir);
             let bank_b = glaux_engine::SampleBank::for_offline(&after, dir);
             glaux_engine::ab::prepare(&before, &bank_a, &after, &bank_b, sr, from, to)
         })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| {
-            glaux_core::tr!(
-                "聴き比べを用意できません: {e}",
-                "Can't prepare the comparison: {e}"
-            )
-        })?;
-        engine.set_ab_clip(Some(clip));
-        engine.set_ab_side(glaux_engine::ab::AbSide::B);
-        let mut v = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+        .await?;
+        let mut v = match info {
+            Some(info) => serde_json::to_value(&info).map_err(|e| e.to_string())?,
+            // 使わなかった(エラーではない)。画面は superseded を見て何もしない
+            None => json!({
+                "lufs_a": null,
+                "lufs_b": null,
+                "gain_a_db": 0.0,
+                "gain_b_db": 0.0,
+                "from_secs": from,
+                "to_secs": to,
+                "first_diff_secs": null,
+                "superseded": true,
+            }),
+        };
         v["edits_compared"] = json!(back);
         v["end_tick"] = json!(end_tick);
         Ok(v)
@@ -3814,7 +3879,8 @@ fn ab_set_side(state: State<'_, AppState>, side: String) -> Result<(), String> {
 /// 聴き比べを終える(用意した音を片付け、ふつうの再生に戻す)
 #[tauri::command]
 fn ab_clear(state: State<'_, AppState>) -> Result<(), String> {
-    state.engine()?.set_ab_clip(None);
+    state.engine()?;
+    state.clear_ab();
     Ok(())
 }
 
@@ -3993,8 +4059,21 @@ async fn render_note_harmonics(
                 0.0
             }
         });
+        // つまみを動かしている間に何度も来るので、1 つずつ行い、待っている間に古くなったものはやめる
+        let (gen, run) = (state.harmonics_gen.clone(), state.harmonics_run.clone());
+        let ticket = gen.begin();
         tauri::async_runtime::spawn_blocking(move || {
             const RATE: f64 = 48_000.0;
+            let _run = run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !gen.is_current(ticket) {
+                return Err(t(
+                    "新しい測定に置き換わりました",
+                    "Replaced by a newer measurement",
+                )
+                .to_owned());
+            }
             let dir = std::path::Path::new(&dir);
             let bank = glaux_engine::SampleBank::for_offline(&project, dir);
             let longest = times.iter().cloned().fold(0.0f64, f64::max);
@@ -4626,6 +4705,9 @@ fn main() -> Result<()> {
         }),
         chat: Arc::new(ChatManager::new(mcp_url, project_dir.clone())),
         engine: engine.clone(),
+        ab_gen: Arc::default(),
+        harmonics_gen: Arc::default(),
+        harmonics_run: Arc::default(),
         calib: std::sync::Mutex::new(None),
     };
     // チャットの AI のモデル名(履歴の作者名)を MCP サーバーと共有する
@@ -4728,23 +4810,22 @@ fn main() -> Result<()> {
             if let Some(engine) = engine.clone() {
                 let session = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    // プロジェクト移動・切り替えに追従するため dir は毎回引く
-                    let sync = |project: Arc<glaux_core::Project>, dir: String| {
-                        let engine = engine.clone();
+                    // プロジェクト移動・切り替えに追従するため、曲とフォルダは毎回(同じ瞬間のものを)引く
+                    let sync = || {
+                        let (engine, session) = (engine.clone(), session.clone());
                         async move {
+                            let Ok(s) = session.get_snapshot().await else {
+                                return;
+                            };
                             tauri::async_runtime::spawn_blocking(move || {
-                                engine.set_project(&project, std::path::Path::new(&dir));
+                                let dir = std::path::Path::new(&s.dir);
+                                engine.set_project_versioned(&s.project, dir, s.stamp);
                             })
                             .await
                             .ok();
                         }
                     };
-                    if let (Ok((project, _)), Ok(dir)) = (
-                        session.get_project_shared().await,
-                        session.project_dir().await,
-                    ) {
-                        sync(project, dir).await;
-                    }
+                    sync().await;
                     let mut rx = session.subscribe();
                     loop {
                         use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -4764,24 +4845,14 @@ fn main() -> Result<()> {
                                 if !changed {
                                     continue;
                                 }
-                                if let (Ok((project, _)), Ok(dir)) = (
-                                    session.get_project_shared().await,
-                                    session.project_dir().await,
-                                ) {
-                                    sync(project, dir).await;
-                                }
+                                sync().await;
                             }
                             Err(RecvError::Lagged(_)) => {
                                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                                 while matches!(rx.try_recv(), Ok(_) | Err(TryRecvError::Lagged(_)))
                                 {
                                 }
-                                if let (Ok((project, _)), Ok(dir)) = (
-                                    session.get_project_shared().await,
-                                    session.project_dir().await,
-                                ) {
-                                    sync(project, dir).await;
-                                }
+                                sync().await;
                             }
                             Err(RecvError::Closed) => break,
                         }

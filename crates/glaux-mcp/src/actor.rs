@@ -301,9 +301,20 @@ fn overlaid_project(
     out
 }
 
+/// ある時点の曲(読み取り用)と、その置き場所・新しさ。すべて同じ瞬間のもの
+#[derive(Clone)]
+pub struct ProjectSnapshot {
+    pub project: std::sync::Arc<Project>,
+    pub project_version: usize,
+    /// 曲のフォルダ
+    pub dir: String,
+    /// 新しさ(曲を切り替えても戻らない)。エンジンへ渡すときの追い越し防止に使う
+    pub stamp: glaux_engine::ProjectStamp,
+}
+
 pub enum Request {
     GetProject {
-        reply: oneshot::Sender<(std::sync::Arc<Project>, usize)>,
+        reply: oneshot::Sender<ProjectSnapshot>,
     },
     /// テスト用: 処理中に panic させる(アクターが止まらずに復帰することの確認)
     #[cfg(test)]
@@ -506,6 +517,12 @@ impl SessionHandle {
 
     /// 今のプロジェクト(読み取り用。変更のたびに 1 回だけ作られた複製を共有する)
     pub async fn get_project_shared(&self) -> Result<(std::sync::Arc<Project>, usize), String> {
+        let s = self.get_snapshot().await?;
+        Ok((s.project, s.project_version))
+    }
+
+    /// 今のプロジェクトと、その置き場所・新しさ(再生エンジンへ渡す用)
+    pub async fn get_snapshot(&self) -> Result<ProjectSnapshot, String> {
         self.request(|reply| Request::GetProject { reply }).await
     }
 
@@ -897,7 +914,7 @@ fn actor_loop(
                 overlaid_project(&store, &session, plans.as_ref(), &mut overlay_cache)
             }));
             match out {
-                Ok(out) => drop(reply.send((out, version(&session, &store)))),
+                Ok(out) => drop(reply.send(snapshot_of(out, &session, &store))),
                 Err(_) => {
                     tracing::error!("曲の全体を作る途中で panic しました");
                     overlay_cache = None;
@@ -1058,6 +1075,23 @@ fn handle_plan(plans: &mut Option<Plans>, dir: &std::path::Path, req: PlanReques
     }
 }
 
+fn snapshot_of(
+    project: std::sync::Arc<Project>,
+    session: &Session,
+    store: &Store,
+) -> ProjectSnapshot {
+    let project_version = version(session, store);
+    ProjectSnapshot {
+        project,
+        project_version,
+        dir: store.dir().to_string_lossy().into_owned(),
+        stamp: glaux_engine::ProjectStamp {
+            opened: store.open_id(),
+            version: project_version as u64,
+        },
+    }
+}
+
 fn version(session: &Session, store: &Store) -> usize {
     store.revision(session)
 }
@@ -1111,7 +1145,7 @@ fn handle(
     }
     match req {
         Request::GetProject { reply } => {
-            let _ = reply.send((store.snapshot(session), version(session, store)));
+            let _ = reply.send(snapshot_of(store.snapshot(session), session, store));
         }
         #[cfg(test)]
         Request::Panic { reply } => {

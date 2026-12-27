@@ -324,6 +324,7 @@ pub fn analyze_project_with(
     bank: &crate::data::SampleBank,
     master_fx: bool,
 ) -> Result<Analysis, ExportError> {
+    let _job = crate::budget::heavy();
     let target = match track_ids {
         Some(ids) => solo_view(project, ids, master_fx),
         None => project.clone(),
@@ -489,6 +490,7 @@ pub fn compare_projects(
     bank_before: &crate::data::SampleBank,
     bank_after: &crate::data::SampleBank,
 ) -> Result<Comparison, ExportError> {
+    let _job = crate::budget::heavy();
     let render = |p: &Project, bank| -> Result<(Analysis, Vec<f64>), ExportError> {
         let target = match track_ids {
             Some(ids) => solo_view(p, ids, false),
@@ -506,14 +508,9 @@ pub fn compare_projects(
     let ((a0, o0), (a1, o1)) = if plugins(before) || plugins(after) {
         (render(before, bank_before)?, render(after, bank_after)?)
     } else {
-        let (r0, r1) = std::thread::scope(|scope| {
-            let h = scope.spawn(|| render(before, bank_before));
-            let r1 = render(after, bank_after);
-            (
-                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                r1,
-            )
-        });
+        // それぞれの中の描き出し・スペクトルは 1 スレッドになる(入れ子の並列はしない)
+        let (r0, r1) =
+            crate::budget::join(|| render(before, bank_before), || render(after, bank_after));
         (r0?, r1?)
     };
     let r1 = |v: f64| (v * 10.0).round() / 10.0;
@@ -551,6 +548,7 @@ pub fn render_song_for_analysis(
     range: Option<(Tick, Tick)>,
     bank: &crate::data::SampleBank,
 ) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
     let target = match track_ids {
         Some(ids) => solo_view(project, ids, false),
         None => project.clone(),
@@ -563,6 +561,7 @@ pub fn render_song_for_analysis(
 /// 参考曲(48kHz ステレオ)と自分の曲(同じ形。[`render_song_for_analysis`])を比べる。
 /// `before` が参考曲、`after` が自分の曲。音量の差と、音量をそろえたうえでの違い(音色・広がり・ダイナミクス)を分けて返す
 pub fn compare_with_reference(reference: &[f32], song: &[f32]) -> Result<Comparison, ExportError> {
+    let _job = crate::budget::heavy();
     let blank = Project::new("");
     let (a0, p0) = analyze_stereo_with_power(&blank, None, reference)?;
     let (a1, p1) = analyze_stereo_with_power(&blank, None, song)?;
@@ -786,24 +785,8 @@ pub(crate) fn welch_power(mono: &[f32], n: usize) -> Vec<f64> {
         }
         power
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |w| w.get())
-        .clamp(1, 8)
-        .min(windows.div_ceil(16).max(1));
-    let chunk = windows.div_ceil(workers).max(1);
-    let parts: Vec<Vec<f64>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..windows)
-            .step_by(chunk)
-            .map(|lo| {
-                let part = &part;
-                scope.spawn(move || part(lo..(lo + chunk).min(windows)))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    });
+    let parts: Vec<Vec<f64>> =
+        crate::budget::par_ranges(windows, windows.div_ceil(16).clamp(1, 8), part);
     let mut power = vec![0.0f64; n / 2];
     for p in parts {
         for (a, b) in power.iter_mut().zip(p) {
@@ -1202,6 +1185,7 @@ pub fn analyze_mix(
     range: Option<(Tick, Tick)>,
     bank: &crate::data::SampleBank,
 ) -> MixAnalysis {
+    let _job = crate::budget::heavy();
     let rendered = render_tracks_solo(project, range, bank);
     let mut mix = analyze_mix_rendered(project, &rendered);
     // 区間ごとの音量とクレスト(範囲の頭がどこかは描き出した側しか知らないので、ここで)
@@ -1220,12 +1204,13 @@ pub fn analyze_mix(
 
 /// トラックごとにソロで描き出す(48kHz、インターリーブのステレオ。鳴らないトラックは None)。
 /// 互いに独立なので並列にする(CLAP を含むものは、プラグインのインスタンスを作るので 1 つずつ)。
-/// 再生スレッドと競合しないよう、コア数より少し少なくする
+/// 再生スレッドと競合しないよう、係の数は [`crate::budget`] に従う
 pub fn render_tracks_solo(
     project: &Project,
     range: Option<(Tick, Tick)>,
     bank: &crate::data::SampleBank,
 ) -> Vec<Option<Vec<f32>>> {
+    let _job = crate::budget::heavy();
     // 曲の中で聞こえるとおりに単体で(バス・センドの響きとサイドチェインは残し、マスターのエフェクトは外す)
     let solo = |t: &glaux_core::Track| solo_view(project, std::slice::from_ref(&t.id), false);
     let rendered: Vec<Option<Vec<f32>>> = {
@@ -1242,34 +1227,12 @@ pub fn render_tracks_solo(
             .iter()
             .map(|t| !crate::plugins::project_plugins(t).is_empty())
             .collect();
-        let mut out: Vec<Option<Vec<f32>>> = vec![None; n];
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |p| p.get())
-            .saturating_sub(2)
-            .max(1);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let results = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for _ in 0..workers.min(n) {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    if has_plugins[i] || is_bus[i] {
-                        continue;
-                    }
-                    let r = render_for_analysis(&targets[i], range, bank).ok();
-                    results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((i, r));
-                });
+        let mut out: Vec<Option<Vec<f32>>> = crate::budget::par_map(n, usize::MAX, |i| {
+            if has_plugins[i] || is_bus[i] {
+                return None;
             }
+            render_for_analysis(&targets[i], range, bank).ok()
         });
-        for (i, r) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            out[i] = r;
-        }
         for i in (0..n).filter(|&i| has_plugins[i] && !is_bus[i]) {
             out[i] = render_for_analysis(&targets[i], range, bank).ok();
         }

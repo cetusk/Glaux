@@ -11,7 +11,7 @@
 
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use tract_onnx::prelude::*;
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
@@ -114,7 +114,59 @@ fn load_plan(path: &Path) -> TractResult<Plan> {
         .into_runnable()
 }
 
-/// 音の埋め込み(512 次元、長さ 1)。
+/// 同時に動かす推論の数の門。1 回の推論が中間データで数百 MB を使ううえ、呼ぶ側がすでに並列
+/// (プリセットの索引・素材の索引)なので、ここで数を絞る
+struct InferGate {
+    limit: usize,
+    active: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// 門を通っている印。捨てると(推論が panic しても)次を通す
+struct InferPass<'a>(&'a InferGate);
+
+impl InferGate {
+    fn new(limit: usize) -> Self {
+        InferGate {
+            limit: limit.max(1),
+            active: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> InferPass<'_> {
+        let mut n = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n >= self.limit {
+            n = self.freed.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        InferPass(self)
+    }
+}
+
+impl Drop for InferPass<'_> {
+    fn drop(&mut self) {
+        let gate = self.0;
+        *gate.active.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        gate.freed.notify_one();
+    }
+}
+
+/// 同時の推論の上限(コア数から: 使ってよいコアの半分、1〜3)
+fn infer_limit(cores: usize) -> usize {
+    (cores.saturating_sub(2) / 2).clamp(1, 3)
+}
+
+fn infer_gate() -> &'static InferGate {
+    static GATE: OnceLock<InferGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        InferGate::new(infer_limit(
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ))
+    })
+}
+
+/// 音の埋め込み(512 次元、長さ 1)。同時に動く推論の数には上限があり、超えた分は待つ。
 pub fn embed(frames: &[f32], sample_rate: f32) -> Result<Vec<f32>, crate::MlError> {
     let audio = crate::resample(frames, sample_rate, SAMPLE_RATE);
     if audio.is_empty() {
@@ -132,6 +184,7 @@ pub fn embed(frames: &[f32], sample_rate: f32) -> Result<Vec<f32>, crate::MlErro
             .collect()
     };
     let plan = plan()?;
+    let _pass = infer_gate().enter();
     let mut sum = vec![0.0f32; DIM];
     for w in windows {
         let mel = log_mel(&repeat_pad(w));
@@ -368,6 +421,36 @@ pub fn describe(embedding: &[f32], per_category: usize) -> Vec<WordScore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_concurrency_is_bounded() {
+        assert_eq!(
+            [1, 2, 4, 6, 8, 16, 64].map(infer_limit),
+            [1, 1, 1, 2, 3, 3, 3]
+        );
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = InferGate::new(2);
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let _pass = gate.enter();
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(*gate.active.lock().unwrap(), 0);
+        // 途中で panic しても、次を通す
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = gate.enter();
+            panic!("テスト用の panic");
+        }));
+        assert!(r.is_err());
+        assert_eq!(*gate.active.lock().unwrap(), 0);
+    }
 
     #[test]
     fn vocab_is_complete() {

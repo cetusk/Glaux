@@ -115,6 +115,8 @@ pub fn separate_clip_commands(
     // (名前, M, S)
     let stems: Vec<Stem> = match method {
         SeparateMethod::Builtin => {
+            // Demucs(外部のプロセス。数分かかる)の間は許可を持たない
+            let _job = glaux_engine::budget::heavy();
             let mut chans: Vec<&[f32]> = vec![range];
             if let Some(sr) = side_range {
                 chans.push(sr);

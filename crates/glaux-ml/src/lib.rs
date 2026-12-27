@@ -162,10 +162,7 @@ pub fn infer(audio: &[f32]) -> Result<Activations, MlError> {
     };
     // 窓は互いに独立なので並列に推論する(tract は 1 つの推論を 1 スレッドで回す)
     let starts: Vec<usize> = (0..padded.len()).step_by(hop).collect();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let threads = infer_threads();
     let mut note = Vec::new();
     let mut onset = Vec::new();
     for group in starts.chunks(threads) {
@@ -423,6 +420,14 @@ pub fn resample(input: &[f32], from: f32, to: f32) -> Vec<f32> {
         out.push(acc as f32);
     }
     out
+}
+
+/// 窓ごとの推論を並べる数。再生中のオーディオスレッドと画面のためにコアを 2 つ空ける(多くても 8)
+pub(crate) fn infer_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(2)
+        .clamp(1, 8)
 }
 
 #[cfg(test)]

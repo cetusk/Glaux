@@ -1068,23 +1068,19 @@ fn load_parallel(paths: &[PathBuf]) -> Vec<(PathBuf, Result<Loaded, String>)> {
         });
         (p.clone(), r)
     };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
-    if paths.len() < 4 || threads == 1 {
+    if paths.len() < 4 {
         return paths.iter().map(load).collect();
     }
-    let chunk = paths.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = paths
-            .chunks(chunk)
-            .map(|part| s.spawn(move || part.iter().map(load).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+    // 読む途中の panic(壊れたファイル)は、そのファイルだけの失敗にする
+    crate::budget::par_map(paths.len(), 8, |i| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&paths[i]))).unwrap_or_else(
+            |_| {
+                (
+                    paths[i].clone(),
+                    Err("読み込みが途中で止まりました".to_owned()),
+                )
+            },
+        )
     })
 }
 

@@ -23,6 +23,7 @@ rustysynth.workspace = true
 symphonia.workspace = true
 rustfft.workspace = true
 cmaes.workspace = true
+rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

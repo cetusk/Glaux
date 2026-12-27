@@ -2827,9 +2827,10 @@ pub fn bake_sf2(
         .into_values()
         .filter(|(w, n)| w.mip_levels() < *n)
         .collect();
+    // オーディオスレッドと画面のためにコアを 2 つ空ける
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+        .map_or(1, |n| n.get())
+        .saturating_sub(2)
         .clamp(1, 8);
     if todo.len() < 8 || threads == 1 {
         for (w, n) in &todo {

@@ -67,6 +67,7 @@ pub fn transcribe_clip_commands(
         .assets
         .get(asset)
         .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+    let _job = glaux_engine::budget::heavy();
     let mut data = glaux_engine::load_wav_mono(&project_dir.join(&asset_meta.path))?;
     // テンポ追従中の素材は元テンポ一定で tick に対応する(素材の秒 ⇔ tick が比例)
     let tempo = match stretch {
@@ -198,11 +199,6 @@ pub fn clip_peaks(
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
     let gain = 10f32.powf(gain_db / 20.0);
-    let meta = project
-        .assets
-        .get(asset)
-        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let data = glaux_engine::load_wav_mono(&project_dir.join(&meta.path))?;
     // テンポ追従中は素材の秒数が tick に比例する(タイムライン上の見た目と一致)
     let secs = stretch
         .follow_seconds(clip.length.0 as f64)
@@ -210,11 +206,16 @@ pub fn clip_peaks(
             project.tempo_map.tick_to_seconds(clip.start + clip.length)
                 - project.tempo_map.tick_to_seconds(clip.start)
         });
-    let from = (*offset_samples as usize).min(data.frames.len());
-    let to = (from + (secs * data.sample_rate as f64) as usize).min(data.frames.len());
+    let span = crate::peaks::Span::From {
+        offset: *offset_samples,
+        secs,
+    };
+    let found = crate::peaks::peaks(project, project_dir, asset, span, buckets)?;
     // 表示はクリップの音量(自動音量調整を含む)を掛けた後の大きさにする
-    Ok(glaux_engine::wave_peaks(&data.frames[from..to], buckets)
-        .into_iter()
+    // (覚えておくのは掛ける前なので、音量を変えても求め直さない)
+    Ok(found
+        .peaks
+        .iter()
         .map(|(lo, hi)| ((lo * gain).max(-1.0), (hi * gain).min(1.0)))
         .collect())
 }

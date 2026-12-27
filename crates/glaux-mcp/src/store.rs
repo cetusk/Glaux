@@ -56,7 +56,13 @@ pub struct Store {
     /// 版数(`project_version`)。編集・undo・redo のたびに増え、undo でも戻らない
     /// (AI が「自分の把握は古いか」を判断するため)。開いた時点の履歴の件数から始める
     revision: Cell<Option<usize>>,
+    /// 曲を開くたびに増える番号(プロセスの中で戻らない)。版数は曲を切り替えると小さくなりうるので、
+    /// 新しい・古いを決めるときは (この番号, 版数) の組で比べる
+    open_id: u64,
 }
+
+/// [`Store::open_id`] の次の番号
+static NEXT_OPEN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 曲名から、曲のフォルダ名(`.glaux` の前)を作る。曲名そのものは変えず、ファイル名としてだけ整える。
 /// - 空白は `_` に(続く空白・`_` は 1 つに)。Windows で使えない記号(`\ / : * ? " < > |`)と制御文字も `_` に
@@ -168,6 +174,7 @@ pub fn create_project(dir: &Path, title: &str) -> Result<()> {
         writer: None,
         snapshot: RefCell::new(None),
         revision: Cell::new(None),
+        open_id: 0,
     };
     store.save(&Session::new(Project::new(title.trim())))
 }
@@ -195,6 +202,7 @@ pub fn create_project_from(dir: &Path, project: Project) -> Result<()> {
         writer: None,
         snapshot: RefCell::new(None),
         revision: Cell::new(None),
+        open_id: 0,
     };
     // 履歴は空の曲からではなく、この中身から始まる(起点を書かないと、開き直したときに再生できない)
     store.write_start(&project)?;
@@ -226,6 +234,7 @@ impl Store {
             writer: None,
             snapshot: RefCell::new(None),
             revision: Cell::new(None),
+            open_id: NEXT_OPEN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let project_path = store.project_path();
 
@@ -744,6 +753,11 @@ impl Store {
         &self.dir
     }
 
+    /// 曲を開くたびに増える番号([`Self::revision`] と組にして新しさを比べる)
+    pub fn open_id(&self) -> u64 {
+        self.open_id
+    }
+
     fn base_path(&self) -> PathBuf {
         self.dir.join("history.base.json")
     }
@@ -1162,17 +1176,19 @@ fn read_base(text: &str) -> Option<(Project, Option<String>)> {
 }
 
 /// 一時ファイルに書いて確定(fsync)させてから rename する。
-/// 一時ファイル名はプロセスごとに分ける(同じ曲を別プロセスで開いたときに混ざらないように)。
+/// 一時ファイル名は書き込みごとに分ける(同じ曲を別プロセスで開いたときや、同じプロセスの中で
+/// 同じファイルを同時に書いたときに、書きかけが混ざらないように)。
 /// Windows では OneDrive やウイルス対策がファイルを掴んでいて rename が一時的に失敗しがちなので、
 /// 少し待って何度か試す
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut f =
-            fs::File::create(&tmp).with_context(|| format!("書き込み失敗: {}", tmp.display()))?;
-        f.write_all(bytes)
-            .and_then(|_| f.sync_all())
-            .with_context(|| format!("書き込み失敗: {}", tmp.display()))?;
+    let tmp = temp_path(path);
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("書き込み失敗: {}", tmp.display()));
     }
     let mut attempt = 0;
     loop {
@@ -1191,9 +1207,42 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// `path` を書き換えるための一時ファイルの名前(同じフォルダ。PID と連番で、呼ぶたびに違う)
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp{}-{n}", std::process::id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_atomic_writes_never_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        assert_ne!(temp_path(&path), temp_path(&path), "呼ぶたびに違う名前");
+        // 長さの違う中身を同時に書いても、残るのはどれか 1 つの全体
+        std::thread::scope(|s| {
+            for i in 0..8u8 {
+                let path = &path;
+                s.spawn(move || {
+                    // Windows では置き換えが重なると rename が断られることがある(再試行しても
+                    // 駄目ならエラーで返る)。ここで見るのは、中身が混ざらないこと
+                    let _ = write_atomic(path, &vec![i; 1000 * (i as usize + 1)]);
+                });
+            }
+        });
+        let got = fs::read(&path).unwrap();
+        assert_eq!(got.len(), 1000 * (got[0] as usize + 1));
+        assert!(got.iter().all(|b| *b == got[0]));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "一時ファイルを残さない"
+        );
+    }
 
     #[test]
     fn folder_names_are_safe_but_keep_the_title_readable() {

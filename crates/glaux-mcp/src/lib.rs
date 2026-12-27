@@ -27,6 +27,7 @@ pub mod mixcritique;
 pub mod models;
 pub mod musicxml;
 pub mod musicxml_in;
+mod peaks;
 pub mod plan_store;
 pub mod plan_view;
 pub mod plugin_catalog;

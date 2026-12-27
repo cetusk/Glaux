@@ -1730,6 +1730,7 @@ dependencies = [
  "glaux-dsp",
  "hound",
  "midir",
+ "rayon",
  "rustfft",
  "rustysynth",
  "serde",

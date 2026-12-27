@@ -75,6 +75,10 @@
     try {
       const { start, end } = abRange();
       const info = await api.abPrepare(e.id, start, end);
+      if (info.superseded) {
+        releaseAb("history");
+        return;
+      }
       // 範囲は長すぎると切り詰められる(end_tick)。その範囲をループにして頭から鳴らす(聴き終えて黙らないように)
       const stop = info.end_tick && info.end_tick > start ? info.end_tick : end;
       ab = { entry: e, info, side: "b", start, end: stop };

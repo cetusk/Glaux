@@ -266,6 +266,7 @@ pub fn check_mix(
     kick: Option<&TrackId>,
     bass: Option<&TrackId>,
 ) -> Result<MixCheck, crate::export::ExportError> {
+    let _job = crate::budget::heavy();
     let range = range.or_else(|| default_range(project));
     let mix = crate::analyze::analyze_project(project, None, range, bank)?;
     let rendered = crate::analyze::render_tracks_solo(project, range, bank);

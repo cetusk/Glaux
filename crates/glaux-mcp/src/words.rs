@@ -289,6 +289,7 @@ pub fn refine_by_words(
     solo.master.fx_links = None;
     solo.master.volume_db = 0.0;
     let s0 = project.tempo_map.tick_to_seconds(start_tick);
+    let _job = glaux_engine::budget::heavy();
     let bank = glaux_engine::SampleBank::for_offline(&solo, dir);
     let dry = glaux_engine::export::render_project_range(&solo, RATE, &bank, s0, s0 + MAX_SECS)
         .map_err(|e| format!("描き出せません: {e}"))?;

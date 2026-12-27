@@ -696,9 +696,6 @@ pub struct SampleBank {
     pub plugin_slots: HashMap<crate::plugins::PluginOwner, (u32, u64)>,
     /// 畳み込みリバーブの本体の使い回し(複製には渡さない)
     conv: ConvCache,
-    /// 同期のとき、使われなくなったものを捨てるか。書き出し・解析の読み込み([`Self::for_offline`])では
-    /// 捨てない(エンジンが再生中の曲の音源を追い出して読み直しにさせないため)
-    evict: bool,
 }
 
 /// 使われなくなっても残しておく SoundFont の数
@@ -707,6 +704,16 @@ const RECENT_FONTS: usize = 2;
 /// 再生エンジンの bank([`SampleBank::for_offline`] 用。エンジンが終われば無効になる)
 static ENGINE_BANK: std::sync::Mutex<Option<std::sync::Weak<std::sync::Mutex<SampleBank>>>> =
     std::sync::Mutex::new(None);
+
+/// 登録されている再生エンジンの bank(エンジンが無い・終わっていれば None)
+fn engine_bank() -> Option<Arc<std::sync::Mutex<SampleBank>>> {
+    ENGINE_BANK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+}
+
 /// エンジンが無いときの使い回しの bank(プロジェクトフォルダ, bank, 最後に使った時刻)
 #[allow(clippy::type_complexity)]
 static OFFLINE_BANK: std::sync::Mutex<Option<(PathBuf, SampleBank, std::time::Instant)>> =
@@ -751,7 +758,6 @@ impl Default for SampleBank {
             tables: HashMap::new(),
             plugin_slots: HashMap::new(),
             conv: ConvCache::default(),
-            evict: true,
         }
     }
 }
@@ -797,7 +803,7 @@ impl SampleBank {
     }
 
     /// プロジェクトが使っている SFZ の楽器を読み込む(読み込み済み・読めなかったものは読み直さない)
-    fn sync_sfz(&mut self, project: &Project) {
+    fn sync_sfz(&mut self, project: &Project, evict: bool) {
         let used: std::collections::HashSet<(String, std::collections::BTreeMap<u8, u8>)> = project
             .tracks
             .iter()
@@ -809,7 +815,7 @@ impl SampleBank {
                 _ => None,
             })
             .collect();
-        if self.evict {
+        if evict {
             self.sfz.retain(|k, _| used.contains(k));
         }
         for key in used {
@@ -834,7 +840,7 @@ impl SampleBank {
             self.sfz.insert(key, zones);
         }
         // どの楽器からも使われなくなった切り出しを捨てる
-        if self.evict {
+        if evict {
             crate::sfz::retain_used(&mut self.sfz_waves);
         }
     }
@@ -851,6 +857,16 @@ impl SampleBank {
     /// プロジェクトの全アセットと SoundFont プリセットを読み込む
     /// (読み込み済みは再利用、使われなくなったものは破棄)。
     pub fn sync(&mut self, project: &Project, project_dir: &Path) {
+        self.sync_files(project, project_dir, true);
+    }
+
+    /// [`sync`](Self::sync) の、使われなくなったものを捨てない版(読み足すだけ)。書き出し・解析で、
+    /// 元の bank が持っている音源を残したまま足りないものを読むとき用
+    pub fn sync_without_evict(&mut self, project: &Project, project_dir: &Path) {
+        self.sync_files(project, project_dir, false);
+    }
+
+    fn sync_files(&mut self, project: &Project, project_dir: &Path, evict: bool) {
         // まだ読んでいない使う素材を先に並列で読む(sync_with は読み込み済みを飛ばす)
         let used = used_assets(project);
         let missing: Vec<(AssetId, String)> = project
@@ -860,40 +876,23 @@ impl SampleBank {
             .map(|(id, a)| (id.clone(), a.path.clone()))
             .collect();
         if missing.len() >= 2 {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
-            let chunk = missing.len().div_ceil(threads);
-            let loaded: Vec<(AssetId, SampleData)> = std::thread::scope(|s| {
-                let handles: Vec<_> = missing
-                    .chunks(chunk)
-                    .map(|part| {
-                        s.spawn(move || {
-                            part.iter()
-                                .filter_map(|(id, rel)| {
-                                    load_wav(&project_dir.join(rel))
-                                        .ok()
-                                        .map(|d| (id.clone(), d))
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
+            // 読む途中の panic(壊れたファイル)は、そのファイルだけの失敗にする
+            let loaded = crate::budget::par_map(missing.len(), 8, |i| {
+                std::panic::catch_unwind(|| load_wav(&project_dir.join(&missing[i].1)).ok())
+                    .unwrap_or_default()
             });
-            for (id, d) in loaded {
-                self.map.insert(id, Arc::new(d));
+            for ((id, _), d) in missing.into_iter().zip(loaded) {
+                if let Some(d) = d {
+                    self.map.insert(id, Arc::new(d));
+                }
             }
         }
         let sf2_dir = self.sf2_dir.clone();
-        self.sync_with(
+        self.sync_impl(
             project,
             &mut |rel| load_wav(&project_dir.join(rel)),
             &mut |file| crate::sf2::load_font(&sf2_dir.join(file)),
+            evict,
         );
     }
 
@@ -906,10 +905,21 @@ impl SampleBank {
         wav: &mut dyn FnMut(&str) -> Result<SampleData, String>,
         font: &mut dyn FnMut(&str) -> Result<Arc<rustysynth::SoundFont>, String>,
     ) {
+        self.sync_impl(project, wav, font, true);
+    }
+
+    /// 同期の本体。`evict` は、使われなくなったものを捨てるか
+    fn sync_impl(
+        &mut self,
+        project: &Project,
+        wav: &mut dyn FnMut(&str) -> Result<SampleData, String>,
+        font: &mut dyn FnMut(&str) -> Result<Arc<rustysynth::SoundFont>, String>,
+        evict: bool,
+    ) {
         // 使われている素材だけを読む(消したクリップの録音・分離の stems なども assets には残るため。
         // undo で戻せば、その時に読み込む)
         let used = used_assets(project);
-        if self.evict {
+        if evict {
             self.map
                 .retain(|id, _| project.assets.contains_key(id) && used.contains(id));
         }
@@ -928,7 +938,7 @@ impl SampleBank {
         }
 
         // テンポ追従クリップ: 条件(テンポ・位置・長さ・元テンポ等)が変わったものだけ伸縮し直す。
-        // クリップごとの伸縮は互いに独立なので並列に(最大 8 スレッド)
+        // クリップごとの伸縮は互いに独立なので並列に(最大 8 スレッド。数は crate::budget に従う)
         let mut used_clips = std::collections::HashSet::new();
         let mut todo: Vec<(&glaux_core::Clip, u64, &SampleData)> = Vec::new();
         for clip in project.tracks.iter().flat_map(|t| t.clips.iter()) {
@@ -947,44 +957,27 @@ impl SampleBank {
             };
             todo.push((clip, key, src));
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, 8);
-        let mut done: Vec<(glaux_core::ClipId, u64, SampleData)> = Vec::new();
-        for group in todo.chunks(workers) {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = group
-                    .iter()
-                    .map(|&(clip, key, src)| {
-                        scope.spawn(move || {
-                            let ClipContent::Audio {
-                                offset_samples,
-                                stretch,
-                                ..
-                            } = &clip.content
-                            else {
-                                return None;
-                            };
-                            let data = render_follow(project, clip, src, *offset_samples, stretch);
-                            Some((clip.id.clone(), key, data))
-                        })
-                    })
-                    .collect();
-                for h in handles {
-                    if let Some(r) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)) {
-                        done.push(r);
-                    }
-                }
-            });
-        }
-        for (id, key, data) in done {
+        let done = crate::budget::par_map(todo.len(), 8, |i| {
+            let (clip, key, src) = todo[i];
+            let ClipContent::Audio {
+                offset_samples,
+                stretch,
+                ..
+            } = &clip.content
+            else {
+                return None;
+            };
+            let data = render_follow(project, clip, src, *offset_samples, stretch);
+            Some((clip.id.clone(), key, data))
+        });
+        for (id, key, data) in done.into_iter().flatten() {
             self.stretched.insert(id, (key, Arc::new(data)));
         }
-        if self.evict {
+        if evict {
             self.stretched.retain(|id, _| used_clips.contains(id));
         }
-        self.sync_sampler_stretch(project);
-        self.sync_tables(project);
+        self.sync_sampler_stretch(project, evict);
+        self.sync_tables(project, evict);
 
         // SoundFont: プロジェクトが参照しているプリセットのゾーンを構築
         let mut used: std::collections::HashSet<(String, u16, u16)> =
@@ -1005,10 +998,10 @@ impl SampleBank {
                 }
             }
         }
-        if self.evict {
+        if evict {
             self.multis.retain(|k, _| used.contains(k));
         }
-        if self.evict {
+        if evict {
             let used_fonts: std::collections::HashSet<&String> =
                 used.iter().map(|(f, _, _)| f).collect();
             let recent = &mut self.recent_fonts;
@@ -1064,12 +1057,12 @@ impl SampleBank {
                 }
             }
         }
-        self.sync_sfz(project);
+        self.sync_sfz(project, evict);
     }
 
     /// テンポ追従するサンプラー(orig_bpm > 0)の波形を、曲の頭のテンポに合わせて伸縮しておく
     /// (音程は保つ。素材に合わせて WSOLA かフェーズボコーダ)。テンポが同じものは伸縮しない
-    fn sync_sampler_stretch(&mut self, project: &Project) {
+    fn sync_sampler_stretch(&mut self, project: &Project, evict: bool) {
         let song = project.tempo_map.bpm_at(glaux_core::Tick(0));
         let mut used = std::collections::HashSet::new();
         for d in project
@@ -1105,13 +1098,13 @@ impl SampleBank {
             self.sampler_stretched
                 .insert(key, (song.to_bits(), Arc::new(data)));
         }
-        if self.evict {
+        if evict {
             self.sampler_stretched.retain(|k, _| used.contains(k));
         }
     }
 
     /// 音声から作ったウェーブテーブルを用意する(素材の波形 = 1 周期 2048 点の並び。読めないものは飛ばす)
-    fn sync_tables(&mut self, project: &Project) {
+    fn sync_tables(&mut self, project: &Project, evict: bool) {
         let mut used = std::collections::HashSet::new();
         for d in project
             .tracks
@@ -1137,7 +1130,7 @@ impl SampleBank {
                 ),
             }
         }
-        if self.evict {
+        if evict {
             self.tables.retain(|k, _| used.contains(k));
         }
     }
@@ -1167,19 +1160,14 @@ impl SampleBank {
     /// (SoundFont のパースだけで約 0.3 秒、メモリも再生用と二重になる)ので使い回す:
     /// 再生エンジンがあればその bank を、無ければ(stdio の MCP サーバー)プロジェクトごとの
     /// 使い回しの bank を、差分だけ読み込んで([`Self::sync`])複製して返す(複製は Arc の参照だけ)。
+    ///
+    /// エンジンの bank のロックは、複製と読み足した分を戻す間しか持たない。読み込みの間も持つと、
+    /// 書き出し・解析の準備の間、編集の反映(エンジンの同期)が止まるため。
     pub fn for_offline(project: &Project, project_dir: &Path) -> SampleBank {
-        let engine = ENGINE_BANK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        if let Some(bank) = engine {
-            let mut bank = bank.lock().unwrap_or_else(|e| e.into_inner());
-            // 読み足すだけにする(再生中の曲の音源を捨てさせない。次のエンジンの同期で片付く)
-            bank.evict = false;
-            bank.sync(project, project_dir);
-            bank.evict = true;
-            return bank.clone();
+        if let Some(bank) = engine_bank() {
+            return Self::offline_from_engine(&bank, |b| {
+                b.sync_without_evict(project, project_dir)
+            });
         }
         watch_offline_bank();
         let mut cache = OFFLINE_BANK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1201,6 +1189,64 @@ impl SampleBank {
                 bank
             }
         }
+    }
+
+    /// エンジンの bank を複製し、ロックの外で `load`(足りないものの読み込み)をして、読んだ分だけを戻す
+    fn offline_from_engine(
+        engine: &std::sync::Mutex<SampleBank>,
+        load: impl FnOnce(&mut SampleBank),
+    ) -> SampleBank {
+        let mut bank = engine.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        load(&mut bank);
+        engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge_missing(&bank);
+        bank
+    }
+
+    /// `other` だけが持つ読み込み済みのものを足す(参照を写すだけで、読み込みも解放もしない。
+    /// すでに持っているものは変えない)。次の [`sync`](Self::sync) で、使わないものは片付く
+    fn merge_missing(&mut self, other: &SampleBank) {
+        fn add<K: Clone + Eq + std::hash::Hash, V: Clone>(
+            to: &mut HashMap<K, V>,
+            from: &HashMap<K, V>,
+        ) {
+            for (k, v) in from {
+                if !to.contains_key(k) {
+                    to.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        add(&mut self.map, &other.map);
+        add(&mut self.fonts, &other.fonts);
+        add(&mut self.multis, &other.multis);
+        for (font, waves) in &other.waves {
+            add(self.waves.entry(font.clone()).or_default(), waves);
+        }
+        for (k, zones) in &other.sfz {
+            // 読めなかった印は写さない(読めたものは、こちらの「読めなかった」を置き換える)
+            if zones.is_ok() && !matches!(self.sfz.get(k), Some(Ok(_))) {
+                self.sfz.insert(k.clone(), zones.clone());
+            }
+        }
+        add(&mut self.sfz_waves, &other.sfz_waves);
+        add(&mut self.stretched, &other.stretched);
+        add(&mut self.sampler_stretched, &other.sampler_stretched);
+        add(&mut self.tables, &other.tables);
+    }
+
+    /// 再生エンジンが読み込み済みの素材の波形(エンジンが無い・まだ読んでいなければ None)。
+    /// ファイルは読まない。画面の波形の表示などで、WAV をデコードし直さないため
+    pub fn cached_sample(asset: &AssetId) -> Option<Arc<SampleData>> {
+        let bank = engine_bank()?;
+        // エンジンが読み込みの最中(ロック中)なら待たない(呼ぶ側はファイルから読む)
+        let bank = match bank.try_lock() {
+            Ok(b) => b,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        bank.get(asset).cloned()
     }
 
     /// 使い捨て(オフラインレンダ・解析用)に全アセットを読み込む。
@@ -4516,6 +4562,58 @@ mod tests {
         ));
         project.tracks.push(track);
         project
+    }
+
+    #[test]
+    fn offline_loading_keeps_the_engine_bank_unlocked_and_evicts_nothing() {
+        use glaux_core::{Asset, AssetId};
+        let tmp = tempfile::tempdir().unwrap();
+        // エンジンは曲 A を持っている。書き出すのは、別の素材を使う曲 B
+        let a = audio_clip_project(tmp.path(), 0, 1920);
+        let id_a = a.assets.keys().next().unwrap().clone();
+        let id_b = AssetId::from_sha256_hex("beef").unwrap();
+        let mut b = a.clone();
+        let asset: Asset = b.assets.remove(&id_a).unwrap();
+        b.assets.insert(id_b.clone(), asset);
+        if let ClipContent::Audio { asset, .. } = &mut b.tracks[0].clips[0].content {
+            *asset = id_b.clone();
+        }
+        let engine = std::sync::Mutex::new(SampleBank::load(&a, tmp.path()));
+        let playing = engine.lock().unwrap().get(&id_a).unwrap().clone();
+
+        let got = SampleBank::offline_from_engine(&engine, |bank| {
+            assert!(engine.try_lock().is_ok(), "読み込みの間はロックを持たない");
+            bank.sync_without_evict(&b, tmp.path());
+        });
+        assert!(got.get(&id_b).is_some(), "足りないものを読む");
+        let mut e = engine.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(e.get(&id_a).unwrap(), &playing),
+            "再生中の曲の音源を追い出さない・入れ替えない"
+        );
+        assert!(
+            Arc::ptr_eq(e.get(&id_b).unwrap(), got.get(&id_b).unwrap()),
+            "読んだ分は次から使い回す(二重に持たない)"
+        );
+        // エンジン自身の同期では、使わないものが片付く
+        e.sync(&a, tmp.path());
+        assert!(e.get(&id_a).is_some() && e.get(&id_b).is_none());
+    }
+
+    #[test]
+    fn merging_never_replaces_what_the_engine_loaded_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = audio_clip_project(tmp.path(), 0, 1920);
+        let id = p.assets.keys().next().unwrap().clone();
+        let engine = std::sync::Mutex::new(SampleBank::default());
+        let got = SampleBank::offline_from_engine(&engine, |bank| {
+            bank.sync_without_evict(&p, tmp.path());
+            // 読んでいる間に、エンジンも同じ素材を読んだ
+            engine.lock().unwrap().sync(&p, tmp.path());
+        });
+        let e = engine.lock().unwrap();
+        assert!(!Arc::ptr_eq(e.get(&id).unwrap(), got.get(&id).unwrap()));
+        assert_eq!(e.map.len(), 1);
     }
 
     #[test]

@@ -118,11 +118,7 @@ pub fn auto_slice_points(
     end: f64,
     max: usize,
 ) -> Result<Vec<f64>, String> {
-    let meta = project
-        .assets
-        .get(asset)
-        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let data = glaux_engine::load_wav_mono(&project_dir.join(&meta.path))?;
+    let data = crate::peaks::sample(project, project_dir, asset)?;
     let n = data.frames.len();
     if n == 0 {
         return Ok(vec![]);
@@ -154,24 +150,12 @@ pub fn asset_peaks(
     buckets: usize,
     range: Option<(f64, f64)>,
 ) -> Result<(Vec<(f32, f32)>, f64), String> {
-    let meta = project
-        .assets
-        .get(asset)
-        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let data = glaux_engine::load_wav_mono(&project_dir.join(&meta.path))?;
-    let sr = data.sample_rate.max(1.0) as f64;
-    let secs = data.frames.len() as f64 / sr;
-    let (from, to) = match range {
-        Some((a, b)) => (
-            ((a.max(0.0) * sr) as usize).min(data.frames.len()),
-            ((b.max(0.0) * sr) as usize).min(data.frames.len()),
-        ),
-        None => (0, data.frames.len()),
+    let span = match range {
+        Some((a, b)) => crate::peaks::Span::Secs(a, b),
+        None => crate::peaks::Span::All,
     };
-    Ok((
-        glaux_engine::wave_peaks(&data.frames[from..to.max(from)], buckets),
-        secs,
-    ))
+    let found = crate::peaks::peaks(project, project_dir, asset, span, buckets)?;
+    Ok((found.peaks.clone(), found.secs))
 }
 
 /// 音声ファイルをウェーブテーブル(1 周期 2048 点 × N 枚を並べた浮動小数のモノラル WAV)にして

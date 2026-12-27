@@ -59,25 +59,13 @@ pub fn hpss_channels(channels: &[&[f32]]) -> Vec<HpssResult> {
     let padded_len = len + 2 * pad + N_FFT;
     let n_frames = (len + 2 * pad) / HOP + 1;
 
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(n_frames.div_ceil(256).max(1));
-    let chunk = n_frames.div_ceil(workers).max(1);
-    let parts: Vec<(usize, Vec<Split>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..n_frames)
-            .step_by(chunk)
-            .map(|lo| {
-                let window = &window;
-                let hi = (lo + chunk).min(n_frames);
-                scope.spawn(move || (lo, hpss_frames(channels, window, lo, hi, n_frames)))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    });
+    let parts: Vec<(usize, Vec<Split>)> =
+        crate::budget::par_ranges(n_frames, n_frames.div_ceil(256).clamp(1, 8), |r| {
+            (
+                r.start,
+                hpss_frames(channels, &window, r.start, r.end, n_frames),
+            )
+        });
     let mut outs: Vec<(Vec<f32>, Vec<f32>)> = channels
         .iter()
         .map(|_| (vec![0.0f32; padded_len], vec![0.0f32; padded_len]))

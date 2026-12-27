@@ -370,10 +370,7 @@ fn logits(mel: &[[f32; N_MELS]]) -> Result<(Vec<f32>, Vec<f32>), crate::MlError>
         };
         Ok((start, view(0)?, view(1)?))
     };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let threads = crate::infer_threads();
     let mut results = Vec::with_capacity(starts.len());
     for group in starts.chunks(threads) {
         let part: Vec<_> = std::thread::scope(|sc| {

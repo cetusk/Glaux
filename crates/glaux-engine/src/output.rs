@@ -22,6 +22,14 @@ pub enum EngineError {
     Stream(String),
 }
 
+/// 曲の新しさ。`opened` は曲を開くたびに、`version` は編集のたびに増える。版数は曲を切り替えると
+/// 小さくなりうるので、(開いた番号, 版数) の順で比べる
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProjectStamp {
+    pub opened: u64,
+    pub version: u64,
+}
+
 /// UI(Tauri)側から再生を操作するハンドル。クローン可能・Send + Sync。
 #[derive(Clone)]
 /// ロックは毒化しても中身を取り出して使い続ける(どこかで 1 回落ちた後、以後の操作がすべて落ちないように)
@@ -51,6 +59,14 @@ pub struct EngineHandle {
     loop_ticks: Arc<Mutex<Option<(Tick, Tick)>>>,
     /// 差し替えた旧データの解放をオーディオスレッドで起こさないための退避場所
     graveyard: Arc<Mutex<Vec<Arc<PlaybackData>>>>,
+    /// 同じく、片付けた聴き比べの音(数分ぶんの波形を持つことがある)
+    ab_graveyard: Arc<Mutex<Vec<Arc<crate::ab::AbClip>>>>,
+    /// 曲の差し替えの順番待ち(作り始めから差し替えの終わりまで持つ)と、反映済みの曲の新しさ。
+    /// 作る時間は曲ごとに違うので、これが無いと古い曲が後から上書きしうる
+    order: Arc<Mutex<Option<ProjectStamp>>>,
+    /// 再生データ・テンポ・トラックの並び・ループ位置をひとまとまりで書き換えるための短いロック
+    /// (取る順は order → update → それぞれの中身)
+    update: Arc<Mutex<()>>,
     /// ノートの展開結果(ミキサーの操作などでは作り直さない)
     notes: Arc<Mutex<crate::data::NoteCache>>,
     /// デコード済みサンプルのキャッシュ(サンプラー音源用)
@@ -110,14 +126,125 @@ pub struct RecordOutcome {
     pub offset_samples: u64,
 }
 
+/// 退避した旧データのうち、ここだけが持っている(= オーディオスレッドがもう使っていない)ものを解放する。
+/// 差し替えた後のデータは ArcSwap から外れているので、参照が 1 から増えることはない。
+/// ほかのスレッドが触っている最中なら何もしない(次の機会に回す)。解放そのものはロックの外で行う
+fn reclaim<T>(graveyard: &Mutex<Vec<Arc<T>>>) {
+    let mut g = match graveyard.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if g.is_empty() {
+        return;
+    }
+    let (in_use, unused): (Vec<_>, Vec<_>) = g.drain(..).partition(|d| Arc::strong_count(d) > 1);
+    *g = in_use;
+    drop(g);
+    drop(unused);
+}
+
 impl EngineHandle {
+    /// 開いた出力(または試験用の共有データ)からハンドルを組み立てる
+    fn assemble(
+        shared: Arc<Shared>,
+        sample_rate: f64,
+        output_name: String,
+        buffer: BufferInfo,
+        ctl: mpsc::Sender<Ctl>,
+    ) -> Self {
+        let plugins = Arc::new(crate::plugins::PluginManager::start(
+            shared.plugin_slots.clone(),
+        ));
+        EngineHandle {
+            shared,
+            sample_rate: Arc::new(AtomicU64::new(sample_rate.to_bits())),
+            ctl,
+            output_name: Arc::new(Mutex::new(output_name)),
+            buffer: Arc::new(Mutex::new(buffer)),
+            meter: Arc::new(Mutex::new(crate::monitor::Meter::default())),
+            input_device: Arc::new(Mutex::new(None)),
+            monitor: Arc::new(Mutex::new(None)),
+            listen_on: Arc::new(AtomicBool::new(false)),
+            listen_keep: Arc::new(Mutex::new(Vec::new())),
+            tempo: Arc::new(Mutex::new(TempoMap::default())),
+            loop_ticks: Arc::new(Mutex::new(None)),
+            graveyard: Arc::new(Mutex::new(Vec::new())),
+            ab_graveyard: Arc::new(Mutex::new(Vec::new())),
+            order: Arc::new(Mutex::new(None)),
+            update: Arc::new(Mutex::new(())),
+            notes: Arc::new(Mutex::new(Default::default())),
+            bank: Arc::new(Mutex::new(SampleBank::default())),
+            recording: Arc::new(Mutex::new(None)),
+            midi: Arc::new(Mutex::new(None)),
+            midi_take: Arc::new(Mutex::new(None)),
+            midi_rec: Arc::new(Mutex::new(None)),
+            midi_seen: Arc::new(AtomicU64::new(0)),
+            live_target: Arc::new(Mutex::new(None)),
+            track_order: Arc::new(Mutex::new(Vec::new())),
+            plugins,
+        }
+    }
+
     pub fn sample_rate(&self) -> f64 {
         f64::from_bits(self.sample_rate.load(Ordering::Acquire))
     }
 
     /// プロジェクトから再生データを構築して差し替える(UI スレッドで呼ぶ)。
     /// `project_dir` はサンプラー音源の WAV 解決に使う。
+    ///
+    /// 呼んだ順に必ず反映する。複数のスレッドから曲を送るときは、古い曲で上書きしないよう
+    /// [`set_project_versioned`](Self::set_project_versioned) を使う。
     pub fn set_project(&self, project: &Project, project_dir: &std::path::Path) {
+        let _order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.replace_project(project, project_dir);
+    }
+
+    /// 確定した曲を反映する。反映済みの曲より古ければ捨てて false を返す
+    /// (同じ版は反映し直す。出力デバイスを替えたときの作り直しと、試し聴きから元の曲へ戻すため)
+    pub fn set_project_versioned(
+        &self,
+        project: &Project,
+        project_dir: &std::path::Path,
+        stamp: ProjectStamp,
+    ) -> bool {
+        let mut applied = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if applied.is_some_and(|a| stamp < a) {
+            return false;
+        }
+        self.replace_project(project, project_dir);
+        *applied = Some(stamp);
+        true
+    }
+
+    /// 確定前の試し(つまみを動かしている間など)を反映する。`base` は元にした曲の新しさで、
+    /// それより新しい曲がもう反映されていれば捨てて false を返す
+    pub fn set_preview_project(
+        &self,
+        project: &Project,
+        project_dir: &std::path::Path,
+        base: ProjectStamp,
+    ) -> bool {
+        // 反映済みの新しさは進めない(同じ版の確定した曲で、後から元に戻せるように)
+        let applied = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if applied.is_some_and(|a| base < a) {
+            return false;
+        }
+        self.replace_project(project, project_dir);
+        true
+    }
+
+    /// 再生データを作って差し替える。`order` を持って呼ぶこと
+    fn replace_project(&self, project: &Project, project_dir: &std::path::Path) {
         let data = {
             let mut bank = self
                 .bank
@@ -136,7 +263,16 @@ impl EngineHandle {
                 &mut notes,
             ))
         };
+        let update = self
+            .update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = self.shared.data.swap(data);
+        // 退避してから先へ進む(ここから先で何が起きても、最後の参照をオーディオスレッドに渡さない)
+        self.graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(old);
         *self
             .tempo
             .lock()
@@ -155,15 +291,16 @@ impl EngineHandle {
         {
             self.write_loop_samples(start, end);
         }
-        let mut graveyard = self
-            .graveyard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        graveyard.push(old);
-        // ここだけが持っている(= オーディオスレッドがもう使っていない)ものを、このスレッドで解放する。
-        // 差し替えた後のデータは ArcSwap から外れているので、参照が 1 から増えることはない。
-        // 以前は「最新 8 個を残す」だったため、まだ使われているものを解放しうるうえ、大きなデータが残り続けた
-        graveyard.retain(|d| Arc::strong_count(d) > 1);
+        drop(update);
+        self.reclaim_graveyard();
+    }
+
+    /// 差し替えた旧データ(曲・聴き比べの音)のうち、オーディオスレッドが使い終わったものを解放する。
+    /// 画面が定期的に呼ぶ読み出し([`take_stats`](Self::take_stats) など)からも呼び、
+    /// 次の編集を待たずに片付ける。オーディオスレッドからは呼ばない
+    pub fn reclaim_graveyard(&self) {
+        reclaim(&self.graveyard);
+        reclaim(&self.ab_graveyard);
     }
 
     /// アプリから鳴る音の音量(dB)。聴く音量だけで、曲・メーター・書き出しには入らない。-60 以下で無音
@@ -215,6 +352,11 @@ impl EngineHandle {
         if end <= start {
             return Err("ループ終端は始端より後にすること".to_owned());
         }
+        // 曲の差し替えの途中に割り込んで、前のテンポの位置で上書きしないように
+        let _update = self
+            .update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .loop_ticks
             .lock()
@@ -225,6 +367,10 @@ impl EngineHandle {
 
     /// ループを解除する。
     pub fn clear_loop(&self) {
+        let _update = self
+            .update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .loop_ticks
             .lock()
@@ -482,6 +628,10 @@ impl EngineHandle {
     /// ライブ演奏(MIDI キーボード)の送り先トラック。None なら既定音色で鳴らす。
     /// 切り替えたら発音中の音は離す。
     pub fn set_live_target(&self, track: Option<TrackId>) {
+        let _update = self
+            .update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .live_target
             .lock()
@@ -597,12 +747,14 @@ impl EngineHandle {
 
     /// オーディオ処理の負荷統計(直近区間の平均・最大はリセットされる)。
     pub fn take_stats(&self) -> crate::render::DspStats {
+        self.reclaim_graveyard();
         self.shared.stats.take()
     }
 
     /// トラック(再生データの並び = プロジェクトのトラックの並び)とマスターの直近のピーク(dBFS)。
     /// 読むとリセットされる(ミキサーのメーター用)
     pub fn take_levels(&self) -> (Vec<f32>, f32) {
+        self.reclaim_graveyard();
         let n = self.shared.data.load().tracks.len();
         self.shared.levels.take(n)
     }
@@ -832,7 +984,16 @@ impl EngineHandle {
         if clip.is_none() {
             self.shared.ab_side.store(0, Ordering::Release);
         }
-        self.shared.ab.store(clip.map(std::sync::Arc::new));
+        // store だと、オーディオスレッドが読んでいる間に外れた旧データの最後の参照が
+        // オーディオスレッドに残り、そこで(数分ぶんの波形の)解放が起きる。退避してから、ここで解放する
+        let old = self.shared.ab.swap(clip.map(Arc::new));
+        if let Some(old) = old {
+            self.ab_graveyard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(old);
+        }
+        self.reclaim_graveyard();
     }
 
     /// 聴き比べでどちらを鳴らすか(Off でふつうの再生)
@@ -913,6 +1074,7 @@ impl EngineHandle {
 
     /// 再生ヘッド位置(tick)。
     pub fn playhead_tick(&self) -> Tick {
+        self.reclaim_graveyard();
         let pos = self.shared.pos.load(Ordering::Acquire);
         let seconds = pos as f64 / self.sample_rate();
         self.tempo
@@ -1025,37 +1187,9 @@ pub fn start_engine() -> Result<EngineHandle, EngineError> {
             };
             let (stream, sample_rate, name) = (opened.stream, opened.sample_rate, opened.name);
             let (ctl, ctl_rx) = mpsc::channel();
-            let handle = EngineHandle {
-                shared: shared.clone(),
-                sample_rate: Arc::new(AtomicU64::new(sample_rate.to_bits())),
-                ctl,
-                output_name: Arc::new(Mutex::new(name)),
-                buffer: Arc::new(Mutex::new(opened.buffer)),
-                meter: Arc::new(Mutex::new(crate::monitor::Meter::default())),
-                input_device: Arc::new(Mutex::new(None)),
-                monitor: Arc::new(Mutex::new(None)),
-                listen_on: Arc::new(AtomicBool::new(false)),
-                listen_keep: Arc::new(Mutex::new(Vec::new())),
-                tempo: Arc::new(Mutex::new(TempoMap::default())),
-                loop_ticks: Arc::new(Mutex::new(None)),
-                graveyard: Arc::new(Mutex::new(Vec::new())),
-                notes: Arc::new(Mutex::new(Default::default())),
-                bank: {
-                    let bank = Arc::new(Mutex::new(SampleBank::default()));
-                    SampleBank::register_engine_bank(&bank);
-                    bank
-                },
-                recording: Arc::new(Mutex::new(None)),
-                midi: Arc::new(Mutex::new(None)),
-                midi_take: Arc::new(Mutex::new(None)),
-                midi_rec: Arc::new(Mutex::new(None)),
-                midi_seen: Arc::new(AtomicU64::new(0)),
-                live_target: Arc::new(Mutex::new(None)),
-                track_order: Arc::new(Mutex::new(Vec::new())),
-                plugins: Arc::new(crate::plugins::PluginManager::start(
-                    shared.plugin_slots.clone(),
-                )),
-            };
+            let handle =
+                EngineHandle::assemble(shared.clone(), sample_rate, name, opened.buffer, ctl);
+            SampleBank::register_engine_bank(&handle.bank);
             let _ = tx.send(Ok(handle.clone()));
             // ストリームはこのスレッドが持ち続ける(cpal::Stream は Send でない)
             let mut stream = Some(stream);
@@ -1300,5 +1434,130 @@ mod guard_tests {
         assert!(shared.stats.audio_panicked.load(Ordering::Acquire));
         cb(&mut buf);
         assert_eq!(buf, [0.0; 8], "その後も呼ばずに無音");
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// 出力デバイスを開かないハンドル
+    fn handle() -> EngineHandle {
+        let shared = Arc::new(Shared::new(PlaybackData {
+            sample_rate: 48_000.0,
+            ..PlaybackData::default()
+        }));
+        EngineHandle::assemble(
+            shared,
+            48_000.0,
+            "試験".into(),
+            BufferInfo::default(),
+            mpsc::channel().0,
+        )
+    }
+
+    fn song(bpm: f64) -> Project {
+        let mut p = Project::new("試験");
+        p.tempo_map = TempoMap::constant(bpm).unwrap();
+        p
+    }
+
+    fn bpm(h: &EngineHandle) -> f64 {
+        h.tempo.lock().unwrap().bpm_at(Tick(0))
+    }
+
+    fn at(opened: u64, version: u64) -> ProjectStamp {
+        ProjectStamp { opened, version }
+    }
+
+    fn clip() -> crate::ab::AbClip {
+        crate::ab::AbClip {
+            start: 0,
+            takes: vec![vec![0.0; 64]; 2],
+            gains: vec![1.0; 2],
+        }
+    }
+
+    #[test]
+    fn an_ab_clip_in_use_is_kept_until_the_reader_lets_go() {
+        let h = handle();
+        h.set_ab_clip(Some(clip()));
+        // オーディオスレッドが読んでいる最中のつもり
+        let reading = h.shared.ab.load();
+        let weak = Arc::downgrade(reading.as_ref().expect("置いた音がある"));
+        h.set_ab_clip(None);
+        assert!(!h.has_ab_clip());
+        assert_eq!(h.ab_graveyard.lock().unwrap().len(), 1, "退避してある");
+        h.take_stats();
+        assert_eq!(weak.strong_count(), 2, "読んでいる間は解放しない");
+        // 読み手が離しても、最後の参照は退避場所にある(読み手の側では解放されない)
+        drop(reading);
+        assert_eq!(weak.strong_count(), 1);
+        // 次の編集を待たず、画面の定期的な読み出しで片付く
+        h.take_stats();
+        assert_eq!(weak.strong_count(), 0);
+        assert!(h.ab_graveyard.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_playback_data_is_freed_without_another_edit() {
+        let h = handle();
+        h.set_project(&song(120.0), Path::new("."));
+        let reading = h.shared.data.load_full();
+        let weak = Arc::downgrade(&reading);
+        h.set_project(&song(130.0), Path::new("."));
+        assert_eq!(h.graveyard.lock().unwrap().len(), 1);
+        drop(reading);
+        h.playhead_tick();
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn reclaiming_does_not_wait_for_the_lock() {
+        let h = handle();
+        h.set_ab_clip(Some(clip()));
+        let held = h.ab_graveyard.lock().unwrap();
+        h.reclaim_graveyard();
+        drop(held);
+    }
+
+    #[test]
+    fn an_older_song_never_overwrites_a_newer_one() {
+        let h = handle();
+        let dir = Path::new(".");
+        assert!(h.set_project_versioned(&song(120.0), dir, at(1, 5)));
+        assert!(!h.set_project_versioned(&song(90.0), dir, at(1, 4)));
+        assert!(!h.set_preview_project(&song(91.0), dir, at(1, 4)));
+        assert_eq!(bpm(&h), 120.0);
+        // 同じ版の試しは反映し、同じ版の確定した曲で戻せる
+        assert!(h.set_preview_project(&song(121.0), dir, at(1, 5)));
+        assert_eq!(bpm(&h), 121.0);
+        assert!(h.set_project_versioned(&song(120.0), dir, at(1, 5)));
+        assert_eq!(bpm(&h), 120.0);
+        // 曲を切り替えると版数は小さくなるが、開いた番号が新しいので反映する
+        assert!(h.set_project_versioned(&song(140.0), dir, at(2, 0)));
+        assert!(!h.set_preview_project(&song(121.0), dir, at(1, 9)));
+        assert_eq!(bpm(&h), 140.0);
+    }
+
+    #[test]
+    fn concurrent_updates_end_with_the_newest_song_and_matching_loop() {
+        let h = handle();
+        h.set_loop(Tick(960), Tick(1920)).unwrap();
+        std::thread::scope(|s| {
+            for v in 0..16u64 {
+                let h = &h;
+                s.spawn(move || {
+                    let p = song(100.0 + v as f64);
+                    h.set_project_versioned(&p, Path::new("."), at(1, v));
+                    h.set_preview_project(&song(60.0), Path::new("."), at(1, v.min(14)));
+                });
+            }
+        });
+        assert_eq!(bpm(&h), 115.0, "最後に残るのは最も新しい版");
+        let start = h.shared.loop_start.load(Ordering::Acquire);
+        let sec = song(115.0).tempo_map.tick_to_seconds(Tick(960));
+        assert_eq!(start, (sec * 48_000.0) as u64, "ループ位置も同じ曲のテンポ");
     }
 }

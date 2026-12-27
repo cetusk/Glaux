@@ -43,24 +43,7 @@ fn peak_at(stereo: &[f32], k: &[[f32; 2 * HALF]; 3], i: usize) -> f32 {
 
 /// フレームの範囲 `0..n` を区間に分けて並列に `f` を呼び、区間の順に結果を返す(解析・書き出し用)
 fn par_ranges<T: Send>(n: usize, f: impl Fn(std::ops::Range<usize>) -> T + Sync) -> Vec<T> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |w| w.get())
-        .clamp(1, 8)
-        .min(n.div_ceil(48_000).max(1));
-    let chunk = n.div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..n)
-            .step_by(chunk)
-            .map(|lo| {
-                let f = &f;
-                scope.spawn(move || f(lo..(lo + chunk).min(n)))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
+    crate::budget::par_ranges(n, n.div_ceil(48_000).clamp(1, 8), f)
 }
 
 /// フレームごとの True Peak(左右の大きい方、リニア)。

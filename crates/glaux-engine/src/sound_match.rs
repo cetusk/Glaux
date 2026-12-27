@@ -645,6 +645,7 @@ pub fn fit_instrument(
     opts: FitOptions,
 ) -> FitResult {
     use cmaes::{CMAESOptions, DVector};
+    let _job = crate::budget::heavy();
     let started = std::time::Instant::now();
     let target = trim_onset(target, sr);
     let len = target.len().max(1);
@@ -728,7 +729,8 @@ pub fn fit_instrument(
             Ok(c) => c,
             Err(_) => continue,
         };
-        let r = cma.run_parallel();
+        // 既定の rayon の組は全コアを使うので、再生用のコアを空けた専用の組で
+        let r = crate::budget::in_rayon_pool(|| cma.run_parallel());
         evaluations += cma.function_evals();
         if let Some(b) = r.overall_best {
             tried.push((variant.to_string(), b.value as f32));
@@ -872,6 +874,7 @@ pub fn fit_plugin(
     seed: u64,
 ) -> Result<PluginFit, String> {
     use cmaes::{CMAESOptions, DVector};
+    let _job = crate::budget::heavy();
     let started = std::time::Instant::now();
     let target = trim_onset(target, sr);
     let len = target.len().max(1);

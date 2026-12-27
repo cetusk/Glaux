@@ -234,6 +234,10 @@
       }
       range ??= defaultAbRange(project);
       const info = await api.abPrepare(first, range.start, range.end);
+      if (info.superseded) {
+        releaseAb("chat");
+        return;
+      }
       const end = info.end_tick && info.end_tick > range.start ? info.end_tick : range.end;
       turnAb = { key, side: "b", info, start: range.start, end };
       await startAbLoop(range.start, end);

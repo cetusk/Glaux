@@ -174,41 +174,17 @@ pub fn run(
             ))
         };
         // トラックごとのレンダは互いに独立なので並列に(CLAP を含む曲はプラグインのインスタンスを
-        // 作るので 1 つずつ)。再生スレッドと競合しないよう、コア数より少し少なくする
-        let results: Vec<StemResult> =
-            if !glaux_engine::plugins::project_plugins(project).is_empty() {
-                targets.iter().map(|(i, t)| one(*i, t)).collect()
-            } else {
-                let workers = std::thread::available_parallelism()
-                    .map_or(1, |p| p.get())
-                    .saturating_sub(2)
-                    .clamp(1, targets.len().max(1));
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let slots: Vec<std::sync::Mutex<Option<StemResult>>> = targets
-                    .iter()
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        scope.spawn(|| loop {
-                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((i, t)) = targets.get(k) else {
-                                break;
-                            };
-                            let r = one(*i, t);
-                            *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-                        });
-                    }
-                });
-                slots
-                    .into_iter()
-                    .map(|m| {
-                        m.into_inner()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .unwrap_or(Ok(None))
-                    })
-                    .collect()
-            };
+        // 作るので 1 つずつ)
+        let _job = glaux_engine::budget::heavy();
+        let workers = if glaux_engine::plugins::project_plugins(project).is_empty() {
+            usize::MAX
+        } else {
+            1
+        };
+        let results: Vec<StemResult> = glaux_engine::budget::par_map(targets.len(), workers, |k| {
+            let (i, t) = targets[k];
+            one(i, t)
+        });
         let mut files = Vec::new();
         for r in results {
             if let Some(f) = r? {

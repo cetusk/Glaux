@@ -216,28 +216,13 @@ fn analyze_frames(data: &SampleData, opts: &TranscribeOptions) -> (Vec<Frame>, f
         Frame { midi, rms_db }
     };
     // フレームは互いに独立なので、区間に分けて並列に(結果の順番は元のまま)
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(count.div_ceil(64).max(1));
-    let chunk = count.div_ceil(workers).max(1);
-    let frames: Vec<Frame> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..count)
-            .step_by(chunk)
-            .map(|lo| {
-                let frame_at = &frame_at;
-                scope.spawn(move || {
-                    (lo..(lo + chunk).min(count))
-                        .map(frame_at)
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    });
+    let frames: Vec<Frame> =
+        crate::budget::par_ranges(count, count.div_ceil(64).clamp(1, 8), |r| {
+            r.map(&frame_at).collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
     let peak_db = frames.iter().fold(-120.0f32, |m, f| m.max(f.rms_db));
     (frames, peak_db)
 }

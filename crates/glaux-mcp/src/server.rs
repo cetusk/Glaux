@@ -5696,20 +5696,10 @@ impl GlauxServer {
             if !per_track {
                 return (whole(), None);
             }
-            // 全体とトラックごとの解析は互いに独立なので並列に
-            // (CLAP を含む曲はプラグインのインスタンスを作るので 1 つずつ)
-            if !glaux_engine::plugins::project_plugins(&project).is_empty() {
-                let a = whole();
-                return (a, Some(glaux_engine::analyze_mix(&project, range, &bank)));
-            }
-            std::thread::scope(|scope| {
-                let h = scope.spawn(whole);
-                let t = glaux_engine::analyze_mix(&project, range, &bank);
-                (
-                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-                    Some(t),
-                )
-            })
+            // 全体 → トラックごと の順に。どちらも中で並列にするので、2 つを並べると係が倍になる
+            let _job = glaux_engine::budget::heavy();
+            let a = whole();
+            (a, Some(glaux_engine::analyze_mix(&project, range, &bank)))
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -6004,6 +5994,7 @@ impl GlauxServer {
             let project = project.clone();
             move || -> Result<glaux_engine::mastering::MasterPlan, String> {
                 // 足すエフェクトは今のマスターのエフェクトの後、マスター音量の前に入るので、音量 0dB で描き出す
+                let _job = glaux_engine::budget::heavy();
                 let mut p = std::sync::Arc::unwrap_or_clone(project);
                 p.master.volume_db = 0.0;
                 let bank = glaux_engine::SampleBank::for_offline(&p, std::path::Path::new(&dir));
@@ -6246,6 +6237,7 @@ impl GlauxServer {
         let changed = changed_tracks(&before, &after);
         let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let dir = std::path::Path::new(&project_dir);
+            let _job = glaux_engine::budget::heavy();
             let bank_before = glaux_engine::SampleBank::for_offline(&before, dir);
             let bank_after = glaux_engine::SampleBank::for_offline(&after, dir);
             let compare = |ids: Option<&[glaux_core::TrackId]>| {
@@ -7053,6 +7045,7 @@ impl GlauxServer {
         let dir = self.handle.project_dir().await?;
         let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let dir = std::path::Path::new(&dir);
+            let _job = glaux_engine::budget::heavy();
             let all = crate::sound::load_stereo_source(&project, dir, &source)?;
             let rate = crate::sound::RENDER_RATE;
             let cut = |sec: Option<f64>, default: usize| -> usize {

@@ -1082,6 +1082,31 @@ async fn switch_project_swaps_session_for_all_handles() {
     // 一方、呼び出し側(アプリ)は create=false 時に project.json の存在を事前検証する
 }
 
+/// 版数は曲を切り替えると小さくなるが、エンジンへ渡す新しさ(stamp)は戻らない
+#[tokio::test]
+async fn snapshot_stamp_only_moves_forward() {
+    let fx = setup().await;
+    let first = fx.handle.get_snapshot().await.unwrap();
+    call(&fx, "apply_commands", add_track_args("trk_old001", "Old")).await;
+    let edited = fx.handle.get_snapshot().await.unwrap();
+    assert!(edited.stamp > first.stamp);
+    assert_eq!(edited.project.tracks.len(), 1);
+
+    let dir_b = fx._tmp.path().join("Another.glaux");
+    fx.handle
+        .switch_project(dir_b.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let switched = fx.handle.get_snapshot().await.unwrap();
+    assert!(switched.project_version < edited.project_version);
+    assert!(switched.stamp > edited.stamp);
+    assert_eq!(
+        std::path::Path::new(&switched.dir),
+        dir_b,
+        "曲とフォルダは同じ瞬間のもの"
+    );
+}
+
 #[tokio::test]
 async fn compare_mix_reports_loudness_and_tone_separately() {
     let fx = setup().await;

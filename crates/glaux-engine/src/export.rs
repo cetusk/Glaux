@@ -52,6 +52,7 @@ pub fn render_project(
     sample_rate: f64,
     bank: &crate::data::SampleBank,
 ) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
     render_inner(project, sample_rate, bank, None, true)
 }
 
@@ -62,6 +63,7 @@ pub fn render_stem(
     sample_rate: f64,
     bank: &crate::data::SampleBank,
 ) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
     render_inner(project, sample_rate, bank, None, false)
 }
 
@@ -81,6 +83,7 @@ pub fn render_project_range(
     from_secs: f64,
     to_secs: f64,
 ) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
     let from = (from_secs.max(0.0) * sample_rate) as u64;
     let to = ((to_secs * sample_rate) as u64).max(from);
     render_inner(project, sample_rate, bank, Some((from, to)), true)
@@ -322,7 +325,8 @@ pub fn render_track_note(
     }
     t.clips = vec![clip];
     p.tracks = vec![t];
-    let stereo = render_project(&p, sample_rate, bank)?;
+    // 1 音だけの短い描き出し(音色エディタ・試聴)なので、長い書き出しの順番待ち(budget::heavy)には並ばない
+    let stereo = render_inner(&p, sample_rate, bank, None, true)?;
     Ok(stereo
         .chunks(2)
         .map(|c| (c[0] + c.get(1).copied().unwrap_or(c[0])) * 0.5)
@@ -406,6 +410,7 @@ pub fn export_wav(
     sample_rate: f64,
     bank: &crate::data::SampleBank,
 ) -> Result<f64, ExportError> {
+    let _job = crate::budget::heavy();
     let samples = render_project(project, sample_rate, bank)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -492,6 +497,7 @@ pub fn render(
     range_secs: Option<(f64, f64)>,
     master_clip: bool,
 ) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
     let range = range_secs.map(|(a, b)| {
         let from = (a.max(0.0) * sample_rate) as u64;
         (from, ((b * sample_rate) as u64).max(from))
@@ -591,6 +597,7 @@ pub fn export_audio(
     opts: &ExportOptions,
     bank: &crate::data::SampleBank,
 ) -> Result<ExportReport, ExportError> {
+    let _job = crate::budget::heavy();
     let sr = opts.sample_rate as f64;
     let mut stereo = render(
         project,

@@ -9,6 +9,7 @@
 //!   音源は `glaux-dsp` の内蔵楽器 5 種 + 音声クリップの直接再生
 //! - [`output`]: cpal ストリームを専用スレッドで保持し、[`EngineHandle`] を UI に渡す
 //! - [`plugins`]: CLAP プラグイン(外部の音源)の管理(プラグインのスレッド・窓口の受け渡し)
+//! - [`budget`]: オフライン処理のスレッドの予算(RT 用のコアの予約・入れ子の並列の禁止・重い処理の同時実行の上限)
 //! - [`record`]: 入力デバイスからの録音(リングバッファ → WAV)
 //! - [`midi`]: MIDI キーボード入力(ライブ発音キュー・MIDI 録音)
 //! - [`separate`]: 内蔵の音源分離(HPSS。打楽器 / 音程楽器)
@@ -21,6 +22,7 @@
 pub mod ab;
 pub mod analyze;
 pub mod bassline;
+pub mod budget;
 pub mod calibrate;
 pub mod data;
 pub mod distortion;
@@ -66,6 +68,6 @@ pub use export::{
 pub use midi::list_midi_inputs;
 pub use output::{
     list_devices, start_engine, DeviceList, EngineError, EngineHandle, MidiRecordOutcome,
-    RecordOutcome,
+    ProjectStamp, RecordOutcome,
 };
 pub use record::RecordResult;

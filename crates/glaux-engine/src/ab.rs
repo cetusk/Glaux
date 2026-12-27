@@ -124,6 +124,19 @@ pub struct AbManyInfo {
     pub first_diff_secs: Vec<Option<f64>>,
 }
 
+/// 並べて描き出す数。CLAP / VST3 を含む曲が 1 つでもあれば 1(書き出しのたびにプラグインのインスタンスを作るので、
+/// 同時に作らない。書き出し・解析と同じ決まり)
+fn parallel_takes(songs: &[(&Project, &SampleBank)]) -> usize {
+    if songs
+        .iter()
+        .any(|(p, _)| !crate::plugins::project_plugins(p).is_empty())
+    {
+        1
+    } else {
+        songs.len()
+    }
+}
+
 /// 複数の曲の `[from_secs, to_secs)` を並べて書き出し、いちばん小さい音量にそろえた聴き比べを用意する(最大 [`MAX_TAKES`])
 pub fn prepare_many(
     songs: &[(&Project, &SampleBank)],
@@ -136,25 +149,20 @@ pub fn prepare_many(
             "聴き比べる音は 2〜{MAX_TAKES} 個"
         )));
     }
-    let renders: Vec<Result<Vec<f32>, crate::export::ExportError>> = std::thread::scope(|s| {
-        let hs: Vec<_> = songs
-            .iter()
-            .map(|(p, bank)| {
-                s.spawn(move || {
-                    crate::export::render_project_range(p, sample_rate, bank, from_secs, to_secs)
-                })
-            })
-            .collect();
-        hs.into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(crate::export::ExportError::Render(
-                        "書き出しが途中で止まりました".into(),
-                    ))
-                })
-            })
-            .collect()
-    });
+    let _job = crate::budget::heavy();
+    let render = |i: usize| {
+        let (p, bank) = songs[i];
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::export::render_project_range(p, sample_rate, bank, from_secs, to_secs)
+        }))
+        .unwrap_or_else(|_| {
+            Err(crate::export::ExportError::Render(
+                "書き出しが途中で止まりました".into(),
+            ))
+        })
+    };
+    let renders: Vec<Result<Vec<f32>, crate::export::ExportError>> =
+        crate::budget::par_map(songs.len(), parallel_takes(songs), render);
     // ノートの無い曲(作る前の「前」など)は無音として比べる。全部が無音なら比べるものが無い
     let frames = ((to_secs - from_secs).max(0.0) * sample_rate) as usize;
     if renders
@@ -221,7 +229,7 @@ pub fn prepare_many(
 }
 
 /// `a` と `b` の `[from_secs, to_secs)` を書き出して、音量をそろえた聴き比べを用意する。
-/// 2 つの書き出しは並べて行う(CLAP は書き出し専用のインスタンスをそれぞれ作る)
+/// 2 つの書き出しは並べて行う(CLAP を含むときは 1 つずつ)
 pub fn prepare(
     a: &Project,
     bank_a: &SampleBank,
@@ -355,6 +363,24 @@ mod tests {
         // 両方とも無音なら比べない
         let e = prepare_many(&[(&a, &bank), (&a, &bank)], 48_000.0, 1.0, 3.0);
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn songs_with_plugins_are_rendered_one_at_a_time() {
+        use glaux_core::{Device, PluginSource};
+        let (a, mut b) = (pad(-12.0), pad(-6.0));
+        let bank = SampleBank::default();
+        assert_eq!(parallel_takes(&[(&a, &bank), (&b, &bank)]), 2);
+        // 片方だけでも CLAP があれば直列
+        b.tracks[0].device = Some(Device {
+            source: PluginSource::Clap {
+                plugin_id: "org.example.synth".into(),
+                state: None,
+            },
+            params: Default::default(),
+        });
+        assert_eq!(parallel_takes(&[(&a, &bank), (&b, &bank)]), 1);
+        assert_eq!(parallel_takes(&[(&b, &bank), (&a, &bank)]), 1);
     }
 
     #[test]

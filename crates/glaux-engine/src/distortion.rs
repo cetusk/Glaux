@@ -150,6 +150,7 @@ pub fn fx_impact(
     range: Option<(Tick, Tick)>,
     bank: &crate::data::SampleBank,
 ) -> Result<FxImpact, String> {
+    let _job = crate::budget::heavy();
     // 曲の中で聞こえるとおりに単体で(バス・センドの響きとサイドチェインは残し、マスターのエフェクトは外す)
     let mut wet = crate::analyze::solo_view(project, std::slice::from_ref(track), false);
     let Some(t) = wet.tracks.iter_mut().find(|t| &t.id == track) else {
@@ -167,13 +168,12 @@ pub fn fx_impact(
     let render = |p: &Project| -> Result<Vec<f32>, String> {
         render_for_analysis(p, range, bank).map_err(|e: ExportError| e.to_string())
     };
-    let (a, b) = std::thread::scope(|s| {
-        let h = s.spawn(|| render(&wet));
-        (
-            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
-            render(&dry),
-        )
-    });
+    // CLAP を含むならプラグインのインスタンスを作るので 1 つずつ
+    let (a, b) = if crate::plugins::project_plugins(&wet).is_empty() {
+        crate::budget::join(|| render(&wet), || render(&dry))
+    } else {
+        (render(&wet), render(&dry))
+    };
     let (a, b) = (a?, b?);
     let dry_mono: Vec<f32> = b
         .as_chunks::<2>()

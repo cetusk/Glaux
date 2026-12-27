@@ -1278,6 +1278,7 @@ pub fn refine(intent: &Intent, max_evals: usize) -> Result<Option<Refined>, Stri
     if dims.is_empty() {
         return Ok(None);
     }
+    let _job = glaux_engine::budget::heavy();
     // 言葉の意図は覆さない: 向きは変えず、強さは半分までしか弱めない(採点が言葉と逆の向きを好むことがあるため)
     let offsets_of = |x: &[f64]| {
         let mut o = [0.0; 7];

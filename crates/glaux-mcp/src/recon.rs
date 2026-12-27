@@ -84,6 +84,7 @@ pub fn analyze(
     sample_rate: f32,
     opts: SkeletonOptions,
 ) -> Result<Skeleton, String> {
+    let _job = glaux_engine::budget::heavy();
     let dur = frames.len() as f64 / sample_rate as f64;
     let t = match opts.beat {
         BeatMethod::Dbn => glaux_ml::beats::track_dbn(frames, sample_rate, &Default::default()),
@@ -1452,6 +1453,7 @@ pub fn transcribe_commands(
     parts: &[PartRequest],
     quantize: f64,
 ) -> Result<TranscribedParts, String> {
+    let _job = glaux_engine::budget::heavy();
     let (sk, mix, sr) = clip_skeleton(project, dir, clip_id)?;
     let (plan, _) = resolve_grid(&sk, &mix, sr, opts).ok_or("拍が少なすぎて格子を作れません")?;
     let mut cmds = grid_commands(project, &plan)?;
@@ -1607,6 +1609,7 @@ pub fn import_commands(
     if import.track_id.is_some() && parts.len() != 1 {
         return Err("置き先のトラックを指定するときは、パートを 1 つにしてください".to_owned());
     }
+    let _job = glaux_engine::budget::heavy();
     let (sk, mix, sr) = clip_skeleton(project, dir, clip_id)?;
     let (plan, _) = resolve_grid(&sk, &mix, sr, grid).ok_or("拍が少なすぎて格子を作れません")?;
     let bpb = plan.beats_per_bar as f64;

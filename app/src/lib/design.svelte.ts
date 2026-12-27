@@ -706,6 +706,8 @@ export interface ProposalAbInfo {
   /** それぞれが今と違い始める位置(範囲の頭からの秒。今自身と、今と同じ音は null) */
   first_diff_secs: (number | null)[];
   end_tick: number;
+  /** 用意している間に、別の聴き比べを始めた・片付けた・曲を切り替えたので使わなかった(ほかの値は空) */
+  superseded?: boolean;
 }
 
 /** いっしょに聴き比べられる案の数(今 + 4 つ。バックエンドの ab::MAX_TAKES - 1) */
@@ -744,13 +746,15 @@ export const abSingle = (planId: string): boolean => proposalAb.planIds.length =
 export async function abProposals(planIds: string[], start: number, end: number, section: number | null = null): Promise<void> {
   if (!planIds.length) return;
   claimAb("proposal", () => void endProposalAb());
-  proposalAb.busy = planIds.length === 1 ? planIds[0] : "all";
+  const mine = planIds.length === 1 ? planIds[0] : "all";
+  proposalAb.busy = mine;
   try {
     const info = await invoke<ProposalAbInfo>("ab_prepare_proposals", {
       planIds,
       startTick: Math.max(0, Math.round(start)),
       endTick: Math.max(0, Math.round(end)),
     });
+    if (info.superseded) return;
     proposalAb.planIds = [...planIds];
     proposalAb.side = 1;
     proposalAb.info = info;
@@ -763,7 +767,8 @@ export async function abProposals(planIds: string[], start: number, end: number,
   } catch (e) {
     showToast("error", tr(`聴き比べを用意できませんでした: ${e}`, `Couldn't prepare the comparison: ${e}`));
   } finally {
-    proposalAb.busy = null;
+    // 後から始めた別の聴き比べの「用意中」は消さない
+    if (proposalAb.busy === mine) proposalAb.busy = null;
   }
 }
 

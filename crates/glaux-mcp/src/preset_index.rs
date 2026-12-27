@@ -9,8 +9,10 @@
 use glaux_engine::plugins::{render_presets, PresetRenderSpec};
 use glaux_engine::sound_match;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const INDEX_VERSION: u32 = 1;
 const INDEX_PITCH: u8 = 60;
@@ -104,10 +106,66 @@ fn save_index(f: &IndexFile) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(f).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    // 一時ファイルの名前は書き込みごとに違う(ほかのプロセスが同じ索引を書いていても混ざらない)
+    let bytes = serde_json::to_vec(f).map_err(|e| e.to_string())?;
+    crate::store::write_atomic(&path, &bytes).map_err(|e| format!("{e:#}"))
+}
+
+/// 索引を作っている最中のプラグイン。同じプラグインの索引を 2 つ同時に作ると、同じプリセットを
+/// 二重に鳴らすうえ、後から保存したほうが相手の分を消してしまう
+struct Building {
+    active: Mutex<BTreeSet<String>>,
+    freed: Condvar,
+}
+
+/// 作っている印。捨てると(失敗しても)次の人が作れる
+struct BuildPass<'a> {
+    of: &'a Building,
+    plugin_id: String,
+}
+
+static BUILDING: Building = Building::new();
+
+impl Building {
+    const fn new() -> Self {
+        Building {
+            active: Mutex::new(BTreeSet::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// `plugin_id` の番を取る。ほかで作っていれば `wait` まで待ち、それでも空かなければ None
+    fn enter(&self, plugin_id: &str, wait: Duration) -> Option<BuildPass<'_>> {
+        let until = Instant::now() + wait;
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while active.contains(plugin_id) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            active = self
+                .freed
+                .wait_timeout(active, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        active.insert(plugin_id.to_owned());
+        Some(BuildPass {
+            of: self,
+            plugin_id: plugin_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for BuildPass<'_> {
+    fn drop(&mut self) {
+        self.of
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.plugin_id);
+        self.of.freed.notify_all();
+    }
 }
 
 fn encode_embedding(e: &[f32]) -> String {
@@ -140,19 +198,24 @@ pub struct IndexProgress {
 }
 
 /// 対象のプリセットの索引を、`budget` 秒以内で作り足す。
+///
+/// 同じプラグインの索引をほかで作っている間は待つ(待った時間も `budget` に数える)。待っても
+/// 空かなければ、今ある索引の進み具合だけを返す(続きは次に呼んだとき)
 pub fn build_index(
     plugin_id: &str,
     category: Option<&str>,
-    budget: std::time::Duration,
+    budget: Duration,
     progress: &mut dyn FnMut(IndexProgress),
 ) -> Result<IndexProgress, String> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let list = glaux_engine::plugins::presets(plugin_id, false)?;
     let wanted: Vec<glaux_clap::PresetEntry> = list
         .iter()
         .filter(|p| category_matches(&p.category, category))
         .cloned()
         .collect();
+    let pass = BUILDING.enter(plugin_id, budget);
+    // 番を取ってから読む(待っている間に、相手が作った分を拾うため)
     let mut index = load_index(plugin_id);
     let missing: Vec<glaux_clap::PresetEntry> = wanted
         .iter()
@@ -170,13 +233,20 @@ pub fn build_index(
     let total = wanted.len();
     let mut indexed = total - missing.len();
     let mut added = 0;
+    // 作り足すものが無い・番が来なかった・待っている間に時間を使い切った
+    if missing.is_empty() || pass.is_none() || (started.elapsed() >= budget && !budget.is_zero()) {
+        let p = IndexProgress {
+            total,
+            indexed,
+            added,
+        };
+        progress(p);
+        return Ok(p);
+    }
     // 鳴らした音は別スレッドで要約・埋め込みにする(CLAP の推論が鳴らすより遅いため)
-    // 推論は 1 つあたり中間データで大きくメモリを使うので並列は 4 まで。待ちの音も上限付き
+    // 推論は 1 つあたり中間データで大きくメモリを使うので並列は 3 まで。待ちの音も上限付き
     // (推論が遅いと鳴らした音が溜まり続け、プリセットが多いと数百 MB になっていた)
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .clamp(1, 4);
+    let workers = glaux_engine::budget::workers(3);
     let (tx, rx) =
         std::sync::mpsc::sync_channel::<(glaux_clap::PresetEntry, Vec<f32>)>(workers * 2);
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
@@ -219,23 +289,21 @@ pub fn build_index(
             })
         })
         .collect();
-    if !missing.is_empty() {
-        render_presets(plugin_id, &missing, spec, |i, r| {
-            if let Ok(frames) = r {
-                let _ = tx.send((missing[i].clone(), frames));
-            }
-            added += 1;
-            indexed += 1;
-            if added % 25 == 0 {
-                progress(IndexProgress {
-                    total,
-                    indexed,
-                    added,
-                });
-            }
-            started.elapsed() < budget
-        })?;
-    }
+    render_presets(plugin_id, &missing, spec, |i, r| {
+        if let Ok(frames) = r {
+            let _ = tx.send((missing[i].clone(), frames));
+        }
+        added += 1;
+        indexed += 1;
+        if added % 25 == 0 {
+            progress(IndexProgress {
+                total,
+                indexed,
+                added,
+            });
+        }
+        started.elapsed() < budget
+    })?;
     drop(tx);
     for h in handles {
         let _ = h.join();
@@ -289,6 +357,7 @@ pub fn find_similar(
 ) -> Result<Vec<Candidate>, String> {
     let index = load_index_shared(plugin_id);
     let list = glaux_engine::plugins::presets(plugin_id, false)?;
+    let _job = glaux_engine::budget::heavy();
     let d = crate::sound::describe(target);
     let pitch = d
         .pitch
@@ -552,4 +621,52 @@ pub fn refine_params(
         "seconds": (fit.seconds as f64 * 10.0).round() / 10.0,
     });
     Ok(Refined { commands, json })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn only_one_index_build_per_plugin_at_a_time() {
+        let b = Building::new();
+        let first = b
+            .enter("org.example.a", Duration::ZERO)
+            .expect("空いている");
+        assert!(b.enter("org.example.a", Duration::ZERO).is_none());
+        assert!(
+            b.enter("org.example.a", Duration::from_millis(20))
+                .is_none(),
+            "時間切れで諦める"
+        );
+        assert!(
+            b.enter("org.example.b", Duration::ZERO).is_some(),
+            "別のプラグインは待たない"
+        );
+        // 終われば待っている側が続ける
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel();
+            let b = &b;
+            let waiting = s.spawn(move || {
+                let _ = tx.send(());
+                b.enter("org.example.a", Duration::from_secs(20)).is_some()
+            });
+            rx.recv().unwrap();
+            drop(first);
+            assert!(waiting.join().unwrap());
+        });
+        assert!(b.active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_build_frees_its_turn() {
+        let b = Building::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = b.enter("org.example.a", Duration::ZERO);
+            panic!("テスト用の panic");
+        }));
+        assert!(r.is_err());
+        assert!(b.enter("org.example.a", Duration::ZERO).is_some());
+    }
 }

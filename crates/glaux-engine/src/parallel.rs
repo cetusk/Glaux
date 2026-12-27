@@ -40,7 +40,11 @@ pub(crate) fn render_whole(
     bank: &SampleBank,
     master_clip: bool,
 ) -> Option<Vec<f32>> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // 係の数。2 段目を流す今のスレッドも働くので、その分を引く(係は 2 人から意味がある)
+    let threads = match crate::budget::workers(usize::MAX) {
+        1 => 1,
+        n => (n - 1).max(2),
+    };
     render_whole_with(project, sample_rate, bank, master_clip, threads)
 }
 
@@ -85,7 +89,7 @@ pub(crate) fn render_whole_with(
             part.master = MasterBus::default();
             let (tx, rx) = sync_channel::<Block>(8);
             rxs.push(rx);
-            scope.spawn(move || {
+            let job = move || {
                 let mut data = build_playback_data(&part, sample_rate, bank);
                 data.end_sample = end;
                 let buses: Vec<usize> = part
@@ -128,7 +132,8 @@ pub(crate) fn render_whole_with(
                         break;
                     }
                 }
-            });
+            };
+            scope.spawn(move || crate::budget::as_worker(job));
         }
 
         // 2 段目: バスとマスターだけの曲に、係の音の合計を流す

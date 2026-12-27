@@ -1015,6 +1015,8 @@ export interface AbInfo {
   end_tick: number;
   /** 範囲の中で A と B の音が違い始める位置(範囲の頭からの秒)。同じなら null(切り替えても違いが聞こえない) */
   first_diff_secs?: number | null;
+  /** 用意している間に、別の聴き比べを始めた・片付けた・曲を切り替えたので使わなかった(ほかの値は空) */
+  superseded?: boolean;
 }
 
 /** 聴き比べを用意する: A = その編集の前、B = 今。同じ範囲を書き出して音量をそろえ、B を鳴らす状態にする */
