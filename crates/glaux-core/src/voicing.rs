@@ -23,6 +23,9 @@ pub enum Style {
     Shell,
     /// 根音を省く(3・7 度とテンション。低音はベースに任せる)
     Rootless,
+    /// 4 度積み(完全 4 度を重ねる。増 4 度と、1 か所までの長 3 度も使う)。明るい・暗いがはっきりしない、
+    /// 開けた響き。和音に合うテンション(9・11・13 度)が入る
+    Quartal,
 }
 
 impl Style {
@@ -35,6 +38,7 @@ impl Style {
             "spread" | "wide" => Style::Spread,
             "shell" => Style::Shell,
             "rootless" => Style::Rootless,
+            "quartal" => Style::Quartal,
             _ => return None,
         })
     }
@@ -338,7 +342,18 @@ fn candidates(chord: &Chord, opts: &Options, voices: usize) -> Vec<Vec<u8>> {
         None
     };
     let has_b9 = chord.tones.iter().any(|t| t.interval == 1);
+    if opts.style == Style::Quartal {
+        let stacks = quartal(chord, opts, voices, slash_low, has_b9);
+        if !stacks.is_empty() {
+            return stacks;
+        }
+    }
     let mut out: Vec<Vec<u8>> = Vec::new();
+    // 4 度で積めない和音・音域(ディミニッシュや、声の数に対して狭い音域)は、下の開いた形で積む
+    let first = match opts.style {
+        Style::Quartal => Style::Drop2,
+        s => s,
+    };
     for mut tones in pick_tones(chord, opts.style, voices) {
         if let Some(b) = slash_low {
             if !tones.contains(&b) {
@@ -346,13 +361,13 @@ fn candidates(chord: &Chord, opts: &Options, voices: usize) -> Vec<Vec<u8>> {
                 tones[last] = b;
             }
         }
-        add_candidates(&tones, opts, opts.style, slash_low, has_b9, &mut out);
+        add_candidates(&tones, opts, first, slash_low, has_b9, &mut out);
     }
     // 広げた形が音域に入らないとき(三和音の 4 声の spread は 2 オクターブに広がる)は、
     // spread → open → close の順に狭めて積む
     let narrower: &[Style] = match opts.style {
         Style::Spread => &[Style::Open, Style::Close],
-        Style::Open | Style::Drop2 | Style::Drop3 => &[Style::Close],
+        Style::Open | Style::Drop2 | Style::Drop3 | Style::Quartal => &[Style::Close],
         _ => &[],
     };
     for &fallback in narrower {
@@ -369,6 +384,117 @@ fn candidates(chord: &Chord, opts: &Options, voices: usize) -> Vec<Vec<u8>> {
             add_candidates(&tones, opts, fallback, slash_low, has_b9, &mut out);
         }
     }
+    out.sort();
+    out
+}
+
+/// 4 度積みに使う音: 根音からの半音 → 足す重さ(0 = 和音の音、大きいほど遠い色の音)
+fn quartal_tones(chord: &Chord) -> [Option<u32>; 12] {
+    let mut w = [None; 12];
+    for t in &chord.tones {
+        w[t.interval as usize % 12] = Some(0);
+    }
+    w[0] = Some(0);
+    let has = |iv: usize| chord.tones.iter().any(|t| t.interval as usize % 12 == iv);
+    let third = |iv: u8| (chord.tones.iter()).any(|t| t.role == Role::Third && t.interval == iv);
+    let seventh = chord.tones.iter().any(|t| t.role == Role::Seventh);
+    // 5 度の変わった和音(dim・m7b5・aug)と、変化したテンションの和音には、ぶつかる色を足さない
+    let plain_fifth = !chord.tones.iter().any(|t| t.role == Role::Fifth) || has(7);
+    let altered = has(1) || (third(4) && has(3)) || has(8);
+    let mut add = |iv: usize, weight: u32| {
+        w[iv].get_or_insert(weight);
+    };
+    if third(3) {
+        // 短三和音の系統: 11 度はいつも合い、b7 と 9 度も使える(m7b5 は 11 度だけ)
+        add(5, 1);
+        if plain_fifth && !altered {
+            add(2, 2);
+            if !seventh && !has(9) {
+                add(10, 2);
+            }
+        }
+    } else if third(4) {
+        // 長三和音・属七の系統: 9 度と 13 度(4 度は 3 度とぶつかるので使わない)
+        if plain_fifth && !altered {
+            add(2, 1);
+            add(9, 1);
+        }
+    } else if plain_fifth && !altered {
+        // sus・パワーコード
+        add(2, 1);
+        add(5, 1);
+    }
+    w
+}
+
+/// 4 度積みの候補。下から 4 度(完全 4 度を主に、増 4 度・1 か所までの長 3 度)で `voices` 個重ね、
+/// 和音らしさ(3 度と 7 度が入る・色の音が少ない・完全 4 度が多い)のいちばん良いものと、それに近いものを返す
+fn quartal(
+    chord: &Chord,
+    opts: &Options,
+    voices: usize,
+    slash_low: Option<u8>,
+    has_b9: bool,
+) -> Vec<Vec<u8>> {
+    let mut tones = quartal_tones(chord);
+    let rel = |p: u8| ((p % 12 + 12 - chord.root % 12) % 12) as usize;
+    if let Some(b) = slash_low {
+        tones[rel(b)].get_or_insert(0);
+    }
+    let role = |rs: &[Role]| -> Vec<usize> {
+        (chord.tones.iter())
+            .filter(|t| rs.contains(&t.role))
+            .map(|t| t.interval as usize % 12)
+            .collect()
+    };
+    let (thirds, sevenths) = (role(&[Role::Third, Role::Sus]), role(&[Role::Seventh]));
+    let mut stacks: Vec<(u32, Vec<u8>)> = Vec::new();
+    // 下の音と、途中までの (音, 完全 4 度でない重さ, 長 3 度の数)
+    let mut open: Vec<(Vec<u8>, u32, u32)> = (opts.low..=opts.high)
+        .filter(|p| tones[rel(*p)].is_some() && slash_low.map_or(true, |b| p % 12 == b))
+        .map(|p| (vec![p], 0, 0))
+        .collect();
+    while let Some((v, bent, majors)) = open.pop() {
+        if v.len() < voices {
+            let top = *v.last().expect("空ではない");
+            for (step, weight) in [(5u8, 0u32), (6, 1), (4, 2)] {
+                let p = top + step;
+                let third = u32::from(step == 4);
+                if p <= opts.high && tones[rel(p)].is_some() && majors + third <= 1 {
+                    let mut next = v.clone();
+                    next.push(p);
+                    open.push((next, bent + weight, majors + third));
+                }
+            }
+            continue;
+        }
+        if !clean(&v, has_b9) {
+            continue;
+        }
+        let pcs: Vec<usize> = v.iter().map(|p| rel(*p)).collect();
+        let mut cost = bent;
+        cost += (0..12)
+            .filter(|iv| pcs.contains(iv))
+            .filter_map(|iv| tones[iv])
+            .sum::<u32>();
+        let missing = |need: &[usize]| !need.is_empty() && !need.iter().any(|n| pcs.contains(n));
+        if missing(&thirds) {
+            cost += 4;
+        }
+        if voices >= 3 && missing(&sevenths) {
+            cost += 3;
+        }
+        // 低音を置かないときは、根音も入っている方がよい
+        if opts.bass.is_none() && !pcs.contains(&0) {
+            cost += 1;
+        }
+        stacks.push((cost, v));
+    }
+    let best = stacks.iter().map(|s| s.0).min().unwrap_or(0);
+    let mut out: Vec<Vec<u8>> = (stacks.into_iter())
+        .filter(|s| s.0 <= best + 1)
+        .map(|s| s.1)
+        .collect();
     out.sort();
     out
 }
@@ -455,7 +581,7 @@ fn shapes_for(close: &[i32], style: Style) -> Vec<Vec<i32>> {
                 vec![close.to_vec()]
             }
         }
-        Style::Drop2 => vec![drop(&[2])],
+        Style::Drop2 | Style::Quartal => vec![drop(&[2])],
         Style::Drop3 => {
             if n >= 4 {
                 vec![drop(&[3])]
@@ -657,6 +783,66 @@ mod tests {
         // 5 声なら根音も入る
         let v = voice_progression(&chords(&["Am9"]), &opts(Style::Close, 5)).unwrap();
         assert!(v[0].upper.iter().any(|p| p % 12 == 9));
+    }
+
+    /// 4 度積み: 隣どうしが 4 度(長 3 度は 1 か所まで)。3 度と 7 度が残り、和音に合わない音は入らない
+    #[test]
+    fn quartal_stacks_fourths_on_any_progression() {
+        assert_eq!(Style::parse("Quartal"), Some(Style::Quartal));
+        let steps = |x: &Voiced| -> Vec<u8> { x.upper.windows(2).map(|w| w[1] - w[0]).collect() };
+        let fourths = |x: &Voiced| {
+            let s = steps(x);
+            s.iter().all(|d| (4..=6).contains(d)) && s.iter().filter(|d| **d == 4).count() <= 1
+        };
+        // ii–V–I: 4 声で 3 度と 7 度が入り、音階(ハ長調)から外れない
+        let names = ["Dm7", "G7", "Cmaj7", "Am7"];
+        let cs = chords(&names);
+        let mut o = opts(Style::Quartal, 4);
+        o.bass = Some((36, 52));
+        let v = voice_progression(&cs, &o).unwrap();
+        for (c, x) in cs.iter().zip(&v) {
+            assert!(fourths(x), "{} {x:?}", c.name);
+            assert_eq!(x.upper.len(), 4);
+            let pcs: Vec<u8> = x.upper.iter().map(|p| p % 12).collect();
+            assert!(pcs.iter().all(|p| [0, 2, 4, 5, 7, 9, 11].contains(p)));
+            for role in [Role::Third, Role::Seventh] {
+                let t = c.tones.iter().find(|t| t.role == role).unwrap();
+                assert!(
+                    pcs.contains(&((c.root + t.interval) % 12)),
+                    "{} {x:?}",
+                    c.name
+                );
+            }
+        }
+        assert!(total_motion(&v) <= 30, "{v:?}");
+        assert_eq!(v, voice_progression(&cs, &o).unwrap());
+        // 三和音・sus・テンション・分数コードも 4 度で積む
+        let names = ["C", "Am", "Fmaj9", "Gsus4", "Em11", "D9", "C/E", "Bb6"];
+        for voices in [3, 4] {
+            let v = voice_progression(&chords(&names), &opts(Style::Quartal, voices)).unwrap();
+            for (n, x) in names.iter().zip(&v) {
+                assert!(fourths(x) && x.upper.len() == voices, "{n} {x:?}");
+            }
+            assert_eq!(v[6].upper[0] % 12, 4);
+        }
+        // 音域に余裕があれば、Dm7 は D G C F(完全 4 度だけ)
+        let mut o = opts(Style::Quartal, 4);
+        (o.high, o.top) = (79, Some(77));
+        let v = voice_progression(&chords(&["Dm7"]), &o).unwrap();
+        assert_eq!(v[0].upper, vec![62, 67, 72, 77]);
+        // 長三和音には 4 度(F)を入れない
+        let v = voice_progression(&chords(&["C"]), &opts(Style::Quartal, 3)).unwrap();
+        assert!(v[0].upper.iter().all(|p| p % 12 != 5), "{v:?}");
+        // 4 度で積めない和音・声の数でも、エラーにせず別の形で積む
+        for voices in 2..=6 {
+            let names = ["Bdim7", "Caug", "G7(b9)", "Bm7b5", "C5", "F#m7", "Cm(maj7)"];
+            for n in names {
+                let mut o = opts(Style::Quartal, voices);
+                (o.low, o.high) = (48, 79);
+                let v = voice_progression(&chords(&[n]), &o).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(v[0].upper.len(), voices, "{n}");
+            }
+        }
     }
 
     #[test]

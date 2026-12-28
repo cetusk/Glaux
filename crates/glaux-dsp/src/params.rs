@@ -908,13 +908,14 @@ pub static DRUM_SPECS: &[ParamSpec] = &[
         display_name: "キット",
         unit: None,
         range: ParamRange::Enum {
-            choices: &["modern", "808", "909"],
+            choices: &["modern", "808", "909", "industrial"],
             default: "modern",
         },
         description: "キットの種類。modern は今どきの打ち込み(太く歪んだキック・張ったスネア・明るいハット。\
             ポップス・EDM・ロックの打ち込み全般)、808 は TR-808 風(長く伸びる低いキック〈トラップ・ヒップホップの 808〉・\
             細いスネア・金属的なハットとカウベル)、909 は TR-909 風(アタックの強いキック・ノイズの多いスネア・\
-            明るいハット。ハウス・テクノ)。",
+            明るいハット。ハウス・テクノ)、industrial は歪みきった長いキック・鉄板を叩いたスネア・暗い金属のハット・\
+            パイプの打楽器(インダストリアル・ハードテクノ・映画の打撃)。",
     },
     ParamSpec {
         name: "kick_tune",
@@ -2887,7 +2888,7 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
         },
         InstrumentInfo {
             name: "drum",
-            description: "ドラムシンセ(アナログのドラムマシンの作り方。kit で modern / 808 / 909)。\
+            description: "ドラムシンセ(アナログのドラムマシンの作り方。kit で modern / 808 / 909 / industrial)。\
                 MIDI ノート番号(GM 配置)で音色が決まる: 35/36=キック, 37=サイドスティック, 38/40=スネア, \
                 39=クラップ, 42=クローズドハット, 44=ペダルハット, 46=オープンハット(42・44 で止まる), \
                 41〜50=タム, 49/57=クラッシュ, 51/59=ライド, 53=ライドのベル, 52=チャイナ, \

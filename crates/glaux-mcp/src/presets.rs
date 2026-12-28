@@ -275,6 +275,17 @@ fn factory_presets() -> Vec<Preset> {
             .map(|(k, v)| ((*k).to_owned(), float(*v)))
             .collect(),
     };
+    // エフェクトに選択肢のつまみ(リバーブの種類・アンプのキャビネットなど)も入れる
+    let fx_with = |name: &str, params: &[(&str, f64)], enums: &[(&str, &str)]| {
+        let mut e = fx(name, params);
+        for (k, v) in enums {
+            e.params.insert(
+                (*k).to_owned(),
+                glaux_core::ParamValue::Enum((*v).to_owned()),
+            );
+        }
+        e
+    };
     // 低域を分けて 2 倍の速さで歪ませる distortion(選択肢・オンオフのつまみも入れる)
     let split_dist = |mode: &str, low_cut: f64, params: &[(&str, f64)]| {
         let mut e = fx("distortion", params);
@@ -1383,12 +1394,155 @@ fn factory_presets() -> Vec<Preset> {
             }];
             p
         },
+        // ---- industrial キット・キャビネット・フリーズ・歪み前リバーブの手本 ----
+        {
+            let mut d = device("drum", &[("kick_punch", 0.7), ("tone", 0.45), ("gain_db", -8.0)]);
+            d.params.insert(
+                "kit".to_owned(),
+                glaux_core::ParamValue::Enum("industrial".to_owned()),
+            );
+            preset(
+                "インダストリアルドラムキット",
+                "歪みきったキックと鉄板のスネア・パイプの打楽器。低域を分けて歪ませ、鉄の箱(reverb の metallic)で短く鳴らす。\
+                duck で打撃の間だけ響きを沈めるので、頭は埋もれない。write_drums の style industrial と(パイプは 56・60〜68・75〜77)",
+                d,
+                vec![
+                    split_dist(
+                        "asymmetric",
+                        90.0,
+                        &[("drive_db", 9.0), ("tone", 7000.0), ("level_db", -1.0)],
+                    ),
+                    fx_with(
+                        "reverb",
+                        &[("mix", 0.18), ("size", 0.35), ("damping", 0.3), ("duck", 0.4)],
+                        &[("character", "metallic")],
+                    ),
+                    fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+                ],
+            )
+        },
+        preset(
+            "メタルハイゲインギター",
+            "モダンなハイゲイン。amp の cab を modern(深い低域と引っ込んだ中域)にした、メタル・ジェントの刻み。\
+            E1〜E3 のパワーコードを articulation palm_mute で。中域で押すなら cab を british に",
+            device(
+                "pluck",
+                &[("decay", 1.4), ("brightness", 0.75), ("pick", 0.9)],
+            ),
+            vec![
+                fx("eq", &[("low_gain_db", -3.0), ("low_freq", 120.0)]),
+                fx_with(
+                    "amp",
+                    &[
+                        ("gain_db", 46.0),
+                        ("tone", 0.55),
+                        ("presence", 0.4),
+                        ("level_db", -9.0),
+                    ],
+                    &[("cab", "modern")],
+                ),
+                fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+            ],
+        ),
+        {
+            let mut shift = fx(
+                "freq_shift",
+                &[("shift_hz", 0.0), ("fine_hz", 0.35), ("mix", 0.35)],
+            );
+            shift.params.insert(
+                "stereo_invert".to_owned(),
+                glaux_core::ParamValue::Bool(true),
+            );
+            let mut p = preset(
+                "フリーズシネマティックパッド",
+                "映画の空気のパッド。freq_shift のごく小さいずれ(左右で逆向き)がゆっくり回り、長いホールの響きへ溶ける。\
+                マクロ「フリーズ」を 0.5 以上にすると、そのときの響きが凍って鳴り続ける(和音を鳴らした直後に macro/1 の\
+                オートメーションで入れる。初めから入れると無音)。和音を長く",
+                subtractive_with(
+                    &[
+                        ("unison", 5.0),
+                        ("detune", 14.0),
+                        ("spread", 0.8),
+                        ("analog", 0.3),
+                        ("cutoff", 1600.0),
+                        ("resonance", 0.1),
+                        ("filter_env", 0.2),
+                        ("attack", 0.8),
+                        ("decay", 1.5),
+                        ("sustain", 0.8),
+                        ("release", 1.8),
+                        ("gain_db", -7.0),
+                    ],
+                    &[("waveform", "saw"), ("filter_type", "lp24")],
+                ),
+                vec![
+                    shift,
+                    fx_with(
+                        "reverb",
+                        &[
+                            ("mix", 0.5),
+                            ("size", 0.9),
+                            ("damping", 0.35),
+                            ("modulation", 0.35),
+                            ("low_mult", 0.7),
+                            ("duck", 0.25),
+                        ],
+                        &[("character", "hall")],
+                    ),
+                ],
+            );
+            p.macros = vec![glaux_core::Macro {
+                name: "フリーズ".to_owned(),
+                value: 0.0,
+                targets: vec![glaux_core::MacroTarget {
+                    target: glaux_core::ParamPath::effect(slot_id(1), "freeze"),
+                    min: 0.0,
+                    max: 1.0,
+                    curve: 0.0,
+                }],
+            }];
+            p
+        },
+        preset(
+            "シューゲイザー・歪み前リバーブギター",
+            "リバーブを歪みの前に置き、響きごと歪ませて音の壁にする(ふつうの順番と逆)。pluck → 長いホール → amp(cab british)→\
+            コーラス。壁の厚さは reverb の mix、濁りは amp の gain_db。2〜3 音の和音を全音符でかき鳴らす",
+            device(
+                "pluck",
+                &[("decay", 4.0), ("brightness", 0.6), ("pick", 0.6)],
+            ),
+            vec![
+                fx_with(
+                    "reverb",
+                    &[
+                        ("mix", 0.55),
+                        ("size", 0.75),
+                        ("damping", 0.4),
+                        ("modulation", 0.4),
+                        ("low_mult", 0.6),
+                    ],
+                    &[("character", "hall")],
+                ),
+                fx_with(
+                    "amp",
+                    &[
+                        ("gain_db", 34.0),
+                        ("tone", 0.45),
+                        ("presence", 0.25),
+                        ("level_db", -13.0),
+                    ],
+                    &[("cab", "british")],
+                ),
+                fx("chorus", &[("mix", 0.35)]),
+                fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+            ],
+        ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v12";
+const FACTORY_VERSION: &str = "v13";
 
 /// 出荷時プリセットを導入・更新する(アプリ起動時に呼ぶ)。
 /// - マーカーが現行版: 何もしない(ユーザーが削除したものを復活させない)
@@ -1686,6 +1840,62 @@ mod tests {
         }
     }
 
+    /// 新しいつまみの手本が、狙いのつまみを使っている(industrial キット・modern の箱・歪み前のリバーブ)。
+    /// フリーズのマクロは、上げると今の響きを凍らせる
+    #[test]
+    fn industrial_cab_and_freeze_presets_use_the_new_controls() {
+        use glaux_dsp::{AmpCab, DrumKit, EffectParams, InstrumentParams};
+        let all = factory_presets();
+        let get = |name: &str| all.iter().find(|p| p.name == name).expect(name);
+        let baked = |track: &Track| -> Vec<EffectParams> {
+            (track.effects.iter())
+                .map(|e| glaux_dsp::bake_effect(e, 48_000.0, &|_| None).unwrap())
+                .collect()
+        };
+        let track = |name: &str| {
+            let mut p = glaux_core::Project::new("t");
+            let id = glaux_core::TrackId::new();
+            let t = Track::new(id, "M", glaux_core::TrackKind::Midi);
+            p.tracks.push(t.clone());
+            for c in apply_commands(&t, get(name)) {
+                p.apply(&c).unwrap();
+            }
+            p.tracks[0].clone()
+        };
+        let kit = track("インダストリアルドラムキット");
+        let InstrumentParams::Drum(d) = glaux_dsp::bake_instrument(kit.device.as_ref()).1 else {
+            panic!("drum")
+        };
+        assert_eq!(d.kit, DrumKit::Industrial);
+        assert!(baked(&kit)
+            .iter()
+            .any(|e| matches!(e, EffectParams::Reverb(r) if r.duck > 0.0)));
+        let amp = |name: &str| {
+            baked(&track(name))
+                .into_iter()
+                .enumerate()
+                .find_map(|(i, e)| match e {
+                    EffectParams::Amp(a) => Some((i, a.cab)),
+                    _ => None,
+                })
+        };
+        assert_eq!(amp("メタルハイゲインギター"), Some((1, AmpCab::Modern)));
+        // 歪みの前にリバーブ
+        assert_eq!(
+            amp("シューゲイザー・歪み前リバーブギター"),
+            Some((1, AmpCab::British))
+        );
+        let mut pad = track("フリーズシネマティックパッド");
+        for (value, want) in [(0.0, false), (1.0, true)] {
+            pad.macros[0].value = value;
+            let fx = baked(&pad.with_macros_applied());
+            assert!(
+                matches!(fx[1], EffectParams::Reverb(r) if r.freeze == want),
+                "{value}"
+            );
+        }
+    }
+
     /// 割れない歪み・金属の手本: 保存した形から読み戻しても同じで、鳴り、0 dBFS を超えず、狙いの音になっている
     #[test]
     fn clean_distortion_and_metal_presets_are_loud_but_never_clip() {
@@ -1704,6 +1914,10 @@ mod tests {
             ("クラシック PWM アナログパッド", 57, 1920),
             ("チップチューン PSG リード", 72, 240),
             ("ハードシンク・リード", 57, 960),
+            ("インダストリアルドラムキット", 36, 240),
+            ("メタルハイゲインギター", 40, 480),
+            ("フリーズシネマティックパッド", 57, 1920),
+            ("シューゲイザー・歪み前リバーブギター", 52, 1920),
         ] {
             let preset = load(tmp.path(), name).unwrap();
             let mut project = Project::new("t");
@@ -1740,16 +1954,20 @@ mod tests {
                 impact.peak_db, impact.with_fx.loudness_lufs, v.thd_pct, v.aliasing_pct,
                 probe.sub_thd_pct, v.status, v.problems
             );
-            // 歪みを挿していない音色は「歪みなし」、ほかは「音楽的な歪み」
-            let distorts = track.effects.iter().any(
-                |e| matches!(&e.source, PluginSource::Builtin { name } if name == "distortion"),
-            );
-            let want = if distorts {
-                Status::Musical
-            } else {
-                Status::Clean
+            // 歪みを挿していない音色は「歪みなし」、ほかは「音楽的な歪み」。ギターアンプは音の全部を
+            // 深く歪ませるもの(サブの試験音も割れる)なので、判定は見ずに音量と音割れだけを確かめる
+            let has = |fx: &str| {
+                (track.effects.iter())
+                    .any(|e| matches!(&e.source, PluginSource::Builtin { name } if name == fx))
             };
-            assert_eq!(v.status, want, "{name}: {v:?}");
+            if !has("amp") {
+                let want = if has("distortion") {
+                    Status::Musical
+                } else {
+                    Status::Clean
+                };
+                assert_eq!(v.status, want, "{name}: {v:?}");
+            }
             assert_eq!(impact.clip.clipped_samples, 0, "{name}");
             assert!(impact.peak_db < -0.9, "{name}: {}", impact.peak_db);
             assert!(impact.peak_db > -15.0, "{name}: 小さい {}", impact.peak_db);
@@ -1765,12 +1983,20 @@ mod tests {
                 };
                 let specs = glaux_dsp::effect_params_spec(name)
                     .unwrap_or_else(|| panic!("{}: 知らないエフェクト {name}", p.name));
-                for key in fx.params.keys() {
-                    assert!(
-                        specs.iter().any(|s| s.name == key.as_str()),
-                        "{}: {name} に {key} は無い",
-                        p.name
-                    );
+                for (key, v) in &fx.params {
+                    let spec = (specs.iter().find(|s| s.name == key.as_str()))
+                        .unwrap_or_else(|| panic!("{}: {name} に {key} は無い", p.name));
+                    // 選択肢に無い値は黙って既定になるので、ここで見つける
+                    match (&spec.range, v) {
+                        (
+                            glaux_core::ParamRange::Enum { choices, .. },
+                            glaux_core::ParamValue::Enum(v),
+                        ) => assert!(choices.contains(&v.as_str()), "{}: {key} = {v}", p.name),
+                        (glaux_core::ParamRange::Enum { .. }, v) => {
+                            panic!("{}: {key} は選択肢({v:?})", p.name)
+                        }
+                        _ => {}
+                    }
                 }
             }
             // 本体と層の音源のつまみ

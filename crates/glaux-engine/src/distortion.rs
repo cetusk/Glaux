@@ -371,6 +371,7 @@ pub struct FxProbe {
 /// 整数倍でない成分を狙って作る・音を揺らすエフェクト
 const NON_HARMONIC: &[&str] = &[
     "ring_mod",
+    "freq_shift",
     "bitcrush",
     "chorus",
     "flanger",
@@ -1192,6 +1193,13 @@ mod tests {
             e.params.insert("mix".into(), ParamValue::Float(1.0));
             e
         };
+        let mut shift = Effect::builtin(FxId::new(), "freq_shift");
+        shift
+            .params
+            .insert("shift_hz".into(), ParamValue::Float(90.0));
+        let p = probe(vec![shift]);
+        assert_eq!(p.non_harmonic_by_design, vec!["freq_shift"]);
+        assert!(verdict(None, &p).problems.is_empty());
         let p = probe(vec![ring()]);
         assert_eq!(p.non_harmonic_by_design, vec!["ring_mod"]);
         assert!(p.high_tone_aliasing_pct < 0.05, "{p:?}");

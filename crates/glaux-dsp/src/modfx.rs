@@ -1,12 +1,12 @@
 //! 変調系・質感系のエフェクト(段階 3 で足したもの): clipper / bitcrush / tremolo(オートパン)/ phaser /
-//! flanger / trance_gate / auto_filter / volume_shaper / ring_mod / disperser。
+//! flanger / trance_gate / auto_filter / volume_shaper / ring_mod / disperser / freq_shift。
 //!
 //! テンポに合わせる LFO・型は、エンジンがブロックごとに渡す曲の位置(tick)から位相を出す
 //! (`ModFxState::set_clock`)。停止中は位置が進まないので止まったまま。
-//! 状態は固定長(flanger と auto_filter の comb の遅延、disperser の段の状態は、呼ぶ側が用意した置き場)で、
+//! 状態は固定長(flanger と auto_filter の comb の遅延、disperser と freq_shift の状態は、呼ぶ側が用意した置き場)で、
 //! オーディオスレッドでは確保しない。
 
-use crate::effects::{Smoothed, SvfCoeffs, SvfState};
+use crate::effects::{get_flag, Smoothed, SvfCoeffs, SvfState};
 use crate::special_filter::{CombCoefs, CombState, FormantCoefs, FormantState};
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
 
@@ -23,6 +23,17 @@ const DISP_STAGES: usize = 32;
 const STAGE_STEP: f32 = 1.0 / 128.0;
 /// disperser の置き場の長さ(段ごとに [左の状態 2 つ, 右の状態 2 つ])
 pub(crate) const DISP_BUF: usize = DISP_STAGES * 4;
+/// freq_shift の 90° 位相差のオールパス(2 次 × 4 段)の係数の 2 乗。2 本の出力の位相差が、
+/// 端のごく狭い所(48kHz で約 20Hz 以下とナイキストの際)を除いて 90° になる。I 側は後ろで 1 サンプル遅らせる
+const HILBERT_I: [f32; 4] = [0.479_400_86, 0.876_218_5, 0.976_597_6, 0.997_499_3];
+const HILBERT_Q: [f32; 4] = [0.161_758_5, 0.733_028_93, 0.945_349_7, 0.990_599_16];
+/// freq_shift の 1ch ぶんのオールパスの状態。[I の遅れ, 空き] と、
+/// 2 本 × (入口と 4 段の出力の 5 か所) × (1 つ前, 2 つ前)
+const HILBERT_STATE: usize = 2 + 2 * 5 * 2;
+/// freq_shift の帰還の遅れ(ミリ秒)。短い 1 往復ごとにずれが重なり、らせん状に上がる(下がる)
+const SHIFT_LOOP_MS: f32 = 10.0;
+/// freq_shift の置き場の長さ(左右の帰還の遅延と、オールパスの状態)
+pub(crate) const SHIFT_BUF: usize = FL_BUF + HILBERT_STATE * 2;
 /// つまみ(ミックス・深さ・カットオフ)をオートメーションで動かしたときの平滑化の係数
 /// (48kHz で約 5ms。ブロックごとの段差のジッパー音を消す)
 const SMOOTH_K: f32 = 1.0 / 240.0;
@@ -234,6 +245,16 @@ pub enum ModFxParams {
         stages: f32,
         mix: f32,
     },
+    FreqShift {
+        /// ずらす量(Hz。大きい方と細かい方)
+        shift: f32,
+        fine: f32,
+        feedback: f32,
+        /// 右だけ逆向きにずらす
+        invert: bool,
+        mix: f32,
+        sr: f32,
+    },
 }
 
 impl ModFxParams {
@@ -246,6 +267,7 @@ impl ModFxParams {
                 ..
             } => FL_BUF,
             ModFxParams::Disperser { .. } => DISP_BUF,
+            ModFxParams::FreqShift { .. } => SHIFT_BUF,
             _ => 0,
         }
     }
@@ -287,7 +309,7 @@ pub struct ModFxState {
     // phaser のオールパス(と auto_filter の母音・コム)の状態と、phaser の帰還
     bank: Bank,
     ph_fb: [f32; 2],
-    // flanger のディレイの次に書く位置(ディレイ本体は呼ぶ側が渡す)
+    // flanger のディレイと freq_shift の帰還の次に書く位置(ディレイ本体は呼ぶ側が渡す)
     fl_idx: usize,
     // trance_gate の平滑化した音量
     gate: f32,
@@ -302,7 +324,7 @@ pub struct ModFxState {
     sm: [Smoothed; 3],
     /// disperser の今の段数(0 = まだ決めていない)
     stages: f32,
-    /// ring_mod のキャリアの位相(左右)
+    /// ring_mod のキャリアと freq_shift のずらす波の位相(左右)
     carrier: [f32; 2],
 }
 
@@ -729,8 +751,74 @@ impl ModFxState {
                     (l + (x[0] - l) * mix, r + (x[1] - r) * mix)
                 })
             }
+            ModFxParams::FreqShift {
+                shift,
+                fine,
+                feedback,
+                invert,
+                mix,
+                sr,
+            } => {
+                let Some(buf) = buf.get_mut(..SHIFT_BUF) else {
+                    return;
+                };
+                let (line_l, rest) = buf.split_at_mut(FL_LEN);
+                let (line_r, hilbert) = rest.split_at_mut(FL_LEN);
+                let (hil_l, hil_r) = hilbert.split_at_mut(HILBERT_STATE);
+                let back = ((SHIFT_LOOP_MS * 0.001 * sr) as usize).clamp(1, FL_LEN - 1);
+                self.run(l, r, |st, l, r| {
+                    let hz = st.sm[0].next(shift + fine, SMOOTH_K);
+                    let mix = st.sm[1].next(mix, SMOOTH_K);
+                    let feedback = st.sm[2].next(feedback, SMOOTH_K);
+                    let idx = st.fl_idx;
+                    let from = (idx + FL_LEN - back) & FL_MASK;
+                    let mut out = [l, r];
+                    for (ch, (line, hil)) in
+                        [(&mut *line_l, &mut *hil_l), (&mut *line_r, &mut *hil_r)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        // 戻す音は tanh で抑える(帰還を上げても発散しない)
+                        let x = out[ch] + line[from].tanh() * feedback;
+                        let (i, q) = hilbert_pair(hil, x);
+                        // 解析信号を回すと、片側の側帯波だけが残る(全部の高さが同じ Hz だけ動く)
+                        let (sin, cos) = (TAU * st.carrier[ch]).sin_cos();
+                        let wet = i * cos + q * sin;
+                        line[idx] = wet;
+                        let dir = if invert && ch == 1 { -hz } else { hz };
+                        let ph = st.carrier[ch] + dir / sr;
+                        st.carrier[ch] = ph - ph.floor();
+                        out[ch] += (wet - out[ch]) * mix;
+                    }
+                    st.fl_idx = (idx + 1) & FL_MASK;
+                    (out[0], out[1])
+                })
+            }
         }
     }
+}
+
+/// 1 サンプルを、位相が 90° ずれた 2 本(I と Q)に分ける。`s` は [`HILBERT_STATE`] の長さの状態
+#[inline(always)]
+fn hilbert_pair(s: &mut [f32], x: f32) -> (f32, f32) {
+    let (delay, s) = s.split_at_mut(2);
+    let (si, sq) = s.split_at_mut(10);
+    // 段ごとに y[n] = c (x[n] + y[n-2]) - x[n-2]。前の段の出力の記憶が、次の段の入力の記憶を兼ねる
+    let chain = |s: &mut [f32], coefs: &[f32; 4]| {
+        let mut v = x;
+        for (k, c) in coefs.iter().enumerate() {
+            let x2 = s[k * 2 + 1];
+            let y = c * (v + s[k * 2 + 3]) - x2;
+            s[k * 2 + 1] = s[k * 2];
+            s[k * 2] = v;
+            v = y;
+        }
+        s[9] = s[8];
+        s[8] = v;
+        v
+    };
+    let i = std::mem::replace(&mut delay[0], chain(si, &HILBERT_I));
+    (i, chain(sq, &HILBERT_Q))
 }
 
 pub(crate) fn get(map: &ParamMap, specs: &[ParamSpec], name: &str) -> f32 {
@@ -1026,6 +1114,20 @@ pub static DISPERSER_SPECS: &[ParamSpec] = &[
     f("mix", "ミックス", None, 0.0, 1.0, 1.0, "原音と混ぜる割合。1 で音量のバランスを変えずに時間だけずらす。途中の値は原音と打ち消し合い、フェイザーのような溝ができる。"),
 ];
 
+pub static FREQ_SHIFT_SPECS: &[ParamSpec] = &[
+    f("shift_hz", "ずらす量", Some("Hz"), -2000.0, 2000.0, 0.0, "すべての成分を同じ Hz だけ上下に動かす量(半音ではなく Hz なので、倍音の並びが崩れて金属的になる)。±20〜100 で不穏に濁り、±200 以上で鐘・ロボットのような別の音に。0 なら fine_hz だけで動く。"),
+    f("fine_hz", "細かいずれ", Some("Hz"), -20.0, 20.0, 5.0, "shift_hz に足す細かいずれ。0.1〜2 で原音と混ざってゆっくり回る(終わりのないフェイザー)、5〜15 で速い金属のうねり。"),
+    f("feedback", "フィードバック", None, 0.0, 0.85, 0.0, "ずらした音を約 10ms 遅らせて戻す量。戻るたびにさらにずれ、らせん状に上がり続ける(ずれが負なら下がり続ける)金属のエコーになる。0.4〜0.6 で尾が付き、0.7 以上で鳴り続けるドローンに。"),
+    ParamSpec {
+        name: "stereo_invert",
+        display_name: "左右で逆向き",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "オンで右だけ逆向きにずらす。左右の高さが分かれて大きく広がり、うねりも左右で逆に回る(モノラルにすると打ち消しでうねる)。",
+    },
+    f("mix", "ミックス", None, 0.0, 1.0, 0.5, "原音と混ぜる割合。0.5 でうねりがいちばん深い。1 でずらした音だけ(うねりは消え、音程の濁りだけが残る)。"),
+];
+
 pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
     Some(match name {
         "clipper" => CLIPPER_SPECS,
@@ -1038,6 +1140,7 @@ pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
         "volume_shaper" => VOLUME_SHAPER_SPECS,
         "ring_mod" => RING_MOD_SPECS,
         "disperser" => DISPERSER_SPECS,
+        "freq_shift" => FREQ_SHIFT_SPECS,
         _ => return None,
     })
 }
@@ -1060,6 +1163,7 @@ pub fn catalog() -> Vec<crate::params::InstrumentInfo> {
         info("volume_shaper", "音量シェイパー。周期の頭で沈めて戻す(キックに合わせたポンピングをサイドチェイン無しで)。ベース・パッド・コードに。"),
         info("ring_mod", "リングモジュレーター。発振器を掛け合わせ、元の音の倍音から上下に外れた成分を作る(FM より不協和な金属・ロボット・機械の音)。打撃・ノイズ・ベースをインダストリアルに。後ろに resonator や distortion を足すと重くなる。"),
         info("disperser", "ディスパーサー。オールパスを何段も重ね、高さごとに時間をずらす(音量のバランスはそのまま)。キック・スネアの頭が「ビュン」と弾け、ベースにゴムのような粘りが出る(リディム・ニューロの定番)。"),
+        info("freq_shift", "周波数シフター。すべての成分を同じ Hz だけ上下にずらす(ピッチシフトと違い倍音の並びが崩れる)。わずかにずらして原音と混ぜると終わりのない金属のうねり、大きくずらすと鐘・機械の声、フィードバックで上がり(下がり)続けるらせんのエコー。インダストリアル・ダークアンビエント・ドローンに。"),
     ]
 }
 
@@ -1179,6 +1283,14 @@ pub fn bake(name: &str, map: &ParamMap, sr: f32) -> Option<ModFxParams> {
             stages: get(map, s, "amount").clamp(1.0, 32.0).round(),
             mix: get(map, s, "mix").clamp(0.0, 1.0),
         },
+        "freq_shift" => ModFxParams::FreqShift {
+            shift: get(map, s, "shift_hz").clamp(-2000.0, 2000.0),
+            fine: get(map, s, "fine_hz").clamp(-20.0, 20.0),
+            feedback: get(map, s, "feedback").clamp(0.0, 0.85),
+            invert: get_flag(map, s, "stereo_invert"),
+            mix: get(map, s, "mix").clamp(0.0, 1.0),
+            sr,
+        },
         _ => return None,
     })
 }
@@ -1197,6 +1309,7 @@ impl ModFxParams {
             ModFxParams::VolumeShaper { .. } => 7,
             ModFxParams::RingMod { .. } => 8,
             ModFxParams::Disperser { .. } => 9,
+            ModFxParams::FreqShift { .. } => 10,
         }
     }
 
@@ -1308,6 +1421,21 @@ impl ModFxParams {
                 "mix" => *mix = v.clamp(0.0, 1.0),
                 _ => return false,
             },
+            ModFxParams::FreqShift {
+                shift,
+                fine,
+                feedback,
+                invert,
+                mix,
+                ..
+            } => match name {
+                "shift_hz" => *shift = v.clamp(-2000.0, 2000.0),
+                "fine_hz" => *fine = v.clamp(-20.0, 20.0),
+                "feedback" => *feedback = v.clamp(0.0, 0.85),
+                "stereo_invert" => *invert = v >= 0.5,
+                "mix" => *mix = v.clamp(0.0, 1.0),
+                _ => return false,
+            },
         }
         true
     }
@@ -1330,7 +1458,7 @@ mod tests {
         let mut st = ModFxState::default();
         // 1 サンプルあたりの tick
         st.set_clock(0.0, glaux_core::PPQ as f64 * bpm / 60.0 / SR as f64);
-        let mut buf = vec![0.0; FL_BUF];
+        let mut buf = vec![0.0; p.buf_use()];
         (0..n)
             .map(|i| st.process(p, &mut buf, input(i), input(i)))
             .collect()
@@ -1527,6 +1655,144 @@ mod tests {
         ]);
         let out = left(run(&sway, 57_600, 120.0, sine(1000.0)));
         assert!(level(&out, 1180.0) < 0.25, "{}", level(&out, 1180.0));
+    }
+
+    fn freq_shift(pairs: &[(&str, f64)]) -> ModFxParams {
+        let m: ParamMap = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), ParamValue::Float(*v)))
+            .collect();
+        bake("freq_shift", &m, SR).unwrap()
+    }
+
+    /// 全部の成分が同じ Hz だけ動き、反対側の側帯波と元の高さは残らない
+    #[test]
+    fn freq_shift_moves_every_partial_by_the_same_hz() {
+        let two = |i: usize| {
+            let t = i as f32 * TAU / SR;
+            (t * 400.0).sin() * 0.4 + (t * 3000.0).sin() * 0.4
+        };
+        let left = |v: Vec<(f32, f32)>| v[9600..].iter().map(|s| s.0).collect::<Vec<_>>();
+        for shift in [150.0, -150.0, 1200.0] {
+            let p = freq_shift(&[("shift_hz", shift), ("fine_hz", 0.0), ("mix", 1.0)]);
+            let out = left(run(&p, 57_600, 120.0, two));
+            for f in [400.0f64, 3000.0] {
+                let up = level(&out, (f + shift).abs());
+                assert!((up - 0.4).abs() < 0.01, "{f}{shift:+}: {up}");
+                // 反対側(−40dB 未満)と、元の高さ
+                let other = level(&out, (f - shift).abs());
+                assert!(other < 0.004, "{f}{:+}: {other}", -shift);
+                assert!(level(&out, f) < 0.004, "{f}");
+            }
+        }
+        // shift_hz と fine_hz は足し算
+        let p = freq_shift(&[("shift_hz", 40.0), ("fine_hz", 10.0), ("mix", 1.0)]);
+        let out = left(run(&p, 57_600, 120.0, two));
+        assert!((level(&out, 450.0) - 0.4).abs() < 0.01);
+        // mix 0 は原音のまま
+        let dry = run(&freq_shift(&[("mix", 0.0)]), 2000, 120.0, two);
+        assert!((0..2000).all(|i| dry[i] == (two(i), two(i))));
+    }
+
+    /// stereo_invert で右だけ逆に動く。細かいずれは原音と混ざってうねる
+    #[test]
+    fn freq_shift_spreads_and_beats() {
+        let sine = |i: usize| (i as f32 * 1000.0 * TAU / SR).sin() * 0.5;
+        let p = freq_shift(&[
+            ("shift_hz", 100.0),
+            ("fine_hz", 0.0),
+            ("mix", 1.0),
+            ("stereo_invert", 1.0),
+        ]);
+        let out = run(&p, 57_600, 120.0, sine);
+        let l: Vec<f32> = out[9600..].iter().map(|s| s.0).collect();
+        let r: Vec<f32> = out[9600..].iter().map(|s| s.1).collect();
+        assert!((level(&l, 1100.0) - 0.5).abs() < 0.01 && level(&l, 900.0) < 0.005);
+        assert!((level(&r, 900.0) - 0.5).abs() < 0.01 && level(&r, 1100.0) < 0.005);
+        // 既定(5Hz ずらして半分混ぜる): 1 秒に 5 回、音量が 0 近くまで沈んで戻る
+        let out = run(&freq_shift(&[]), 57_600, 120.0, sine);
+        let peaks: Vec<f32> = out[9600..]
+            .chunks(480)
+            .map(|c| c.iter().fold(0.0f32, |a, s| a.max(s.0.abs())))
+            .collect();
+        let (lo, hi) = peaks
+            .iter()
+            .fold((9.0f32, 0.0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
+        assert!(lo < 0.1 && hi > 0.45, "{lo} {hi}");
+        let dips = peaks
+            .windows(2)
+            .filter(|w| w[0] >= 0.25 && w[1] < 0.25)
+            .count();
+        assert_eq!(dips, 5);
+    }
+
+    /// 帰還: 短い音の後に、上がり続ける(下がり続ける)尾が残る。大きな音・最大の帰還でも発散しない
+    #[test]
+    fn freq_shift_feedback_spirals_without_blowing_up() {
+        let burst = |i: usize| {
+            if i < 960 {
+                (i as f32 * 1000.0 * TAU / SR).sin() * 0.8
+            } else {
+                0.0
+            }
+        };
+        let make = |shift: f64, fb: f64| {
+            freq_shift(&[
+                ("shift_hz", shift),
+                ("fine_hz", 0.0),
+                ("feedback", fb),
+                ("mix", 1.0),
+            ])
+        };
+        let energy = |v: &[(f32, f32)]| v.iter().map(|s| s.0 * s.0).sum::<f32>();
+        let none = run(&make(50.0, 0.0), 19_200, 120.0, burst);
+        let up = run(&make(50.0, 0.8), 19_200, 120.0, burst);
+        let down = run(&make(-50.0, 0.8), 19_200, 120.0, burst);
+        assert!(energy(&up[4800..]) > 1000.0 * energy(&none[4800..]).max(1e-6));
+        // 零点を越える回数で高さを見る(約 60〜100ms の所)
+        let hz = |v: &[(f32, f32)]| {
+            v[2880..4800]
+                .windows(2)
+                .filter(|w| w[0].0 < 0.0 && w[1].0 >= 0.0)
+                .count() as f32
+                / 0.04
+        };
+        assert!(hz(&up) > 1200.0, "{}", hz(&up));
+        assert!(hz(&down) < 800.0, "{}", hz(&down));
+        for shift in [-2000.0, -3.0, 0.0, 7.0, 2000.0] {
+            let out = run(&make(shift, 0.85), 96_000, 120.0, |i| {
+                (i as f32 * 0.01).sin().signum() * 0.9
+            });
+            let peak = out
+                .iter()
+                .fold(0.0f32, |a, s| a.max(s.0.abs()).max(s.1.abs()));
+            assert!(peak.is_finite() && peak < 8.0, "{shift}: {peak}");
+        }
+    }
+
+    /// 途中で大きく動かしてもプチッと跳ねない。置き場が無ければ素通し
+    #[test]
+    fn freq_shift_changes_smoothly_and_passes_through_without_a_buffer() {
+        let sets = [
+            freq_shift(&[("mix", 1.0)]),
+            freq_shift(&[("shift_hz", 60.0), ("mix", 0.2), ("feedback", 0.4)]),
+            freq_shift(&[("shift_hz", -60.0), ("mix", 0.8), ("stereo_invert", 1.0)]),
+        ];
+        let mut st = ModFxState::default();
+        let mut buf = vec![0.0; SHIFT_BUF];
+        let (mut last, mut jump) = ((0.0f32, 0.0f32), 0.0f32);
+        for i in 0..60_000 {
+            let x = (i as f32 * 220.0 * TAU / SR).sin() * 0.5;
+            let o = st.process(&sets[(i / 5000) % 3], &mut buf, x, x);
+            jump = jump.max((o.0 - last.0).abs()).max((o.1 - last.1).abs());
+            last = o;
+        }
+        // 220Hz・0.5 の正弦の、1 サンプルの動きの最大は 0.0144(帰還で最大 1.6 倍)
+        assert!(jump < 0.06, "{jump}");
+        assert_eq!(
+            ModFxState::default().process(&sets[0], &mut [], 0.3, -0.2),
+            (0.3, -0.2)
+        );
     }
 
     fn disperser(pairs: &[(&str, f64)]) -> ModFxParams {

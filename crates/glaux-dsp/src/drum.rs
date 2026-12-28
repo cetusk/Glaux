@@ -14,7 +14,8 @@
 //! - アタックのクリック
 //!
 //! 音量の減りは「速い減衰 + 遅い減衰」の 2 つの指数の和で、パーツの音らしさ(スネアの初めの破裂と響き線の尾、
-//! シンバルの初めの明るさと長い余韻)を作る。キットは modern / 808 / 909 の 3 つで、同じパーツの部品の値を変える。
+//! シンバルの初めの明るさと長い余韻)を作る。キットは modern / 808 / 909 / industrial の 4 つで、同じパーツの部品の値を変える
+//! (industrial は、さらに倍音関係にない鉄の鳴りを足す)。
 //! 強く叩くほど明るく(フィルタが開き、クリックが増える)。クローズド・ペダルハットはオープンハットを止める。
 //! すべて合成(サンプル不使用)。発音時に値を決め、処理中はアロケーション・ロックなし。
 
@@ -30,6 +31,8 @@ pub enum DrumKit {
     Tr808,
     /// TR-909 風(アタックの強いキック、ノイズの多いスネア、明るいハット)
     Tr909,
+    /// インダストリアル(歪みきった長いキック、鉄板を叩いたスネア、暗く硬い金属とパイプ)
+    Industrial,
 }
 
 impl DrumKit {
@@ -37,6 +40,7 @@ impl DrumKit {
         match s {
             "808" => DrumKit::Tr808,
             "909" => DrumKit::Tr909,
+            "industrial" => DrumKit::Industrial,
             _ => DrumKit::Modern,
         }
     }
@@ -209,6 +213,11 @@ const METALS: usize = 6;
 /// 808 のハイハット・シンバルの 6 つの矩形波(Hz)
 const METAL_808: [f32; METALS] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
 
+/// industrial の鉄の鳴り(基音 310Hz に対して倍音関係にない 6 つ。鉄板・ドラム缶)
+const IRON: [f32; METALS] = [310.0, 459.7, 654.1, 851.6, 1112.9, 1497.3];
+/// 両端の浮いたパイプ・棒の曲げ振動の倍率(パイプの打楽器)
+const PIPE: [f32; 3] = [1.0, 2.756, 5.404];
+
 /// スネアの部品の値(キットごと)
 struct SnareRecipe {
     f0: f32,
@@ -365,6 +374,7 @@ impl DrumVoice {
                     DrumKit::Modern => (52.0, 3.5, 0.030, 0.012, 0.30, 0.3 + 0.9 * punch, 0.5),
                     DrumKit::Tr808 => (48.0, 0.7, 0.020, 0.004, 0.55, 0.1 * punch, 0.15),
                     DrumKit::Tr909 => (55.0, 3.0, 0.022, 0.008, 0.24, 0.3 + 0.6 * punch, 0.7),
+                    DrumKit::Industrial => (46.0, 5.0, 0.028, 0.030, 0.42, 0.7 + 0.6 * punch, 1.0),
                 };
                 self.tone(f0 * f, 1.0, tau * kd, sweep, sweep_tau, hold);
                 self.drive = drive;
@@ -415,6 +425,17 @@ impl DrumVoice {
                         tail_tau: 0.19,
                         click: 0.8,
                     },
+                    DrumKit::Industrial => SnareRecipe {
+                        f0: 165.0,
+                        sweep: 0.1,
+                        modes: &[(1.0, 0.5, 0.07), (1.73, 0.3, 0.05), (2.89, 0.2, 0.04)],
+                        hp: 500.0,
+                        lp: 8_000.0,
+                        crack: 0.9,
+                        tail: 0.7,
+                        tail_tau: 0.14,
+                        click: 1.0,
+                    },
                 };
                 let SnareRecipe {
                     f0,
@@ -443,6 +464,7 @@ impl DrumVoice {
                     DrumKit::Tr909 => 0.5,
                     DrumKit::Modern => 0.6,
                     DrumKit::Tr808 => 0.7,
+                    DrumKit::Industrial => 0.5,
                 };
             }
             // ---- サイドスティック ----
@@ -458,6 +480,7 @@ impl DrumVoice {
             39 => {
                 let (bp, q, tail_tau) = match kit {
                     DrumKit::Tr808 => (1100.0, 1.2, 0.12),
+                    DrumKit::Industrial => (950.0, 0.8, 0.14),
                     _ => (1300.0, 0.9, 0.09),
                 };
                 self.shape = Shape::Clap;
@@ -474,6 +497,7 @@ impl DrumVoice {
                     DrumKit::Modern => (1.0, 10_000.0, 0.35, 0.035, 0.30),
                     DrumKit::Tr808 => (1.0, 9_000.0, 0.1, 0.030, 0.35),
                     DrumKit::Tr909 => (1.2, 11_000.0, 0.55, 0.040, 0.40),
+                    DrumKit::Industrial => (0.72, 6_500.0, 0.25, 0.045, 0.45),
                 };
                 let (tau, level) = match pitch {
                     42 => (tau_c, 1.0),
@@ -551,6 +575,7 @@ impl DrumVoice {
                     DrumKit::Modern => (0.6, 0.30, 0.15),
                     DrumKit::Tr808 => (0.15, 0.45, 0.0),
                     DrumKit::Tr909 => (0.9, 0.25, 0.25),
+                    DrumKit::Industrial => (0.5, 0.32, 0.3),
                 };
                 self.tone(f, 0.85, tau * d, sweep, 0.05, 0.004);
                 self.tone(f * 1.5, 0.2, tau * 0.4 * d, sweep, 0.05, 0.0);
@@ -652,6 +677,86 @@ impl DrumVoice {
                 self.noise_env = Env::new(0.3 * tone, 0.03 * d, 0.0, sr);
                 self.noise_f1 = Svf::bp(sr, 3000.0 * bright, 0.8);
                 self.amp *= 0.6;
+            }
+        }
+        if kit == DrumKit::Industrial {
+            self.iron(pitch, vel, d, bright, tune);
+        }
+    }
+
+    /// industrial: 組み立てたパーツに鉄の鳴りを足し、硬く暗くする
+    fn iron(&mut self, pitch: u8, vel: f32, d: f32, bright: f32, tune: f32) {
+        let sr = self.sample_rate;
+        // (鳴りの高さの倍率, 尾の大きさ, 尾の秒, 頭の大きさ, 中心の Hz, 低い方を切る Hz)
+        let mut clang = |scale: f32, tail: f32, tau: f32, hit: f32, center: f32, low: f32| {
+            self.metal(&IRON, scale);
+            self.metal_env = Env::new(tail, tau * d, 0.0, sr);
+            self.metal_env2 = Env::new(hit, 0.012, 0.0, sr);
+            self.metal_f1 = Svf::bp(sr, center * bright, 0.7);
+            self.metal_f2 = Svf::hp(sr, low, 0.7);
+        };
+        match pitch {
+            // キック: 胴まで歪ませ続け、頭に鉄の打撃
+            35 | 36 => {
+                clang(3.0, 0.0, 0.01, 0.4 * vel, 3000.0, 1200.0);
+                self.drive_env = Env::new(1.0, 0.45 * d, 0.0, sr);
+            }
+            38 | 40 => {
+                let up = if pitch == 40 { 1.12 } else { 1.0 };
+                clang(st(tune) * up, 0.4, 0.17, 0.6, 1900.0, 450.0);
+                self.drive = 0.7;
+            }
+            37 => {
+                clang(st(tune) * 2.3, 0.5, 0.06, 0.6, 3000.0, 900.0);
+                self.drive = 0.4;
+                self.amp *= 0.5;
+            }
+            39 => {
+                clang(st(tune) * 1.4, 0.16, 0.12, 0.3, 2000.0, 700.0);
+                self.drive = 0.5;
+                self.amp *= 0.5;
+            }
+            41 | 43 | 45 | 47 | 48 | 50 => {
+                let f = st(tune + (pitch as f32 - 45.0));
+                clang(f * 0.7, 0.25, 0.2, 0.4, 900.0, 200.0);
+                self.drive = 0.6;
+            }
+            // ハット・シンバル・ライド: 低い方まで鳴らして暗く、頭を硬く
+            42 | 44 | 46 | 49 | 51 | 52 | 53 | 57 | 59 | 54 | 55 => {
+                if !matches!(pitch, 42 | 44 | 46) {
+                    for f in &mut self.metal_freq {
+                        *f *= 0.75;
+                    }
+                }
+                self.metal_f2 = Svf::hp(sr, 2200.0, 0.7);
+                self.noise_f1 = Svf::hp(sr, 4500.0, 0.7);
+                if pitch != 55 {
+                    self.click_env = Env::new(0.4 * vel, 0.002, 0.0, sr);
+                    self.click_f = Svf::bp(sr, 3500.0 * bright, 0.7);
+                }
+                self.drive = 0.4;
+            }
+            // シェイカー類は鎖
+            69 | 70 | 82 => clang(5.0, 0.12, 0.05, 0.12, 5000.0, 2500.0),
+            // 残りの打楽器はどれも、長さの違うパイプ・鉄の棒を叩いた音
+            _ => {
+                let f0 = match pitch {
+                    56 => 430.0 * st(tune),
+                    _ => self.tones[0].freq * 0.8,
+                };
+                self.n_tones = 0;
+                self.n_metal = 0;
+                self.metal_env = Env::default();
+                self.metal_env2 = Env::default();
+                for (k, ratio) in PIPE.into_iter().enumerate() {
+                    let fall = 1.0 / (1.0 + k as f32);
+                    // 高いところは折り返さないように止める
+                    let f = (f0 * ratio).min(sr * 0.4);
+                    self.tone(f, 0.55 * fall, 0.28 * fall * d, 0.0, 0.01, 0.0);
+                }
+                self.click_env = Env::new(0.4 * vel, 0.002, 0.0, sr);
+                self.click_f = Svf::bp(sr, 2800.0 * bright, 0.7);
+                self.drive = 0.5;
             }
         }
     }
@@ -860,7 +965,12 @@ mod tests {
 
     #[test]
     fn every_part_sounds_and_finishes() {
-        for kit in [DrumKit::Modern, DrumKit::Tr808, DrumKit::Tr909] {
+        for kit in [
+            DrumKit::Modern,
+            DrumKit::Tr808,
+            DrumKit::Tr909,
+            DrumKit::Industrial,
+        ] {
             let p = DrumParams { kit, ..params() };
             // 55(リバースクラッシュ)は立ち上がりが無音なので専用テストで検証
             for pitch in [
@@ -1020,6 +1130,69 @@ mod tests {
         );
         // 808 のキックは長く伸びる(後半が大きい)
         assert!(rms(&b[12_000..]) > rms(&a[12_000..]) * 1.5);
+    }
+
+    /// 決まった高さ `hz` の大きさ
+    fn at(x: &[f32], hz: f32) -> f32 {
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, v) in x.iter().enumerate() {
+            let w = TAU * hz * i as f32 / 48_000.0;
+            re += v * w.cos();
+            im += v * w.sin();
+        }
+        (re * re + im * im).sqrt() * 2.0 / x.len() as f32
+    }
+
+    /// industrial: 歪んだ長いキック、鉄の鳴りが残るスネア・リム・タム、暗い金属のハット、パイプの打楽器
+    #[test]
+    fn industrial_is_heavy_distorted_and_metallic() {
+        assert_eq!(DrumKit::parse("industrial"), DrumKit::Industrial);
+        let hit = |kit, pitch, n| render_with(&DrumParams { kit, ..params() }, pitch, 1.0, n);
+        use DrumKit::{Industrial, Modern, Tr909};
+        // キック: 胴が長く、余韻まで歪んでいる(基音に対する 3 倍音)
+        let (i, m) = (hit(Industrial, 36, 24_000), hit(Modern, 36, 24_000));
+        assert!(rms(&i[9600..]) > rms(&m[9600..]) * 1.3);
+        let third = |x: &[f32], f0: f32| at(&x[4800..14_400], f0 * 3.0) / at(&x[4800..14_400], f0);
+        assert!(
+            third(&i, 46.0) > 4.0 * third(&m, 52.0),
+            "{}",
+            third(&i, 46.0)
+        );
+        // スネア・リム・クラップ・タム: 鉄の鳴り(IRON の高さ)が、ほかのキットより強く残る
+        for (pitch, hz) in [(38, 1497.3), (37, 713.0), (39, 1192.0), (45, 779.0)] {
+            let (i, t) = (hit(Industrial, pitch, 9600), hit(Tr909, pitch, 9600));
+            let ring = |x: &[f32]| at(&x[960..5760], hz);
+            assert!(
+                ring(&i) > 2.5 * ring(&t),
+                "{pitch}: {} {}",
+                ring(&i),
+                ring(&t)
+            );
+        }
+        // ハットは暗い
+        let dark = |kit| brightness(&hit(kit, 42, 2400));
+        assert!(dark(Industrial) < dark(Modern) * 0.8);
+        // コンガ・クラベスはパイプ: 2.756 倍の高さが鳴る
+        for (pitch, f0) in [(64, 220.0 * 0.8), (76, 1100.0 * 0.8)] {
+            let x = hit(Industrial, pitch, 9600);
+            assert!(at(&x, f0 * 2.756) > 0.1 * at(&x, f0), "{pitch}");
+            let (own, off) = (at(&x, f0 * 2.756), at(&x, f0 * 2.0));
+            assert!(own > 5.0 * off, "{pitch}: {own} {off}");
+        }
+    }
+
+    /// 音量はほかのキットとそろう(キットを切り替えてもバランスが崩れない)
+    #[test]
+    fn industrial_sits_at_the_level_of_the_other_kits() {
+        for pitch in [36u8, 37, 38, 39, 42, 45, 46, 49, 51, 56, 64, 76] {
+            let peak = |kit| {
+                render_with(&DrumParams { kit, ..params() }, pitch, 1.0, 9600)
+                    .iter()
+                    .fold(0.0f32, |a, x| a.max(x.abs()))
+            };
+            let db = 20.0 * (peak(DrumKit::Industrial) / peak(DrumKit::Tr909)).log10();
+            assert!(db.abs() < 6.0, "{pitch}: {db:.1} dB");
+        }
     }
 
     #[test]

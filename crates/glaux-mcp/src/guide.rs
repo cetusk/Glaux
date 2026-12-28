@@ -91,15 +91,22 @@ apply_commands で直接手彫りしてよい(型は指示が無いときの出�
    パートを足したら check_clashes で、ほかのパートとぶつかる音(伴奏の和音の外で長く重なる音)を直す。\n\
    コード進行は suggest_progression で定番から選ぶ(区間ごとに変える。サビは王道進行、A メロは I–vi–IV–V など)。\n\
    ドラムは write_drums(ジャンルの型・区間ごとに intensity を変える・区切りのフィル・ビルドのロールと gap_beats)。\n\
+   生演奏・ほかの国の型: metal(ツーバスと半分のノリのブレイクダウン)・punk(疾走 2 ビート)・jazz(ライドのスウィング)・\n\
+   bossanova(リムのクラーベ)・afrobeat(食うキックとシェイカー)・industrial(4 つ打ちと裏の鉄の打撃。kit industrial と)。\n\
    キック・スネア・ハットを別トラックにするなら parts(kick / snare / hat / tom / cymbal / perc)で呼び分ける(同じ style・seed)。\n\
    コード楽器は write_chords で置く(和音の積み方と声部のつながりを計算する。暗算で MIDI 番号を書かない)。\n\
    シンセのアルペジオ・ハープ・ピアノの分散和音は write_arpeggio(同じ進行の文字列。型・刻み・オクターブ・強弱の列)。\n\
    進行は記号か、key を付けてローマ数字。積み方はジャンルで: ポップのピアノ = drop2 か close + eighth、\n\
    ハウスのスタブ = close + offbeat(gate 0.4)、パッド・ストリングス = spread + sustain、ジャズ = shell か rootless + charleston、\n\
+   ネオソウル・映画・和風モダン = quartal(コードの音階の音を 4 度で積む。浮いた響き。m7・m9・sus4 に合う)、\n\
    ギター = open + voices 6 + range E2-C5 の後に strum_chord(カッティングは rhythm 16 分 + articulation staccato、\n\
    メタルの刻みは articulation palm_mute)。区間ごとに rhythm・range・voices を変えると区間の差になる。\n\
    ベースは write_bassline(伴奏と同じ進行の文字列を渡す): ハウス・ポップ = root8 か offbeat、ディスコ = octave、\n\
    トラップ = 808(C1〜C3)、ファンク = funk か follow_kick(キックと同じ位置)、ジャズ・ローファイ = walking、バラード = root。\n\
+   音階は長調・短調のほかも使える(transform_notes・add_ornament・tremolo・glissando の key に \"D dorian\" のように書く):\n\
+   dorian・phrygian・lydian・mixolydian・harmonic_minor・melodic_minor・phrygian_dominant(スペイン・中東)・double_harmonic(アラビア)・\n\
+   yo / yonanuki(ヨナ抜き長音階。童謡・演歌・J-POP)・miyako / miyakobushi(都節。琴・和風の陰り)・ryukyu(沖縄)・\n\
+   pentatonic_major・pentatonic_minor・blues・whole_tone(夢・浮遊)。\n\
    主旋律は write_melody(役割とジャンルから複数案を作り点検で選ぶ)か、短い動機を書いて develop_motif で展開し、\n\
    critique_melody で点検する(topic: melody)。\n\
    繰り返すドラム・リフは add_clip の clip に \"loop\": true, \"loop_len\": 3840(1 小節)を入れ、length を区間の長さにする\n\
@@ -347,12 +354,16 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - granular: 取り込んだ音声から粒を切り出して重ねる。import_sample の instrument: \"granular\" で素材を入れ、position(どこを)・\n\
   grain_ms(粒の長さ)・density(1 秒の数)・spray_ms・pitch_rand・spread・scan(進める速さ)で、声を止めて伸ばす・きらめきの雲・ゆっくり移るパッド。\n\
 - drum: ドラムキット(GM 配置)。**ドラムのトラックには必ず drum**。55 はリバースクラッシュ(ビルドアップ用)。\n\
-  kit: トラップ・ヒップホップは 808(kick_decay を伸ばしてベースの役も)、ハウス・テクノは 909、その他は modern。\n\
+  kit: トラップ・ヒップホップは 808(kick_decay を伸ばしてベースの役も)、ハウス・テクノは 909、インダストリアル・ハードテクノ・映画の打撃は industrial\n\
+  (歪んだ長いキック・鉄板のスネア・パイプの打楽器。手本はプリセット「インダストリアルドラムキット」)、その他は modern。\n\
   キックの音程(kick_tune)は曲の主音に合わせる。スネアは snare_tune・snare_snappy、ハットの長さは hat_decay。\n\
 - pluck: ギター・ベース・ハープなど弾く弦の物理モデル。\n\
 - エレキギター: pluck だけでは「アンプに繋いでいない生弦」なので、必ず amp エフェクトを後ろに挿す。amp の gain_db は\n\
   〜10 でクリーン、15〜25 でクランチ、30 前後でオーバードライブ、40 以上でメタル。メタルの刻みはノートに articulation: \"palm_mute\"。\n\
-  出荷時プリセット(クリーンエレキ / クランチギター / メタルギター)を load_preset するのが早い。\n\
+  箱は cab: clean(明るく締まる。カッティング)/ british(1〜3 kHz が粘る。ロック・リード)/ modern(深い低域と引っ込んだ中域。メタル)/\n\
+  bass(ベースギター)/ off(ライン直結。後ろに convolution で外部 IR を掛けるとき)。default は素直な箱。\n\
+  出荷時プリセット(クリーンエレキ / クランチギター / メタルギター / メタルハイゲインギター /\n\
+  シューゲイザー・歪み前リバーブギター〈reverb を amp の前に挿して残響ごと歪ませる〉)を load_preset するのが早い。\n\
 - 生楽器のパートは、内蔵シンセで真似るより、SoundFont・SFZ・CLAP の良い音源があればそれに差し替えることを検討する(実録の SFZ >\n\
   CLAP の専用音源 > GM の SoundFont > 内蔵シンセの順が目安。最後は聴いて決める)。\n\
 - 本物っぽい楽器一式(ピアノ・ストリングス・ブラス等): SoundFont。list_soundfonts で .sf2 とプリセットを見て\n\
@@ -410,7 +421,12 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   3. 鳴り = resonator(freq_hz 60〜180、inharmonic 0.7〜1、decay 0.85〜0.95、damping_hz 3000〜6000 で鈍く重い鉄)。\n\
   4. きしみ = ring_mod(80〜400 Hz、曲の音程と割り切れない高さ。mix 0.3〜0.7。lfo_depth 0.1〜0.2 でこする音)。\n\
   5. 固め = distortion(mode fold か asymmetric、oversample・auto_gain: true、low_cut 80〜100)。6. 狭い金属の部屋 = reverb\n\
-  (size 0.2〜0.3、mix 0.1〜0.2、damping 低め)。手本はプリセット「インダストリアル金属打撃」「金属スクレープ」「重機のクランク」。\n\
+  (character metallic、size 0.2〜0.4、mix 0.1〜0.3。鉄の箱・ダクトの短い鳴り)。手本はプリセット「インダストリアル金属打撃」「金属スクレープ」「重機のクランク」。\n\
+- freq_shift(周波数シフター): 全部の成分を同じ Hz だけずらす(pitch_shift と違い倍音が崩れる)。shift_hz 0・fine_hz 0.1〜2・mix 0.5 で\n\
+  終わりのないうねり、±20〜100 で不穏な濁り、±200 以上で鐘・機械の声。feedback 0.4〜0.7 で上がり(負なら下がり)続けるらせん。\n\
+  stereo_invert で左右が逆へ動き大きく広がる(モノラルで打ち消すので主役・低域には使わない)。ドローン・ダークアンビエントに。\n\
+- 残響を凍らせる: reverb の freeze を、和音が鳴っている所の直後にオートメーション(fx/<id>/freeze、0.5 以上でオン)で入れると、\n\
+  響きが止まったままのドローンになる(初めからオンだと残響は無音)。手本はプリセット「フリーズシネマティックパッド」。\n\
 - 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
   ベースは平たくなる。critique_mix の squashed_drums も見る。\n\
 - 言葉の調整: 「明るく・太く・遠く・柔らかく」は set_character、細かい追い込みは refine_by_words(聴き比べながらつまみを決める)。\n\
@@ -429,7 +445,10 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   シンセポップ 110〜128 / J-POP 90〜180。\n\
 - ドラムの型: ハウス・テクノ = 4 つ打ち + 2・4 拍にクラップ + 裏拍のオープンハット / 2-step = 4 つ打ちから 2・4 拍目のキックを抜く /\n\
   トラップ = キックとスネアはハーフタイム(スネアは 3 拍目)、ハットは 16 分に 2 分割・3 分割の連打を混ぜる、808 は長く伸ばしてグライド /\n\
-  ドラムンベース = 2・4 拍のスネア + 細かいブレイク / ファンク = 1 拍目を強く、16 分のシンコペーションとゴースト。\n\
+  ドラムンベース = 2・4 拍のスネア + 細かいブレイク / ファンク = 1 拍目を強く、16 分のシンコペーションとゴースト /\n\
+  メタル = ツーバスの 16 分とハーフタイムのブレイクダウン / パンク = 速い 2 ビート / ジャズ = ライドのスウィングと 2・4 拍のペダルハット /\n\
+  ボサノバ = リムのクラーベと 2 拍の低いキック / アフロビート = 食うキックと裏のスネア・シェイカー / インダストリアル = 重い 4 つ打ちと裏の鉄。\n\
+  どれも write_drums の style にある。\n\
 - 進行: 洋楽ポップ I–V–vi–IV・I–vi–IV–V / J-POP の王道進行 IV△7–V7–iii7–vi、丸サ進行 IV△7–III7–vi7–v7–I7 /\n\
   ハウス = m7・m9 の和音を裏拍で短く刻む / フューチャーベース = sus2・sus4・add9・maj9 を広く積んだスーパーソウのスタブ /\n\
   ローファイ = maj7・m9・13 の和音と ii–V / ファンク = 9th・11th 付きの属七の 1〜2 和音のヴァンプ / トランス = 短調・アルペジオ。\n\
@@ -505,13 +524,14 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   0 dBFS への張り付き・3〜5 kHz の刺さりを見る。dubstep / trap / industrial = 厚い低域(0.55〜0.65)はよく、左右の位相とサブの割れを見る。\n\
   jazz / classical / ambient = PLR 12 以上の自然な強弱を残す。目安に合わせること自体を目的にせず、狙いと違うときに使う。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
-  clipper / bitcrush / ring_mod / disperser / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
+  clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
   歌のサ行の刺さりは deesser、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
   コンプの癖は character(vca = バスのまとまり、fet = ドラム・歌を前へ、opto = なめらか)、頭の山を確実に取るなら lookahead_ms。\n\
   ディレイは sync(1/4・1/8d など)でテンポに合わせ、type で tape(揺れて丸く飽和)・bbd(暗く温かい)・multitap(刻み)。\n\
-  リバーブの character は hall(長く広い)・chamber(密で明るい)・shimmer(オクターブ上へ昇る)も。\
+  リバーブの character は hall(長く広い)・chamber(密で明るい)・shimmer(オクターブ上へ昇る)・metallic(短い鉄の箱)も。\n\
+  深い残響で歌・リードが埋もれるなら duck 0.3〜0.6(鳴っている間だけ残響を沈め、すき間で持ち上げる)。\
   低域の濁りは low_mult 0.5〜0.8、長い残響の金属的な鳴きは modulation 0.2〜0.5、部屋の距離感は early 0.3〜0.6。\n\
   歌のハモりは harmonizer、音程補正は pitch_correct(key・scale を曲に合わせる。speed_ms 0〜5 でケロケロ)、音程の移調は pitch_shift。\n\
 - resonance は鳴きを抑える処理、resonator は金属の響きを足す処理(名前が似ているが逆)。\n\

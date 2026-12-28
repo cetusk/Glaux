@@ -19,6 +19,11 @@
 //! - 初期反射(early): プリディレイの後の音から 8 本の跳ね返り(部屋で約 4〜42ms。種類とサイズで伸び縮み)を
 //!   左右に振って足す。部屋の大きさと音源までの距離感が出る。既定 0
 //! - 3 つとも既定の値では処理を通らない(以前と同じ音)
+//! - メタリック(metallic): 5〜28ms のごく短い互いに素な線を強く拡散する。線が短いので鳴る高さがまばらになり、
+//!   鉄の箱・ダクトを叩いたような金属の響きになる(残響時間は部屋の 0.35 倍)
+//! - フリーズ(freeze): 遅延線への新しい入力を止め、減衰 1.0・ダンピングと帯域と揺らぎを素通しにして、いまの響きを
+//!   回し続ける。Hadamard 行列は直交なので、減りも増えもしない。入り切りは約 30ms かけて移る(急に止めると、
+//!   その段差まで回り続ける)
 //! - 長さはサンプルレートに合わせて伸縮する(96kHz まで同じ部屋。それより上は 96kHz の長さで頭打ち)
 //! - バッファは作るときに 1 回だけ確保する。処理中はアロケーションしない
 
@@ -29,11 +34,14 @@ const ROOM_LENS: [f32; LINES] = [1433., 1601., 1867., 2053., 2251., 2399., 2617.
 const PLATE_LENS: [f32; LINES] = [887., 1009., 1123., 1277., 1361., 1499., 1613., 1741.];
 const HALL_LENS: [f32; LINES] = [2311., 2591., 2857., 3191., 3463., 3727., 4049., 4327.];
 const CHAMBER_LENS: [f32; LINES] = [1129., 1259., 1381., 1523., 1667., 1801., 1949., 2087.];
+const METALLIC_LENS: [f32; LINES] = [241., 307., 389., 487., 619., 787., 1013., 1327.];
 /// 入力の拡散(オールパス)の長さ(48kHz)と係数
 const DIFF_LENS: [f32; 4] = [210., 158., 561., 410.];
+const METALLIC_DIFF_LENS: [f32; 4] = [113., 79., 241., 167.];
 const ROOM_DIFF_G: [f32; 4] = [0.75, 0.75, 0.625, 0.625];
 const PLATE_DIFF_G: [f32; 4] = [0.8, 0.8, 0.7, 0.7];
 const CHAMBER_DIFF_G: [f32; 4] = [0.78, 0.78, 0.68, 0.68];
+const METALLIC_DIFF_G: [f32; 4] = [0.85, 0.85, 0.78, 0.78];
 /// 伸縮の上限(96kHz まで)
 const MAX_SCALE: f32 = 2.0;
 /// プリディレイの上限(ms)
@@ -48,9 +56,13 @@ const ROOM_OUT_GAIN: f32 = 0.935;
 const PLATE_OUT_GAIN: f32 = 0.80;
 const HALL_OUT_GAIN: f32 = 0.94;
 const CHAMBER_OUT_GAIN: f32 = 0.90;
-/// ホール(とシマー)の残響時間の伸び、チェンバーの縮み
+const METALLIC_OUT_GAIN: f32 = 0.80;
+/// ホール(とシマー)の残響時間の伸び、チェンバーとメタリックの縮み
 const HALL_RT_MUL: f32 = 1.6;
 const CHAMBER_RT_MUL: f32 = 0.8;
+const METALLIC_RT_MUL: f32 = 0.35;
+/// フリーズの入り切りに掛ける時間(秒)
+const FREEZE_SEC: f32 = 0.03;
 /// 揺らぎ: 最大の深さ(48kHz のサンプル数)と、遅延線ごとの速さ(Hz。互いにずらす)
 const MOD_MAX: f32 = 16.0;
 const MOD_RATES: [f32; LINES] = [0.31, 0.43, 0.53, 0.61, 0.71, 0.79, 0.89, 0.97];
@@ -77,6 +89,7 @@ pub enum ReverbCharacter {
     Hall,
     Chamber,
     Shimmer,
+    Metallic,
 }
 
 impl ReverbCharacter {
@@ -86,6 +99,7 @@ impl ReverbCharacter {
             "hall" => ReverbCharacter::Hall,
             "chamber" => ReverbCharacter::Chamber,
             "shimmer" => ReverbCharacter::Shimmer,
+            "metallic" => ReverbCharacter::Metallic,
             _ => ReverbCharacter::Room,
         }
     }
@@ -159,6 +173,13 @@ pub struct ReverbParams {
     pub smooth: f32,
     /// ゲートリバーブ: 入ってくる音が途切れてから残響を切るまで(サンプル。0 = 切らない)
     pub gate: f32,
+    /// ダッキング: 原音が大きい間に残響を沈める量(0..1。0 = 沈めない)と、原音の大きさの追従の係数
+    /// (下がる速さ・なめらかに追う速さ)
+    pub duck: f32,
+    pub(crate) duck_release: f32,
+    pub(crate) duck_attack: f32,
+    /// いまの響きを凍らせる(新しい入力を止めて回し続ける)
+    pub freeze: bool,
     /// 揺らぎの深さ(サンプル。0 = 揺らさない)と、遅延線ごとの 1 サンプルの進み(周期に対する割合)
     mod_depth: f32,
     mod_inc: [f32; LINES],
@@ -192,11 +213,13 @@ impl ReverbParams {
             Plate => PLATE_LENS,
             Hall | Shimmer => HALL_LENS,
             Chamber => CHAMBER_LENS,
+            Metallic => METALLIC_LENS,
         };
         let rt60 = rt60_of(raw.size)
             * match ch {
                 Hall | Shimmer => HALL_RT_MUL,
                 Chamber => CHAMBER_RT_MUL,
+                Metallic => METALLIC_RT_MUL,
                 Room | Plate => 1.0,
             };
         let len: [usize; LINES] = std::array::from_fn(|i| ((base[i] * scale) as usize).max(1));
@@ -215,6 +238,7 @@ impl ReverbParams {
                 Plate => 0.5,
                 Hall | Shimmer => 1.8,
                 Chamber => 0.85,
+                Metallic => 0.3,
             };
         // 48kHz での係数をほかのレートでも同じ周波数になるように(プレートは明るめ)
         let d = raw.damping.clamp(0.0, 1.0)
@@ -222,18 +246,24 @@ impl ReverbParams {
                 Plate => 0.6,
                 Chamber => 0.8,
                 Shimmer => 0.7,
+                Metallic => 0.4,
                 Room | Hall => 1.0,
             };
         let damp = d.powf(48_000.0 / sr);
+        let diff_lens = match ch {
+            Metallic => METALLIC_DIFF_LENS,
+            _ => DIFF_LENS,
+        };
         ReverbParams {
             mix: mix.clamp(0.0, 1.0),
             len,
             gain,
             damp,
-            diff_len: std::array::from_fn(|k| ((DIFF_LENS[k] * scale) as usize).max(1)),
+            diff_len: std::array::from_fn(|k| ((diff_lens[k] * scale) as usize).max(1)),
             diff_g: match ch {
                 Plate => PLATE_DIFF_G,
                 Chamber => CHAMBER_DIFF_G,
+                Metallic => METALLIC_DIFF_G,
                 Room | Hall | Shimmer => ROOM_DIFF_G,
             },
             pre: (raw.predelay_ms.clamp(0.0, PREDELAY_MAX_MS) * 0.001 * sr) as usize,
@@ -242,6 +272,7 @@ impl ReverbParams {
                 Plate => PLATE_OUT_GAIN,
                 Hall | Shimmer => HALL_OUT_GAIN,
                 Chamber => CHAMBER_OUT_GAIN,
+                Metallic => METALLIC_OUT_GAIN,
             },
             raw,
             shimmer: if ch == Shimmer {
@@ -252,6 +283,10 @@ impl ReverbParams {
             shimmer_win: ((SHIMMER_WIN * scale) as usize / 2 * 2).max(64),
             smooth: crate::effects::smooth_coef(sr),
             gate: 0.0,
+            duck: 0.0,
+            duck_release: (-1.0 / (0.15 * sr)).exp(),
+            duck_attack: 1.0 - (-1.0 / (0.004 * sr)).exp(),
+            freeze: false,
             mod_depth: raw.modulation.clamp(0.0, 1.0) * MOD_MAX * scale,
             mod_inc: std::array::from_fn(|i| MOD_RATES[i] / sr),
             bands,
@@ -375,6 +410,8 @@ pub struct FdnState {
     band_hi: [f32; LINES],
     /// 初期反射の遅延線
     er: Ring,
+    /// フリーズの進み(0 = ふだん、1 = 凍っている)
+    frozen: f32,
 }
 
 impl Default for FdnState {
@@ -424,6 +461,7 @@ impl FdnState {
             band_lo: [0.0; LINES],
             band_hi: [0.0; LINES],
             er,
+            frozen: 0.0,
         }
     }
 
@@ -435,6 +473,18 @@ impl FdnState {
         self.shim_lp = 0.0;
         self.band_lo = [0.0; LINES];
         self.band_hi = [0.0; LINES];
+        self.frozen = 0.0;
+    }
+
+    /// フリーズの進みを 1 サンプル動かして返す
+    #[inline]
+    fn step_freeze(&mut self, p: &ReverbParams) -> f32 {
+        let to = if p.freeze { 1.0 } else { 0.0 };
+        if self.frozen != to {
+            let step = 1.0 / (FREEZE_SEC * p.raw.sample_rate.max(1.0));
+            self.frozen += (to - self.frozen).clamp(-step, step);
+        }
+        self.frozen
     }
 
     /// シマー: 前のサンプルの響きを 1 オクターブ上げた音
@@ -465,6 +515,9 @@ impl FdnState {
     #[inline]
     pub fn process(&mut self, buf: &mut [f32], p: &ReverbParams, l: f32, r: f32) -> (f32, f32) {
         let mut x = (l + r) * 0.5;
+        // 凍っている割合(0 なら下の式は、これを掛けない元の式と同じ値になる)
+        let frozen = self.step_freeze(p);
+        let open = 1.0 - frozen;
         if p.shimmer > 0.0 {
             // 戻す量が大きすぎても発散しないよう、なめらかに頭打ちにする
             x += (self.shimmer(buf, p) * p.shimmer).tanh();
@@ -503,7 +556,7 @@ impl FdnState {
                 // 放物線で近似した sin(-1..1)。遅れは元の長さから伸ばす向きだけ(短くはしない)
                 let u = 2.0 * *ph - 1.0;
                 let sine = 4.0 * u * (1.0 - u.abs());
-                self.lines[i].read_frac(buf, p.len[i] as f32 + p.mod_depth * (1.0 + sine))
+                self.lines[i].read_frac(buf, p.len[i] as f32 + p.mod_depth * open * (1.0 + sine))
             })
         } else {
             std::array::from_fn(|i| self.lines[i].read(buf, p.len[i]))
@@ -515,12 +568,13 @@ impl FdnState {
         }
         // ダンピング → Hadamard で混ぜる → 減衰を掛けて入口へ
         let mut v = [0.0f32; LINES];
+        let damp = p.damp * open;
         for i in 0..LINES {
-            self.lp[i] = y[i] * (1.0 - p.damp) + self.lp[i] * p.damp;
+            self.lp[i] = y[i] * (1.0 - damp) + self.lp[i] * damp;
             v[i] = self.lp[i];
         }
         hadamard8(&mut v);
-        let inject = x * std::f32::consts::FRAC_1_SQRT_2 * 0.5;
+        let inject = x * std::f32::consts::FRAC_1_SQRT_2 * 0.5 * open;
         if p.bands {
             // 帯域ごとの残響時間: 低域(〜250Hz)・中域・高域(4kHz〜)に分けて、それぞれの減衰を掛ける
             for i in 0..LINES {
@@ -528,13 +582,17 @@ impl FdnState {
                 self.band_hi[i] += (v[i] - self.band_hi[i]) * (1.0 - p.band_hi_a);
                 let (lo, hi) = (self.band_lo[i], v[i] - self.band_hi[i]);
                 let mid = v[i] - lo - hi;
-                let w =
+                let mut w =
                     inject * IN_SIGN[i] + p.gain_lo[i] * lo + p.gain[i] * mid + p.gain_hi[i] * hi;
+                if frozen > 0.0 {
+                    w += (inject * IN_SIGN[i] + v[i] - w) * frozen;
+                }
                 self.lines[i].write(buf, w);
             }
         } else {
             for i in 0..LINES {
-                let w = inject * IN_SIGN[i] + p.gain[i] * v[i];
+                let gain = p.gain[i] + (1.0 - p.gain[i]) * frozen;
+                let w = inject * IN_SIGN[i] + gain * v[i];
                 self.lines[i].write(buf, w);
             }
         }
@@ -543,7 +601,9 @@ impl FdnState {
             self.shim_prev = 0.5 * (out_l + out_r);
         }
         if p.early > 0.0 {
-            return (out_l + er_l * p.early, out_r + er_r * p.early);
+            // 初期反射は新しい入力の音なので、凍っている間は止める
+            let early = p.early * open;
+            return (out_l + er_l * early, out_r + er_r * early);
         }
         (out_l, out_r)
     }
@@ -567,8 +627,8 @@ impl FdnState {
         if p.early > 0.0 {
             shortest = p.er_len.iter().fold(shortest, |m, &d| m.min(d - 1));
         }
-        // シマーは前のサンプルの響きを戻すので、まとめられない。輪が短すぎるときも 1 サンプルずつ
-        if p.shimmer > 0.0 || shortest < 4 {
+        // シマーは前のサンプルの響きを戻すので、まとめられない。輪が短すぎるとき・凍らせているときも 1 サンプルずつ
+        if p.shimmer > 0.0 || shortest < 4 || p.freeze || self.frozen > 0.0 {
             for (((l, r), ol), or) in l.iter().zip(r).zip(out_l).zip(out_r) {
                 (*ol, *or) = self.process(buf, p, *l, *r);
             }
@@ -1057,6 +1117,100 @@ mod tests {
         assert!(chamber < room, "{chamber} {room}");
     }
 
+    /// メタリック: 5〜28ms の互いに素な線。プレートより早く鳴り始め、部屋よりずっと短く、鳴る高さがまばら
+    #[test]
+    fn metallic_is_a_short_dense_iron_box() {
+        let gcd = |mut a: u32, mut b: u32| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        let lens = METALLIC_LENS.map(|v| v as u32);
+        for (i, a) in lens.iter().enumerate() {
+            let ms = *a as f32 / 48.0;
+            assert!((5.0..=28.0).contains(&ms), "{ms} ms");
+            assert!(lens[i + 1..].iter().all(|b| gcd(*a, *b) == 1), "{a}");
+        }
+        let ir = |ch| {
+            let p = with(0.4, ch, 0.0);
+            let mut st = Fdn::new();
+            (0..24_000)
+                .map(|i| st.process(&p, if i == 0 { 1.0 } else { 0.0 }, 0.0).0)
+                .collect::<Vec<f32>>()
+        };
+        let (metal, plate) = (ir(ReverbCharacter::Metallic), ir(ReverbCharacter::Plate));
+        let onset = |x: &[f32]| x.iter().position(|v| v.abs() > 1e-4).unwrap();
+        assert!(onset(&metal) < onset(&plate) / 2);
+        let long = |ch| t60(&with(0.4, ch, 0.0), 48_000.0);
+        let (m, r) = (long(ReverbCharacter::Metallic), long(ReverbCharacter::Room));
+        assert!(m < r * 0.6, "{m} {r}");
+        // 鳴る高さの数は線の長さの合計に比例する。少ないほど、決まった高さだけが鳴る金属の響きになる
+        let total = |v: [f32; LINES]| v.iter().sum::<f32>();
+        assert!(total(METALLIC_LENS) < total(PLATE_LENS) / 2.0);
+    }
+
+    /// フリーズ: 響きが減りも増えもせずに続き、新しい音は入らない。解くと減っていく
+    #[test]
+    fn freeze_holds_the_tail_without_growing_or_fading() {
+        let all = ["room", "plate", "hall", "chamber", "shimmer", "metallic"];
+        // 遅延線の中を回っている音の力(出口の音は 8 本を足したものなので、うなって上下する)
+        let inside = |st: &Fdn, p: &ReverbParams| -> f64 {
+            (0..LINES)
+                .flat_map(|i| (1..=p.len[i]).map(move |d| (i, d)))
+                .map(|(i, d)| (st.0.lines[i].read(&st.1, d) as f64).powi(2))
+                .sum()
+        };
+        for (k, name) in all.into_iter().enumerate() {
+            // 半分の種類は、帯域ごとの残響時間・揺らぎ・初期反射も効かせておく
+            let extra = if k % 2 == 0 { 0.6 } else { 0.0 };
+            let mut p = tuned(|r| {
+                r.character = ReverbCharacter::parse(name);
+                r.shimmer = 1.0;
+                r.damping = 0.6;
+                r.modulation = extra;
+                r.early = extra;
+                r.low_mult = 1.0 - extra * 0.8;
+            });
+            let play = |p: &mut ReverbParams, late: f32| {
+                let mut st = Fdn::new();
+                let (mut out, mut held) = (Vec::new(), [0.0f64; 2]);
+                for i in 0..48_000 * 12 {
+                    p.freeze = (24_000..480_000).contains(&i);
+                    let x = (i as f32 * 0.05).sin() * 0.4;
+                    // 移る途中(約 30ms)までは同じ音を入れる
+                    let x = if i < 26_000 { x } else { x * late };
+                    let (l, r) = st.process(p, x, x);
+                    assert!(l.is_finite() && l.abs() < 8.0, "{name}: {l}");
+                    out.push((l, r));
+                    match i {
+                        48_000 => held[0] = inside(&st, p),
+                        479_999 => held[1] = inside(&st, p),
+                        _ => {}
+                    }
+                }
+                (out, held)
+            };
+            let e = |v: &[(f32, f32)]| v.iter().map(|s| s.0 * s.0 + s.1 * s.1).sum::<f32>();
+            let (quiet, held) = play(&mut p, 0.0);
+            let sec = |a: usize, b: usize| e(&quiet[a * 48_000..b * 48_000]) / (b - a) as f32;
+            let (early, late) = (sec(1, 4), sec(7, 10));
+            assert!(early > 1e-3, "{name}: 響きが残っている {early}");
+            assert!((late / early - 1.0).abs() < 0.1, "{name}: {early} → {late}");
+            assert!((held[1] / held[0] - 1.0).abs() < 1e-3, "{name}: {held:?}");
+            assert!(
+                sec(11, 12) < early * 0.5,
+                "{name}: 解くと減る {}",
+                sec(11, 12)
+            );
+            // 凍りきった後は、鳴らし続けた音がまったく混ざらない
+            assert!(
+                quiet[26_000..480_000] == play(&mut p, 1.0).0[26_000..480_000],
+                "{name}: 新しい音が入った"
+            );
+        }
+    }
+
     #[test]
     fn shimmer_climbs_an_octave_and_stays_bounded() {
         // 220Hz を 0.5 秒入れたあとの響きに、440Hz(オクターブ上)が育つ。いちばん強くしても発散しない
@@ -1093,7 +1247,7 @@ mod tests {
     #[test]
     fn blocks_match_single_samples_at_every_rate() {
         for sr in [4_000.0f32, 8_000.0, 44_100.0, 96_000.0, 192_000.0] {
-            for (k, ch) in ["room", "plate", "hall", "chamber", "shimmer"]
+            for (k, ch) in ["room", "plate", "hall", "chamber", "shimmer", "metallic"]
                 .into_iter()
                 .enumerate()
             {

@@ -328,14 +328,62 @@ pub fn chord_pitch_classes(name: &str) -> Option<Vec<u8>> {
     )
 }
 
-/// キー(トニックのピッチクラスと "major" / "minor")のスケールのピッチクラス(トニックから昇順の 7 音。
-/// 短調はナチュラルマイナー)。
-pub fn scale_pitch_classes(tonic: u8, mode: &str) -> Vec<u8> {
-    let steps: &[u8] = if mode == "major" {
-        &[0, 2, 4, 5, 7, 9, 11]
-    } else {
-        &[0, 2, 3, 5, 7, 8, 10]
+const MINOR_STEPS: &[u8] = &[0, 2, 3, 5, 7, 8, 10];
+
+/// 使える音階の名前と、トニックからの半音。同じ並びの別名(yo と yonanuki、miyako と miyakobushi)も載せる
+pub const SCALES: &[(&str, &[u8])] = &[
+    ("major", &[0, 2, 4, 5, 7, 9, 11]),
+    ("minor", MINOR_STEPS),
+    // 教会旋法
+    ("dorian", &[0, 2, 3, 5, 7, 9, 10]),
+    ("phrygian", &[0, 1, 3, 5, 7, 8, 10]),
+    ("lydian", &[0, 2, 4, 6, 7, 9, 11]),
+    ("mixolydian", &[0, 2, 4, 5, 7, 9, 10]),
+    ("harmonic_minor", &[0, 2, 3, 5, 7, 8, 11]),
+    ("melodic_minor", &[0, 2, 3, 5, 7, 9, 11]),
+    // スパニッシュ・アラビック
+    ("phrygian_dominant", &[0, 1, 4, 5, 7, 8, 10]),
+    ("double_harmonic", &[0, 1, 4, 5, 7, 8, 11]),
+    // 日本: ヨナ抜き長音階・都節・琉球
+    ("yo", &[0, 2, 4, 7, 9]),
+    ("yonanuki", &[0, 2, 4, 7, 9]),
+    ("miyako", &[0, 1, 5, 7, 8]),
+    ("miyakobushi", &[0, 1, 5, 7, 8]),
+    ("ryukyu", &[0, 4, 5, 7, 11]),
+    ("pentatonic_major", &[0, 2, 4, 7, 9]),
+    ("pentatonic_minor", &[0, 3, 5, 7, 10]),
+    ("blues", &[0, 3, 5, 6, 7, 10]),
+    ("whole_tone", &[0, 2, 4, 6, 8, 10]),
+];
+
+/// 音階の名前([`SCALES`] の名前か、major / minor の略)→ 決まった名前と半音の並び。
+/// 大文字・小文字は問わず、空白とハイフンは `_` と同じに読む
+pub fn find_scale(name: &str) -> Option<(&'static str, &'static [u8])> {
+    let name = name.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    let name = match name.as_str() {
+        "maj" => "major",
+        "min" => "minor",
+        "major_pentatonic" => "pentatonic_major",
+        "minor_pentatonic" => "pentatonic_minor",
+        other => other,
     };
+    SCALES.iter().find(|(n, _)| *n == name).copied()
+}
+
+/// "C major" / "F#m" / "D dorian" / "A miyako" → (トニックのピッチクラス, 音階の名前)
+pub fn parse_scale(s: &str) -> Option<(u8, &'static str)> {
+    if let Some(k) = crate::chord::Key::parse(s) {
+        return Some((k.tonic, if k.minor { "minor" } else { "major" }));
+    }
+    let s = s.trim();
+    let (tonic, used) = crate::chord::parse_pitch_class(s)?;
+    Some((tonic, find_scale(&s[used..])?.0))
+}
+
+/// キー(トニックのピッチクラスと音階の名前 [`SCALES`])のスケールのピッチクラス(トニックから昇順。
+/// "minor" と知らない名前はナチュラルマイナー)。
+pub fn scale_pitch_classes(tonic: u8, mode: &str) -> Vec<u8> {
+    let steps = find_scale(mode).map_or(MINOR_STEPS, |(_, steps)| steps);
     steps.iter().map(|s| (tonic % 12 + s) % 12).collect()
 }
 
@@ -470,6 +518,58 @@ mod tests {
         let a = analyze(&empty, None, None);
         assert!(a.key.is_none());
         assert_eq!(a.note_count, 0);
+    }
+
+    #[test]
+    fn world_scales_are_known_by_name() {
+        let c = |m: &str| scale_pitch_classes(0, m);
+        for (mode, want) in [
+            ("major", vec![0, 2, 4, 5, 7, 9, 11]),
+            ("minor", vec![0, 2, 3, 5, 7, 8, 10]),
+            ("dorian", vec![0, 2, 3, 5, 7, 9, 10]),
+            ("phrygian", vec![0, 1, 3, 5, 7, 8, 10]),
+            ("lydian", vec![0, 2, 4, 6, 7, 9, 11]),
+            ("mixolydian", vec![0, 2, 4, 5, 7, 9, 10]),
+            ("harmonic_minor", vec![0, 2, 3, 5, 7, 8, 11]),
+            ("melodic_minor", vec![0, 2, 3, 5, 7, 9, 11]),
+            ("phrygian_dominant", vec![0, 1, 4, 5, 7, 8, 10]),
+            ("double_harmonic", vec![0, 1, 4, 5, 7, 8, 11]),
+            ("yo", vec![0, 2, 4, 7, 9]),
+            ("yonanuki", vec![0, 2, 4, 7, 9]),
+            ("miyako", vec![0, 1, 5, 7, 8]),
+            ("miyakobushi", vec![0, 1, 5, 7, 8]),
+            ("ryukyu", vec![0, 4, 5, 7, 11]),
+            ("pentatonic_major", vec![0, 2, 4, 7, 9]),
+            ("pentatonic_minor", vec![0, 3, 5, 7, 10]),
+            ("blues", vec![0, 3, 5, 6, 7, 10]),
+            ("whole_tone", vec![0, 2, 4, 6, 8, 10]),
+        ] {
+            assert_eq!(c(mode), want, "{mode}");
+            assert!(SCALES.iter().any(|s| s.0 == mode));
+        }
+        // 知らない名前は、以前と同じくナチュラルマイナー
+        assert_eq!(c("???"), c("minor"));
+        // トニックを変えると、トニックから並ぶ
+        assert_eq!(scale_pitch_classes(9, "miyako"), vec![9, 10, 2, 4, 5]);
+        // 文字列から
+        assert_eq!(parse_scale("D dorian"), Some((2, "dorian")));
+        assert_eq!(
+            parse_scale("Bb Harmonic Minor"),
+            Some((10, "harmonic_minor"))
+        );
+        assert_eq!(
+            parse_scale("F# phrygian-dominant"),
+            Some((6, "phrygian_dominant"))
+        );
+        assert_eq!(
+            parse_scale("A minor pentatonic"),
+            Some((9, "pentatonic_minor"))
+        );
+        assert_eq!(parse_scale("B blues"), Some((11, "blues")));
+        assert_eq!(parse_scale("F#m"), Some((6, "minor")));
+        assert_eq!(parse_scale("C major"), Some((0, "major")));
+        assert_eq!(parse_scale("C ???"), None);
+        assert_eq!(parse_scale("H dorian"), None);
     }
 
     #[test]

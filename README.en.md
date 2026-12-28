@@ -74,7 +74,7 @@ at matched loudness without losing your place, then adopt the one you like. An a
 ![The mixer and the effect node view](docs/images/screenshot-mixer.png)
 
 - **Mixer** — See every track as a vertical strip with volume, pan, sends and meters
-- **35 effects** — EQ, 8-band EQ, dynamic EQ, resonance suppressor, virtual bass, compressor, multiband compressor (with OTT-style upward compression), transient shaper, limiter, clipper, gate, de-esser, saturation, stereo width, reverb, convolution reverb, delay, chorus, phaser, trance gate, ring modulator, disperser, metallic resonator, pitch correction, harmonizer, amp, and more
+- **36 effects** — EQ, 8-band EQ, dynamic EQ, resonance suppressor, virtual bass, compressor, multiband compressor (with OTT-style upward compression), transient shaper, limiter, clipper, gate, de-esser, saturation, stereo width, reverb (with metallic, ducking and freeze modes), convolution reverb, delay, chorus, phaser, trance gate, ring modulator, disperser, frequency shifter, metallic resonator, pitch correction, harmonizer, amp (5 cabinets), and more
 - **Node view** — Effects are cards you place freely and connect with cables, including splitting and merging (e.g. dry + reverb in parallel). Good settings can be saved as effect presets for other songs
 - **Monitor** — See the stereo image (goniometer and correlation) and listen in mono, side only, swapped, or with headphone crossfeed (never included in exports)
 - **Export** — WAV / FLAC (full mix or per-track stems), loudness targets for streaming and broadcast (-14 / -16 / -23 LUFS), MIDI, for games, and as a sound-effect song

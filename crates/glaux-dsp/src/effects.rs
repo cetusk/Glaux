@@ -768,6 +768,115 @@ impl DistortionParams {
 
 // =============================== Amp ===================================
 
+/// アンプのキャビネット(スピーカーの箱)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmpCab {
+    /// 80Hz〜4.2kHz の素直な箱(初めからある特性)
+    Default,
+    /// 後ろの開いた 2x12(Twin 系): 高域が抜け、低域は締まる
+    Clean,
+    /// 4x12(Marshall 系): 1〜3kHz が前に出る
+    British,
+    /// 閉じた 4x12(Mesa / 5150 系): 深い低域と引っ込んだ中域
+    Modern,
+    /// 8x10(SVT 系): 60〜250Hz の太さと 1kHz の輪郭
+    Bass,
+    /// 通さない(ライン直結)
+    Off,
+}
+
+pub const AMP_CAB_NAMES: &[&str] = &["default", "clean", "british", "modern", "bass", "off"];
+
+/// アンプの `cab` の値の名前。選べるようになる前のオン・オフ(true / false)は default / off に読み替える
+pub fn amp_cab_name(v: Option<&ParamValue>) -> &'static str {
+    let on = match v {
+        Some(ParamValue::Enum(s)) => {
+            return AMP_CAB_NAMES
+                .iter()
+                .find(|n| *n == s)
+                .copied()
+                .unwrap_or("default")
+        }
+        Some(ParamValue::Bool(b)) => *b,
+        Some(v) => v.as_f64().map_or(true, |x| x >= 0.5),
+        None => true,
+    };
+    if on {
+        "default"
+    } else {
+        "off"
+    }
+}
+
+/// 選べるキャビネットのフィルタの段数(サブの切り・低域・中域・高域・上の切り。`EffectState::eq` を使う)
+const CAB_BANDS: usize = EQ_BANDS;
+
+impl AmpCab {
+    fn parse(name: &str) -> Self {
+        match name {
+            "clean" => AmpCab::Clean,
+            "british" => AmpCab::British,
+            "modern" => AmpCab::Modern,
+            "bass" => AmpCab::Bass,
+            "off" => AmpCab::Off,
+            _ => AmpCab::Default,
+        }
+    }
+
+    /// フィルタの段と、その後ろの 1 次ローパス 3 段の高さ(Hz)
+    fn bands(self, sr: f32) -> ([SvfCoeffs; CAB_BANDS], f32) {
+        // [切る高さ, Q] / [高さ, Q, dB] × 3 / [切る高さ, Q] / 1 次ローパスの高さ / 音量をそろえる dB
+        // (歪ませたギターを通したときの音量が default とそろう)
+        let (hp, bells, lp, tail, trim) = match self {
+            AmpCab::Clean => (
+                [95.0, 0.7],
+                [[160.0, 0.9, 1.5], [450.0, 0.8, -3.0], [3200.0, 0.9, 4.5]],
+                [6500.0, 0.8],
+                12_000.0,
+                -1.0,
+            ),
+            AmpCab::British => (
+                [90.0, 0.8],
+                [[140.0, 1.0, 1.5], [1700.0, 0.6, 6.0], [2900.0, 1.6, 2.5]],
+                [4800.0, 0.9],
+                9000.0,
+                -3.0,
+            ),
+            AmpCab::Modern => (
+                [62.0, 1.1],
+                [[115.0, 0.9, 6.0], [550.0, 0.7, -6.0], [3300.0, 1.1, 5.0]],
+                [5400.0, 0.8],
+                10_000.0,
+                -5.0,
+            ),
+            AmpCab::Bass => (
+                [42.0, 0.8],
+                [[130.0, 0.5, 6.0], [420.0, 1.0, -3.0], [1000.0, 1.3, 5.0]],
+                [2800.0, 0.8],
+                6000.0,
+                -5.0,
+            ),
+            AmpCab::Default | AmpCab::Off => return ([SvfCoeffs::identity(); CAB_BANDS], 4200.0),
+        };
+        let bell = |b: [f32; 3]| SvfCoeffs::bell(sr, b[0], b[1], b[2]);
+        let mut top = SvfCoeffs::low_pass_q(sr, lp[0], lp[1]);
+        let trim = 10.0_f32.powf(trim / 20.0);
+        for m in [&mut top.m0, &mut top.m1, &mut top.m2] {
+            *m *= trim;
+        }
+        (
+            [
+                SvfCoeffs::high_pass_q(sr, hp[0], hp[1]),
+                bell(bells[0]),
+                bell(bells[1]),
+                bell(bells[2]),
+                top,
+            ],
+            tail,
+        )
+    }
+}
+
 /// ギターアンプシミュレータ。
 /// pluck(エレキ)は「アンプに繋いでいない生の弦」しか出さない。エレキの音の
 /// 大半はアンプ側(大ゲインの多段クリップ + キャビネットの箱鳴り)が作るので、
@@ -785,12 +894,14 @@ pub struct AmpParams {
     pub presence: f32,
     /// プレゼンス分離用 LP の係数
     pub pres_coef: f32,
-    /// キャビネットシミュ有効
-    pub cab: bool,
-    /// キャビ HP(約 80Hz)の帰還係数
+    /// キャビネットの種類
+    pub cab: AmpCab,
+    /// default のキャビ HP(約 80Hz)の帰還係数
     pub cab_hp_r: f32,
-    /// キャビ LP(約 4.2kHz、3 段 = 18dB/oct)の係数
+    /// キャビ LP(1 次 × 3 段 = 18dB/oct。default は約 4.2kHz)の係数
     pub cab_lp_coef: f32,
+    /// default 以外のキャビの特性(サブの切り・低域・中域・高域・上の切り)
+    cab_eq: [SvfCoeffs; CAB_BANDS],
     /// DC ブロッカの帰還係数(非対称クリップで生じる直流を除く)
     pub dc_r: f32,
     /// 出力レベル(リニア)
@@ -1024,10 +1135,12 @@ enum EffectKind {
 pub struct EffectState {
     kind: EffectKind,
     // EQ: 5 バンド × 2ch
+    // (Amp の default 以外のキャビネットも使う)
     eq: [[SvfState; EQ_BANDS]; 2],
     // Compressor / Sidechain の検出エンベロープ(Compressor は減衰量 dB)
     envelope: f32,
-    // Compressor: 分離したピーク検出の 1 段目・RMS の平均・検出側のハイパス(2ch)
+    // Compressor: 分離したピーク検出の 1 段目・RMS の平均・検出側のハイパス(2ch)。
+    // 初めの 2 つは Reverb のダッキングが、原音の大きさとそれをなめらかにした値に使う
     comp_y1: f32,
     comp_ms: f32,
     comp_hp: [SvfState; 2],
@@ -1437,9 +1550,10 @@ impl EffectState {
             EffectParams::Distortion(d) => each(l, r, |l, r| self.distortion_ext(d, l, r)),
             EffectParams::Amp(a) => {
                 // 左右は互いに関わらないので、片方ずつ
-                for (buf, st) in [l, r].into_iter().zip(&mut self.amp) {
+                let states = self.amp.iter_mut().zip(&mut self.eq);
+                for (buf, (st, cab)) in [l, r].into_iter().zip(states) {
                     for x in buf {
-                        *x = amp_channel(a, *x, st);
+                        *x = amp_channel(a, *x, st, cab);
                     }
                 }
             }
@@ -1496,8 +1610,8 @@ impl EffectState {
             EffectParams::Distortion(d) if d.ext.plain => self.distortion(d, l, r),
             EffectParams::Distortion(d) => self.distortion_ext(d, l, r),
             EffectParams::Amp(a) => {
-                let [sl, sr] = &mut self.amp;
-                (amp_channel(a, l, sl), amp_channel(a, r, sr))
+                let ([sl, sr], [cl, cr]) = (&mut self.amp, &mut self.eq);
+                (amp_channel(a, l, sl, cl), amp_channel(a, r, sr, cr))
             }
             EffectParams::Sidechain(sc) => self.sidechain(sc, l, r, key),
             EffectParams::Delay(d) => self.process_delay(d, l, r),
@@ -1679,16 +1793,26 @@ impl EffectState {
         (mut wl, mut wr): (f32, f32),
     ) -> (f32, f32) {
         if rv.gate > 0.0 {
-            // ゲートリバーブ: 入ってくる音が -34dB を下回ってから gate サンプルで残響を閉じる(約 5ms で開閉)
+            // ゲートリバーブ(凍らせている間は開けておく): 入ってくる音が -34dB を下回ってから gate サンプルで残響を閉じる(約 5ms で開閉)
             if l.abs().max(r.abs()) > 0.02 {
                 self.duck_pos = 0.0;
             } else {
                 self.duck_pos += 1.0;
             }
-            let target = if self.duck_pos < rv.gate { 1.0 } else { 0.0 };
+            let open = rv.freeze || self.duck_pos < rv.gate;
+            let target = if open { 1.0 } else { 0.0 };
             self.envelope += (target - self.envelope) * 0.004;
             wl *= self.envelope;
             wr *= self.envelope;
+        }
+        // ダッキング: 原音の大きさ(速く上がって約 150ms で下がる)で残響を沈め、すき間で戻す。1 で最大 -24dB
+        let duck = self.sm[1].next(rv.duck, rv.smooth);
+        if duck > 0.0 {
+            self.comp_y1 = l.abs().max(r.abs()).max(self.comp_y1 * rv.duck_release);
+            self.comp_ms += (self.comp_y1 - self.comp_ms) * rv.duck_attack;
+            let g = 10.0_f32.powf(-1.2 * duck * (self.comp_ms / 0.25).min(1.0));
+            wl *= g;
+            wr *= g;
         }
         let mix = self.sm[0].next(rv.mix, rv.smooth);
         (l * (1.0 - mix) + wl * mix, r * (1.0 - mix) + wr * mix)
@@ -2021,9 +2145,9 @@ impl EffectState {
     }
 }
 
-/// アンプ 1 チャンネル分
+/// アンプ 1 チャンネル分(`cab` は default 以外のキャビネットのフィルタの状態)
 #[inline]
-fn amp_channel(a: &AmpParams, x: f32, st: &mut AmpChState) -> f32 {
+fn amp_channel(a: &AmpParams, x: f32, st: &mut AmpChState, cab: &mut [SvfState; CAB_BANDS]) -> f32 {
     // DC ブロック
     let hp = x - st.dc_in + a.dc_r * st.dc_out;
     st.dc_in = x;
@@ -2043,18 +2167,33 @@ fn amp_channel(a: &AmpParams, x: f32, st: &mut AmpChState) -> f32 {
     // プレゼンス(3kHz 以上を足してピッキングの輪郭を立てる)
     st.pres_lp += (y - st.pres_lp) * a.pres_coef;
     y += (y - st.pres_lp) * a.presence * 1.4;
-    // キャビネット(HP 80Hz + LP 4.2kHz × 3 の箱鳴り帯域。
-    // 歪みのフィジーな超高域はスピーカーからはほぼ出ない)
-    if a.cab {
-        let c = y - st.cab_hp_in + a.cab_hp_r * st.cab_hp_out;
-        st.cab_hp_in = y;
-        st.cab_hp_out = c;
-        st.cab_lp1 += (c - st.cab_lp1) * a.cab_lp_coef;
-        st.cab_lp2 += (st.cab_lp1 - st.cab_lp2) * a.cab_lp_coef;
-        st.cab_lp3 += (st.cab_lp2 - st.cab_lp3) * a.cab_lp_coef;
-        y = st.cab_lp3;
+    // キャビネット(スピーカーからは、歪みのフィジーな超高域がほぼ出ない)
+    match a.cab {
+        AmpCab::Off => {}
+        // HP 80Hz + LP 4.2kHz × 3 の箱鳴り帯域
+        AmpCab::Default => {
+            let c = y - st.cab_hp_in + a.cab_hp_r * st.cab_hp_out;
+            st.cab_hp_in = y;
+            st.cab_hp_out = c;
+            y = cab_low_pass(a, st, c);
+        }
+        _ => {
+            for (c, s) in a.cab_eq.iter().zip(cab) {
+                y = s.process(c, 1.0, y);
+            }
+            y = cab_low_pass(a, st, y);
+        }
     }
     y * a.level
+}
+
+/// キャビネットの高域の落ち方(1 次ローパス 3 段)
+#[inline]
+fn cab_low_pass(a: &AmpParams, st: &mut AmpChState, x: f32) -> f32 {
+    st.cab_lp1 += (x - st.cab_lp1) * a.cab_lp_coef;
+    st.cab_lp2 += (st.cab_lp1 - st.cab_lp2) * a.cab_lp_coef;
+    st.cab_lp3 += (st.cab_lp2 - st.cab_lp3) * a.cab_lp_coef;
+    st.cab_lp3
 }
 
 // ====================== ParamSpec とベイク =============================
@@ -2965,13 +3104,14 @@ pub static REVERB_SPECS: &[ParamSpec] = &[
         display_name: "種類",
         unit: None,
         range: ParamRange::Enum {
-            choices: &["room", "plate", "hall", "chamber", "shimmer"],
+            choices: &["room", "plate", "hall", "chamber", "shimmer", "metallic"],
             default: "room",
         },
         description: "room は部屋の自然な響き。plate は鉄板リバーブ風の密で明るい響きで、\
             ボーカルやスネアに艶を足す定番。hall は大きなホールの長く広い響き(同じ size でも 1.6 倍長い。\
             ストリングス・パッド・バラード)。chamber は石の部屋の密で明るい短めの響き(ボーカル・ドラム)。\
-            shimmer はホールの響きが 1 オクターブ上へ昇っていくきらめき(アンビエント・パッド・ギター。shimmer で量)。",
+            shimmer はホールの響きが 1 オクターブ上へ昇っていくきらめき(アンビエント・パッド・ギター。shimmer で量)。\
+            metallic は鉄の箱やダクトの、ごく短く硬い金属の鳴り(インダストリアルの打撃・スネア・ノイズ。size 0.2〜0.5)。",
     },
     ParamSpec {
         name: "shimmer",
@@ -3038,6 +3178,28 @@ pub static REVERB_SPECS: &[ParamSpec] = &[
         description: "壁からの最初の跳ね返り(数〜数十 ms)の量。上げると部屋の大きさと、音源までの距離感がはっきりする\
             (遠くに置くなら上げて mix も上げる)。0.3〜0.6 で生楽器・ボーカルを部屋に置いた感じ。\
             hall で長く、plate では短く弱い(鉄板には壁が無い)。",
+    },
+    ParamSpec {
+        name: "duck",
+        display_name: "ダッキング",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            skew: None,
+        },
+        description: "原音が鳴っている間だけ残響を沈め、音のすき間で持ち上げる量(1 で最大 -24dB)。0.3〜0.6 で、\
+            長い残響を深く掛けても歌・リード・スネアが埋もれない。0 で沈めない。",
+    },
+    ParamSpec {
+        name: "freeze",
+        display_name: "フリーズ",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "オンの間、いまの残響を凍らせて鳴らし続ける(新しい音は残響に入らない)。曲の途中で、音が鳴っている所の\
+            直後にオートメーション(0.5 以上でオン)で入れると、和音の響きがそのまま止まったパッド・ドローンになる。\
+            初めからオンだと響きがまだ無いので残響は鳴らない。",
     },
 ];
 
@@ -3180,9 +3342,15 @@ pub static AMP_SPECS: &[ParamSpec] = &[
         name: "cab",
         display_name: "キャビネット",
         unit: None,
-        range: ParamRange::Bool { default: true },
-        description: "スピーカーキャビネットの箱鳴り(80Hz〜4.5kHz に整形)。\
-            OFF はライン直結の広帯域で、通常は ON のままにする。",
+        range: ParamRange::Enum {
+            choices: AMP_CAB_NAMES,
+            default: "default",
+        },
+        description: "スピーカーキャビネットの箱鳴り。default は 80Hz〜4.2kHz の素直な箱。clean は Twin 風の、\
+            高域が明るく抜けて低域が締まる音(クリーン・カッティング)。british は Marshall 風の、1〜3kHz が粘って前に出る音\
+            (ロックのリフ・リード)。modern は Mesa / 5150 風の、深い低域と引っ込んだ中域(メタルの刻み。gain_db 40 以上)。\
+            bass は SVT 風の、60〜250Hz の太さと 1kHz のゴリッとした輪郭(ベース)。off は箱なしのライン直結\
+            (外部 IR を convolution で掛けるとき・インダストリアルの荒い歪み)。",
     },
     ParamSpec {
         name: "level_db",
@@ -3729,7 +3897,7 @@ fn comp_sc_hpf(hz: f32, sample_rate: f32) -> Option<SvfCoeffs> {
 }
 
 /// 入 / 切のパラメータ(無ければ既定。数で書かれていれば 0.5 以上で入)
-fn get_flag(map: &ParamMap, specs: &[ParamSpec], name: &str) -> bool {
+pub(crate) fn get_flag(map: &ParamMap, specs: &[ParamSpec], name: &str) -> bool {
     match map.get(name) {
         Some(ParamValue::Bool(b)) => *b,
         Some(v) if v.as_f64().is_some() => v.as_f64().is_some_and(|v| v >= 0.5),
@@ -3840,6 +4008,15 @@ impl EffectParams {
                         p.gate = v.clamp(0.0, 600.0) * 0.001 * sample_rate;
                         return true;
                     }
+                    "duck" => {
+                        p.duck = v.clamp(0.0, 1.0);
+                        return true;
+                    }
+                    // 入 / 切は 0.5 を境に
+                    "freeze" => {
+                        p.freeze = v >= 0.5;
+                        return true;
+                    }
                     "shimmer" => raw.shimmer = v.clamp(0.0, 1.0),
                     "modulation" => raw.modulation = v.clamp(0.0, 1.0),
                     "low_mult" => raw.low_mult = v.clamp(0.25, 2.5),
@@ -3847,9 +4024,9 @@ impl EffectParams {
                     "early" => raw.early = v.clamp(0.0, 1.0),
                     _ => return false,
                 }
-                let gate = p.gate;
+                let (gate, duck, freeze) = (p.gate, p.duck, p.freeze);
                 *p = ReverbParams::new(p.mix, raw);
-                p.gate = gate;
+                (p.gate, p.duck, p.freeze) = (gate, duck, freeze);
             }
             EffectParams::Distortion(p) => {
                 match name {
@@ -4164,6 +4341,8 @@ pub fn bake_effect(
                 },
             );
             rp.gate = get(map, s, "gate_ms").clamp(0.0, 600.0) * 0.001 * sample_rate;
+            rp.duck = get(map, s, "duck").clamp(0.0, 1.0);
+            rp.freeze = get_flag(map, s, "freeze");
             Some(EffectParams::Reverb(rp))
         }
         "distortion" => {
@@ -4201,10 +4380,8 @@ pub fn bake_effect(
             let tau = std::f32::consts::TAU;
             let lp_coef = |fc: f32| 1.0 - (-tau * fc / sample_rate).exp();
             let tone = get(map, s, "tone").clamp(0.0, 1.0);
-            let cab = match map.get("cab") {
-                Some(ParamValue::Bool(b)) => *b,
-                _ => true,
-            };
+            let cab = AmpCab::parse(amp_cab_name(map.get("cab")));
+            let (cab_eq, cab_lp) = cab.bands(sample_rate);
             Some(EffectParams::Amp(AmpParams {
                 gain: 10.0_f32.powf(get(map, s, "gain_db").clamp(0.0, 54.0) / 20.0),
                 // 段間 LP はプリアンプと一緒に 2 倍のレートで回る
@@ -4214,7 +4391,8 @@ pub fn bake_effect(
                 pres_coef: lp_coef(3000.0),
                 cab,
                 cab_hp_r: (-tau * 80.0 / sample_rate).exp(),
-                cab_lp_coef: lp_coef(4200.0),
+                cab_lp_coef: lp_coef(cab_lp),
+                cab_eq,
                 dc_r: (-tau * 20.0 / sample_rate).exp(),
                 level: 10.0_f32.powf(get(map, s, "level_db").clamp(-30.0, 6.0) / 20.0),
             }))
@@ -4434,6 +4612,8 @@ mod tests {
             ("reverb", "low_mult", 0.5),
             ("reverb", "high_mult", 1.6),
             ("reverb", "early", 0.5),
+            ("reverb", "duck", 0.6),
+            ("reverb", "freeze", 1.0),
             ("distortion", "drive_db", 30.0),
             ("distortion", "low_cut", 120.0),
             ("distortion", "tone", 2000.0),
@@ -4455,6 +4635,11 @@ mod tests {
             ("disperser", "pinch", 2.5),
             ("disperser", "amount", 24.0),
             ("disperser", "mix", 0.6),
+            ("freq_shift", "shift_hz", -320.0),
+            ("freq_shift", "fine_hz", 0.5),
+            ("freq_shift", "feedback", 0.7),
+            ("freq_shift", "stereo_invert", 1.0),
+            ("freq_shift", "mix", 1.0),
             ("amp", "tone", 0.2),
             ("sidechain", "duck_db", 12.0),
             ("delay", "time_ms", 250.0),
@@ -5073,6 +5258,13 @@ mod tests {
         assert!(o > 0.5, "fold は折り返して倍音が主役になる: {o}");
     }
 
+    /// 周波数シフターの置き場も共用のバッファに収まる
+    #[test]
+    fn freq_shift_lives_in_the_shared_buffer() {
+        let p = bake(&effect("freq_shift", &[])).unwrap();
+        assert!(EffectState::buf_needed(&p, true) <= EffectState::FULL_BUF / 4);
+    }
+
     /// 新しいエフェクトを足しても、1 スロット分の状態は大きくならない(再生用はこれを数百個持つ)
     #[test]
     fn effect_state_stays_small() {
@@ -5186,6 +5378,215 @@ mod tests {
             on < off * 0.75,
             "キャビ ON は高域が整形されるはず: on={on} off={off}"
         );
+    }
+
+    /// default のキャビネットは、選べるようになる前の式とビット単位で同じ。前のオン・オフも同じ音で読める
+    #[test]
+    fn amp_default_cab_is_bit_identical_to_the_original() {
+        fn original(a: &AmpParams, cab: bool, x: f32, st: &mut AmpChState) -> f32 {
+            let hp = x - st.dc_in + a.dc_r * st.dc_out;
+            st.dc_in = x;
+            st.dc_out = hp;
+            let AmpChState { os, stage_lp, .. } = st;
+            let s2 = os.run(hp, |u| {
+                let s1 = (u * a.gain * 0.5).tanh();
+                *stage_lp += (s1 - *stage_lp) * a.stage_coef;
+                (*stage_lp * 2.4 + 0.12).tanh() - 0.119_4
+            });
+            st.tone_lp += (s2 - st.tone_lp) * (1.0 - a.tone_coef);
+            let mut y = st.tone_lp;
+            st.pres_lp += (y - st.pres_lp) * a.pres_coef;
+            y += (y - st.pres_lp) * a.presence * 1.4;
+            if cab {
+                let c = y - st.cab_hp_in + a.cab_hp_r * st.cab_hp_out;
+                st.cab_hp_in = y;
+                st.cab_hp_out = c;
+                st.cab_lp1 += (c - st.cab_lp1) * a.cab_lp_coef;
+                st.cab_lp2 += (st.cab_lp1 - st.cab_lp2) * a.cab_lp_coef;
+                st.cab_lp3 += (st.cab_lp2 - st.cab_lp3) * a.cab_lp_coef;
+                y = st.cab_lp3;
+            }
+            y * a.level
+        }
+        let set = |v: Option<ParamValue>| {
+            let mut e = effect("amp", &[("gain_db", 42.0), ("tone", 0.7)]);
+            if let Some(v) = v {
+                e.params.insert("cab".to_owned(), v);
+            }
+            bake(&e).unwrap()
+        };
+        let name = |s: &str| Some(ParamValue::Enum(s.to_owned()));
+        for (v, on) in [
+            (None, true),
+            (name("default"), true),
+            (Some(ParamValue::Bool(true)), true),
+            (name("off"), false),
+            (Some(ParamValue::Bool(false)), false),
+        ] {
+            let p = set(v);
+            let EffectParams::Amp(a) = p else {
+                unreachable!()
+            };
+            assert_eq!(a.cab_hp_r, (-std::f32::consts::TAU * 80.0 / 48_000.0).exp());
+            assert_eq!(
+                a.cab_lp_coef,
+                1.0 - (-std::f32::consts::TAU * 4200.0 / 48_000.0).exp()
+            );
+            let input = |i: usize| {
+                let x = (i as f32 * 0.021).sin() * 0.4 + (i as f32 * 0.37).sin() * 0.1;
+                (x, -x * 0.5)
+            };
+            let mut st = [AmpChState::default(); 2];
+            for (i, got) in run(&p, input, 9600).into_iter().enumerate() {
+                let (l, r) = input(i);
+                let want = (
+                    original(&a, on, l, &mut st[0]),
+                    original(&a, on, r, &mut st[1]),
+                );
+                assert_eq!(got, want, "{on} {i}");
+            }
+        }
+        for (v, want) in [
+            (Some(ParamValue::Bool(false)), "off"),
+            (Some(ParamValue::Bool(true)), "default"),
+            (name("modern"), "modern"),
+            (name("??"), "default"),
+            (None, "default"),
+        ] {
+            assert_eq!(amp_cab_name(v.as_ref()), want);
+        }
+    }
+
+    /// キャビネットごとの特性(小さい音 = ほぼ線形のところで、default との差を見る)
+    #[test]
+    fn amp_cabs_have_their_own_voices() {
+        let level = |cab: &str, hz: f32| {
+            let mut e = effect("amp", &[("gain_db", 0.0), ("presence", 0.0), ("tone", 1.0)]);
+            e.params
+                .insert("cab".to_owned(), ParamValue::Enum(cab.to_owned()));
+            let p = bake(&e).unwrap();
+            let out = run(
+                &p,
+                |i| {
+                    let x = (i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.01;
+                    (x, x)
+                },
+                24_000,
+            );
+            let pow: f32 = out[14_400..].iter().map(|s| s.0 * s.0).sum();
+            10.0 * (pow / 9600.0).log10()
+        };
+        // [Hz での音量 − 基準の Hz での音量](dB)
+        let tilt = |cab: &str, hz: f32, base: f32| level(cab, hz) - level(cab, base);
+        // clean: 高域が default より抜け、低域は bass・modern より締まる
+        assert!(tilt("clean", 5000.0, 500.0) > tilt("default", 5000.0, 500.0) + 6.0);
+        assert!(tilt("clean", 80.0, 500.0) < tilt("modern", 80.0, 500.0) - 4.0);
+        // british: 1〜3kHz が 300Hz より前に出る
+        assert!(tilt("british", 1800.0, 300.0) > 4.0);
+        assert!(tilt("british", 1800.0, 300.0) > tilt("modern", 1800.0, 300.0) + 2.0);
+        // modern: 低域と 3kHz が立って 550Hz がへこみ、サブは切れる
+        assert!(tilt("modern", 115.0, 550.0) > 8.0 && tilt("modern", 3300.0, 550.0) > 5.0);
+        assert!(tilt("modern", 30.0, 115.0) < -14.0);
+        // bass: 60〜250Hz が太く、1kHz に輪郭、4kHz より上は落ちる
+        assert!(tilt("bass", 60.0, 420.0) > 3.0 && tilt("bass", 200.0, 420.0) > 3.0);
+        assert!(tilt("bass", 1000.0, 420.0) > 4.0);
+        assert!(tilt("bass", 5000.0, 1000.0) < tilt("clean", 5000.0, 1000.0) - 12.0);
+        // off: 8kHz まで素直に通る
+        assert!(tilt("off", 8000.0, 1000.0) > tilt("clean", 8000.0, 1000.0) + 6.0);
+    }
+
+    /// どのキャビネットでも、歪ませたギターの音量はそろい、振り切れない
+    #[test]
+    fn amp_cabs_match_in_loudness() {
+        let loud = |cab: &str| {
+            let mut e = effect("amp", &[("gain_db", 45.0)]);
+            e.params
+                .insert("cab".to_owned(), ParamValue::Enum(cab.to_owned()));
+            let saw = |hz: f32, i: usize| 2.0 * (i as f32 * hz / 48_000.0).fract() - 1.0;
+            let out = run(
+                &bake(&e).unwrap(),
+                |i| {
+                    let x = (saw(82.4, i) + saw(123.5, i)) * 0.15;
+                    (x, x)
+                },
+                48_000,
+            );
+            let peak = out.iter().fold(0.0f32, |a, s| a.max(s.0.abs()));
+            assert!(peak < 1.0, "{cab}: {peak}");
+            10.0 * (out[9600..].iter().map(|s| s.0 * s.0).sum::<f32>() / 38_400.0).log10()
+        };
+        let base = loud("default");
+        for cab in AMP_CAB_NAMES {
+            assert!(
+                (loud(cab) - base).abs() < 2.0,
+                "{cab}: {} {base}",
+                loud(cab)
+            );
+        }
+    }
+
+    /// リバーブのダッキング: 原音が鳴っている間は残響が沈み、途切れると持ち上がる。オートメーションの後も保つ
+    #[test]
+    fn reverb_ducks_under_the_dry_sound_and_swells_after() {
+        let out = |duck: f64| {
+            let p = bake(&effect(
+                "reverb",
+                &[("mix", 1.0), ("size", 0.9), ("duck", duck)],
+            ))
+            .unwrap();
+            run(
+                &p,
+                |i| {
+                    let on = if i < 48_000 { 0.5 } else { 0.0 };
+                    let x = (i as f32 * 0.05).sin() * on;
+                    (x, x)
+                },
+                96_000,
+            )
+        };
+        let e = |v: &[(f32, f32)]| v.iter().map(|s| s.0 * s.0).sum::<f32>();
+        let (plain, ducked) = (out(0.0), out(0.5));
+        let ratio = |a: usize, b: usize| 10.0 * (e(&ducked[a..b]) / e(&plain[a..b])).log10();
+        // 0.5 = 最大 -12dB
+        let under = ratio(24_000, 48_000);
+        assert!((under + 12.0).abs() < 0.5, "{under}");
+        assert!(ratio(84_000, 96_000) > -1.0, "{}", ratio(84_000, 96_000));
+        // 残響の長さを動かしても、ダッキング・フリーズ・ゲートの設定は消えない
+        let mut p = bake(&effect(
+            "reverb",
+            &[("duck", 0.7), ("freeze", 1.0), ("gate_ms", 200.0)],
+        ))
+        .unwrap();
+        assert!(p.set_continuous("size", 0.9, 48_000.0));
+        let EffectParams::Reverb(r) = p else {
+            unreachable!()
+        };
+        assert!(r.duck == 0.7 && r.freeze && r.gate == 9600.0);
+    }
+
+    /// オートメーションで凍らせると、入力が止まっても(ゲートを使っていても)響きが続く
+    #[test]
+    fn reverb_freeze_can_be_switched_while_playing() {
+        for gate in [0.0, 100.0] {
+            let mut p = bake(&effect("reverb", &[("mix", 1.0), ("gate_ms", gate)])).unwrap();
+            let mut st = EffectState::for_params(&p);
+            let mut energy = Vec::new();
+            for b in 0..400usize {
+                if b == 50 || b == 300 {
+                    p.set_continuous("freeze", if b == 50 { 1.0 } else { 0.0 }, 48_000.0);
+                }
+                let on = if b < 50 { 0.5 } else { 0.0 };
+                let mut l: Vec<f32> = (0..480)
+                    .map(|i| ((b * 480 + i) as f32 * 0.05).sin() * on)
+                    .collect();
+                let mut r = l.clone();
+                st.process_block(&p, &mut l, &mut r, None);
+                energy.push(l.iter().map(|x| x * x).sum::<f32>());
+            }
+            let sum = |a: usize, b: usize| energy[a..b].iter().sum::<f32>();
+            assert!((sum(250, 300) / sum(60, 110) - 1.0).abs() < 0.1, "{gate}");
+            assert!(sum(390, 400) < sum(250, 260) * 0.2, "{gate}");
+        }
     }
 
     #[test]
@@ -5348,6 +5749,7 @@ mod tests {
             "volume_shaper",
             "ring_mod",
             "disperser",
+            "freq_shift",
         ] {
             assert!(names.contains(&n), "{n}");
             assert!(effect_params_spec(n).is_some());

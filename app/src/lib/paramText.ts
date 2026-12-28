@@ -258,6 +258,8 @@ const LABEL_EN: Record<string, string> = {
   "eq:high_freq": "High freq",
   // reverb
   "reverb:damping": "Damping",
+  "reverb:duck": "Ducking",
+  "reverb:freeze": "Freeze",
   // sidechain
   "sidechain:source": "Source track",
   "sidechain:duck_db": "Duck depth",
@@ -283,6 +285,10 @@ const LABEL_EN: Record<string, string> = {
   "disperser:freq_hz": "Center",
   "disperser:pinch": "Pinch",
   "disperser:amount": "Stages",
+  // freq_shift
+  "freq_shift:shift_hz": "Shift",
+  "freq_shift:fine_hz": "Fine shift",
+  "freq_shift:stereo_invert": "Opposite L/R",
   // resonator
   "resonator:freq_hz": "Base pitch",
   "resonator:gain_db": "Output",
@@ -380,7 +386,7 @@ const DESC_EN: Record<string, string> = {
   "drum:gain_db": "Volume of the whole drum kit.",
   "drum:tone": "Brightness. Raise it for more kick click and more snare and hat highs that cut through; lower it for a rounder, lo-fi sound.",
   "drum:tune": "Shifts the pitch of the whole kit (kick, snare, toms, percussion) in semitones.",
-  "drum:kit": "Kit type. modern is contemporary programmed drums (fat, driven kick, tight snare, bright hats; pop, EDM, programmed rock). 808 is TR-808 style (long, low booming kick as in trap and hip-hop 808s, thin snare, metallic hats and cowbell). 909 is TR-909 style (punchy kick, noisy snare, bright hats; house, techno).",
+  "drum:kit": "Kit type. modern is contemporary programmed drums (fat, driven kick, tight snare, bright hats; pop, EDM, programmed rock). 808 is TR-808 style (long, low booming kick as in trap and hip-hop 808s, thin snare, metallic hats and cowbell). 909 is TR-909 style (punchy kick, noisy snare, bright hats; house, techno). industrial has a long, heavily distorted kick, sheet-metal snares, dark metal hats and pipe percussion (industrial, hard techno, cinematic hits).",
   "drum:kick_tune": "Kick pitch in semitones. Higher is tighter and lighter, lower is heavier and deeper. Tuning it to the song's root avoids clashing with the bass (modern at 0 is about 52 Hz ≈ G#1, 808 about 48 Hz).",
   "drum:kick_decay": "Length multiplier for the kick body. Short for tight, fast songs; long for an 808-style boom that also plays the bass role.",
   "drum:kick_punch": "Amount of attack click and drive. Higher gives a hard transient that's audible even on small speakers; lower is round and soft.",
@@ -513,7 +519,9 @@ const DESC_EN: Record<string, string> = {
   "compressor:lookahead_ms": "Delays the audio by this much so compression can start early (catches the initial peak even with a fast attack). 1-5 reliably controls peaks. The engine compensates for the delay (cannot be automated).",
   // reverb
   "reverb:damping": "High-frequency damping of the reverb. Higher gives a dark, soft reverb; lower a bright, sparkly one.",
-  "reverb:character": "room is the natural sound of a room. plate is a dense, bright plate-style reverb, a classic for adding sheen to vocals and snares. hall is the long, wide sound of a large hall (1.6x longer at the same size; strings, pads, ballads). chamber is the dense, bright, shorter sound of a stone room (vocals, drums). shimmer is a hall whose tail rises an octave into sparkle (ambient, pads, guitar; amount set by shimmer).",
+  "reverb:character": "room is the natural sound of a room. plate is a dense, bright plate-style reverb, a classic for adding sheen to vocals and snares. hall is the long, wide sound of a large hall (1.6x longer at the same size; strings, pads, ballads). chamber is the dense, bright, shorter sound of a stone room (vocals, drums). shimmer is a hall whose tail rises an octave into sparkle (ambient, pads, guitar; amount set by shimmer). metallic is the very short, hard ring of an iron box or duct (industrial hits, snares, noise; size 0.2-0.5).",
+  "reverb:duck": "Ducks the reverb while the dry sound is playing and lifts it in the gaps (up to -24 dB at 1). 0.3-0.6 keeps vocals, leads and snares clear even with a long, deep reverb. 0 = off.",
+  "reverb:freeze": "While on, holds the current reverb tail forever (new sound no longer enters it). Automate it on (0.5 or higher) right after a chord to turn its tail into a frozen pad or drone. If it is on from the start there is no tail to hold, so the reverb stays silent.",
   "reverb:mix": "How much reverb is mixed in. 0.1-0.2 for a subtle space, 0.4+ for a dreamy one. Heavy reverb on drums or bass muddies the mix, so keep it modest there.",
   "reverb:size": "Size of the space (length of the reverb). Small is a room, large is a hall.",
   "reverb:predelay_ms": "Gap between the dry sound and the start of the reverb. 10-30 ms keeps vocals and instruments defined and in front of the reverb. Larger values suggest a bigger space.",
@@ -537,7 +545,7 @@ const DESC_EN: Record<string, string> = {
   "amp:tone": "Brightness after the distortion. Lower for fat and round; higher for an edgy, chunky bite.",
   "amp:level_db": "Output level. Raising the gain greatly increases the loudness, so bring it back down here.",
   "amp:presence": "High-end edge (3 kHz and up). Raise it to bring out the pick attack; too much becomes harsh.",
-  "amp:cab": "Speaker cabinet coloration (shaped to 80 Hz-4.5 kHz). OFF is a full-range direct line; normally leave it ON.",
+  "amp:cab": "Speaker cabinet. default is a neutral box (80 Hz-4.2 kHz). clean is Twin style: bright, open highs and tight lows (clean, funk strumming). british is Marshall style: thick, forward 1-3 kHz (rock riffs, leads). modern is Mesa / 5150 style: deep lows and scooped mids (metal riffs, gain 40+). bass is SVT style: weight at 60-250 Hz and a growl around 1 kHz (bass guitar). off is a direct line with no cabinet (for an external IR in convolution, or raw industrial distortion).",
   // sidechain
   "sidechain:release_ms": "Time to come back up; this sets the 'swing' of the pumping. Tip: match it to the beat, around an 8th note (60000/BPM/2 ms); e.g. 200-230 ms at 128 BPM feels good.",
   "sidechain:attack_ms": "How fast it ducks to the bottom. Shorter lets the start of the kick punch through more clearly.",
@@ -676,6 +684,12 @@ const DESC_EN: Record<string, string> = {
   "disperser:pinch": "How narrow the affected range is. Around 0.5 is wide and smooth; 2 and up makes just that pitch chirp.",
   "disperser:amount": "Number of allpass stages (whole numbers). More spreads the frequencies further apart in time: 4-8 thickens hits, 16 is rubbery, 32 is an obvious laser.",
   "disperser:mix": "Blend with the dry sound. 1 shifts only the timing without changing the balance; values in between partly cancel, carving phaser-like notches.",
+  // freq_shift
+  "freq_shift:shift_hz": "Moves every partial up or down by the same number of Hz (not semitones), so the harmonics fall out of line and turn metallic. ±20-100 is uneasy and murky; ±200 and beyond sounds like bells or robots. At 0 only the fine shift is at work.",
+  "freq_shift:fine_hz": "Small shift added to the main one. 0.1-2 rotates slowly against the dry sound (an endless phaser); 5-15 is a fast metallic swirl.",
+  "freq_shift:feedback": "Feeds the shifted sound back about 10 ms later. Each pass shifts again, giving a metallic echo that spirals up forever (down if the shift is negative). 0.4-0.6 adds a tail; 0.7 and up becomes a sustained drone.",
+  "freq_shift:stereo_invert": "Shifts the right side the opposite way. Very wide, with the swirl turning in opposite directions (it beats when summed to mono).",
+  "freq_shift:mix": "Blend with the dry sound. 0.5 swirls the deepest. At 1 only the shifted sound remains: no swirl, just the clash of pitches.",
   // resonator
   "resonator:freq_hz": "Pitch of the lowest resonance. 60-180 for heavy steel beams and big plates, 300-800 for pipes and tools, 1000+ for small metal pieces. Tune it to the song's key for pitched hits.",
   "resonator:inharmonic": "How the resonances are spaced. 0 is whole multiples (clear pitch, like a string or pipe), 0.3-0.8 is uneven like steel plates and bars, 1 is the most dissonant.",

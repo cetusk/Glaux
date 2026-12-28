@@ -60,8 +60,8 @@ pub mod zerobuf;
 pub use additive::{AdditiveParams, AdditiveVoice};
 pub use drum::{DrumKit, DrumParams};
 pub use effects::{
-    bake_effect, convolution_length, effect_catalog, effect_params_spec, ConvParams, EffectParams,
-    EffectState, SvfCoeffs, SvfState,
+    amp_cab_name, bake_effect, convolution_length, effect_catalog, effect_params_spec, AmpCab,
+    ConvParams, EffectParams, EffectState, SvfCoeffs, SvfState,
 };
 pub use expr::{articulation_cents, articulation_moves_pitch, NoteShape, PitchCurve, VibratoSpec};
 pub use fm::{FmParams, FmVoice};

@@ -1,6 +1,6 @@
 //! レンダラの置き場: 書き出し・解析用(曲が使う分だけ)が再生用(上限まで)と同じ音を出し、ずっと小さいこと。
-//! 再生用は、金属のレゾネーター・リングモジュレーター・ディスパーサー・上向きのマルチバンド・母音とコムのフィルタ・
-//! 2 倍の速さの歪みも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
+//! 再生用は、金属のレゾネーター・リングモジュレーター・ディスパーサー・周波数シフター・上向きのマルチバンド・
+//! 母音とコムのフィルタ・2 倍の速さの歪み・凍らせたリバーブ・アンプのキャビネットも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
 
 use glaux_core::{
     Clip, ClipId, Device, Effect, FxId, NoteId, Project, Tick, Track, TrackId, TrackKind,
@@ -134,12 +134,30 @@ fn song() -> Project {
     }
     let dynamics = ["transient", "phaser", "gate", "sidechain"];
     let drums = playing("Drums", "drum", &[36, 42, 38, 42], &dynamics);
-    let pluck = playing(
+    let mut pluck = playing(
         "Pluck",
         "pluck",
         &[52, 55, 59],
-        &["flanger", "amp", "ring_mod", "disperser"],
+        &[
+            "flanger",
+            "amp",
+            "ring_mod",
+            "disperser",
+            "freq_shift",
+            "reverb",
+        ],
     );
+    // 選んだキャビネットと、帰還する周波数シフター・ダッキングする鉄箱のリバーブ
+    for (fx, key, v) in [
+        (1, "cab", json!("modern")),
+        (4, "feedback", json!(0.5)),
+        (4, "stereo_invert", json!(true)),
+        (5, "character", json!("metallic")),
+        (5, "duck", json!(0.6)),
+    ] {
+        let v = serde_json::from_value(v).unwrap();
+        pluck.effects[fx].params.insert(key.into(), v);
+    }
     p.tracks = vec![lead, bass, drums, pluck, bus, space];
     p.master.effects = ["multiband", "limiter"]
         .map(|f| Effect::builtin(FxId::new(), f))
@@ -164,6 +182,11 @@ fn grown() -> Project {
         .effects
         .insert(0, Effect::builtin(FxId::new(), "reverb"));
     p.tracks[2].effects[1] = Effect::builtin(FxId::new(), "pitch");
+    // 鳴っている響きを凍らせる
+    let freeze = serde_json::from_value(json!(true)).unwrap();
+    p.tracks[3].effects[5]
+        .params
+        .insert("freeze".into(), freeze);
     let mut extra = playing(
         "Extra",
         "wavetable",

@@ -901,7 +901,8 @@ pub struct WriteChordsParams {
     #[serde(default)]
     pub key: Option<String>,
     /// 積み方: close(密集)/ open(開離)/ drop2(ピアノ・ギターの定番)/ drop3 / spread(広い。パッド・ストリングス)/
-    /// shell(3 度と 7 度だけ。低音は根音)/ rootless(根音を省く。ベースが別にあるジャズ)。既定 close。
+    /// shell(3 度と 7 度だけ。低音は根音)/ rootless(根音を省く。ベースが別にあるジャズ)/
+    /// quartal(4 度積み。テンションが入る開けた響き。ネオソウル・シネマティック・和風モダン)。既定 close。
     #[serde(default)]
     pub style: Option<String>,
     /// 上の声部の数 2〜6(既定 4。shell は 2)。
@@ -1061,7 +1062,9 @@ pub struct WriteDrumsParams {
     /// 始まりの小節(既定 1)。
     #[serde(default)]
     pub bar: Option<u32>,
-    /// 型: house / techno / trap / hiphop / lofi / funk / rock / pop / dnb / disco / reggaeton / halftime / 2step。
+    /// 型: house / techno / trap / hiphop / lofi / funk / rock / pop / dnb / disco / reggaeton / halftime / 2step /
+    /// metal(ツーバス。静かな段階はブレイクダウン)/ punk(2 ビート)/ jazz(跳ねは入っている)/ bossanova / afrobeat /
+    /// industrial。
     pub style: String,
     /// 音の多さ 0〜1(ハットの細かさとオープンハット)。静かな区間は 0.3、山は 0.8〜1。省くと区間の energy とパートの計画を
     /// 目安に決める(どちらも無ければ 0.6)。
@@ -1719,7 +1722,7 @@ pub struct AddOrnamentParams {
     /// 規則で選んだ音のうち付ける割合 0〜1(既定 0.5)。
     #[serde(default)]
     pub probability: Option<f64>,
-    /// キー("D minor" など。隣の音を音階で選ぶ)。省略でクリップの音から推定。
+    /// キーか音階("D minor" / "D dorian" など。隣の音を音階で選ぶ)。省略でクリップの音から推定。
     #[serde(default)]
     pub key: Option<String>,
     /// 隣の音を半音の数で決める(1 = 半音、2 = 全音)。省略で音階の隣。
@@ -1920,7 +1923,7 @@ pub struct TremoloParams {
     /// alternating の上の音: 半音の数(省略でキーの音階の 3 度上)。
     #[serde(default)]
     pub interval: Option<i32>,
-    /// キー(省略でクリップから推定)。
+    /// キーか音階("D dorian" など。省略でクリップから推定)。
     #[serde(default)]
     pub key: Option<String>,
     /// note_ids 省略時の対象の長さ(拍、既定 1)。
@@ -1943,7 +1946,7 @@ pub struct GlissandoParams {
     /// 音の選び方(steps): key(既定。キーの音階)/ white(白鍵)/ black(黒鍵)/ chromatic(半音)。
     #[serde(default)]
     pub scale: Option<String>,
-    /// キー(省略でクリップから推定)。
+    /// キーか音階("D dorian" など。省略でクリップから推定)。
     #[serde(default)]
     pub key: Option<String>,
     /// 始める音の長さのうち、グリッサンドに使う後ろの割合 0.1〜1(既定 steps 1、continuous 0.5)。
@@ -4264,7 +4267,8 @@ pub struct TransformNotesParams {
     /// stretch の倍率(0.125〜8)。
     #[serde(default)]
     pub factor: Option<f64>,
-    /// 音階: "C major" / "A minor" / "F# minor" など、または "chromatic"(半音で数える)。省略で曲から推定したキー。
+    /// 音階: "C major" / "F# minor" / "D dorian" / "A miyako"(都節)など(名前は get_guide workflow)、または
+    /// "chromatic"(半音で数える)。省略で曲から推定したキー。
     #[serde(default)]
     pub key: Option<String>,
     /// 対象ノート ID の配列。省略でクリップ内の全ノート。
@@ -4272,42 +4276,32 @@ pub struct TransformNotesParams {
     pub note_ids: Option<Vec<String>>,
 }
 
-/// "C major" / "A minor" / "Bb minor" / "chromatic" → 音階
+/// "C major" / "D dorian" / "A miyako" → (主音のピッチクラス, 音階の名前)
+fn parse_scale(s: &str) -> Result<(u8, &'static str), String> {
+    use glaux_core::harmony;
+    harmony::parse_scale(s).ok_or_else(|| {
+        let names: Vec<&str> = harmony::SCALES.iter().map(|(n, _)| *n).collect();
+        format!(
+            "key は \"C major\" / \"D dorian\" の形で(got: {s})。音階: {}",
+            names.join(" / ")
+        )
+    })
+}
+
+/// "C major" / "D dorian" / "Bb minor" / "chromatic" → 音階
 fn parse_key(s: &str) -> Result<glaux_core::transform::Scale, String> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("chromatic") {
+    if s.trim().eq_ignore_ascii_case("chromatic") {
         return Ok(glaux_core::transform::Scale::chromatic());
     }
-    let (note, mode) = s
-        .split_once(' ')
-        .ok_or_else(|| format!("key は \"C major\" / \"A minor\" の形で(got: {s})"))?;
-    let mut chars = note.chars();
-    let base = match chars.next().map(|c| c.to_ascii_uppercase()) {
-        Some('C') => 0,
-        Some('D') => 2,
-        Some('E') => 4,
-        Some('F') => 5,
-        Some('G') => 7,
-        Some('A') => 9,
-        Some('B') => 11,
-        _ => return Err(format!("key の音名が不正です({note})")),
-    };
-    let acc: i32 = chars
-        .map(|c| match c {
-            '#' | '♯' => 1,
-            'b' | '♭' => -1,
-            _ => 0,
-        })
-        .sum();
-    let tonic = (base + acc).rem_euclid(12) as u8;
-    let mode = match mode.trim().to_ascii_lowercase().as_str() {
-        "major" | "maj" => "major",
-        "minor" | "min" => "minor",
-        other => return Err(format!("key の種類は major / minor(got: {other})")),
-    };
+    let (tonic, mode) = parse_scale(s)?;
     Ok(glaux_core::transform::Scale::new(
         glaux_core::harmony::scale_pitch_classes(tonic, mode),
     ))
+}
+
+/// 推定したキーの (主音のピッチクラス, 音階の名前)
+fn key_scale(k: glaux_core::chord::Key) -> (u8, &'static str) {
+    (k.tonic, if k.minor { "minor" } else { "major" })
 }
 
 /// クリップの範囲の小節の頭(拍子に沿う)を引く関数を作る
@@ -4787,6 +4781,12 @@ fn effect_json(e: &glaux_core::Effect) -> Value {
                         .get(spec.name)
                         .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
                         .unwrap_or_else(|| range_default(&spec.range));
+                    // アンプの cab は、選べるようになる前のオン・オフを今の名前で見せる
+                    let current = if name == "amp" && spec.name == "cab" {
+                        json!(glaux_dsp::amp_cab_name(e.params.get("cab")))
+                    } else {
+                        current
+                    };
                     let mut v = serde_json::to_value(spec).expect("ParamSpec serializes");
                     v["path"] = json!(format!("fx/{}/{}", e.id, spec.name));
                     v["current"] = current;
@@ -8808,7 +8808,7 @@ impl GlauxServer {
         let style = match &p.style {
             Some(s) => voicing::Style::parse(s).ok_or_else(|| {
                 format!(
-                    "style は close / open / drop2 / drop3 / spread / shell / rootless(got: {s})"
+                    "style は close / open / drop2 / drop3 / spread / shell / rootless / quartal(got: {s})"
                 )
             })?,
             None => voicing::Style::Close,
@@ -11943,10 +11943,9 @@ impl GlauxServer {
             if notes.is_empty() {
                 continue;
             }
-            let key = match &p.key {
-                Some(k) => glaux_core::chord::Key::parse(k)
-                    .ok_or_else(|| format!("key は \"C major\" の形(got: {k})"))?,
-                None => melody::guess_key(
+            let (tonic, mode) = match &p.key {
+                Some(k) => parse_scale(k)?,
+                None => key_scale(melody::guess_key(
                     &notes
                         .iter()
                         .map(|n| melody::MelNote {
@@ -11955,13 +11954,11 @@ impl GlauxServer {
                             pitch: n.pitch,
                         })
                         .collect::<Vec<_>>(),
-                ),
+                )),
             };
-            let scale =
-                glaux_core::transform::Scale::new(glaux_core::harmony::scale_pitch_classes(
-                    key.tonic,
-                    if key.minor { "minor" } else { "major" },
-                ));
+            let scale = glaux_core::transform::Scale::new(
+                glaux_core::harmony::scale_pitch_classes(tonic, mode),
+            );
             let bpm = project.tempo_map.bpm_at(clip.start);
             let ms_tick = |ms: f64| (ms * glaux_core::PPQ as f64 * bpm / 60_000.0).round() as u64;
             // 8 分の 20%(45〜125ms)
@@ -12751,10 +12748,9 @@ impl GlauxServer {
             },
         }
         .max(20);
-        let key = match &p.key {
-            Some(k) => glaux_core::chord::Key::parse(k)
-                .ok_or_else(|| format!("key は \"C major\" の形(got: {k})"))?,
-            None => glaux_core::melody::guess_key(
+        let (tonic, mode) = match &p.key {
+            Some(k) => parse_scale(k)?,
+            None => key_scale(glaux_core::melody::guess_key(
                 &notes
                     .iter()
                     .map(|n| glaux_core::melody::MelNote {
@@ -12763,11 +12759,10 @@ impl GlauxServer {
                         pitch: n.pitch,
                     })
                     .collect::<Vec<_>>(),
-            ),
+            )),
         };
         let scale = glaux_core::transform::Scale::new(glaux_core::harmony::scale_pitch_classes(
-            key.tonic,
-            if key.minor { "minor" } else { "major" },
+            tonic, mode,
         ));
         let min_len = (p.min_beats.unwrap_or(1.0).max(0.0) * glaux_core::PPQ as f64) as u64;
         let chosen = |n: &glaux_core::Note| match &p.note_ids {
@@ -12871,10 +12866,9 @@ impl GlauxServer {
         let (project, _) = self.handle.get_project_shared().await?;
         let (_, clip) = project.clip(&cid).ok_or("クリップが見つかりません")?;
         let notes = clip.notes().ok_or("MIDI クリップではありません")?;
-        let key = match &p.key {
-            Some(k) => glaux_core::chord::Key::parse(k)
-                .ok_or_else(|| format!("key は \"C major\" の形(got: {k})"))?,
-            None => glaux_core::melody::guess_key(
+        let (tonic, mode) = match &p.key {
+            Some(k) => parse_scale(k)?,
+            None => key_scale(glaux_core::melody::guess_key(
                 &notes
                     .iter()
                     .map(|n| glaux_core::melody::MelNote {
@@ -12883,13 +12877,10 @@ impl GlauxServer {
                         pitch: n.pitch,
                     })
                     .collect::<Vec<_>>(),
-            ),
+            )),
         };
         let pcs: Vec<u8> = match p.scale.as_deref().unwrap_or("key") {
-            "key" => glaux_core::harmony::scale_pitch_classes(
-                key.tonic,
-                if key.minor { "minor" } else { "major" },
-            ),
+            "key" => glaux_core::harmony::scale_pitch_classes(tonic, mode),
             "white" => vec![0, 2, 4, 5, 7, 9, 11],
             "black" => vec![1, 3, 6, 8, 10],
             "chromatic" => vec![],

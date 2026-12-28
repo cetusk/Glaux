@@ -96,8 +96,8 @@ fn no_effect_touches_the_heap_while_processing() {
     }
 }
 
-/// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクト、disperser・母音とコムの
-/// auto_filter・小さい音を持ち上げる multiband は、鳴っている途中でつまみをオートメーションで動かしても
+/// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクト、disperser・freq_shift・母音とコムの
+/// auto_filter・小さい音を持ち上げる multiband・リバーブのダッキングとフリーズ・アンプの各キャビネットは、鳴っている途中でつまみをオートメーションで動かしても
 /// (係数を求め直しても)ヒープを使わない
 #[test]
 fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
@@ -130,6 +130,10 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
             ["freq_hz", "pinch", "amount", "mix"],
         ),
         (
+            bake("freq_shift", &[("stereo_invert", ParamValue::Bool(true))]),
+            ["shift_hz", "fine_hz", "feedback", "stereo_invert"],
+        ),
+        (
             bake("multiband", &[("upward", ParamValue::Float(1.0))]),
             ["upward", "up_threshold_db", "depth", "time"],
         ),
@@ -144,6 +148,24 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
                 ],
             ),
             ["cutoff", "resonance", "depth", "env_amount"],
+        ));
+    }
+    for character in ["hall", "shimmer", "metallic"] {
+        cases.push((
+            bake(
+                "reverb",
+                &[
+                    ("character", choice(character)),
+                    ("early", ParamValue::Float(0.5)),
+                ],
+            ),
+            ["duck", "freeze", "size", "gate_ms"],
+        ));
+    }
+    for cab in ["default", "clean", "british", "modern", "bass", "off"] {
+        cases.push((
+            bake("amp", &[("cab", choice(cab))]),
+            ["gain_db", "tone", "presence", "level_db"],
         ));
     }
     for mode in ["tanh", "asymmetric", "fold", "hard"] {

@@ -1,7 +1,8 @@
 //! ドラムの型(MCP の write_drums の中身)。ジャンルの型を、音の多さ・小節ごとの変化・フィル・ビルドのロールと一緒に置く。
 //!
 //! 型は 4/4 の 16 ステップの文字列: `X` = 強く、`x` = 普通、`g` = ゴースト(ごく弱く)、`r` = 32 分 2 つ、
-//! `t` = 3 連の 32 分(トラップのハットのロール)、`.` = 休み。
+//! `t` = 3 連の 32 分(トラップのハットのロール)、`s` = 跳ねた裏(拍の頭から 2 つ目の 8 分に置くと 3 連の 3 つ目で鳴る)、
+//! `h` = 跳ねた裏のゴースト、`.` = 休み。
 //! 4/4 以外の小節([`OddMeter`]): 分母 8 以上(7/8・6/8 など)は拍のまとまりから組み立て(まとまりの頭にキックと
 //! スネアを交互、ハットはまとまりごとに刻み直す)、分母 4 以下(3/4・5/4 など)は 4/4 の型を 16 分の格子で切るか延ばす。
 //! 音程は GM(キック 36・スネア 38・クラップ 39・リム 37・クローズハット 42・オープンハット 46・ライド 51・
@@ -21,6 +22,56 @@ pub struct Style {
     pub hats: [&'static str; 3],
     /// オープンハット(音の多さが中以上で)
     pub open_hat: Option<&'static str>,
+    /// `hats` を鳴らす音程(ライドで刻む型は 51)
+    pub hat_pitch: u8,
+    /// 偶数番目の小節のスネアの線(2 小節でひと回りの型。空なら毎小節 `snare`)
+    pub snare_answer: Lines,
+    /// 足しの線 (音程, 型, 鳴り始める音の多さの段階 0〜2)。シェイカー・チャイナ・金属の打楽器など
+    pub perc: &'static [(u8, &'static str, usize)],
+    /// 音の多さがいちばん下の段階のときの、キックとスネアの型(半分の速さのブレイクダウンなど)
+    pub sparse: Option<(&'static [&'static str], Lines)>,
+}
+
+/// (音程, 型)の線
+pub type Lines = &'static [(u8, &'static str)];
+
+/// 足しの線などを使わない型の、残りの値
+const PLAIN: Style = Style {
+    name: "",
+    bpm: 120,
+    note: "",
+    kick: &[],
+    snare: &[],
+    hats: [""; 3],
+    open_hat: None,
+    hat_pitch: 42,
+    snare_answer: &[],
+    perc: &[],
+    sparse: None,
+};
+
+impl Style {
+    /// 跳ねる型か(フィルも 3 連の裏に置く。後からスウィングを掛けない)
+    pub fn swung(&self) -> bool {
+        self.hats.iter().any(|h| h.contains('s'))
+    }
+
+    /// 音の多さの段階 `level` のキックの型
+    fn kicks(&self, level: usize) -> &'static [&'static str] {
+        match self.sparse {
+            Some((k, _)) if level == 0 => k,
+            _ => self.kick,
+        }
+    }
+
+    /// `i` 番目(0 から)の小節のスネアの線
+    fn snares(&self, level: usize, i: usize) -> Lines {
+        match self.sparse {
+            Some((_, s)) if level == 0 => s,
+            _ if i % 2 == 1 && !self.snare_answer.is_empty() => self.snare_answer,
+            _ => self.snare,
+        }
+    }
 }
 
 pub const STYLES: &[Style] = &[
@@ -32,6 +83,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(39, "....X.......X...")],
         hats: ["................", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: Some("..x...x...x...x."),
+        ..PLAIN
     },
     Style {
         name: "techno",
@@ -41,6 +93,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(37, "....x.......x...")],
         hats: ["..x...x...x...x.", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: Some("..x...x...x...x."),
+        ..PLAIN
     },
     Style {
         name: "trap",
@@ -50,6 +103,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "........X.......")],
         hats: ["x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxtxx", "xxxxrxxxxxxtxxrx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "hiphop",
@@ -59,6 +113,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["x...x...x...x...", "x.x.x.x.x.x.x.x.", "x.xxx.x.x.xxx.x."],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "lofi",
@@ -68,6 +123,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["x...x...x...x...", "x.x.x.x.x.x.xxx.", "x.xxx.x.x.xxx.xx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "funk",
@@ -77,6 +133,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X..g.g..X..g")],
         hats: ["X.x.X.x.X.x.X.x.", "XxXxXxXxXxXxXxXx", "XxXxXxXxXxXxXxXx"],
         open_hat: Some("..............x."),
+        ..PLAIN
     },
     Style {
         name: "rock",
@@ -86,6 +143,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["X...X...X...X...", "X.x.X.x.X.x.X.x.", "XxxxXxxxXxxxXxxx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "pop",
@@ -95,6 +153,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["x...x...x...x...", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: Some("..............x."),
+        ..PLAIN
     },
     Style {
         name: "dnb",
@@ -104,6 +163,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "disco",
@@ -113,6 +173,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["x.x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: Some("..X...X...X...X."),
+        ..PLAIN
     },
     Style {
         name: "reggaeton",
@@ -122,6 +183,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "...X..X....X..X.")],
         hats: ["x.x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "halftime",
@@ -131,6 +193,7 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "........X.......")],
         hats: ["x...x...x...x...", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: None,
+        ..PLAIN
     },
     Style {
         name: "2step",
@@ -140,6 +203,91 @@ pub const STYLES: &[Style] = &[
         snare: &[(38, "....X.......X...")],
         hats: ["..x...x...x...x.", "x.x.x.x.x.x.x.x.", "xxxxxxxxxxxxxxxx"],
         open_hat: None,
+        ..PLAIN
+    },
+    Style {
+        name: "metal",
+        bpm: 160,
+        note: "ツーバスの 16 分・ライドの刻み・山でチャイナ。intensity 0.3 以下は半分の速さのブレイクダウン",
+        kick: &["XxxxXxxxXxxxXxxx", "X.xxX.xxX.xxX.xx", "XxxxXxxxX.x.XxxX"],
+        snare: &[(38, "....X.......X...")],
+        hats: ["................", "X.x.X.x.X.x.X.x.", "X.x.X.x.X.x.X.x."],
+        hat_pitch: 51,
+        perc: &[(52, "X.......X.......", 2)],
+        sparse: Some((
+            &["X..X..X...X..X..", "X..X..X...XX.X..", "XX.X..X...X..XXX"],
+            &[(38, "........X......."), (52, "X...X...X...X...")],
+        )),
+        ..PLAIN
+    },
+    Style {
+        name: "punk",
+        bpm: 180,
+        note: "疾走する 2 ビート(ドン・タン・ドド・タン)。intensity 0.3 以下は 8 ビート",
+        kick: &["X...X...X...X...", "X..xX...X..xX...", "X...X..xX...X..x"],
+        snare: &[(38, "..X...X...X...X.")],
+        hats: ["X.x.X.x.X.x.X.x.", "X.x.X.x.X.x.X.x.", "X.X.X.X.X.X.X.X."],
+        perc: &[(46, "X...X...X...X...", 2)],
+        sparse: Some((
+            &["X.......X.X.....", "X.X.....X.X....."],
+            &[(38, "....X.......X...")],
+        )),
+        ..PLAIN
+    },
+    Style {
+        name: "jazz",
+        bpm: 140,
+        note: "スウィングのライド・2 と 4 のペダルハット・ごく弱い 4 つのキック・合いの手のスネア(跳ねはもう入っている)",
+        kick: &["g...g...g...g...", "g...g...g...g.s.", "g...g.h.g...g..."],
+        snare: &[(38, "......h.........")],
+        hats: ["x...X...x...X...", "x...X.s.x...X.s.", "x...X.s.x.s.X.s."],
+        hat_pitch: 51,
+        snare_answer: &[(38, "..h.......h...h.")],
+        perc: &[(44, "....x.......x...", 0)],
+        ..PLAIN
+    },
+    Style {
+        name: "bossanova",
+        bpm: 130,
+        note: "ボサノバ: 2 小節でひと回りのリムのクラーベ・1 と 3 拍に裏から入るキック・細かいシェイカー",
+        kick: &["X.....x.X.....x."],
+        snare: &[(37, "x.....x.....x...")],
+        hats: ["....g.......g...", "x.x.x.x.x.x.x.x.", "xgxgxgxgxgxgxgxg"],
+        snare_answer: &[(37, "....x.....x.....")],
+        perc: &[(70, "xgxgxgxgxgxgxgxg", 0)],
+        ..PLAIN
+    },
+    Style {
+        name: "afrobeat",
+        bpm: 110,
+        note: "アフロビート: 食い込むキック・裏のスネアとリム・ベルとシェイカーとコンガの掛け合い(2 小節でひと回り)",
+        kick: &["X..X..x...X.x...", "X.....X..X..x...", "X..x..X...X..X.."],
+        snare: &[(38, "....x..g......x."), (37, "..x.......x.....")],
+        hats: ["x.x.x.x.x.x.x.x.", "x.xxx.xxx.xxx.xx", "xxXxxxXxxxXxxxXx"],
+        open_hat: Some("......x........."),
+        snare_answer: &[(38, "....x.....g.x..."), (37, "..x...x.......x.")],
+        perc: &[
+            (82, "xgxgxgxgxgxgxgxg", 0),
+            (56, "x..x..x...x.x...", 1),
+            (64, "......x...x.....", 2),
+            (63, "............x.xx", 2),
+        ],
+        ..PLAIN
+    },
+    Style {
+        name: "industrial",
+        bpm: 125,
+        note: "重い 4 つ打ちとつんのめるアクセント・裏の金属の打撃(drum の kit は industrial)",
+        kick: &["X...X...X...X...", "X...X..xX...X.x.", "X..xX...X.x.X..x"],
+        snare: &[(38, "....X.......X...")],
+        hats: ["..x...x...x...x.", "x.x.x.x.x.x.x.x.", "XxxxXxxxXxxxXxxx"],
+        perc: &[
+            (56, "..x...x...x...x.", 0),
+            (64, "...x..x....x..x.", 1),
+            (37, "......X..x....Xx", 2),
+            (52, "..........X.....", 2),
+        ],
+        ..PLAIN
     },
 ];
 
@@ -226,6 +374,18 @@ impl Rng {
     }
 }
 
+/// 跳ねた裏の遅れ(ステップ)。8 分の裏(拍の頭から 2 ステップ)を、3 連の 3 つ目まで遅らせる
+const SWING: f64 = 2.0 / 3.0;
+
+/// 跳ねる型のフィルで、`k` 番目のステップ(拍の頭から数えて `k % 4`)を鳴らす位置。鳴らさないなら None
+fn swung_step(k: usize) -> Option<f64> {
+    match k % 4 {
+        0 => Some(k as f64),
+        2 => Some(k as f64 + SWING),
+        _ => None,
+    }
+}
+
 /// 1 小節の型の文字列をノートにする(`from`〜`to` のステップだけ)
 fn line(
     out: &mut Vec<Hit>,
@@ -255,6 +415,8 @@ fn line(
             'X' => push(at(k), 112),
             'x' => push(at(k), 88),
             'g' => push(at(k), 34),
+            's' => push(at(k + SWING), 72),
+            'h' => push(at(k + SWING), 38),
             'r' => {
                 push(at(k), 76);
                 push(at(k + 0.5), 62);
@@ -297,23 +459,23 @@ pub fn render(
             && !in_build;
         let body = if fill_here { 0..8 } else { 0..16 };
         // キック: 小節ごとに変化(最初の小節と区切りの次は基本の型)
-        let kick = if i > 0 && style.kick.len() > 1 && rng.unit() < opts.variation {
-            style.kick
-                [1 + (rng.unit() * (style.kick.len() - 1) as f64) as usize % (style.kick.len() - 1)]
+        let kicks = style.kicks(level);
+        let kick = if i > 0 && kicks.len() > 1 && rng.unit() < opts.variation {
+            kicks[1 + (rng.unit() * (kicks.len() - 1) as f64) as usize % (kicks.len() - 1)]
         } else {
-            style.kick[0]
+            kicks[0]
         };
+        let snares = style.snares(level, i);
+        // ライドで刻む型には、変化のオープンハットを入れない
+        let opens = opts.variation > 0.0 && i % 2 == 1 && !fill_here && style.hat_pitch == 42;
         // 4/4 以外の小節
         let odd = meters
             .get(i)
             .filter(|m| !m.is_common() && opts.odd_meter != OddMeter::Stretch);
         if let Some(m) = odd {
-            let extra_open = opts.variation > 0.0
-                && i % 2 == 1
-                && !fill_here
-                && rng.unit() < opts.variation * 0.5;
+            let extra_open = opens && rng.unit() < opts.variation * 0.5;
             odd_bar(
-                &mut out, style, kick, level, bar, m, opts, fill_here, in_build, extra_open,
+                &mut out, style, kick, snares, level, bar, m, opts, fill_here, in_build, extra_open,
             );
             continue;
         }
@@ -328,29 +490,50 @@ pub fn render(
         if in_build {
             continue;
         }
-        for &(pitch, pat) in style.snare {
+        for &(pitch, pat) in snares {
             line(&mut out, pat, pitch, bar, len, body.clone());
         }
-        line(&mut out, style.hats[level], 42, bar, len, body.clone());
+        line(
+            &mut out,
+            style.hats[level],
+            style.hat_pitch,
+            bar,
+            len,
+            body.clone(),
+        );
+        for &(pitch, pat, from) in style.perc {
+            if level >= from {
+                line(&mut out, pat, pitch, bar, len, body.clone());
+            }
+        }
         if level >= 1 {
             if let Some(oh) = style.open_hat {
                 line(&mut out, oh, 46, bar, len, body.clone());
             }
         }
         // 変化: 奇数小節の最後の裏にオープンハット(ハットがある型だけ)
-        if opts.variation > 0.0 && i % 2 == 1 && !fill_here && rng.unit() < opts.variation * 0.5 {
+        if opens && rng.unit() < opts.variation * 0.5 {
             line(&mut out, "..............x.", 46, bar, len, 0..16);
         }
         if fill_here {
-            let at = |k: u64| bar + k * len / 16;
+            let at = |k: u64| -> Option<u64> {
+                if style.swung() {
+                    return swung_step(k as usize)
+                        .map(|k| bar + (k * len as f64 / 16.0).round() as u64);
+                }
+                Some(bar + k * len / 16)
+            };
             match opts.fill {
                 Fill::Snare => {
                     for (j, k) in (8..16).enumerate() {
                         if k == 9 || k == 11 {
                             continue;
                         }
+                        let Some(pos) = at(k) else {
+                            continue;
+                        };
                         out.push(Hit {
-                            pos: at(k),
+                            pos,
                             dur: len / 32,
                             pitch: 38,
                             vel: (70 + j * 6).min(120) as u8,
@@ -371,8 +554,11 @@ pub fn render(
                     .into_iter()
                     .enumerate()
                     {
+                        let Some(pos) = at(k) else {
+                            continue;
+                        };
                         out.push(Hit {
-                            pos: at(k),
+                            pos,
                             dur: len / 32,
                             pitch,
                             vel: (80 + j * 5).min(120) as u8,
@@ -452,6 +638,8 @@ fn line_steps(
             'X' => push(at(k), 112),
             'x' => push(at(k), 88),
             'g' => push(at(k), 34),
+            's' => push(at(k + SWING), 72),
+            'h' => push(at(k + SWING), 38),
             'r' => {
                 push(at(k), 76);
                 push(at(k + 0.5), 62);
@@ -467,8 +655,8 @@ fn line_steps(
 }
 
 /// 4 つ打ち(キックの基本の型が 4 分ごと)か
-fn four_on_floor(style: &Style) -> bool {
-    let k: Vec<char> = style.kick[0].chars().collect();
+fn four_on_floor(kick: &str) -> bool {
+    let k: Vec<char> = kick.chars().collect();
     [0, 4, 8, 12]
         .iter()
         .all(|&i| k.get(i).is_some_and(|c| *c != '.'))
@@ -480,6 +668,7 @@ fn odd_bar(
     out: &mut Vec<Hit>,
     style: &Style,
     kick: &str,
+    snares: Lines,
     level: usize,
     bar: u64,
     m: &crate::meter::BarMeter,
@@ -524,10 +713,16 @@ fn odd_bar(
         OddMeter::Cut | OddMeter::Stretch | OddMeter::Auto => {
             line_steps(out, &tile(kick), 36, bar, 0..kick_end);
             if !in_build {
-                for &(pitch, pat) in style.snare {
+                for &(pitch, pat) in snares {
                     line_steps(out, &tile(pat), pitch, bar, body.clone());
                 }
-                line_steps(out, &tile(style.hats[level]), 42, bar, body.clone());
+                line_steps(
+                    out,
+                    &tile(style.hats[level]),
+                    style.hat_pitch,
+                    bar,
+                    body.clone(),
+                );
                 if level >= 1 {
                     if let Some(oh) = style.open_hat {
                         line_steps(out, &tile(oh), 46, bar, body.clone());
@@ -537,21 +732,24 @@ fn odd_bar(
         }
         OddMeter::Group => {
             // キック: 偶数番目のまとまりの頭(4 つ打ちの型はすべての頭と、長いまとまりの 4 分ごと)
-            let floor = four_on_floor(style);
+            let base = style.kicks(level)[0];
+            let floor = four_on_floor(base);
+            // 頭の強さは型の頭にそろえる(ごく弱く踏むジャズは弱いまま)
+            let head = base.chars().next().unwrap_or('X');
             let mut k = vec!['.'; steps];
             for (gi, &(h, l)) in groups.iter().enumerate() {
                 if floor {
                     let mut t = h;
                     while t < h + l && t < steps {
-                        k[t] = 'X';
+                        k[t] = head;
                         t += 4;
                     }
                 } else if gi % 2 == 0 {
-                    k[h] = 'X';
+                    k[h] = head;
                 }
             }
             // 変化の型のときは、最後の長いまとまりの最後の 8 分にもキック
-            if kick != style.kick[0] && !floor {
+            if kick != base && !floor {
                 if let Some(&(h, l)) = groups.iter().rev().find(|g| g.1 >= 6) {
                     if h + l >= 2 && k[h + l - 2] == '.' {
                         k[h + l - 2] = 'x';
@@ -561,9 +759,14 @@ fn odd_bar(
             line_steps(out, &k, 36, bar, 0..kick_end);
             if !in_build {
                 // スネア: 奇数番目のまとまりの頭(ハーフタイムの型は小節の半ばに近い頭に 1 つ)
-                for &(pitch, pat) in style.snare {
+                for &(pitch, pat) in snares {
                     let hits = pat.chars().filter(|c| *c == 'X' || *c == 'x').count();
-                    let strong = if pat.contains('X') { 'X' } else { 'x' };
+                    let strong = match (pat.contains('X'), hits) {
+                        (true, _) => 'X',
+                        // ゴーストだけの線(ジャズの合いの手)は弱いまま
+                        (_, 0) => 'g',
+                        _ => 'x',
+                    };
                     let mut sn = vec!['.'; steps];
                     if hits == 1 && groups.len() > 1 {
                         if let Some(&(h, _)) = groups
@@ -601,7 +804,7 @@ fn odd_bar(
                 line_steps(
                     out,
                     &regroup(style.hats[level], true),
-                    42,
+                    style.hat_pitch,
                     bar,
                     body.clone(),
                 );
@@ -616,6 +819,12 @@ fn odd_bar(
     if in_build {
         return;
     }
+    // 足しの線は、4/4 の型を 16 分の格子のまま切るか延ばす
+    for &(pitch, pat, from) in style.perc {
+        if level >= from {
+            line_steps(out, &tile(pat), pitch, bar, body.clone());
+        }
+    }
     if extra_open && steps >= 2 {
         let mut v = vec!['.'; steps];
         v[steps - 2] = 'x';
@@ -624,7 +833,13 @@ fn odd_bar(
     if fill_here {
         let n = steps - fill_start;
         for j in 0..n {
-            let pos = bar + (fill_start + j) as u64 * step;
+            let mut pos = bar + (fill_start + j) as u64 * step;
+            if style.swung() {
+                match swung_step(j) {
+                    Some(k) => pos = bar + ((fill_start as f64 + k) * step as f64).round() as u64,
+                    None => continue,
+                }
+            }
             match opts.fill {
                 Fill::Snare => {
                     if j == 1 || j == 3 {
@@ -712,13 +927,18 @@ mod tests {
     #[test]
     fn every_style_parses_and_has_16_steps() {
         for s in STYLES {
-            for p in s.kick.iter().chain(s.hats.iter()).chain(s.open_hat.iter()) {
+            let sparse = s.sparse.map_or((&[][..], &[][..]), |(k, l)| (k, l));
+            let lines = [s.snare, s.snare_answer, sparse.1].concat();
+            let pats = (s.kick.iter().chain(sparse.0).chain(&s.hats))
+                .chain(&s.open_hat)
+                .copied()
+                .chain(lines.iter().map(|l| l.1))
+                .chain(s.perc.iter().map(|l| l.1));
+            for p in pats {
                 assert_eq!(p.chars().count(), 16, "{} {p}", s.name);
-                assert!(p.chars().all(|c| "Xxgrt.".contains(c)), "{} {p}", s.name);
+                assert!(p.chars().all(|c| "Xxgrtsh.".contains(c)), "{} {p}", s.name);
             }
-            for (_, p) in s.snare {
-                assert_eq!(p.chars().count(), 16, "{}", s.name);
-            }
+            assert!(s.perc.iter().all(|p| p.2 <= 2));
         }
         assert!(style("House").is_some());
         assert!(style("polka").is_none());
@@ -772,6 +992,133 @@ mod tests {
         let t = render(style("trap").unwrap(), &bars(1), &[], &o);
         let hats = at(&t, 42);
         assert!(hats.windows(2).any(|w| w[1] - w[0] < 100), "{hats:?}");
+    }
+
+    /// 1 小節目(0 から)の、音程 `pitch` のステップ(16 分。跳ねた裏は小数)
+    fn steps(h: &[Hit], pitch: u8, bar: u64) -> Vec<f64> {
+        at(h, pitch)
+            .into_iter()
+            .filter(|p| p / BAR == bar)
+            .map(|p| ((p % BAR) as f64 / 240.0 * 100.0).round() / 100.0)
+            .collect()
+    }
+
+    fn groove(name: &str, intensity: f64) -> Vec<Hit> {
+        let o = Options {
+            intensity,
+            fill: Fill::None,
+            crash: false,
+            ..opts()
+        };
+        render(style(name).unwrap(), &bars(2), &[], &o)
+    }
+
+    #[test]
+    fn metal_and_punk_run_and_break_down() {
+        let h = groove("metal", 0.9);
+        // ツーバスの 16 分と、ライドの 8 分・チャイナ
+        assert_eq!(steps(&h, 36, 0).len(), 16);
+        assert_eq!(steps(&h, 51, 0).len(), 8);
+        assert_eq!(steps(&h, 38, 0), vec![4.0, 12.0]);
+        assert!(!at(&h, 52).is_empty() && at(&h, 42).is_empty());
+        // 静かな段階は、半分の速さのブレイクダウン(スネアは 3 拍目だけ、チャイナの 4 分)
+        let h = groove("metal", 0.2);
+        assert_eq!(steps(&h, 38, 0), vec![8.0]);
+        assert_eq!(steps(&h, 52, 0), vec![0.0, 4.0, 8.0, 12.0]);
+        assert!(steps(&h, 36, 0).len() < 8 && at(&h, 51).is_empty());
+        // パンク: キックとスネアが 8 分で交互、ハットは 8 分
+        let h = groove("punk", 0.6);
+        assert_eq!(steps(&h, 36, 0), vec![0.0, 4.0, 8.0, 12.0]);
+        assert_eq!(steps(&h, 38, 0), vec![2.0, 6.0, 10.0, 14.0]);
+        assert_eq!(steps(&h, 42, 0).len(), 8);
+        assert_eq!(steps(&groove("punk", 0.2), 38, 0), vec![4.0, 12.0]);
+    }
+
+    #[test]
+    fn jazz_swings_softly() {
+        let h = groove("jazz", 0.6);
+        // チン・チキ・チン: 2・4 拍の裏は 3 連の 3 つ目
+        assert_eq!(steps(&h, 51, 0), vec![0.0, 4.0, 6.67, 8.0, 12.0, 14.67]);
+        assert_eq!(steps(&h, 44, 0), vec![4.0, 12.0]);
+        // キックは 4 つともごく弱く、スネアは合いの手のゴースト(2 小節で違う)
+        assert_eq!(steps(&h, 36, 0), vec![0.0, 4.0, 8.0, 12.0]);
+        let soft = |p| h.iter().filter(|x| x.pitch == p).all(|x| x.vel < 50);
+        assert!(soft(36) && soft(38));
+        assert_ne!(steps(&h, 38, 0), steps(&h, 38, 1));
+        assert!(style("jazz").unwrap().swung() && !style("rock").unwrap().swung());
+        // 変化を付けても、ライドの刻みに変化のオープンハットは入らない。フィルも跳ねる
+        let o = Options {
+            variation: 1.0,
+            crash: false,
+            ..opts()
+        };
+        for fill in [Fill::Snare, Fill::Toms] {
+            let o = Options { fill, ..o };
+            let h = render(style("jazz").unwrap(), &bars(4), &[], &o);
+            assert!(at(&h, 46).is_empty());
+            assert!(h.iter().all(|x| {
+                let beat = x.pos % 960;
+                beat == 0 || beat == 640
+            }));
+            let filled = h.iter().filter(|x| x.pos >= 3 * BAR + BAR / 2);
+            assert!(filled.filter(|x| x.vel > 60).count() >= 4);
+        }
+        // 7/8 でも、頭は弱く踏む
+        let (b, m) = meters(7, 8, None, 2);
+        let o = Options {
+            fill: Fill::None,
+            ..o
+        };
+        let h = render(style("jazz").unwrap(), &b, &m, &o);
+        assert!(h.iter().filter(|x| x.pitch == 36).all(|x| x.vel < 80));
+    }
+
+    #[test]
+    fn latin_african_and_industrial_grooves() {
+        // ボサノバ: 2 小節のクラーベ(3-2)、1 拍目・3 拍目とその手前の 8 分のキック、シェイカーの 16 分
+        let h = groove("bossanova", 0.6);
+        assert_eq!(steps(&h, 37, 0), vec![0.0, 6.0, 12.0]);
+        assert_eq!(steps(&h, 37, 1), vec![4.0, 10.0]);
+        assert_eq!(steps(&h, 36, 0), vec![0.0, 6.0, 8.0, 14.0]);
+        assert_eq!(steps(&h, 70, 0).len(), 16);
+        assert!(at(&h, 38).is_empty());
+        // アフロビート: 頭以外に食い込むキック、裏のリム、ベルとシェイカー。上げるとコンガが加わる
+        let h = groove("afrobeat", 0.6);
+        assert!(steps(&h, 36, 0).iter().filter(|s| *s % 4.0 != 0.0).count() >= 3);
+        assert!(steps(&h, 37, 0).iter().all(|s| s % 4.0 == 2.0));
+        assert!(!at(&h, 56).is_empty() && !at(&h, 82).is_empty() && at(&h, 64).is_empty());
+        assert!(!at(&groove("afrobeat", 0.9), 64).is_empty());
+        // インダストリアル: 4 つ打ちと裏の金属(どの段階でも)、上げると鉄の打撃が増える
+        for i in [0.2, 0.6, 0.9] {
+            let h = groove("industrial", i);
+            assert_eq!(steps(&h, 36, 0), vec![0.0, 4.0, 8.0, 12.0]);
+            assert_eq!(steps(&h, 56, 0), vec![2.0, 6.0, 10.0, 14.0]);
+        }
+        assert!(groove("industrial", 0.9).len() > groove("industrial", 0.6).len() + 10);
+    }
+
+    /// どの型も、どの拍子・段階でも小節をはみ出さず、同じ位置に同じ音が重ならない
+    #[test]
+    fn every_style_fits_every_meter() {
+        for s in STYLES {
+            for (num, den) in [(4, 4), (3, 4), (5, 4), (6, 8), (7, 8)] {
+                let (b, m) = meters(num, den, None, 8);
+                let end = b.last().map_or(0, |(s, l)| s + l);
+                for intensity in [0.1, 0.5, 1.0] {
+                    let o = Options {
+                        intensity,
+                        variation: 0.7,
+                        ..opts()
+                    };
+                    let h = render(s, &b, &m, &o);
+                    assert!(!h.is_empty() && h.iter().all(|x| x.pos < end && x.vel > 0));
+                    assert!(!at(&h, 36).is_empty(), "{} {num}/{den}", s.name);
+                    let mut keys: Vec<_> = h.iter().map(|x| (x.pos, x.pitch)).collect();
+                    keys.dedup();
+                    assert_eq!(keys.len(), h.len(), "{} {num}/{den}", s.name);
+                }
+            }
+        }
     }
 
     #[test]
