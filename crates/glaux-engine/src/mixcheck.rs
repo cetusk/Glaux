@@ -66,6 +66,8 @@ pub struct TrackCheck {
     pub low_share: f64,
     /// ピークと RMS の差(dB)。歪み・コンプで潰すと小さくなる
     pub crest_db: f64,
+    /// 0 dBFS に続けて張り付いた最大の長さ(サンプル、マスターの防止の前)。3 以上は硬い音割れ
+    pub max_consecutive_clips: usize,
     /// 無音から段差で立ち上がった所(秒。曲の頭から)
     pub abrupt_starts: Vec<f64>,
     /// 鳴っている途中でいきなり無音になった所(秒)
@@ -281,6 +283,7 @@ pub fn check_mix(
             let mut c = measure_track(st, offset, !no_clicks.contains(&t.id));
             c.track_id = t.id.to_string();
             c.name = t.name.clone();
+            c.max_consecutive_clips = crate::distortion::clip_stats(st).max_consecutive_clips;
             (c, a)
         });
         (low, solo)

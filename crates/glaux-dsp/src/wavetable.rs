@@ -519,7 +519,7 @@ enum Stage {
     Release,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct WavetableVoice {
     freq: f32,
     amp: f32,
@@ -697,6 +697,7 @@ impl WavetableVoice {
         self.env = (p.sustain * self.sustain_mul).clamp(0.35, 1.0);
         self.stage = Stage::Decay;
         self.pos_env = 0.0;
+        self.tone.skip_pitch_env();
     }
 
     pub fn finished(&self) -> bool {
@@ -758,7 +759,14 @@ impl WavetableVoice {
             }
             self.top_ratio = 2.0f32.powf(p.detune_cents / 1200.0);
         }
-        let bent = self.expr.is_active();
+        let expr = self.expr.is_active();
+        let pitch_env = self.tone.pitch_env_active();
+        let bent = expr || pitch_env;
+        let env_step = if pitch_env {
+            crate::tone::ToneVoice::pitch_env_step(&p.tone, sr)
+        } else {
+            0.0
+        };
         let mut any_stereo = false;
 
         // ---- 制御レートで決まる値(CTRL_RATE サンプルごとと、この呼び出しの頭で求める) ----
@@ -806,8 +814,11 @@ impl WavetableVoice {
 
             // ---- ピッチ ----
             if fresh || bent {
-                let ratio = if bent { self.expr.next_ratio(sr) } else { 1.0 };
-                let base = self.freq * ratio * self.tone.pitch_ratio;
+                let ratio = if expr { self.expr.next_ratio(sr) } else { 1.0 };
+                let mut base = self.freq * ratio * self.tone.pitch_ratio;
+                if pitch_env {
+                    base = (base * self.tone.next_pitch_env(&p.tone, env_step)).min(sr * 0.45);
+                }
                 if fresh {
                     fresh = false;
                     any_stereo |= self.tone.stereo;
@@ -928,7 +939,8 @@ impl WavetableVoice {
                 self.freq,
             )
             .clamp(40.0, sr * 0.45);
-        self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
+        let res = self.tone.resonance(p.resonance);
+        self.coefs = self.tone.coefs(tp, fc, res, sr);
     }
 }
 

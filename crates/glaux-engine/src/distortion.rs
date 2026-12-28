@@ -16,6 +16,7 @@
 
 use crate::analyze::{integrated_lufs, render_for_analysis, welch_power};
 use crate::export::ExportError;
+use crate::genre::GenreProfile;
 use glaux_core::{Project, Tick, TrackId};
 use serde::Serialize;
 
@@ -52,7 +53,7 @@ const SOFT_CLIP_KNEE: f32 = 0.9;
 /// 張り付きとみなす大きさ
 const CLIP_LEVEL: f32 = 0.999;
 /// 続けてこの数以上張り付いたら、耳に付く硬い音割れ
-const HARD_CLIP_RUN: usize = 3;
+pub const HARD_CLIP_RUN: usize = 3;
 
 /// 音割れの指標(エフェクトを通した後、マスターのクリップ防止の前の音で測る)
 #[derive(Clone, Debug, Serialize)]
@@ -68,7 +69,7 @@ pub struct ClipStats {
 }
 
 /// ステレオ(左右交互)の音割れの指標。張り付きの長さは左右別々に数える
-fn clip_stats(stereo: &[f32]) -> ClipStats {
+pub(crate) fn clip_stats(stereo: &[f32]) -> ClipStats {
     let (mut clipped, mut over, mut longest) = (0usize, 0usize, 0usize);
     let mut run = [0usize; 2];
     let mut peak = 0.0f32;
@@ -387,8 +388,10 @@ const NON_HARMONIC: &[&str] = &[
 /// 折り返し雑音の「多い」の目安(%)
 const ALIASING_BAD_PCT: f64 = 3.0;
 /// サブの歪み率・低いパートの相互変調の「割れて濁る」目安(%)
-const SUB_THD_BAD_PCT: f64 = 25.0;
+pub const SUB_THD_BAD_PCT: f64 = 25.0;
 const LOW_IMD_BAD_PCT: f64 = 35.0;
+/// 歪みが音の一部のジャンル(ダブステップ・メタルなど)での、相互変調の目安(%)。重ねた音の濁りも狙いのうち
+const HEAVY_IMD_BAD_PCT: f64 = 60.0;
 /// これより低い音が中心のパートを「低いパート」とみなす(Hz)
 const LOW_PART_HZ: f64 = 200.0;
 
@@ -773,10 +776,50 @@ pub struct Verdict {
     pub summary: String,
     /// 割れ・破綻の理由と直し方(無ければ空)
     pub problems: Vec<String>,
+    /// ジャンルの目安から見た潰れ方(ジャンルが分かるときだけ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre_note: Option<String>,
 }
 
 /// 実際の音([`fx_impact`])と試験の音([`fx_probe`])を合わせて、音楽的な歪みと音割れを分ける
 pub fn verdict(impact: Option<&FxImpact>, probe: &FxProbe) -> Verdict {
+    verdict_for(impact, probe, None)
+}
+
+/// エフェクトを通したクレストを、ジャンルの目安と比べた一言
+fn genre_note(i: &FxImpact, g: &GenreProfile) -> String {
+    let crest = i.with_fx.crest_factor_db;
+    let (lo, hi) = g.crest_db;
+    if crest < lo {
+        format!(
+            "クレスト {crest:.1} dB は{}の目安({lo:.0}〜{hi:.0})より小さい: 歪み・コンプ・リミッタを弱める",
+            g.label
+        )
+    } else if g.heavy {
+        format!(
+            "クレスト {crest:.1} dB は{}の目安({lo:.0}〜{hi:.0})の中: 潰れは音の一部で、直さなくてよい。張り付きと 3〜5 kHz の刺さりだけ気をつける",
+            g.label
+        )
+    } else {
+        format!(
+            "クレスト {crest:.1} dB は{}の目安({lo:.0} 以上)を満たす",
+            g.label
+        )
+    }
+}
+
+/// [`verdict`] を、ジャンルの目安([`crate::genre`])に合わせて行う。歪みが音の一部のジャンルでは、重ねた音の
+/// 濁り(相互変調)を責めすぎない。音割れ・折り返し・サブの割れの基準はどのジャンルでも同じ
+pub fn verdict_for(
+    impact: Option<&FxImpact>,
+    probe: &FxProbe,
+    genre: Option<&GenreProfile>,
+) -> Verdict {
+    let imd_bad = if genre.is_some_and(|g| g.heavy) {
+        HEAVY_IMD_BAD_PCT
+    } else {
+        LOW_IMD_BAD_PCT
+    };
     // トラックの実際の大きさに近い点で見る(分からなければ −12 dBFS)
     let input = impact.map_or(-12.0, |i| i.without_fx.peak_db);
     let at = probe
@@ -822,7 +865,7 @@ pub fn verdict(impact: Option<&FxImpact>, probe: &FxProbe) -> Verdict {
     }
     if let Some(sub) = probe.sub_thd_pct {
         // 音程を動かすエフェクトがあると、相互変調の数字には狙いの成分も入る
-        let muddy = imd_pct >= LOW_IMD_BAD_PCT && probe.non_harmonic_by_design.is_empty();
+        let muddy = imd_pct >= imd_bad && probe.non_harmonic_by_design.is_empty();
         if low_distorts && (sub >= SUB_THD_BAD_PCT || muddy) {
             harsh = true;
             problems.push(format!(
@@ -862,6 +905,7 @@ pub fn verdict(impact: Option<&FxImpact>, probe: &FxProbe) -> Verdict {
         aliasing_pct,
         summary,
         problems,
+        genre_note: impact.zip(genre).map(|(i, g)| genre_note(i, g)),
     }
 }
 
@@ -1080,6 +1124,46 @@ mod tests {
         println!("低域ごと: {v:?}");
         assert_eq!(v.status, Status::Harsh, "{v:?}");
         assert!(!v.clipping_detected);
+    }
+
+    /// ジャンルの目安: 歪みが音の一部のジャンルでは重ねた音の濁りだけなら責めず、クレストの読みを添える。
+    /// 折り返し・サブの割れはどのジャンルでも指摘し、ジャンル無しは従来と同じ
+    #[test]
+    fn genre_changes_what_counts_as_a_problem() {
+        let genre = |g: &str| crate::genre::profile(g);
+        // 濁り(相互変調)だけが目安を超えたベース
+        let mut p = probe(vec![dist(&[("drive_db", ParamValue::Float(24.0))])]);
+        p.sub_thd_pct = Some(5.0);
+        p.high_tone_aliasing_pct = 0.0;
+        for x in &mut p.points {
+            (x.thd_pct, x.imd_pct, x.aliasing_pct) = (40.0, 45.0, 0.0);
+        }
+        assert_eq!(verdict(None, &p).status, Status::Harsh);
+        assert_eq!(verdict_for(None, &p, genre("jazz")).status, Status::Harsh);
+        let v = verdict_for(None, &p, genre("dubstep"));
+        assert_eq!(v.status, Status::Musical, "{v:?}");
+        assert!(v.genre_note.is_none(), "実際の音が無ければ読みも無い");
+        // サブの割れはダブステップでも割れ
+        p.sub_thd_pct = Some(60.0);
+        assert_eq!(
+            verdict_for(None, &p, genre("dubstep")).status,
+            Status::Harsh
+        );
+        // クレストの読みは、同じ音でもジャンルで変わる
+        let (mut i, plain) = impact(vec![dist(&[])]);
+        assert!(plain.genre_note.is_none());
+        i.with_fx.crest_factor_db = 5.0;
+        let note = |g: &str| verdict_for(Some(&i), &p, genre(g)).genre_note.unwrap();
+        assert!(
+            note("metal").contains("直さなくてよい"),
+            "{}",
+            note("metal")
+        );
+        assert!(
+            note("classical").contains("弱める"),
+            "{}",
+            note("classical")
+        );
     }
 
     /// 張り付きの長さは左右別々に数え、0.9 を超えた量も出す

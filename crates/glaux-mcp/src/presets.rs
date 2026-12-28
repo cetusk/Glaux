@@ -289,6 +289,17 @@ fn factory_presets() -> Vec<Preset> {
         }
         e
     };
+    // subtractive に選択肢のつまみ(波形・フィルタの種類など)も入れる
+    let subtractive_with = |params: &[(&str, f64)], enums: &[(&str, &str)]| {
+        let mut d = device("subtractive", params);
+        for (k, v) in enums {
+            d.params.insert(
+                (*k).to_owned(),
+                glaux_core::ParamValue::Enum((*v).to_owned()),
+            );
+        }
+        d
+    };
     // 層: 名前・移調・音量
     let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
         let mut l = glaux_core::Layer::new(device);
@@ -1212,12 +1223,172 @@ fn factory_presets() -> Vec<Preset> {
             )];
             p
         },
+        // ---- 母音フィルタ・2 本目のオシレータ・PWM・音程のエンベロープの手本 ----
+        {
+            let mut p = preset(
+                "リディム・トークベース",
+                "「ヤ・オ・イ」としゃべるベース。formant フィルタの母音を mod1(3 連の 8 分)で動かし、disperser で粘らせ、\
+                multiband の upward(OTT)で細部まで前に出す。サブは層(サイン)で歪ませない。母音の動きは cutoff と mod1_cutoff、\
+                刻みは mod1_rate。E1〜C2 を短い音と長い音で",
+                wavetable_with(
+                    "analog",
+                    &[
+                        ("position", 0.8),
+                        ("unison", 1.0),
+                        ("cutoff", 620.0),
+                        ("resonance", 0.6),
+                        ("filter_env", 0.0),
+                        ("key_track", 0.0),
+                        ("mod1_rate", 3.0),
+                        ("mod1_cutoff", 0.45),
+                        ("attack", 0.002),
+                        ("sustain", 1.0),
+                        ("release", 0.05),
+                        ("gain_db", -8.0),
+                    ],
+                    &[("filter_type", "formant"), ("mod1_shape", "wub")],
+                ),
+                vec![
+                    split_dist(
+                        "tanh",
+                        120.0,
+                        &[("drive_db", 18.0), ("tone", 8000.0), ("level_db", -1.0)],
+                    ),
+                    fx(
+                        "disperser",
+                        &[("freq_hz", 180.0), ("pinch", 1.2), ("amount", 12.0)],
+                    ),
+                    fx(
+                        "multiband",
+                        &[
+                            ("upward", 0.6),
+                            ("up_threshold_db", -24.0),
+                            ("time", 0.6),
+                            ("depth", 0.8),
+                        ],
+                    ),
+                    fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+                ],
+            );
+            p.layers = vec![layer(
+                "サブ",
+                0,
+                -4.0,
+                subtractive_with(
+                    &[
+                        ("attack", 0.003),
+                        ("sustain", 1.0),
+                        ("release", 0.05),
+                        ("cutoff", 2000.0),
+                        ("gain_db", -10.0),
+                    ],
+                    &[("waveform", "sine")],
+                ),
+            )];
+            p
+        },
+        preset(
+            "クラシック PWM アナログパッド",
+            "70〜80 年代のアナログ・ストリングス風のパッド。矩形波のパルス幅を mod1 でゆっくり揺らし(PWM)、少しずらした\
+            2 本目の鋸波(osc2)を重ねる。揺れの深さは mod1_pw、太さは osc2_level と osc2_detune。和音を長く",
+            subtractive_with(
+                &[
+                    ("pulse_width", 0.5),
+                    ("mod1_hz", 0.35),
+                    ("mod1_pw", 0.7),
+                    ("osc2_level", 0.6),
+                    ("osc2_detune", 9.0),
+                    ("cutoff", 1900.0),
+                    ("resonance", 0.12),
+                    ("filter_env", 0.15),
+                    ("attack", 0.5),
+                    ("decay", 1.0),
+                    ("sustain", 0.85),
+                    ("release", 1.2),
+                    ("gain_db", -12.0),
+                ],
+                &[("waveform", "square"), ("osc2_waveform", "saw"), ("filter_type", "lp24")],
+            ),
+            vec![
+                fx("chorus", &[("mix", 0.4)]),
+                fx("reverb", &[("mix", 0.25), ("size", 0.7)]),
+            ],
+        ),
+        preset(
+            "チップチューン PSG リード",
+            "ファミコン・ゲームボーイ風のリード。幅 25% の矩形波(pulse_width 0.25)に、頭で 5 度上から落ちる短い弾み(pitch_env)。\
+            細く鼻にかけるなら pulse_width 0.125。C4〜C6 の速いフレーズ・分散和音に。ドラムは noise_color lfsr で",
+            subtractive_with(
+                &[
+                    ("pulse_width", 0.25),
+                    ("pitch_env_semi", 7.0),
+                    ("pitch_env_decay", 0.025),
+                    ("cutoff", 14000.0),
+                    ("resonance", 0.0),
+                    ("filter_env", 0.0),
+                    ("attack", 0.001),
+                    ("decay", 0.12),
+                    ("sustain", 0.6),
+                    ("release", 0.03),
+                    ("gain_db", -12.0),
+                ],
+                &[("waveform", "square")],
+            ),
+            vec![fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)])],
+        ),
+        {
+            let mut d = subtractive_with(
+                &[
+                    ("osc_level", 0.35),
+                    ("osc2_level", 1.0),
+                    ("osc2_semi", 15.0),
+                    ("osc2_detune", 0.0),
+                    ("pitch_env_semi", -3.0),
+                    ("pitch_env_decay", 0.04),
+                    ("cutoff", 6500.0),
+                    ("resonance", 0.1),
+                    ("filter_env", 0.35),
+                    ("attack", 0.002),
+                    ("decay", 0.4),
+                    ("sustain", 0.75),
+                    ("release", 0.15),
+                    ("gain_db", -7.0),
+                ],
+                &[("waveform", "saw"), ("osc2_waveform", "saw")],
+            );
+            d.params.insert(
+                "osc2_sync".to_owned(),
+                glaux_core::ParamValue::Bool(true),
+            );
+            let mut p = preset(
+                "ハードシンク・リード",
+                "ギラつくシンクリード。2 本目の鋸波を元の周期で巻き戻す(osc2_sync)。マクロ「ギラつき」が osc2_semi を動かし、\
+                音程は変えずに倍音だけがうねる(オートメーションで上げ下げすると「ギュイーン」)。C3〜C5 のリード・効果音に",
+                d,
+                vec![
+                    fx("delay", &[("mix", 0.18)]),
+                    fx("reverb", &[("mix", 0.12), ("size", 0.45)]),
+                    fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+                ],
+            );
+            p.macros = vec![glaux_core::Macro {
+                name: "ギラつき".to_owned(),
+                value: 0.625,
+                targets: vec![glaux_core::MacroTarget {
+                    target: glaux_core::ParamPath::device("osc2_semi"),
+                    min: 0.0,
+                    max: 24.0,
+                    curve: 0.0,
+                }],
+            }];
+            p
+        },
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v11";
+const FACTORY_VERSION: &str = "v12";
 
 /// 出荷時プリセットを導入・更新する(アプリ起動時に呼ぶ)。
 /// - マーカーが現行版: 何もしない(ユーザーが削除したものを復活させない)
@@ -1472,6 +1643,49 @@ mod tests {
         }
     }
 
+    /// 母音・2 本目のオシレータ・PWM・音程のエンベロープの手本は、狙いのつまみが焼き込まれている
+    #[test]
+    fn extended_synth_presets_use_the_new_controls() {
+        use glaux_dsp::InstrumentParams;
+        let all = factory_presets();
+        let bake = |name: &str| {
+            let p = all.iter().find(|p| p.name == name).expect(name);
+            glaux_dsp::bake_instrument(Some(&p.device)).1
+        };
+        let InstrumentParams::Wavetable(talk) = bake("リディム・トークベース") else {
+            panic!("wavetable");
+        };
+        assert_eq!(talk.tone.filter_type, glaux_dsp::tone::FilterType::Formant);
+        let sub = |name: &str| match bake(name) {
+            InstrumentParams::Subtractive(p) => p,
+            _ => panic!("{name} は subtractive"),
+        };
+        let pad = sub("クラシック PWM アナログパッド");
+        assert!(pad.osc2_level > 0.0 && pad.tone.mods[0].depth[8] > 0.0);
+        let chip = sub("チップチューン PSG リード");
+        assert!(chip.pulse_width == 0.25 && chip.tone.pitch_env_semi > 0.0);
+        assert!(sub("ハードシンク・リード").osc2_sync);
+        // どれも選択肢に無い値を書いていない(無い値は黙って既定になる)
+        for p in &all {
+            for d in std::iter::once(&p.device).chain(p.layers.iter().map(|l| &l.device)) {
+                let PluginSource::Builtin { name } = &d.source else {
+                    continue;
+                };
+                for (k, v) in &d.params {
+                    let glaux_core::ParamValue::Enum(v) = v else {
+                        continue;
+                    };
+                    let spec = glaux_dsp::instrument_params(name)
+                        .and_then(|s| s.iter().find(|s| s.name == k.as_str()))
+                        .unwrap_or_else(|| panic!("{}: {k}", p.name));
+                    if let glaux_core::ParamRange::Enum { choices, .. } = &spec.range {
+                        assert!(choices.contains(&v.as_str()), "{}: {k} = {v}", p.name);
+                    }
+                }
+            }
+        }
+    }
+
     /// 割れない歪み・金属の手本: 保存した形から読み戻しても同じで、鳴り、0 dBFS を超えず、狙いの音になっている
     #[test]
     fn clean_distortion_and_metal_presets_are_loud_but_never_clip() {
@@ -1486,6 +1700,10 @@ mod tests {
             ("インダストリアル金属打撃", 36, 240),
             ("金属スクレープ", 40, 1920),
             ("重機のクランク", 36, 240),
+            ("リディム・トークベース", 33, 1920),
+            ("クラシック PWM アナログパッド", 57, 1920),
+            ("チップチューン PSG リード", 72, 240),
+            ("ハードシンク・リード", 57, 960),
         ] {
             let preset = load(tmp.path(), name).unwrap();
             let mut project = Project::new("t");
@@ -1522,7 +1740,16 @@ mod tests {
                 impact.peak_db, impact.with_fx.loudness_lufs, v.thd_pct, v.aliasing_pct,
                 probe.sub_thd_pct, v.status, v.problems
             );
-            assert_eq!(v.status, Status::Musical, "{name}: {v:?}");
+            // 歪みを挿していない音色は「歪みなし」、ほかは「音楽的な歪み」
+            let distorts = track.effects.iter().any(
+                |e| matches!(&e.source, PluginSource::Builtin { name } if name == "distortion"),
+            );
+            let want = if distorts {
+                Status::Musical
+            } else {
+                Status::Clean
+            };
+            assert_eq!(v.status, want, "{name}: {v:?}");
             assert_eq!(impact.clip.clipped_samples, 0, "{name}");
             assert!(impact.peak_db < -0.9, "{name}: {}", impact.peak_db);
             assert!(impact.peak_db > -15.0, "{name}: 小さい {}", impact.peak_db);

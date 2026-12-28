@@ -1,5 +1,6 @@
 //! レンダラの置き場: 書き出し・解析用(曲が使う分だけ)が再生用(上限まで)と同じ音を出し、ずっと小さいこと。
-//! 再生用は、金属のレゾネーター・リングモジュレーター・2 倍の速さの歪みも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
+//! 再生用は、金属のレゾネーター・リングモジュレーター・ディスパーサー・上向きのマルチバンド・母音とコムのフィルタ・
+//! 2 倍の速さの歪みも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
 
 use glaux_core::{
     Clip, ClipId, Device, Effect, FxId, NoteId, Project, Tick, Track, TrackId, TrackKind,
@@ -87,6 +88,15 @@ fn song() -> Project {
     let bus = track("Bus", TrackKind::Bus, &["compressor", "eq", "limiter"]);
     let space = track("Space", TrackKind::Bus, &["reverb", "width"]);
     let mut lead = playing("Lead", "subtractive", &[60, 64, 67], &["chorus", "delay"]);
+    // 2 本目のオシレータ(ハードシンク)・PWM・lfsr・音程のエンベロープと、遅延線を置き場から借りるコムのフィルタ
+    set_device(
+        &mut lead,
+        json!({
+            "waveform": "square", "pulse_width": 0.25, "mod1_pw": 0.4, "unison": 3, "spread": 0.6,
+            "osc2_level": 0.7, "osc2_semi": 7.0, "osc2_sync": true, "noise": 0.1, "noise_color": "lfsr",
+            "pitch_env_semi": 12.0, "filter_type": "comb", "cutoff": 261.63, "key_track": 1.0
+        }),
+    );
     lead.output = Some(bus.id.clone());
     lead.sends =
         vec![serde_json::from_value(json!({ "target": space.id, "level_db": -6.0 })).unwrap()];
@@ -128,13 +138,23 @@ fn song() -> Project {
         "Pluck",
         "pluck",
         &[52, 55, 59],
-        &["flanger", "amp", "ring_mod"],
+        &["flanger", "amp", "ring_mod", "disperser"],
     );
     p.tracks = vec![lead, bass, drums, pluck, bus, space];
     p.master.effects = ["multiband", "limiter"]
         .map(|f| Effect::builtin(FxId::new(), f))
         .to_vec();
+    // 小さい音の持ち上げ(OTT)
+    for (k, v) in [("upward", 0.7), ("depth", 0.8), ("time", 0.5)] {
+        let v = serde_json::from_value(json!(v)).unwrap();
+        p.master.effects[0].params.insert(k.into(), v);
+    }
     p
+}
+
+/// 音源のつまみを入れる
+fn set_device(t: &mut Track, params: serde_json::Value) {
+    t.device.as_mut().unwrap().params = serde_json::from_value(params).unwrap();
 }
 
 /// 差し替え後の曲(トラックとエフェクトが増え、種類も変わる)
@@ -144,11 +164,19 @@ fn grown() -> Project {
         .effects
         .insert(0, Effect::builtin(FxId::new(), "reverb"));
     p.tracks[2].effects[1] = Effect::builtin(FxId::new(), "pitch");
-    let extra = playing(
+    let mut extra = playing(
         "Extra",
         "wavetable",
         &[72, 76],
-        &["resonator", "delay", "eq"],
+        &["resonator", "delay", "eq", "auto_filter"],
+    );
+    set_device(
+        &mut extra,
+        json!({ "filter_type": "formant", "mod1_cutoff": 0.5, "pitch_env_semi": -12.0 }),
+    );
+    extra.effects[3].params.insert(
+        "mode".into(),
+        serde_json::from_value(json!("comb")).unwrap(),
     );
     p.tracks.push(extra);
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));

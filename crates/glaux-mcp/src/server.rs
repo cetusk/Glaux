@@ -136,6 +136,9 @@ pub struct CheckDistortionParams {
     /// 比べる範囲の終了 tick。省略で曲末まで
     #[serde(default)]
     pub end_tick: Option<u64>,
+    /// ジャンル(critique_mix と同じ)。dubstep / metal などでは潰れ・濁りを責めすぎない。省略で曲の計画から
+    #[serde(default)]
+    pub genre: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2178,8 +2181,8 @@ pub struct CritiqueMixParams {
     pub start_tick: Option<u64>,
     #[serde(default)]
     pub end_tick: Option<u64>,
-    /// ジャンル(edm / house / techno / dubstep / dnb / hiphop / trap / pop / jpop / rock / metal / lofi / jazz / acoustic /
-    /// classical / ambient / cinematic など)。渡すと、そのジャンルの目安(PLR の下限・低域の量)とも比べる
+    /// ジャンル(edm / house / techno / dnb / dubstep / trap / hiphop / industrial / metal / pop / rock / lofi / jazz /
+    /// classical / ambient / cinematic など)。潰し具合・帯域・刺さりの基準が変わる。省略で曲の計画から推測、無ければ共通の基準
     #[serde(default)]
     pub genre: Option<String>,
 }
@@ -4653,6 +4656,25 @@ fn plugin_owner(
     }
 }
 
+type AppliedGenre = Option<(
+    &'static glaux_engine::genre::GenreProfile,
+    glaux_engine::genre::GenreSource,
+)>;
+
+/// 点検に使ったジャンルの目安。source は、引数(argument)・計画のジャンル(plan)・計画の雰囲気(mood)・
+/// どれも無くてジャンルによらない従来の基準(default)
+fn genre_json(genre: AppliedGenre) -> Value {
+    match genre {
+        Some((g, source)) => json!({
+            "name": g.name,
+            "label": g.label,
+            "source": source,
+            "expectations": g,
+        }),
+        None => json!({ "name": "general", "label": "共通の基準", "source": "default" }),
+    }
+}
+
 fn mutated_json(m: &Mutated) -> Value {
     let mut v = json!({
         "changes": m.changes,
@@ -5056,6 +5078,23 @@ impl GlauxServer {
 
     /// 履歴の作者。アプリのチャットから起動した AI(接続先の URL に [`CHAT_QUERY`] が付く)なら
     /// そのモデル名、それ以外は接続元の名前(claude-code など)
+    /// 点検に使うジャンルの目安。引数 → 曲の計画のジャンル → 計画の雰囲気の順に決める。手がかりが無ければ None
+    async fn genre_for(&self, arg: Option<&str>) -> Result<AppliedGenre, String> {
+        use glaux_engine::genre;
+        if let Some(g) = arg.filter(|g| !g.trim().is_empty()) {
+            return match genre::profile(g) {
+                Some(p) => Ok(Some((p, genre::GenreSource::Argument))),
+                None => Err(format!(
+                    "genre は {} のどれか(got: {g})",
+                    genre::names().join(" / ")
+                )),
+            };
+        }
+        let plans = self.handle.get_plans().await?;
+        Ok(glaux_core::plan::current_song_plan(plans.doc())
+            .and_then(|(_, s)| genre::infer(s.genre.as_deref(), &s.mood)))
+    }
+
     /// 編集を適用し、ノートが変わったら編集の後の確認(glaux_core::aftercare)を応答に付ける。
     /// 変わったクリップの周りだけを、ノートの上で調べる(音は描き出さない)
     async fn apply_checked(
@@ -5562,6 +5601,7 @@ impl GlauxServer {
                 Some((glaux_core::Tick(start), glaux_core::Tick(end)))
             }
         };
+        let genre = self.genre_for(p.genre.as_deref()).await?;
         let project_dir = self.handle.project_dir().await?;
         let (impact, probe) = tokio::task::spawn_blocking(move || {
             let bank =
@@ -5574,9 +5614,14 @@ impl GlauxServer {
         })
         .await
         .map_err(|e| e.to_string())?;
-        let verdict = glaux_engine::distortion::verdict(impact.as_ref().ok(), &probe);
+        let verdict = glaux_engine::distortion::verdict_for(
+            impact.as_ref().ok(),
+            &probe,
+            genre.map(|(g, _)| g),
+        );
         Ok(JsonText(json!({
             "project_version": version,
+            "genre_profile": genre_json(genre),
             "verdict": verdict,
             "impact": match impact {
                 Ok(i) => serde_json::to_value(i).map_err(|e| e.to_string())?,
@@ -14065,7 +14110,7 @@ impl GlauxServer {
         description = "音と混ぜ具合を点検する(音作り・ミックスを変えたら呼ぶ)。トラックごとに描き出して測り、直した方がよいもの(warn)\
         と好みで検討するもの(info)を、直し方の案(fix: {tool, args} か hint)付きで返す。見るもの: 低域の広がり、クリック、\
         キックとベースのぶつかり、True Peak、モノでの減り、刺さり・こもり、かぶり、動かない長い音、空間の無さ、潰れ。\
-        warn を fix で直し、もう一度呼んで確かめる。"
+        genre で基準が変わる(返り値 genre_profile が使った目安)。warn を fix で直し、もう一度呼んで確かめる。"
     )]
     async fn critique_mix(&self, params: Parameters<CritiqueMixParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("critique_mix");
@@ -14085,39 +14130,44 @@ impl GlauxServer {
             .filter(|t| crate::recipes::is_drum(t))
             .map(|t| t.id.clone())
             .collect();
+        let genre = self.genre_for(p.genre.as_deref()).await?;
+        let profile = genre.map(|(g, _)| g);
         let pr = project.clone();
         let (k2, b2) = (kick.clone(), bass.clone());
-        let check = tokio::task::spawn_blocking(move || {
+        let (check, sub_thd) = tokio::task::spawn_blocking(move || {
             let bank = glaux_engine::SampleBank::for_offline(&pr, std::path::Path::new(&dir));
-            glaux_engine::mixcheck::check_mix(&pr, range, &bank, &drums, k2.as_ref(), b2.as_ref())
+            let check = glaux_engine::mixcheck::check_mix(
+                &pr,
+                range,
+                &bank,
+                &drums,
+                k2.as_ref(),
+                b2.as_ref(),
+            );
+            // 低域を厚くするジャンルでは、ベースのエフェクトがサブを割っていないかも
+            let sub_thd = profile
+                .filter(|g| g.thick_low)
+                .and(b2.as_ref().and_then(|id| pr.track(id)))
+                .and_then(|t| glaux_engine::distortion::fx_probe(t).sub_thd_pct);
+            (check, sub_thd)
         })
         .await
-        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+        let check = check.map_err(|e| e.to_string())?;
         let kick_t = kick.as_ref().and_then(|id| project.track(id));
         let bass_t = bass.as_ref().and_then(|id| project.track(id));
-        if let Some(g) = p.genre.as_deref() {
-            if crate::mixcritique::genre_targets(g).is_none() {
-                return Err(format!(
-                    "genre は {} のどれか(got: {g})",
-                    crate::mixcritique::GENRES
-                        .iter()
-                        .flat_map(|(n, _, _)| n.iter())
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                ));
-            }
-        }
         let findings =
-            crate::mixcritique::findings(&project, &check, kick_t, bass_t, p.genre.as_deref());
+            crate::mixcritique::findings(&project, &check, kick_t, bass_t, profile, sub_thd);
         let warns = findings.iter().filter(|f| f["severity"] == "warn").count();
+        let bands = &check.mix.band_energy;
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
         Ok(JsonText(json!({
             "range": check.range.map(|(a, b)| json!({
                 "start_tick": a,
                 "end_tick": b,
                 "from": crate::mixcritique::bar_beat(&project, project.tempo_map.tick_to_seconds(glaux_core::Tick(a))),
             })),
+            "genre_profile": genre_json(genre),
             "warns": warns,
             "findings": findings,
             "mix": {
@@ -14125,6 +14175,14 @@ impl GlauxServer {
                 "true_peak_dbtp": (check.mix.true_peak_dbtp * 10.0).round() / 10.0,
                 "mono_loudness_change_db": (check.mix.stereo.mono_loudness_change_db * 10.0).round() / 10.0,
                 "low_correlation": (check.mix.stereo.low_correlation * 100.0).round() / 100.0,
+                "plr_db": (check.mix.plr_db * 10.0).round() / 10.0,
+                "psr_min_db": check.mix.psr_min_db,
+                "crest_db": (check.mix.crest_factor_db * 10.0).round() / 10.0,
+                "band_energy": {
+                    "low": round2(bands.low),
+                    "mid": round2(bands.mid),
+                    "high": round2(bands.high),
+                },
             },
             "kick_bass_overlap": check.kick_bass_overlap,
             "tracks": check.tracks.iter().map(|c| json!({

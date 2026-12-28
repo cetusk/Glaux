@@ -96,8 +96,9 @@ fn no_effect_touches_the_heap_while_processing() {
     }
 }
 
-/// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクトは、鳴っている途中で
-/// つまみをオートメーションで動かしても(係数を求め直しても)ヒープを使わない
+/// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクト、disperser・母音とコムの
+/// auto_filter・小さい音を持ち上げる multiband は、鳴っている途中でつまみをオートメーションで動かしても
+/// (係数を求め直しても)ヒープを使わない
 #[test]
 fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
     use glaux_core::ParamValue;
@@ -124,7 +125,27 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
             ),
             ["freq_hz", "lfo_depth", "stereo_offset", "mix"],
         ),
+        (
+            bake("disperser", &[("amount", ParamValue::Float(32.0))]),
+            ["freq_hz", "pinch", "amount", "mix"],
+        ),
+        (
+            bake("multiband", &[("upward", ParamValue::Float(1.0))]),
+            ["upward", "up_threshold_db", "depth", "time"],
+        ),
     ];
+    for mode in ["formant", "comb"] {
+        cases.push((
+            bake(
+                "auto_filter",
+                &[
+                    ("mode", choice(mode)),
+                    ("resonance", ParamValue::Float(0.9)),
+                ],
+            ),
+            ["cutoff", "resonance", "depth", "env_amount"],
+        ));
+    }
     for mode in ["tanh", "asymmetric", "fold", "hard"] {
         cases.push((
             bake(
@@ -195,10 +216,71 @@ fn voice_modulators_never_touch_the_heap() {
     }
 }
 
+/// 2 本目のオシレータ・パルス幅・lfsr・音程のエンベロープと、母音・コムのフィルタ(コムの遅延線は置き場から
+/// 借りて、声を捨てると返す)。鳴っている途中でつまみを動かし、フィルタの種類を切り替えても
+#[test]
+fn extended_synth_voices_never_touch_the_heap() {
+    use glaux_core::{Device, ParamValue};
+    glaux_dsp::string_pool::init();
+    let (mut mid, mut side) = ([0.0f32; 128], [0.0f32; 128]);
+    for (name, filter, other) in [
+        ("subtractive", "comb", "formant"),
+        ("subtractive", "formant", "comb"),
+        ("wavetable", "comb", "lp12"),
+    ] {
+        let bake = |filter: &str| {
+            let mut d = Device::builtin(name);
+            for (k, v) in [
+                ("filter_type", filter),
+                ("waveform", "square"),
+                ("noise_color", "lfsr"),
+            ] {
+                d.params.insert(k.into(), ParamValue::Enum(v.into()));
+            }
+            for (k, v) in [
+                ("unison", 5.0),
+                ("spread", 0.7),
+                ("noise", 0.3),
+                ("osc2_level", 0.8),
+                ("pulse_width", 0.2),
+                ("mod1_pw", 0.4),
+                ("pitch_env_semi", 24.0),
+                ("pitch_env_decay", 0.3),
+                ("resonance", 0.9),
+            ] {
+                d.params.insert(k.into(), ParamValue::Float(v));
+            }
+            d.params.insert("osc2_sync".into(), ParamValue::Bool(true));
+            glaux_dsp::bake_instrument(Some(&d)).1
+        };
+        let (mut a, b) = (bake(filter), bake(other));
+        // 置き場の本数より多く鳴らしては捨てても、足りなくならない
+        for _ in 0..40 {
+            let n = heap_uses(|| {
+                let mut voices: [_; 32] = std::array::from_fn(|k| {
+                    let f = 55.0 * (k + 1) as f32;
+                    glaux_dsp::VoiceState::start(&a, f, 45, 0.9, Default::default(), common::SR)
+                });
+                for k in 0..6 {
+                    assert!(a.set_continuous("cutoff", 200.0 + k as f32 * 900.0));
+                    assert!(a.set_continuous("pitch_env_semi", 12.0));
+                    for v in &mut voices {
+                        let p = if k == 4 { &b } else { &a };
+                        v.render_block(p, &mut mid, &mut side, false);
+                    }
+                }
+            });
+            assert_eq!(n, 0, "{name} {filter}");
+            assert!(mid.iter().all(|v| v.is_finite()));
+        }
+        assert!(mid.iter().any(|v| *v != 0.0), "{name} {filter}");
+    }
+}
+
 /// 全音源: 鳴らし始めから、まとめて作り、離して、捨てるまで
 #[test]
 fn no_instrument_touches_the_heap_while_sounding() {
-    // 撥弦の弦の置き場は、レンダラを作るときに確保する
+    // 撥弦の弦とコムのフィルタの置き場は、レンダラを作るときに確保する
     glaux_dsp::string_pool::init();
     let (mut mid, mut side) = ([0.0f32; 128], [0.0f32; 128]);
     for c in common::cases(12) {

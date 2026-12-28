@@ -1173,7 +1173,7 @@ impl EffectState {
             | EffectParams::Pitch(_) => DLY_LEN * 2,
             EffectParams::Compressor(c) if c.ext.lookahead > 0 => DLY_LEN * 2,
             EffectParams::Reverb(_) => crate::reverb::FdnState::new().buf_len(),
-            EffectParams::Mod(crate::modfx::ModFxParams::Flanger { .. }) => crate::modfx::FL_BUF,
+            EffectParams::Mod(m) => m.buf_use(),
             EffectParams::Resonator(rp) => rp.buf_len(),
             _ => 0,
         }
@@ -2332,6 +2332,56 @@ pub static MULTIBAND_SPECS: &[ParamSpec] = &[
             skew: Some(0.5),
         },
         description: "圧縮が戻る速さ(全帯域共通)。",
+    },
+    ParamSpec {
+        name: "upward",
+        display_name: "小さい音の持ち上げ",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            skew: None,
+        },
+        description: "各帯域の小さい音を持ち上げる量(最大 +24dB。-60dB より小さい音は上げない)。0 で従来のコンプ。\
+            スレッショルド -30 前後・レシオ 4〜8 と合わせて 0.5〜1 にすると、細部まで前に張り付く OTT の音\
+            (ダブステップのベース・スーパーソー)。",
+    },
+    ParamSpec {
+        name: "up_threshold_db",
+        display_name: "持ち上げのしきい値",
+        unit: Some("dB"),
+        range: ParamRange::Float {
+            min: -60.0,
+            max: -6.0,
+            default: -36.0,
+            skew: None,
+        },
+        description: "これより小さい音を持ち上げる(upward が 0 より大きいときだけ)。上げるほど広い範囲が持ち上がり、余韻・息・残響も大きくなる。",
+    },
+    ParamSpec {
+        name: "depth",
+        display_name: "掛かり具合",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.0,
+            max: 1.0,
+            default: 1.0,
+            skew: None,
+        },
+        description: "全体の量。1 でいっぱい、0 で元の音のまま。強い設定を作ってから 0.3〜0.6 に下げると、自然さを残して密度だけ足せる。",
+    },
+    ParamSpec {
+        name: "time",
+        display_name: "時間の倍率",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.2,
+            max: 3.0,
+            default: 1.0,
+            skew: Some(0.5),
+        },
+        description: "アタックとリリースの時間にまとめて掛ける倍率。小さいほど速く追ってザラッと張り付き、大きいほどゆったりうねる。",
     },
 ];
 
@@ -3570,6 +3620,7 @@ pub fn effect_catalog() -> Vec<crate::params::InstrumentInfo> {
             name: "multiband",
             description: "マルチバンドコンプ。低・中・高の 3 帯域に分けて、帯域ごとに圧縮と音量を変える。\
                 低音だけ暴れるベース、刺さる高域だけ抑えたいボーカル、マスターの帯域ごとの整えに。\
+                upward で小さい音も持ち上げる(OTT。ベース・シンセの細部を前に)。\
                 圧縮しなければ(ratio 1)元の音と同じ。",
             params: MULTIBAND_SPECS,
             articulations: &[],
@@ -3865,6 +3916,10 @@ impl EffectParams {
                     "high_freq" => r.high_freq = v,
                     "attack_ms" => r.attack_ms = v,
                     "release_ms" => r.release_ms = v,
+                    "upward" => r.upward = v,
+                    "up_threshold_db" => r.up_threshold_db = v,
+                    "depth" => r.depth = v,
+                    "time" => r.time = v,
                     _ => {
                         let Some((b, what)) = name.split_once('_') else {
                             return false;
@@ -4235,6 +4290,10 @@ pub fn bake_effect(
                     gain_db: per("gain_db"),
                     attack_ms: get(map, s, "attack_ms"),
                     release_ms: get(map, s, "release_ms"),
+                    upward: get(map, s, "upward"),
+                    up_threshold_db: get(map, s, "up_threshold_db"),
+                    depth: get(map, s, "depth"),
+                    time: get(map, s, "time"),
                     sample_rate,
                 }),
             ))
@@ -4392,6 +4451,10 @@ mod tests {
             ("ring_mod", "lfo_rate", 6.0),
             ("ring_mod", "lfo_depth", 0.3),
             ("ring_mod", "mix", 1.0),
+            ("disperser", "freq_hz", 90.0),
+            ("disperser", "pinch", 2.5),
+            ("disperser", "amount", 24.0),
+            ("disperser", "mix", 0.6),
             ("amp", "tone", 0.2),
             ("sidechain", "duck_db", 12.0),
             ("delay", "time_ms", 250.0),
@@ -4401,6 +4464,10 @@ mod tests {
             ("tape", "bits", 8.0),
             ("tape", "crackle", 0.4),
             ("multiband", "low_ratio", 4.0),
+            ("multiband", "upward", 0.8),
+            ("multiband", "up_threshold_db", -30.0),
+            ("multiband", "depth", 0.5),
+            ("multiband", "time", 0.5),
             ("multiband", "high_freq", 5000.0),
             ("multiband", "mid_gain_db", -3.0),
             ("transient", "attack_db", 6.0),
@@ -5280,6 +5347,7 @@ mod tests {
             "auto_filter",
             "volume_shaper",
             "ring_mod",
+            "disperser",
         ] {
             assert!(names.contains(&n), "{n}");
             assert!(effect_params_spec(n).is_some());

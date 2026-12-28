@@ -45,10 +45,38 @@ const TONE_FILTER_TYPE: ParamSpec = ParamSpec {
     display_name: "フィルタの種類",
     unit: None,
     range: ParamRange::Enum {
-        choices: &["lp12", "lp24", "hp", "bp", "notch"],
+        choices: &crate::tone::FilterType::NAMES,
         default: "lp12",
     },
-    description: "lp12 は 12dB のローパス(従来の音)、lp24 はより急に高域を落とす太いローパス(アナログのベース・パッド)、hp は低域を削って細く軽く、bp は中域だけ残す(電話・ラジオ・鼻にかかった音)、notch はカットオフ付近だけ抜く(フェイザーのような抜け)。",
+    description: "lp12 は 12dB のローパス(従来の音)、lp24 はより急に高域を落とす太いローパス(アナログのベース・パッド)、hp は低域を削って細く軽く、bp は中域だけ残す(電話・ラジオ・鼻にかかった音)、notch はカットオフ付近だけ抜く(フェイザーのような抜け)。\
+        formant は母音の 3 つの山で、cutoff の高さで あ(200Hz)→え(480)→い(1130)→お(2700)→う(6400)とつながる(mod1_cutoff で揺らすとしゃべるベース。resonance で母音がはっきりする)。\
+        comb は cutoff の高さとその整数倍が鳴る金属・弦の共鳴(resonance で余韻。cutoff 261.6・key_track 1・filter_env 0 で弾いた音程に合う)。",
+};
+
+const TONE_PITCH_ENV_SEMI: ParamSpec = ParamSpec {
+    name: "pitch_env_semi",
+    display_name: "音程のエンベロープ",
+    unit: Some("semitones"),
+    range: ParamRange::Float {
+        min: -48.0,
+        max: 48.0,
+        default: 0.0,
+        skew: None,
+    },
+    description: "発音の頭だけ音程をずらす量。すぐに元の高さへ着地する。+12〜+36 で「ピュン」と落ちるレーザー・キックのような頭、+1〜+5 でチップチューンの弾み、負で下からしゃくり上げる。0 で掛けない。",
+};
+
+const TONE_PITCH_ENV_DECAY: ParamSpec = ParamSpec {
+    name: "pitch_env_decay",
+    display_name: "音程の着地",
+    unit: Some("s"),
+    range: ParamRange::Float {
+        min: 0.005,
+        max: 2.0,
+        default: 0.05,
+        skew: Some(0.3),
+    },
+    description: "pitch_env_semi のずれが元の高さに戻るまでの時間。0.02〜0.08 で打撃的な頭、0.3 以上で落ちていくのが聞こえる。",
 };
 
 const TONE_DRIVE: ParamSpec = ParamSpec {
@@ -653,11 +681,12 @@ pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
         display_name: "ノイズの色",
         unit: None,
         range: ParamRange::Enum {
-            choices: &["white", "pink", "brown"],
+            choices: &["white", "pink", "brown", "lfsr"],
             default: "white",
         },
         description: "white は全帯域が同じ強さ(シャーッ、ライザー・ハイハット風)、pink は高い方ほど弱い\
-            (雨・テープのヒス・レコードの地の音)、brown はさらに低い方に寄る(風・波・ゴーという響き)。",
+            (雨・テープのヒス・レコードの地の音)、brown はさらに低い方に寄る(風・波・ゴーという響き)。\
+            lfsr はゲーム機の短い周期の雑音(弾いた高さで鳴る金属的なビー・ジー。チップチューンのドラム・爆発・機械音)。",
     },
     ParamSpec {
         name: "osc_level",
@@ -685,6 +714,73 @@ pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
             ローファイのレコードノイズは osc_level 0・noise 0.1・noise_color pink・crackle 0.3 が目安。",
     },
     ParamSpec {
+        name: "pulse_width",
+        display_name: "パルス幅",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.05,
+            max: 0.95,
+            default: 0.5,
+            skew: None,
+        },
+        description: "square の波の上がっている割合。0.5 は中空な矩形波、0.25 はファミコンのリード、0.125 は細く鼻にかかったゲーム機の音\
+            (0.75 は 0.25 と同じ音色)。mod1_pw / mod2_pw で揺らすと PWM。",
+    },
+    ParamSpec {
+        name: "osc2_level",
+        display_name: "オシレータ 2 の量",
+        unit: None,
+        range: ParamRange::Float {
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            skew: None,
+        },
+        description: "2 本目の波形を重ねる量。0 で使わない。少しずらして 0.6〜1 で太いアナログ、osc2_semi 7・12 で 5 度・オクターブの重ね。",
+    },
+    ParamSpec {
+        name: "osc2_waveform",
+        display_name: "オシレータ 2 の波形",
+        unit: None,
+        range: ParamRange::Enum {
+            choices: &["saw", "square", "triangle", "sine"],
+            default: "saw",
+        },
+        description: "2 本目の波形。square には pulse_width が効く。",
+    },
+    ParamSpec {
+        name: "osc2_semi",
+        display_name: "オシレータ 2 の音程",
+        unit: Some("semitones"),
+        range: ParamRange::Float {
+            min: -24.0,
+            max: 24.0,
+            default: 0.0,
+            skew: None,
+        },
+        description: "2 本目の音程のずれ。-12 で 1 オクターブ下の土台、+7 で 5 度、+12 で輝き。osc2_sync を入れているときは音程でなく音色(ギラつき)が変わる。",
+    },
+    ParamSpec {
+        name: "osc2_detune",
+        display_name: "オシレータ 2 のずれ",
+        unit: Some("cents"),
+        range: ParamRange::Float {
+            min: -50.0,
+            max: 50.0,
+            default: 7.0,
+            skew: None,
+        },
+        description: "2 本目の細かい音程のずれ(半音=100)。5〜12 でゆっくりうねる太さ、0 で固くそろう。",
+    },
+    ParamSpec {
+        name: "osc2_sync",
+        display_name: "ハードシンク",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "元の波形の 1 周ごとに 2 本目を頭から鳴らし直す。音程は元のまま、osc2_semi を上げるほど倍音がギラつく\
+            (osc2_semi をオートメーションで動かすと叫ぶようなシンクリード)。osc_level を下げると 2 本目だけが際立つ。",
+    },
+    ParamSpec {
         name: "gain_db",
         display_name: "ゲイン",
         unit: Some("dB"),
@@ -706,6 +802,8 @@ pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
     TONE_FILTER_ATTACK,
     TONE_FILTER_DECAY,
     TONE_FILTER_SUSTAIN,
+    TONE_PITCH_ENV_SEMI,
+    TONE_PITCH_ENV_DECAY,
     TONE_LFO1_RATE,
     TONE_LFO1_DEPTH,
     TONE_LFO1_SHAPE,
@@ -728,6 +826,11 @@ pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
     TONE_MOD1_POSITION,
     TONE_MOD1_WARP,
     TONE_MOD1_DRIVE,
+    mod_depth!(
+        "mod1_pw",
+        "MOD1 → pw",
+        "矩形波のパルス幅へ送る深さ(±1 で細い端から太い端まで。waveform か osc2_waveform を square に)。0.2〜0.6 をゆっくりの揺れ(mod1_hz 0.3〜1)で送ると、コーラスのようにうねる PWM のパッドになる。"
+    ),
     TONE_MOD2_RATE,
     TONE_MOD2_HZ,
     TONE_MOD2_SHAPE,
@@ -742,6 +845,11 @@ pub static SUBTRACTIVE_SPECS: &[ParamSpec] = &[
     TONE_MOD2_POSITION,
     TONE_MOD2_WARP,
     TONE_MOD2_DRIVE,
+    mod_depth!(
+        "mod2_pw",
+        "MOD2 → pw",
+        "矩形波のパルス幅へ送る深さ(±1 で細い端から太い端まで。waveform か osc2_waveform を square に)。0.2〜0.6 をゆっくりの揺れ(mod2_hz 0.3〜1)で送ると、コーラスのようにうねる PWM のパッドになる。"
+    ),
 ];
 
 pub static DRUM_SPECS: &[ParamSpec] = &[
@@ -1321,6 +1429,8 @@ pub static WAVETABLE_SPECS: &[ParamSpec] = &[
     TONE_FILTER_ATTACK,
     TONE_FILTER_DECAY,
     TONE_FILTER_SUSTAIN,
+    TONE_PITCH_ENV_SEMI,
+    TONE_PITCH_ENV_DECAY,
     TONE_LFO1_RATE,
     TONE_LFO1_DEPTH,
     TONE_LFO1_SHAPE,
@@ -1806,7 +1916,7 @@ pub static GRANULAR_SPECS: &[ParamSpec] = &[
     ParamSpec {
         name: "pitch_rand",
         display_name: "音程のばらつき",
-        unit: Some("半音"),
+        unit: Some("semitones"),
         range: ParamRange::Float {
             min: 0.0,
             max: 12.0,
@@ -3110,6 +3220,10 @@ impl crate::InstrumentParams {
                 "noise" => p.noise = value.clamp(0.0, 1.0),
                 "osc_level" => p.osc_level = value.clamp(0.0, 1.0),
                 "crackle" => p.crackle = value.clamp(0.0, 1.0),
+                "pulse_width" => p.pulse_width = value.clamp(0.05, 0.95),
+                "osc2_level" => p.osc2_level = value.clamp(0.0, 1.0),
+                "osc2_semi" => p.osc2_semi = value.clamp(-24.0, 24.0),
+                "osc2_detune" => p.osc2_detune = value.clamp(-50.0, 50.0),
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
                 _ => return p.tone.set_continuous(name, value),
             },
@@ -3255,6 +3369,8 @@ impl crate::InstrumentParams {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
                 "filter_env" => p.filter_env = value.clamp(0.0, 1.0),
                 "warp_amount" => p.warp_amount = value.clamp(0.0, 1.0),
+                // パルス幅は subtractive だけ
+                "mod1_pw" | "mod2_pw" => return false,
                 _ => return p.tone.set_continuous(name, value),
             },
         }
@@ -3262,8 +3378,8 @@ impl crate::InstrumentParams {
     }
 }
 
-/// 共通のつまみ(crate::tone)を焼き込む
-fn bake_tone(map: &ParamMap, s: &[ParamSpec]) -> crate::tone::ToneParams {
+/// 共通のつまみ(crate::tone)を焼き込む(`dests` はその音源のモジュレーターの行き先の名前)
+fn bake_tone(map: &ParamMap, s: &[ParamSpec], dests: &[&str]) -> crate::tone::ToneParams {
     use crate::tone::{FilterType, LfoParams, LfoShape, LfoTarget, ToneParams};
     let lfo = |k: u8| LfoParams {
         rate: get_f32(map, s, if k == 1 { "lfo1_rate" } else { "lfo2_rate" }).clamp(0.05, 20.0),
@@ -3289,8 +3405,10 @@ fn bake_tone(map: &ParamMap, s: &[ParamSpec]) -> crate::tone::ToneParams {
         filter_attack: get_f32(map, s, "filter_attack").clamp(0.001, 5.0),
         filter_decay: get_f32(map, s, "filter_decay").clamp(0.0, 5.0),
         filter_sustain: get_f32(map, s, "filter_sustain").clamp(0.0, 1.0),
+        pitch_env_semi: get_f32(map, s, "pitch_env_semi").clamp(-48.0, 48.0),
+        pitch_env_decay: get_f32(map, s, "pitch_env_decay").clamp(0.005, 2.0),
         lfo: [lfo(1), lfo(2)],
-        mods: bake_mods(map, s, &crate::tone::MOD_DEST_NAMES),
+        mods: bake_mods(map, s, dests),
     }
 }
 
@@ -3440,7 +3558,7 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
                 release: get_f32(map, s, "release").clamp(0.01, 8.0),
                 gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 6.0)),
                 filter_env: get_f32(map, s, "filter_env").clamp(0.0, 1.0),
-                tone: bake_tone(map, s),
+                tone: bake_tone(map, s, &crate::tone::WAVETABLE_MOD_DEST_NAMES),
                 // 音声から作ったテーブル(table が素材の ID)はエンジンが素材から作って入れる
                 user: None,
                 warp: crate::wavetable::WARP_NAMES
@@ -3487,7 +3605,13 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
                 osc_level: get_f32(map, s, "osc_level").clamp(0.0, 1.0),
                 crackle: get_f32(map, s, "crackle").clamp(0.0, 1.0),
                 gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 6.0)),
-                tone: bake_tone(map, s),
+                pulse_width: get_f32(map, s, "pulse_width").clamp(0.05, 0.95),
+                osc2_level: get_f32(map, s, "osc2_level").clamp(0.0, 1.0),
+                osc2_waveform: Waveform::parse(get_enum(map, s, "osc2_waveform")),
+                osc2_semi: get_f32(map, s, "osc2_semi").clamp(-24.0, 24.0),
+                osc2_detune: get_f32(map, s, "osc2_detune").clamp(-50.0, 50.0),
+                osc2_sync: get_bool(map, s, "osc2_sync"),
+                tone: bake_tone(map, s, &crate::tone::MOD_DEST_NAMES),
             };
             (
                 InstrumentKind::Subtractive,

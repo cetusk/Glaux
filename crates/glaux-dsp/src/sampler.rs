@@ -341,7 +341,7 @@ struct Fixed {
     stereo: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct SamplerVoice {
     /// 再生位置(サンプル、波形のネイティブレート基準)
     pos: f64,

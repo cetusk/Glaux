@@ -4,8 +4,9 @@
 //!   モノに畳んでも音は変わらない。左右の差(side)だけが増える
 //! - **揺らぎ**(analog): 声部ごとの小さなデチューンのばらつき、ゆっくりした音程・明るさの漂い、
 //!   音ごとの音量のばらつき、初期位相の乱数。同じ音を繰り返しても毎回少し違う(アナログシンセの「生きた」感じ)
-//! - **フィルタの種類**: 12dB のローパス(従来)・24dB のローパス・ハイパス・バンドパス・ノッチと、
-//!   フィルタの前の歪み(drive。ADAA の tanh)
+//! - **フィルタの種類**: 12dB のローパス(従来)・24dB のローパス・ハイパス・バンドパス・ノッチ・母音(formant)・
+//!   コム(comb)と、フィルタの前の歪み(drive。ADAA の tanh)
+//! - **音程のエンベロープ**(pitch_env): 発音の頭だけ音程をずらし、指数的に元の高さへ着地させる
 //! - **フィルタのエンベロープ**: 従来は音量の ADSR を流用。filter_decay を 0 より大きくすると独立した AD(S)
 //! - **ベロシティとキーの追従**: 強く弾くと明るい・高い音ほど明るい
 //! - **LFO 2 本**: 形(sine / triangle / square / saw / random)と行き先(音程・カットオフ・音量・パン・position)
@@ -15,9 +16,11 @@
 //!
 //! 新しいつまみがすべて既定値なら、従来とまったく同じ音になる(既存の曲の音を変えない)。
 //! 揺らぎの乱数は音ごとに決まる種から作るので、同じ曲は何度描き出しても同じ音になる。
-//! RT セーフ: 値型のみでアロケーションなし。
+//! RT セーフ: 値型のみでアロケーションなし(comb の遅延線だけ、起動時に用意した置き場から借りる)。
 
 use crate::oversample::AdaaTanh;
+use crate::special_filter::{CombCoefs, CombState, FormantCoefs, FormantState};
+use crate::string_pool::{StringBuf, STRING_LEN};
 use std::cell::Cell;
 
 thread_local! {
@@ -63,10 +66,14 @@ pub enum FilterType {
     Bp,
     /// ノッチ(カットオフ付近だけ削る。フェイザーのような抜け)
     Notch,
+    /// 母音(カットオフの高さで A→E→I→O→U とつながる 3 つの山。しゃべるベース)
+    Formant,
+    /// コム(カットオフの高さとその整数倍が鳴る短い帰還。弦・管・金属の共鳴)
+    Comb,
 }
 
 impl FilterType {
-    pub const NAMES: [&'static str; 5] = ["lp12", "lp24", "hp", "bp", "notch"];
+    pub const NAMES: [&'static str; 7] = ["lp12", "lp24", "hp", "bp", "notch", "formant", "comb"];
 
     pub fn parse(s: &str) -> FilterType {
         match s {
@@ -74,6 +81,8 @@ impl FilterType {
             "hp" => FilterType::Hp,
             "bp" => FilterType::Bp,
             "notch" => FilterType::Notch,
+            "formant" => FilterType::Formant,
+            "comb" => FilterType::Comb,
             _ => FilterType::Lp12,
         }
     }
@@ -321,9 +330,13 @@ pub enum ModRetrig {
 }
 
 /// モジュレーターの行き先の数の上限
-pub const MOD_DESTS: usize = 8;
-/// subtractive・wavetable の行き先の名前(つまみの名前は `mod1_<行き先>`)
+pub const MOD_DESTS: usize = 9;
+/// subtractive の行き先の名前(つまみの名前は `mod1_<行き先>`)
 pub const MOD_DEST_NAMES: [&str; MOD_DESTS] = [
+    "pitch", "cutoff", "res", "amp", "pan", "position", "warp", "drive", "pw",
+];
+/// wavetable の行き先の名前(並びは [`MOD_DEST_NAMES`] と同じ。矩形波のパルス幅は無い)
+pub const WAVETABLE_MOD_DEST_NAMES: [&str; 8] = [
     "pitch", "cutoff", "res", "amp", "pan", "position", "warp", "drive",
 ];
 
@@ -331,7 +344,8 @@ pub const MOD_DEST_NAMES: [&str; MOD_DESTS] = [
 /// 声ごとのモジュレーターを持たない音源なら None
 pub fn mod_dests(instrument: &str) -> Option<&'static [&'static str]> {
     match instrument {
-        "subtractive" | "wavetable" => Some(&MOD_DEST_NAMES),
+        "subtractive" => Some(&MOD_DEST_NAMES),
+        "wavetable" => Some(&WAVETABLE_MOD_DEST_NAMES),
         "fm" => Some(&crate::fm::MOD_DEST_NAMES),
         "fm4" => Some(&crate::fm4::MOD_DEST_NAMES),
         "additive" => Some(&crate::additive::MOD_DEST_NAMES),
@@ -585,6 +599,9 @@ pub struct ToneParams {
     pub filter_decay: f32,
     /// フィルタのエンベロープの減衰後の高さ 0..=1
     pub filter_sustain: f32,
+    /// 音程のエンベロープの深さ(半音。0 = 掛けない)と、着地するまでの時間(秒)
+    pub pitch_env_semi: f32,
+    pub pitch_env_decay: f32,
     pub lfo: [LfoParams; 2],
     /// 声ごとのモジュレーター(深さが全部 0 なら掛からない)
     pub mods: [ModParams; 2],
@@ -602,6 +619,8 @@ impl Default for ToneParams {
             filter_attack: 0.003,
             filter_decay: 0.0,
             filter_sustain: 0.0,
+            pitch_env_semi: 0.0,
+            pitch_env_decay: 0.05,
             lfo: [
                 LfoParams {
                     rate: 5.0,
@@ -626,6 +645,8 @@ impl ToneParams {
             "filter_attack" => self.filter_attack = v.clamp(0.001, 5.0),
             "filter_decay" => self.filter_decay = v.clamp(0.0, 5.0),
             "filter_sustain" => self.filter_sustain = v.clamp(0.0, 1.0),
+            "pitch_env_semi" => self.pitch_env_semi = v.clamp(-48.0, 48.0),
+            "pitch_env_decay" => self.pitch_env_decay = v.clamp(0.005, 2.0),
             "lfo1_rate" => self.lfo[0].rate = v.clamp(0.05, 20.0),
             "lfo1_depth" => self.lfo[0].depth = v.clamp(0.0, 1.0),
             "lfo2_rate" => self.lfo[1].rate = v.clamp(0.05, 20.0),
@@ -650,8 +671,26 @@ impl ToneParams {
 /// 最大のユニゾン数(subtractive・wavetable と同じ)
 pub const MAX_UNISON: usize = 7;
 
+/// 母音・コムのフィルタの係数と状態。使う声だけが持つ(普段の種類では何も持たない)
+#[derive(Debug, Default)]
+enum Special {
+    #[default]
+    None,
+    Formant {
+        c: FormantCoefs,
+        /// mid / side
+        st: [FormantState; 2],
+    },
+    Comb {
+        c: CombCoefs,
+        st: [CombState; 2],
+        /// 遅延線(置き場から借りる。side は左右に広げたときだけ。空きが無ければフィルタなしで鳴らす)
+        lines: [Option<StringBuf>; 2],
+    },
+}
+
 /// 声の側の状態(1 音分)
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct ToneVoice {
     rng: u32,
     /// 声部ごとの左右の位置 −1..1(spread 1 のとき)
@@ -679,6 +718,10 @@ pub struct ToneVoice {
     /// レゾナンス・ドライブに足す分(声ごとのモジュレーター)
     pub res_add: f32,
     pub drive_add: f32,
+    /// パルス幅に足す分(subtractive)
+    pub pw_add: f32,
+    /// 音程のエンベロープ(1 → 0。0 なら着地済み)
+    pitch_env: f32,
     /// 声ごとのモジュレーター
     mods: ModVoice,
     /// フィルタのエンベロープ
@@ -686,6 +729,8 @@ pub struct ToneVoice {
     fenv_stage: u8,
     /// フィルタの状態(mid / side。24dB は 2 段)
     svf: [[Svf; 2]; 2],
+    /// 母音・コムのフィルタ
+    special: Special,
     drive: [AdaaTanh; 2],
     /// side の経路を使っているか(広がり・パンの LFO があるとき)
     pub stereo: bool,
@@ -759,10 +804,13 @@ impl ToneVoice {
             warp_add: 0.0,
             res_add: 0.0,
             drive_add: 0.0,
+            pw_add: 0.0,
+            pitch_env: 0.0,
             mods: ModVoice::new(seed),
             fenv: 0.0,
             fenv_stage: 0,
             svf: [[Svf::default(); 2]; 2],
+            special: Special::None,
             drive: [AdaaTanh::default(); 2],
             stereo: false,
             plain: true,
@@ -819,12 +867,43 @@ impl ToneVoice {
     /// 音の頭に呼ぶ。ユニゾンの初期位相を乱数にする(analog があるとき。無ければ従来の固定の並び)
     pub fn start_phases(&mut self, p: &ToneParams, phases: &mut [f32; MAX_UNISON]) {
         self.mods.start(&p.mods);
+        self.pitch_env = if p.pitch_env_semi != 0.0 { 1.0 } else { 0.0 };
         if p.analog > 0.0 {
             for ph in phases.iter_mut() {
                 let r = self.rand() * 0.5 + 0.5;
                 *ph = (*ph + r * p.analog).fract();
             }
         }
+    }
+
+    /// 音程のエンベロープが動いている間か(着地した後・使わない音は false で、音程の計算を省ける)
+    #[inline]
+    pub(crate) fn pitch_env_active(&self) -> bool {
+        self.pitch_env != 0.0
+    }
+
+    /// 音程のエンベロープを終わらせる(レガートで続く音。発音し直していないので、頭の動きも付けない)
+    pub(crate) fn skip_pitch_env(&mut self) {
+        self.pitch_env = 0.0;
+    }
+
+    /// 音程のエンベロープの 1 サンプルぶんの減り方(`pitch_env_decay` の時間で 1/1000)
+    #[inline]
+    pub(crate) fn pitch_env_step(p: &ToneParams, sr: f32) -> f32 {
+        (-6.9 / (p.pitch_env_decay.max(0.005) * sr)).exp()
+    }
+
+    /// 音程のエンベロープの今の倍率を返し、1 サンプル進める(`step` は [`Self::pitch_env_step`])。
+    /// 残りが 1 セントを切ったら着地して、きっちり 1 倍に戻る
+    #[inline]
+    pub(crate) fn next_pitch_env(&mut self, p: &ToneParams, step: f32) -> f32 {
+        let semi = p.pitch_env_semi * self.pitch_env;
+        if semi.abs() < 0.01 {
+            self.pitch_env = 0.0;
+            return 1.0;
+        }
+        self.pitch_env *= step;
+        (semi * (1.0 / 12.0)).exp2()
     }
 
     /// 制御レート(32 サンプルごと)で変調を進める。`n` はこの間のサンプル数、`amp_env` は音量の包絡、
@@ -907,6 +986,7 @@ impl ToneVoice {
         // 声ごとのモジュレーター(深さが 0 のものは計算しない)
         let mut res = 0.0f32;
         let mut drive = 0.0f32;
+        let mut pw = 0.0f32;
         self.mods.advance(&p.mods, dt, |v, d| {
             pitch_semi += v * d[0] * 12.0;
             cutoff_oct += v * d[1] * 4.0;
@@ -918,9 +998,11 @@ impl ToneVoice {
             pos += v * d[5];
             warp += v * d[6];
             drive += v * d[7];
+            pw += v * d[8] * 0.45;
         });
         self.res_add = res;
         self.drive_add = drive;
+        self.pw_add = pw;
         // 揺らぎ: 音程 ±4 セント、明るさ ±0.15 オクターブ
         let drift_cents = p.analog * 4.0 * self.drift_pitch;
         let drift_oct = p.analog * 0.15 * self.drift_bright;
@@ -984,6 +1066,71 @@ impl ToneVoice {
         self.pan[i] * p.spread * 0.9
     }
 
+    /// カットオフ `fc`(Hz)とレゾナンスからフィルタの係数を求める(制御レートで呼ぶ)。
+    /// 母音・コムの種類なら、その係数と状態もここで用意する(確保しない)
+    pub(crate) fn coefs(&mut self, p: &ToneParams, fc: f32, resonance: f32, sr: f32) -> SvfCoefs {
+        match p.filter_type {
+            FilterType::Formant => {
+                let new = FormantCoefs::new(fc, resonance, sr);
+                if let Special::Formant { c, .. } = &mut self.special {
+                    *c = new;
+                } else {
+                    self.special = Special::Formant {
+                        c: new,
+                        st: Default::default(),
+                    };
+                }
+            }
+            FilterType::Comb => {
+                let new = CombCoefs::new(fc, resonance, sr, STRING_LEN);
+                if !matches!(self.special, Special::Comb { .. }) {
+                    self.special = Special::Comb {
+                        c: new,
+                        st: Default::default(),
+                        lines: [StringBuf::alloc(), None],
+                    };
+                }
+                if let Special::Comb { c, lines, .. } = &mut self.special {
+                    *c = new;
+                    if self.stereo && lines[1].is_none() {
+                        lines[1] = StringBuf::alloc();
+                    }
+                }
+            }
+            _ => {
+                if !matches!(self.special, Special::None) {
+                    self.special = Special::None;
+                }
+            }
+        }
+        SvfCoefs::new(fc, resonance, sr)
+    }
+
+    /// 母音・コムのフィルタに通す
+    #[inline(never)]
+    fn filter_special(&mut self, m: f32, s: f32) -> (f32, f32) {
+        match &mut self.special {
+            Special::None => (m, s),
+            Special::Formant { c, st } => {
+                let side = if self.stereo { st[1].tick(c, s) } else { 0.0 };
+                (st[0].tick(c, m), side)
+            }
+            Special::Comb { c, st, lines } => {
+                let [mid_line, side_line] = lines;
+                let mut run = |k: usize, line: &mut Option<StringBuf>, x: f32| match line {
+                    Some(b) => st[k].tick(c, b.as_mut_array(), x),
+                    None => x,
+                };
+                let side = if self.stereo {
+                    run(1, side_line, s)
+                } else {
+                    0.0
+                };
+                (run(0, mid_line, m), side)
+            }
+        }
+    }
+
     /// (mid, side) をフィルタに通す。戻り値も (mid, side)
     #[inline]
     pub fn filter(&mut self, p: &ToneParams, c: &SvfCoefs, mid: f32, side: f32) -> (f32, f32) {
@@ -1007,6 +1154,9 @@ impl ToneVoice {
             m = 0.5 * (l + r);
             s = 0.5 * (l - r);
         }
+        if !matches!(self.special, Special::None) {
+            return self.filter_special(m, s);
+        }
         let mid_out = Self::run(&mut self.svf[0], p.filter_type, c, m);
         let side_out = if self.stereo {
             Self::run(&mut self.svf[1], p.filter_type, c, s)
@@ -1020,7 +1170,8 @@ impl ToneVoice {
     fn run(st: &mut [Svf; 2], t: FilterType, c: &SvfCoefs, x: f32) -> f32 {
         let (lp, bp, hp) = st[0].tick(x, c);
         match t {
-            FilterType::Lp12 => lp,
+            // 母音・コムは filter_special が受け持つ(係数を用意するまでの間だけここを通る)
+            FilterType::Lp12 | FilterType::Formant | FilterType::Comb => lp,
             FilterType::Hp => hp,
             FilterType::Bp => bp * c.k,
             FilterType::Notch => lp + hp,

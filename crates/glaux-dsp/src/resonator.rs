@@ -170,7 +170,7 @@ impl ResonatorParams {
 
 /// 振幅を ±1 に収めるなめらかな飽和(tanh の有理式の近似。小さい音はほぼそのまま)
 #[inline(always)]
-fn soft(x: f32) -> f32 {
+pub(crate) fn soft(x: f32) -> f32 {
     let x = x.clamp(-3.0, 3.0);
     let x2 = x * x;
     x * (27.0 + x2) / (27.0 + 9.0 * x2)
@@ -178,7 +178,7 @@ fn soft(x: f32) -> f32 {
 
 /// 小数の遅延の読み出し(4 点の 3 次 Hermite 補間。`at` は次に書く位置)
 #[inline(always)]
-fn read(line: &[f32], at: usize, delay: f32) -> f32 {
+pub(crate) fn read(line: &[f32], at: usize, delay: f32) -> f32 {
     let mask = line.len() - 1;
     let d0 = delay as usize;
     let t = delay - d0 as f32;

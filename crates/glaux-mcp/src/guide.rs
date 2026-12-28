@@ -306,11 +306,14 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
         "音源の選び方",
         "- トラックの音源は set_device {track, device: {type: \"builtin\", name}}。つまみは list_params で意味・範囲・現在値を見て set_param。\n\
 - subtractive: シンセ全般(リード・ベース・パッド)。unison + detune で厚く(supersaw)。\n\
+  2 本目のオシレータ osc2_level(osc2_semi・osc2_detune で太く、osc2_sync でギラつくシンクリード)、pulse_width + mod1_pw で PWM、\n\
+  noise_color lfsr と pulse_width 0.25 / 0.125 でゲーム機の音、pitch_env_semi・pitch_env_decay(wavetable にも)で頭の音程だけ跳ねる・落ちる。\n\
+  手本はプリセット「クラシック PWM アナログパッド」「チップチューン PSG リード」「ハードシンク・リード」。\n\
   osc_level 0 で雑音だけの音源(noise_color white / pink / brown、crackle でレコードのパチパチ)。プリセット「レコードノイズ」\n\
   (ローファイの地の音。長い音を 1 つ曲の長さぶん)・「ノイズのライザー」(ビルドのシューッ)・「風」。\n\
 - **生きた音**(subtractive・wavetable 共通のつまみ。既定は全部 0 = 止まった音。ただし add_track で新しく作ると analog 0.2・spread 0.5 で始まる。\n\
   要らなければ 0 を指定): 止まった・平らな音はプロっぽく聞こえない。\n\
-  spread(ユニゾンを左右に。0.5〜0.8。ベースは 0)、analog(揺らぎ。0.2〜0.4 で自然)、filter_type(lp24 で太く、hp で細く、bp で電話)、\n\
+  spread(ユニゾンを左右に。0.5〜0.8。ベースは 0)、analog(揺らぎ。0.2〜0.4 で自然)、filter_type(lp24 で太く、hp で細く、bp で電話、formant で母音、comb で金属・弦の共鳴)、\n\
   drive(フィルタ前の歪みで厚み)、filter_decay + filter_env(音量と別に頭だけ開く = プラック・ベースのアタック)、\n\
   vel_cutoff(強く弾くと明るい)、key_track(高い音ほど明るい。0.5)、lfo1/lfo2(target: pitch でビブラート 0.05、cutoff でワウ、\n\
   amp でトレモロ、pan でオートパン、position は wavetable)。プリセット「ワイドなスーパーソー」「アナログベース」「プラック」\n\
@@ -388,6 +391,12 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   低域・中域・高域で分ける。同じ帯域に同じ役割の層を重ねると濁るだけ。\n\
 - 動き: 止まった音はプロっぽく聞こえない。analog 0.2〜0.4、ゆっくりした LFO(cutoff・position・pan)、modulate でテンポに合わせた揺れ、\n\
   ノートの強さで明るさ(vel_cutoff)。長い音はオートメーションで区間ごとに開閉する。\n\
+- しゃべるベース(リディム・トークベース): filter_type formant は cutoff の高さで あ 200 → え 480 → い 1130 → お 2700 → う 6400 Hz とつながる。\n\
+  cutoff 400〜800・resonance 0.5〜0.7 にして mod1_cutoff 0.3〜0.6 で母音を動かし、mod1_rate(write_wobble)でしゃべる速さを刻む。\n\
+  comb なら金属の管のような唸り(cutoff 261.6・key_track 1・filter_env 0 で弾いた音程に合う)。後ろは distortion(low_cut 120)→\n\
+  disperser(freq_hz 100〜300、amount 8〜16)→ multiband の upward 0.4〜0.7。サブは set_layer の別のサインで。手本はプリセット「リディム・トークベース」。\n\
+- disperser: 音量のバランスを変えず、高さごとに時間をずらす。キック・スネアの頭を「ビュン」と弾けさせる(amount 4〜8、16 以上でレーザー)、\n\
+  ベースに粘りを出す。サブの位相も動くので、キックと重なる低音では mix 1・pinch 1 前後から控えめに。\n\
 - 歪みの使い分け: saturation(テープ・真空管の温かい偶数倍音。ベース・ボーカル・バスに薄く)/ distortion・clipper(硬い奇数倍音。\n\
   ロック・ダブステップのベース、ドラムバスの音圧)/ bitcrush(ローファイ・ゲーム機)/ amp(ギター)。歪ませる前に低域を\n\
   ハイパスで分け(低域は歪ませず中域だけ)、歪みの後に EQ で 3〜5 kHz の耳に痛い所と 8 kHz 以上のざらつきを整える。\n\
@@ -491,8 +500,12 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   リバーブの返りは 300Hz〜8kHz、ディレイの返りは 400Hz〜6kHz に絞る。kick_bass は mode: duck(ベース全体が沈む)か dynamic_eq(60Hz だけ沈む)。\n\
 - 仕上げの前に critique_mix(低域の広がり・クリック・キックとベース・True Peak・モノ・刺さり・こもり・かぶり・止まった音)。\n\
   warn は fix の道具で直し、もう一度呼んで確かめる。\n\
+- ジャンルの耳: critique_mix・check_distortion は genre(省略で曲全体の計画の genre・mood から推測)で基準を変え、使った目安を\n\
+  genre_profile に返す(source が default なら共通の基準)。dubstep / industrial / metal = 低いクレスト(4〜6 dB)は狙いとして責めず、\n\
+  0 dBFS への張り付き・3〜5 kHz の刺さりを見る。dubstep / trap / industrial = 厚い低域(0.55〜0.65)はよく、左右の位相とサブの割れを見る。\n\
+  jazz / classical / ambient = PLR 12 以上の自然な強弱を残す。目安に合わせること自体を目的にせず、狙いと違うときに使う。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
-  clipper / bitcrush / ring_mod / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
+  clipper / bitcrush / ring_mod / disperser / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
   歌のサ行の刺さりは deesser、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
@@ -502,6 +515,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   低域の濁りは low_mult 0.5〜0.8、長い残響の金属的な鳴きは modulation 0.2〜0.5、部屋の距離感は early 0.3〜0.6。\n\
   歌のハモりは harmonizer、音程補正は pitch_correct(key・scale を曲に合わせる。speed_ms 0〜5 でケロケロ)、音程の移調は pitch_shift。\n\
 - resonance は鳴きを抑える処理、resonator は金属の響きを足す処理(名前が似ているが逆)。\n\
+- multiband は 3 帯域のコンプ。upward を上げると小さい音も持ち上げる(OTT)。up_threshold_db -30 前後、time 0.5〜1 で速く、\n\
+  depth で全体の量。-60 dB より小さい音は持ち上げない。シンセ・ベースは upward 0.3〜0.7、マスターでは 0.2 まで(潰れと雑音が増える)。\n\
 - distortion はシンセ・ドラム等の歪み。エレキギターの歪みは amp(instruments を参照)。\n\
 - 空間: 複数のトラックに同じリバーブ・ディレイを掛けるなら、バス(add_track kind: \"bus\" + リバーブ mix 1.0)を作り、\n\
   各トラックから set_send で送る(トラックごとに挿すより空間がまとまり軽い)。\n\

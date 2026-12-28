@@ -3,8 +3,11 @@
 //!
 //! 指摘は `{severity: warn | info, kind, track?, message, fix?}`。fix は直し方の道具と引数の案
 //! (`{tool, args}`)か、文章の案(`hint`)。warn は直した方がよいもの、info は好みで検討するもの。
+//! ジャンルの目安([`glaux_engine::genre`])があれば、それに合わせて見る所と基準を変える(無ければ従来の基準)。
 
 use glaux_core::{ParamValue, PluginSource, Project, Track, TrackKind};
+use glaux_engine::distortion::{HARD_CLIP_RUN, SUB_THD_BAD_PCT};
+use glaux_engine::genre::GenreProfile;
 use glaux_engine::mixcheck::MixCheck;
 use serde_json::{json, Value};
 
@@ -70,71 +73,16 @@ fn mean_note_len(t: &Track) -> f64 {
     }
 }
 
-/// ジャンルごとの目安(経験則。規格ではない): (名前の並び, PLR の下限 dB, 250Hz 以下の割合の範囲)。
-/// PLR は True Peak − 統合ラウドネス(小さいほど潰れている)。低域の割合は analyze_audio の band_energy.low
-pub const GENRES: &[(&[&str], f64, (f64, f64))] = &[
-    (
-        &[
-            "edm",
-            "house",
-            "techno",
-            "trance",
-            "dubstep",
-            "dnb",
-            "drum_and_bass",
-            "future_bass",
-            "electro",
-        ],
-        7.0,
-        (0.35, 0.62),
-    ),
-    (
-        &["hiphop", "hip_hop", "trap", "rnb", "r&b"],
-        7.0,
-        (0.4, 0.66),
-    ),
-    (
-        &[
-            "pop", "jpop", "j-pop", "synthpop", "kpop", "rock", "funk", "disco",
-        ],
-        8.0,
-        (0.25, 0.52),
-    ),
-    (&["metal", "punk"], 7.0, (0.22, 0.5)),
-    (&["lofi", "lo-fi", "chill"], 9.0, (0.3, 0.56)),
-    (
-        &[
-            "jazz",
-            "acoustic",
-            "folk",
-            "classical",
-            "ambient",
-            "cinematic",
-            "orchestral",
-            "game",
-        ],
-        11.0,
-        (0.15, 0.46),
-    ),
-];
-
-/// ジャンルの名前 → 目安(PLR の下限, 低域の割合の範囲)。知らない名前は None
-pub fn genre_targets(genre: &str) -> Option<(f64, (f64, f64))> {
-    let g = genre.trim().to_lowercase().replace([' ', '-'], "_");
-    GENRES
-        .iter()
-        .find(|(names, _, _)| names.iter().any(|n| n.replace('-', "_") == g))
-        .map(|(_, plr, low)| (*plr, *low))
-}
-
 /// 測定と設定から指摘を組み立てる。`kick`・`bass` は低域の重なりを測ったトラック。
-/// `genre` を渡すと、そのジャンルの目安(潰し具合・低域の量)とも比べる
+/// `genre` を渡すと、そのジャンルの目安(潰し具合・帯域の割合・刺さり)で見る。`sub_thd_pct` はベースの
+/// エフェクトにサブの試験音を通した歪み率(低域を厚くするジャンルのときだけ測る)
 pub fn findings(
     project: &Project,
     check: &MixCheck,
     kick: Option<&Track>,
     bass: Option<&Track>,
-    genre: Option<&str>,
+    genre: Option<&GenreProfile>,
+    sub_thd_pct: Option<f64>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let track_by_id = |id: &str| project.tracks.iter().find(|t| t.id.to_string() == id);
@@ -233,12 +181,17 @@ pub fn findings(
         }
     }
 
-    // ---- 潰れ(打楽器のクレスト) ----
+    // ---- 潰れ(打楽器のクレスト。歪ませるジャンルでは、低いのが普通なので基準を下げる) ----
+    let drum_crest_min = genre.map_or(9.0, |g| g.drum_crest_min_db);
     for c in &check.tracks {
         let Some(t) = track_by_id(&c.track_id) else {
             continue;
         };
-        if crate::recipes::is_drum(t) && c.peak_db > -40.0 && c.crest_db > 0.0 && c.crest_db < 9.0 {
+        if crate::recipes::is_drum(t)
+            && c.peak_db > -40.0
+            && c.crest_db > 0.0
+            && c.crest_db < drum_crest_min
+        {
             out.push(json!({
                 "severity": "info",
                 "kind": "squashed_drums",
@@ -251,8 +204,58 @@ pub fn findings(
         }
     }
 
-    // ---- 曲全体 ----
     let mix = &check.mix;
+    // ---- 歪ませるジャンル: 低いクレストの代わりに、事故の張り付きを見る ----
+    if genre.is_some_and(|g| g.heavy) {
+        for c in check
+            .tracks
+            .iter()
+            .filter(|c| c.max_consecutive_clips >= HARD_CLIP_RUN)
+        {
+            out.push(json!({
+                "severity": "warn",
+                "kind": "track_clipping",
+                "track": c.name,
+                "track_id": c.track_id,
+                "message": format!(
+                    "「{}」が 0 dBFS に {} サンプル続けて張り付いている(ピーク {:+.1} dBFS。狙った歪みと別の、硬い音割れ)",
+                    c.name, c.max_consecutive_clips, c.peak_db
+                ),
+                "fix": { "tool": "check_distortion", "args": { "track_id": c.track_id },
+                         "hint": "歪みの深さはそのままで、最後のエフェクトの出力(level_db など)か音源の gain_db を下げる" },
+            }));
+        }
+    }
+    // ---- 低域を厚くするジャンル: 量ではなく、左右の位相とサブの割れを見る ----
+    if genre.is_some_and(|g| g.thick_low) {
+        let corr = mix.stereo.low_correlation;
+        if mix.band_energy.low >= 0.3 && corr < 0.8 {
+            out.push(json!({
+                "severity": "warn",
+                "kind": "low_phase",
+                "message": format!("250Hz 以下の左右の相関が {corr:.2}(厚い低域は 0.9 以上がほしい。クラブ・モノで低音が痩せる)"),
+                "fix": { "hint": "ベースの spread・chorus を止めるか、width の mono_below_hz を 120〜150 に。サブは中央の別トラックで" },
+            }));
+        }
+        if let (Some(b), Some(thd)) = (bass, sub_thd_pct.filter(|v| *v >= SUB_THD_BAD_PCT)) {
+            // サブを担っていないベース(中域だけの層)なら、割れていても土台は消えない
+            let carries_sub = check
+                .tracks
+                .iter()
+                .any(|c| c.track_id == b.id.to_string() && c.low_share >= 0.3);
+            out.push(json!({
+                "severity": if carries_sub { "warn" } else { "info" },
+                "kind": "sub_distortion",
+                "track": b.name,
+                "track_id": b.id.to_string(),
+                "message": format!("「{}」のエフェクトがサブ(50Hz)を {thd:.0}% 歪ませている(土台が倍音に化けて、低音の芯が細くなる)", b.name),
+                "fix": { "tool": "check_distortion", "args": { "track_id": b.id.to_string() },
+                         "hint": "distortion の low_cut を 80〜150 に(低域を歪ませずに通す)か、サブを別のトラックに分ける" },
+            }));
+        }
+    }
+
+    // ---- 曲全体 ----
     if let Some(mc) = &mix.master_clip {
         if mc.max_reduction_db >= 1.0 || mc.pre_clip_peak_db > 0.0 {
             out.push(json!({
@@ -266,27 +269,78 @@ pub fn findings(
             }));
         }
     }
-    if let Some((plr_min, (lo, hi))) = genre.and_then(genre_targets) {
-        let g = genre.unwrap_or_default();
+    if let Some(g) = genre {
+        let label = g.label;
+        let plr_min = g.plr_min_db;
         if mix.plr_db.is_finite() && mix.plr_db < plr_min {
             out.push(json!({
                 "severity": if mix.plr_db < plr_min - 2.0 { "warn" } else { "info" },
                 "kind": "genre_plr",
-                "message": format!("PLR が {:.1} dB({g} の目安は {plr_min:.0} 以上。下回ると潰しすぎで、正規化される配信では小さく聞こえる)", mix.plr_db),
+                "message": format!("PLR が {:.1} dB({label}の目安は {plr_min:.1} 以上。下回ると潰しすぎで、正規化される配信では小さく聞こえる)", mix.plr_db),
                 "fix": { "hint": "マスターのリミッタ・クリッパの量を減らす(input_db・drive を下げる)。check_distortion で潰れの元を探す" },
             }));
+        } else {
+            // 曲全体の PLR は足りていても、いちばん詰まった所・平均の大きさでは潰れていることがある
+            let psr = mix.psr_min_db.filter(|v| *v < g.psr_min_db);
+            let crest = Some(mix.crest_factor_db).filter(|v| *v > 0.0 && *v < g.crest_db.0);
+            let what = match (psr, crest) {
+                (Some(v), _) => Some(format!(
+                    "いちばん詰まった所の PSR が {v:.1} dB({label}の目安は {:.1} 以上)",
+                    g.psr_min_db
+                )),
+                (None, Some(v)) => Some(format!(
+                    "クレストが {v:.1} dB({label}の目安は {:.0} 以上)",
+                    g.crest_db.0
+                )),
+                _ => None,
+            };
+            if let Some(what) = what {
+                out.push(json!({
+                    "severity": "info",
+                    "kind": "genre_dynamics",
+                    "message": format!("{what}。山が平らで、強弱が聞こえにくい"),
+                    "fix": { "hint": "盛り上がる所のリミッタ・コンプの掛かりを浅くする。analyze_audio の short_term_lufs で詰まった所を探す" },
+                }));
+            }
         }
+        let (lo, hi) = g.low;
         let low = mix.band_energy.low;
         if low < lo || low > hi {
             out.push(json!({
                 "severity": "info",
                 "kind": "genre_low",
                 "message": format!(
-                    "250Hz 以下の割合が {:.2}({g} の目安は {lo:.2}〜{hi:.2}。{})",
+                    "250Hz 以下の割合が {:.2}({label}の目安は {lo:.2}〜{hi:.2}。{})",
                     low,
                     if low < lo { "低音が足りず軽い" } else { "低音が多くこもる・ほかが埋もれる" }
                 ),
                 "fix": { "hint": if low < lo { "キック・ベースを上げるか、ベースに倍音(saturation)を足す" } else { "ベース以外にハイパス、ベースとキックの重なりを sidechain で" } },
+            }));
+        }
+        let (lo, hi) = g.mid;
+        let mid = mix.band_energy.mid;
+        if mid < lo || mid > hi {
+            out.push(json!({
+                "severity": "info",
+                "kind": "genre_mid",
+                "message": format!(
+                    "250Hz〜4kHz の割合が {mid:.2}({label}の目安は {lo:.2}〜{hi:.2}。{})",
+                    if mid < lo { "メロディ・コード・ベースの倍音が奥に引っ込む" } else { "中域に固まって狭い" }
+                ),
+                "fix": { "hint": if mid < lo { "主役の音を上げるか、ベースに倍音を足す(saturation・multiband の upward)" } else { "中域の重なるパートの音域・定位をずらすか、EQ で譲る" } },
+            }));
+        }
+        let (lo, hi) = g.high;
+        let high = mix.band_energy.high;
+        if high < lo || high > hi {
+            out.push(json!({
+                "severity": "info",
+                "kind": "genre_high",
+                "message": format!(
+                    "4kHz より上の割合が {high:.2}({label}の目安は {lo:.2}〜{hi:.2}。{})",
+                    if high < lo { "こもって抜けない" } else { "シャリついて疲れる" }
+                ),
+                "fix": { "hint": if high < lo { "ハット・シンバルを上げるか、マスターの EQ で 8kHz から上を +1〜2dB" } else { "ハット・ノイズ・歪みの高域を EQ・lowpass で抑える" } },
             }));
         }
     }
@@ -317,8 +371,11 @@ pub fn findings(
             .map(|(_, d)| *d)
             .fold(f64::MIN, f64::max)
     };
-    let harsh = dev(2000, 5000);
-    if harsh > 4.0 {
+    // 歪ませるジャンルは、耳に痛い 3〜5kHz の突出を厳しめに見る
+    let ((harsh_lo, harsh_hi), harsh_max) =
+        genre.map_or(((2000, 5000), 4.0), |g| (g.harsh_hz, g.harsh_max_db));
+    let harsh = dev(harsh_lo, harsh_hi);
+    if harsh > harsh_max {
         // 高域の多いトラックを疑う
         let suspect = check
             .tracks
@@ -330,7 +387,7 @@ pub fn findings(
             "severity": "warn",
             "kind": "harsh",
             "track": suspect.map(|t| t.name.clone()),
-            "message": format!("2〜5kHz が全体の傾きより {harsh:.1}dB 出ている(耳に痛い・疲れる)"),
+            "message": format!("{}〜5kHz が全体の傾きより {harsh:.1}dB 出ている(耳に痛い・疲れる)", harsh_lo / 1000),
             "fix": match suspect {
                 Some(t) => json!({ "tool": "apply_commands", "args": { "commands": [
                     { "op": "add_effect", "track": t.id.to_string(), "effect": { "type": "builtin", "name": "resonance" } }
@@ -449,12 +506,130 @@ mod tests {
         assert_eq!(bar_beat(&p, 2.75), "2:2.5");
     }
 
+    /// 指摘の種類と重さだけを取り出す
+    fn kinds(v: &[Value]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|f| {
+                let get = |k: &str| f[k].as_str().unwrap_or_default().to_owned();
+                (get("kind"), get("severity"))
+            })
+            .collect()
+    }
+
+    /// 強く歪ませて潰したベースとドラムの曲(ピークは 0 dBFS の手前)
+    fn crushed() -> (Project, MixCheck) {
+        use glaux_core::{Clip, ClipId, Device, Effect, FxId, NoteId, Tick, TrackId};
+        let mut p = Project::new("t");
+        for (name, device, pitch, drive) in [
+            ("Drums", "drum", 36u8, 24.0),
+            ("Bass", "subtractive", 33, 30.0),
+        ] {
+            let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);
+            t.device = Some(Device::builtin(device));
+            let mut fx = Effect::builtin(FxId::new(), "clipper");
+            fx.params
+                .insert("drive_db".into(), ParamValue::Float(drive));
+            fx.params
+                .insert("mode".into(), ParamValue::Enum("hard".into()));
+            fx.params
+                .insert("ceiling_db".into(), ParamValue::Float(-9.0));
+            t.effects.push(fx);
+            let mut clip = Clip::new_midi(ClipId::new(), name, Tick(0), Tick(15_360));
+            clip.notes_mut().unwrap().extend((0..32u64).map(|i| {
+                serde_json::from_value::<glaux_core::Note>(json!({
+                    "id": NoteId::new(), "pos": i * 480, "dur": 440, "pitch": pitch, "vel": 120
+                }))
+                .unwrap()
+            }));
+            t.clips.push(clip);
+            p.tracks.push(t);
+        }
+        let check = glaux_engine::mixcheck::check_mix(
+            &p,
+            None,
+            &glaux_engine::SampleBank::default(),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        (p, check)
+    }
+
+    /// 同じ潰れた音でも、ジャズなら warn、ダブステップなら潰れを責めない。ジャンル無しは従来の指摘だけ
     #[test]
-    fn genre_names_are_forgiving() {
-        assert_eq!(genre_targets("House").map(|g| g.0), Some(7.0));
-        assert_eq!(genre_targets("J-POP").map(|g| g.0), Some(8.0));
-        assert_eq!(genre_targets(" drum and bass ").map(|g| g.0), Some(7.0));
-        assert_eq!(genre_targets("lo-fi").map(|g| g.0), Some(9.0));
-        assert!(genre_targets("polka").is_none());
+    fn crushed_sound_is_judged_by_the_genre() {
+        let (p, mut check) = crushed();
+        check.mix.plr_db = 5.5;
+        check.mix.psr_min_db = Some(5.0);
+        check.mix.crest_factor_db = 5.5;
+        for c in &mut check.tracks {
+            c.crest_db = 6.0;
+        }
+        let of = |g: Option<&str>| {
+            let g = g.map(|g| glaux_engine::genre::profile(g).unwrap());
+            kinds(&findings(&p, &check, None, None, g, None))
+        };
+        let has = |v: &[(String, String)], k: &str, s: &str| v.iter().any(|x| x.0 == k && x.1 == s);
+        for g in ["dubstep", "industrial", "metal"] {
+            let v = of(Some(g));
+            let about_dynamics = ["genre_plr", "genre_dynamics", "squashed_drums"];
+            assert!(
+                !v.iter().any(|x| about_dynamics.contains(&x.0.as_str())),
+                "{g}: {v:?}"
+            );
+        }
+        for g in ["jazz", "classical", "ambient"] {
+            let v = of(Some(g));
+            assert!(has(&v, "genre_plr", "warn"), "{g}: {v:?}");
+            assert!(has(&v, "squashed_drums", "info"), "{g}: {v:?}");
+        }
+        // ジャンル無し: ジャンルの指摘は出ず、打楽器の潰れは従来どおり
+        let v = of(None);
+        assert!(!v.iter().any(|x| x.0.starts_with("genre_")), "{v:?}");
+        assert!(has(&v, "squashed_drums", "info"), "{v:?}");
+        // PLR は足りても、いちばん詰まった所で潰れていれば言う
+        check.mix.plr_db = 13.0;
+        check.mix.crest_factor_db = 13.0;
+        let jazz = glaux_engine::genre::profile("jazz");
+        let v = kinds(&findings(&p, &check, None, None, jazz, None));
+        assert!(has(&v, "genre_dynamics", "info"), "{v:?}");
+        assert!(!v.iter().any(|x| x.0 == "genre_plr"), "{v:?}");
+    }
+
+    /// 歪ませるジャンルでは、代わりに張り付き・3〜5kHz の突出・サブの割れ・低域の位相を見る
+    #[test]
+    fn heavy_genres_watch_clipping_harshness_and_subs() {
+        let (p, mut check) = crushed();
+        check.tracks[1].max_consecutive_clips = 40;
+        check.tracks[1].low_share = 0.8;
+        check.mix.stereo.low_correlation = 0.5;
+        check.mix.band_energy = glaux_engine::analyze::BandEnergy {
+            low: 0.62,
+            mid: 0.34,
+            high: 0.04,
+        };
+        check.mix.tonal_balance.deviations = vec![(4000, 3.5)];
+        let bass = Some(&p.tracks[1]);
+        let of = |g: Option<&str>| {
+            let g = g.map(|g| glaux_engine::genre::profile(g).unwrap());
+            kinds(&findings(&p, &check, None, bass, g, Some(60.0)))
+        };
+        let has = |v: &[(String, String)], k: &str| v.iter().any(|x| x.0 == k && x.1 == "warn");
+        let v = of(Some("dubstep"));
+        for k in ["track_clipping", "harsh", "low_phase", "sub_distortion"] {
+            assert!(has(&v, k), "{k}: {v:?}");
+        }
+        // 厚い低域そのものは責めない。ポップスなら多すぎる
+        assert!(!v.iter().any(|x| x.0 == "genre_low"), "{v:?}");
+        assert!(of(Some("pop")).iter().any(|x| x.0 == "genre_low"));
+        // 従来の基準では、どれも出ない(3.5dB の出っ張りは 4dB まで許す)
+        let v = of(None);
+        for k in ["track_clipping", "harsh", "low_phase", "sub_distortion"] {
+            assert!(!v.iter().any(|x| x.0 == k), "{k}: {v:?}");
+        }
+        // メタルはサブの確かめをしない(低域を厚くするジャンルではない)が、張り付きは見る
+        let v = of(Some("metal"));
+        assert!(has(&v, "track_clipping") && !has(&v, "sub_distortion"));
     }
 }

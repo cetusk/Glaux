@@ -1,11 +1,13 @@
 //! 変調系・質感系のエフェクト(段階 3 で足したもの): clipper / bitcrush / tremolo(オートパン)/ phaser /
-//! flanger / trance_gate / auto_filter / volume_shaper / ring_mod。
+//! flanger / trance_gate / auto_filter / volume_shaper / ring_mod / disperser。
 //!
 //! テンポに合わせる LFO・型は、エンジンがブロックごとに渡す曲の位置(tick)から位相を出す
 //! (`ModFxState::set_clock`)。停止中は位置が進まないので止まったまま。
-//! 状態は固定長(flanger のディレイだけ起動時に確保)で、オーディオスレッドでは確保しない。
+//! 状態は固定長(flanger と auto_filter の comb の遅延、disperser の段の状態は、呼ぶ側が用意した置き場)で、
+//! オーディオスレッドでは確保しない。
 
 use crate::effects::{Smoothed, SvfCoeffs, SvfState};
+use crate::special_filter::{CombCoefs, CombState, FormantCoefs, FormantState};
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -15,6 +17,12 @@ const FL_LEN: usize = 4096;
 const FL_MASK: usize = FL_LEN - 1;
 /// flanger のディレイに要る長さ(左右を続けて並べる)
 pub(crate) const FL_BUF: usize = FL_LEN * 2;
+/// disperser のオールパスの段数の上限
+const DISP_STAGES: usize = 32;
+/// 段数を変えたときに 1 サンプルで動く量(1 段に 128 サンプル。2 のべき乗分の 1 なので整数にぴったり着く)
+const STAGE_STEP: f32 = 1.0 / 128.0;
+/// disperser の置き場の長さ(段ごとに [左の状態 2 つ, 右の状態 2 つ])
+pub(crate) const DISP_BUF: usize = DISP_STAGES * 4;
 /// つまみ(ミックス・深さ・カットオフ)をオートメーションで動かしたときの平滑化の係数
 /// (48kHz で約 5ms。ブロックごとの段差のジッパー音を消す)
 const SMOOTH_K: f32 = 1.0 / 240.0;
@@ -94,6 +102,10 @@ pub enum FilterMode {
     Low,
     High,
     Band,
+    /// 母音(カットオフの高さで A→E→I→O→U)
+    Formant,
+    /// コム(カットオフの高さとその整数倍が鳴る)
+    Comb,
 }
 
 /// リングモジュレーターの掛ける波(キャリア)
@@ -214,6 +226,51 @@ pub enum ModFxParams {
         dc: SvfCoeffs,
         sr: f32,
     },
+    Disperser {
+        /// 回す高さ(TPT の g = tan(πf/sr))と、効く幅(k = 1/Q)
+        g: f32,
+        k: f32,
+        /// 段数(1..=32 の整数)
+        stages: f32,
+        mix: f32,
+    },
+}
+
+impl ModFxParams {
+    /// 呼ぶ側が用意する置き場の長さ(0 = 要らない)
+    pub(crate) fn buf_use(&self) -> usize {
+        match self {
+            ModFxParams::Flanger { .. }
+            | ModFxParams::AutoFilter {
+                mode: FilterMode::Comb,
+                ..
+            } => FL_BUF,
+            ModFxParams::Disperser { .. } => DISP_BUF,
+            _ => 0,
+        }
+    }
+}
+
+/// phaser のオールパスの段と、auto_filter の母音・コムの係数と状態。同時には使わないので同じ場所に置く
+/// (状態は再生用に数百個持つので、種類が増えても大きくしない)
+#[derive(Clone, Copy, Debug)]
+enum Bank {
+    /// 2ch × 8 段の 1 つ前の入力と出力
+    Phaser {
+        x: [[f32; 8]; 2],
+        y: [[f32; 8]; 2],
+    },
+    Formant(FormantCoefs, [FormantState; 2]),
+    Comb(CombCoefs, [CombState; 2]),
+}
+
+impl Default for Bank {
+    fn default() -> Self {
+        Bank::Phaser {
+            x: [[0.0; 8]; 2],
+            y: [[0.0; 8]; 2],
+        }
+    }
 }
 
 /// 状態
@@ -227,9 +284,8 @@ pub struct ModFxState {
     // bitcrush のサンプルホールド
     held: [f32; 2],
     hold_count: u32,
-    // phaser のオールパスの状態(2ch × 8 段)と帰還
-    ap_x: [[f32; 8]; 2],
-    ap_y: [[f32; 8]; 2],
+    // phaser のオールパス(と auto_filter の母音・コム)の状態と、phaser の帰還
+    bank: Bank,
     ph_fb: [f32; 2],
     // flanger のディレイの次に書く位置(ディレイ本体は呼ぶ側が渡す)
     fl_idx: usize,
@@ -243,7 +299,9 @@ pub struct ModFxState {
     /// clipper の 2 倍オーバーサンプリング(左右)
     os: [crate::oversample::Halfband; 2],
     /// つまみの平滑化
-    sm: [Smoothed; 2],
+    sm: [Smoothed; 3],
+    /// disperser の今の段数(0 = まだ決めていない)
+    stages: f32,
     /// ring_mod のキャリアの位相(左右)
     carrier: [f32; 2],
 }
@@ -256,8 +314,7 @@ impl Default for ModFxState {
             phase: 0.0,
             held: [0.0; 2],
             hold_count: 0,
-            ap_x: [[0.0; 8]; 2],
-            ap_y: [[0.0; 8]; 2],
+            bank: Bank::default(),
             ph_fb: [0.0; 2],
             fl_idx: 0,
             gate: 1.0,
@@ -267,6 +324,7 @@ impl Default for ModFxState {
             env: 0.0,
             os: [crate::oversample::Halfband::default(); 2],
             sm: Default::default(),
+            stages: 0.0,
             carrier: [0.0; 2],
         }
     }
@@ -278,8 +336,7 @@ impl ModFxState {
         self.phase = 0.0;
         self.held = [0.0; 2];
         self.hold_count = 0;
-        self.ap_x = [[0.0; 8]; 2];
-        self.ap_y = [[0.0; 8]; 2];
+        self.bank = Bank::default();
         self.ph_fb = [0.0; 2];
         self.fl_idx = 0;
         self.gate = 1.0;
@@ -288,6 +345,7 @@ impl ModFxState {
         self.coef_count = 0;
         self.env = 0.0;
         self.sm = Default::default();
+        self.stages = 0.0;
         self.carrier = [0.0; 2];
     }
 
@@ -308,7 +366,7 @@ impl ModFxState {
         }
     }
 
-    /// `buf` は flanger のディレイ([`FL_BUF`]。足りなければ flanger は素通し)
+    /// `buf` は [`ModFxParams::buf_use`] の長さの置き場(足りなければ素通し)
     pub fn process(&mut self, p: &ModFxParams, buf: &mut [f32], l: f32, r: f32) -> (f32, f32) {
         let (mut l, mut r) = ([l], [r]);
         self.process_block(p, buf, &mut l, &mut r);
@@ -398,6 +456,9 @@ impl ModFxState {
                 mix,
                 sr,
             } => {
+                if !matches!(self.bank, Bank::Phaser { .. }) {
+                    self.bank = Bank::default();
+                }
                 self.run(l, r, |st, l, r| {
                     let mix = st.sm[0].next(mix, SMOOTH_K);
                     let ph = st.lfo_phase(&rate);
@@ -406,12 +467,15 @@ impl ModFxState {
                         (center * (depth * 2.0 * (TAU * ph).sin()).exp2()).clamp(40.0, sr * 0.45);
                     let t = (std::f32::consts::PI * fc / sr).tan();
                     let a = (t - 1.0) / (t + 1.0);
+                    let Bank::Phaser { x: ap_x, y: ap_y } = &mut st.bank else {
+                        return (l, r);
+                    };
                     let mut run = |ch: usize, x: f32| {
                         let mut s = x + st.ph_fb[ch] * feedback;
                         for k in 0..stages as usize {
-                            let y = a * s + st.ap_x[ch][k] - a * st.ap_y[ch][k];
-                            st.ap_x[ch][k] = s;
-                            st.ap_y[ch][k] = y;
+                            let y = a * s + ap_x[ch][k] - a * ap_y[ch][k];
+                            ap_x[ch][k] = s;
+                            ap_y[ch][k] = y;
                             s = y;
                         }
                         st.ph_fb[ch] = s;
@@ -480,6 +544,62 @@ impl ModFxState {
                 shape,
                 env_amount,
                 sr,
+            } if matches!(mode, FilterMode::Formant | FilterMode::Comb) => {
+                let lines = if mode == FilterMode::Comb {
+                    let Some(b) = buf.get_mut(..FL_BUF) else {
+                        return;
+                    };
+                    b.split_at_mut(FL_LEN)
+                } else {
+                    Default::default()
+                };
+                let (line_l, line_r): (&mut [f32], &mut [f32]) = lines;
+                self.run(l, r, |st, l, r| {
+                    let cutoff = st.sm[0].next(cutoff, SMOOTH_K);
+                    let ph = st.lfo_phase(&rate);
+                    // 音量に追従(速く上がってゆっくり下がる)
+                    let lvl = l.abs().max(r.abs());
+                    let k = if lvl > st.env { 0.01 } else { 0.0005 };
+                    st.env += (lvl - st.env) * k;
+                    let ready = match st.bank {
+                        Bank::Formant(..) => mode == FilterMode::Formant,
+                        Bank::Comb(..) => mode == FilterMode::Comb,
+                        Bank::Phaser { .. } => false,
+                    };
+                    if st.coef_count == 0 || !ready {
+                        let oct = depth * shape.at(ph) + env_amount * st.env.min(1.0) * 2.0;
+                        let fc = (cutoff * oct.exp2()).clamp(30.0, sr * 0.45);
+                        if mode == FilterMode::Formant {
+                            let new = FormantCoefs::new(fc, resonance, sr);
+                            match &mut st.bank {
+                                Bank::Formant(c, _) => *c = new,
+                                s => *s = Bank::Formant(new, Default::default()),
+                            }
+                        } else {
+                            let new = CombCoefs::new(fc, resonance, sr, FL_LEN);
+                            match &mut st.bank {
+                                Bank::Comb(c, _) => *c = new,
+                                s => *s = Bank::Comb(new, Default::default()),
+                            }
+                        }
+                    }
+                    st.coef_count = (st.coef_count + 1) % 16;
+                    match &mut st.bank {
+                        Bank::Formant(c, s) => (s[0].tick(c, l), s[1].tick(c, r)),
+                        Bank::Comb(c, s) => (s[0].tick(c, line_l, l), s[1].tick(c, line_r, r)),
+                        Bank::Phaser { .. } => (l, r),
+                    }
+                })
+            }
+            ModFxParams::AutoFilter {
+                mode,
+                cutoff,
+                resonance,
+                rate,
+                depth,
+                shape,
+                env_amount,
+                sr,
             } => {
                 self.run(l, r, |st, l, r| {
                     let cutoff = st.sm[0].next(cutoff, SMOOTH_K);
@@ -493,9 +613,10 @@ impl ModFxState {
                         let fc = (cutoff * oct.exp2()).clamp(30.0, sr * 0.45);
                         let q = 0.5 + resonance * 9.5;
                         st.coeffs = Some(match mode {
-                            FilterMode::Low => SvfCoeffs::low_pass_q(sr, fc, q),
                             FilterMode::High => SvfCoeffs::high_pass_q(sr, fc, q),
                             FilterMode::Band => SvfCoeffs::band_pass_q(sr, fc, q),
+                            // 母音・コムは上の枝で処理する
+                            _ => SvfCoeffs::low_pass_q(sr, fc, q),
                         });
                     }
                     st.coef_count = (st.coef_count + 1) % 16;
@@ -561,6 +682,53 @@ impl ModFxState {
                 }
                 (out[0], out[1])
             }),
+            ModFxParams::Disperser { g, k, stages, mix } => {
+                let Some(buf) = buf.get_mut(..DISP_BUF) else {
+                    return;
+                };
+                self.run(l, r, |st, l, r| {
+                    let g = st.sm[0].next(g, SMOOTH_K);
+                    let k = st.sm[1].next(k, SMOOTH_K);
+                    let mix = st.sm[2].next(mix, SMOOTH_K);
+                    // 段数を変えたときは、1 段ずつなめらかに足し引きする(途中の段は混ぜる)。
+                    // 1 段ごとに位相が 1 周近く回るので、速すぎると高い音に聞こえる
+                    st.stages = if st.stages == 0.0 {
+                        stages
+                    } else {
+                        st.stages + (stages - st.stages).clamp(-STAGE_STEP, STAGE_STEP)
+                    };
+                    let n = st.stages;
+                    let full = n as usize;
+                    let part = n - full as f32;
+                    let a1 = 1.0 / (1.0 + g * (g + k));
+                    let mut x = [l, r];
+                    for (i, s) in buf.chunks_exact_mut(4).enumerate() {
+                        if i > full || (i == full && part == 0.0) {
+                            // 使わない段は、次に使うときのために空にしておく
+                            if s.iter().any(|v| *v != 0.0) {
+                                s.fill(0.0);
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut y = [0.0f32; 2];
+                        for ch in 0..2 {
+                            let (ic1, ic2) = (s[ch], s[ch + 2]);
+                            let v1 = a1 * (ic1 + g * (x[ch] - ic2));
+                            let v2 = ic2 + g * v1;
+                            s[ch] = 2.0 * v1 - ic1;
+                            s[ch + 2] = 2.0 * v2 - ic2;
+                            y[ch] = x[ch] - 2.0 * k * v1;
+                        }
+                        if i < full {
+                            x = y;
+                        } else {
+                            x = [x[0] + (y[0] - x[0]) * part, x[1] + (y[1] - x[1]) * part];
+                        }
+                    }
+                    (l + (x[0] - l) * mix, r + (x[1] - r) * mix)
+                })
+            }
         }
     }
 }
@@ -825,7 +993,7 @@ pub static TRANCE_GATE_SPECS: &[ParamSpec] = &[
 ];
 
 pub static AUTO_FILTER_SPECS: &[ParamSpec] = &[
-    e("mode", "種類", &["lowpass", "highpass", "bandpass"], "lowpass", "lowpass は高域を削って暗く、highpass は低域を削って軽く(ビルドの定番)、bandpass はワウのように。"),
+    e("mode", "種類", &["lowpass", "highpass", "bandpass", "formant", "comb"], "lowpass", "lowpass は高域を削って暗く、highpass は低域を削って軽く(ビルドの定番)、bandpass はワウのように。formant は母音の 3 つの山で、cutoff の高さで あ(200Hz)→え→い(1130)→お→う(6400)とつながり、揺らすとしゃべる。comb は cutoff の高さとその整数倍が鳴る金属・弦の共鳴(resonance で余韻)。"),
     f("cutoff", "カットオフ", Some("Hz"), 30.0, 16000.0, 1000.0, "中心の周波数。"),
     f("resonance", "レゾナンス", None, 0.0, 0.9, 0.3, "カットオフ付近の強調。上げるとピュンと鳴る。"),
     e("sync", "同期", SYNC_CHOICES, "1/4", SYNC_DESC),
@@ -851,6 +1019,13 @@ pub static RING_MOD_SPECS: &[ParamSpec] = &[
     f("mix", "ミックス", None, 0.0, 1.0, 0.5, "原音と混ぜる割合。1 で元の音程が消えて金属音だけに、0.2〜0.5 で音程を残したざらつき。"),
 ];
 
+pub static DISPERSER_SPECS: &[ParamSpec] = &[
+    fs("freq_hz", "中心", Some("Hz"), 50.0, 4000.0, 200.0, 0.4, "遅れがいちばん大きい高さ。80〜200 でキック・ベースの頭が「ビュン」と伸び、500〜2000 でスネア・リードに水滴のようなしずく感。"),
+    fs("pinch", "集中", None, 0.3, 4.0, 1.0, 0.5, "効く幅の狭さ。0.5 前後で広くなめらかに、2 以上でその高さだけが鋭く「ピュン」と鳴る。"),
+    f("amount", "段数", None, 1.0, 32.0, 16.0, "オールパスを何段重ねるか(整数)。多いほど高さごとの遅れが開く。4〜8 で打点が少し太く、16 でゴムのような弾力、32 ではっきりしたレーザー。"),
+    f("mix", "ミックス", None, 0.0, 1.0, 1.0, "原音と混ぜる割合。1 で音量のバランスを変えずに時間だけずらす。途中の値は原音と打ち消し合い、フェイザーのような溝ができる。"),
+];
+
 pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
     Some(match name {
         "clipper" => CLIPPER_SPECS,
@@ -862,6 +1037,7 @@ pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
         "auto_filter" => AUTO_FILTER_SPECS,
         "volume_shaper" => VOLUME_SHAPER_SPECS,
         "ring_mod" => RING_MOD_SPECS,
+        "disperser" => DISPERSER_SPECS,
         _ => return None,
     })
 }
@@ -883,7 +1059,13 @@ pub fn catalog() -> Vec<crate::params::InstrumentInfo> {
         info("auto_filter", "動くフィルター。LFO(テンポ同期)か入ってくる音量でカットオフを動かす。ビルドのハイパス、オートワウ、うねるベース。"),
         info("volume_shaper", "音量シェイパー。周期の頭で沈めて戻す(キックに合わせたポンピングをサイドチェイン無しで)。ベース・パッド・コードに。"),
         info("ring_mod", "リングモジュレーター。発振器を掛け合わせ、元の音の倍音から上下に外れた成分を作る(FM より不協和な金属・ロボット・機械の音)。打撃・ノイズ・ベースをインダストリアルに。後ろに resonator や distortion を足すと重くなる。"),
+        info("disperser", "ディスパーサー。オールパスを何段も重ね、高さごとに時間をずらす(音量のバランスはそのまま)。キック・スネアの頭が「ビュン」と弾け、ベースにゴムのような粘りが出る(リディム・ニューロの定番)。"),
     ]
+}
+
+/// disperser の高さ(Hz)→ TPT の係数
+fn disperser_g(hz: f32, sr: f32) -> f32 {
+    (std::f32::consts::PI * hz.clamp(50.0, 4000.0).min(sr * 0.45) / sr).tan()
 }
 
 /// つまみの値から焼き込む
@@ -953,6 +1135,8 @@ pub fn bake(name: &str, map: &ParamMap, sr: f32) -> Option<ModFxParams> {
         "auto_filter" => ModFxParams::AutoFilter {
             mode: match choice(map, s, "mode") {
                 "highpass" => FilterMode::High,
+                "formant" => FilterMode::Formant,
+                "comb" => FilterMode::Comb,
                 "bandpass" => FilterMode::Band,
                 _ => FilterMode::Low,
             },
@@ -989,6 +1173,12 @@ pub fn bake(name: &str, map: &ParamMap, sr: f32) -> Option<ModFxParams> {
             dc: SvfCoeffs::high_pass(sr, 12.0),
             sr,
         },
+        "disperser" => ModFxParams::Disperser {
+            g: disperser_g(get(map, s, "freq_hz"), sr),
+            k: 1.0 / get(map, s, "pinch").clamp(0.3, 4.0),
+            stages: get(map, s, "amount").clamp(1.0, 32.0).round(),
+            mix: get(map, s, "mix").clamp(0.0, 1.0),
+        },
         _ => return None,
     })
 }
@@ -1006,6 +1196,7 @@ impl ModFxParams {
             ModFxParams::AutoFilter { .. } => 6,
             ModFxParams::VolumeShaper { .. } => 7,
             ModFxParams::RingMod { .. } => 8,
+            ModFxParams::Disperser { .. } => 9,
         }
     }
 
@@ -1107,6 +1298,13 @@ impl ModFxParams {
                 "stereo_offset" => *offset = v.clamp(0.0, 100.0),
                 "lfo_rate" => *lfo_inc = v.clamp(0.0, 20.0) / sr,
                 "lfo_depth" => *lfo_depth = v.clamp(0.0, 1.0),
+                "mix" => *mix = v.clamp(0.0, 1.0),
+                _ => return false,
+            },
+            ModFxParams::Disperser { g, k, stages, mix } => match name {
+                "freq_hz" => *g = disperser_g(v, sr),
+                "pinch" => *k = 1.0 / v.clamp(0.3, 4.0),
+                "amount" => *stages = v.clamp(1.0, 32.0).round(),
                 "mix" => *mix = v.clamp(0.0, 1.0),
                 _ => return false,
             },
@@ -1329,6 +1527,133 @@ mod tests {
         ]);
         let out = left(run(&sway, 57_600, 120.0, sine(1000.0)));
         assert!(level(&out, 1180.0) < 0.25, "{}", level(&out, 1180.0));
+    }
+
+    fn disperser(pairs: &[(&str, f64)]) -> ModFxParams {
+        let m: ParamMap = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), ParamValue::Float(*v)))
+            .collect();
+        bake("disperser", &m, SR).unwrap()
+    }
+
+    /// インパルス応答の、周波数 `f` での大きさと群遅延(サンプル)
+    fn response(ir: &[f32], f: f32) -> (f64, f64) {
+        let w = std::f64::consts::TAU * f as f64 / SR as f64;
+        let (mut re, mut im, mut nre, mut nim) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (n, v) in ir.iter().enumerate() {
+            let (s, c) = (w * n as f64).sin_cos();
+            re += *v as f64 * c;
+            im -= *v as f64 * s;
+            nre += n as f64 * *v as f64 * c;
+            nim -= n as f64 * *v as f64 * s;
+        }
+        let mag2 = re * re + im * im;
+        (mag2.sqrt(), (nre * re + nim * im) / mag2)
+    }
+
+    /// 音量のバランスは変えずに、中心の高さだけ遅らせる。段数・集中を上げると遅れが増える
+    #[test]
+    fn disperser_delays_the_center_without_changing_levels() {
+        let ir = |pairs: &[(&str, f64)]| -> Vec<f32> {
+            run(&disperser(pairs), 96_000, 120.0, |i| {
+                if i == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .iter()
+            .map(|s| s.0)
+            .collect()
+        };
+        let at = |x: &[f32], f: f32| response(x, f);
+        let base = ir(&[("freq_hz", 400.0), ("pinch", 1.0), ("amount", 16.0)]);
+        for f in [60.0, 200.0, 400.0, 900.0, 3000.0, 12_000.0] {
+            let (mag, _) = at(&base, f);
+            assert!((20.0 * mag.log10()).abs() < 0.1, "{f}Hz: {mag}");
+        }
+        // 2 次のオールパス 1 段の中心の遅れは 4Q/ω。16 段で約 25ms
+        let ms = |x: &[f32], f: f32| at(x, f).1 / SR as f64 * 1000.0;
+        let center = ms(&base, 400.0);
+        assert!((center - 25.5).abs() < 1.0, "{center} ms");
+        assert!(ms(&base, 4000.0) < 1.0 && ms(&base, 60.0) < center * 0.6);
+        let deep = ir(&[("freq_hz", 400.0), ("pinch", 2.0), ("amount", 32.0)]);
+        assert!((ms(&deep, 400.0) / center - 4.0).abs() < 0.2);
+        let one = ir(&[("freq_hz", 400.0), ("pinch", 1.0), ("amount", 1.0)]);
+        assert!((ms(&one, 400.0) * 16.0 / center - 1.0).abs() < 0.05);
+        // mix 0 は原音のまま
+        let dry = ir(&[("mix", 0.0)]);
+        assert!(dry[0] == 1.0 && dry[1..].iter().all(|v| *v == 0.0));
+        // 半端な段数は整数にそろえる(段の途中で止まると大きさが平らでなくなる)
+        assert_eq!(disperser(&[("amount", 7.6)]), disperser(&[("amount", 8.0)]));
+    }
+
+    /// 段数・高さを鳴っている途中で大きく変えても、プチッと跳ねない。置き場が無ければ素通し
+    #[test]
+    fn disperser_changes_smoothly_and_passes_through_without_a_buffer() {
+        let sets = [
+            disperser(&[("amount", 32.0), ("freq_hz", 100.0)]),
+            disperser(&[("amount", 2.0), ("freq_hz", 100.0)]),
+            disperser(&[("amount", 32.0), ("freq_hz", 1500.0), ("pinch", 4.0)]),
+        ];
+        let mut st = ModFxState::default();
+        let mut buf = vec![0.0; DISP_BUF];
+        let mut last = 0.0f32;
+        let mut jump = 0.0f32;
+        for i in 0..60_000 {
+            let x = (i as f32 * 220.0 * TAU / SR).sin() * 0.5;
+            let (l, r) = st.process(&sets[(i / 5000) % 3], &mut buf, x, x);
+            assert!(l == r && l.abs() < 2.0);
+            jump = jump.max((l - last).abs());
+            last = l;
+        }
+        // 220Hz・0.5 の正弦の、1 サンプルの動きの最大は 0.0144
+        assert!(jump < 0.05, "{jump}");
+        assert_eq!(st.process(&sets[0], &mut [], 0.3, -0.2), (0.3, -0.2));
+        // 段を減らした後は、使わない段が空になっている
+        for _ in 0..48_000 {
+            st.process(&sets[1], &mut buf, 0.1, 0.1);
+        }
+        assert!(buf[2 * 4..].iter().all(|v| *v == 0.0));
+    }
+
+    /// auto_filter の母音・コム: 母音はカットオフの高さで山が動き、コムはその高さと整数倍が残る
+    #[test]
+    fn auto_filter_speaks_and_combs() {
+        let noise = |i: usize| {
+            let x = (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+            let x = (x ^ (x >> 15)).wrapping_mul(0x85eb_ca6b);
+            ((x ^ (x >> 13)) as f32 / u32::MAX as f32 - 0.5) * 0.5
+        };
+        let make = |mode: &str, cutoff: f64| {
+            let m = map(&[
+                ("mode", ParamValue::Enum(mode.into())),
+                ("cutoff", ParamValue::Float(cutoff)),
+                ("resonance", ParamValue::Float(0.9)),
+                ("depth", ParamValue::Float(0.0)),
+            ]);
+            bake("auto_filter", &m, SR).unwrap()
+        };
+        let band = |p: &ModFxParams, f: f32| {
+            let out: Vec<f32> = run(p, 96_000, 120.0, noise).iter().map(|s| s.0).collect();
+            (-6..=6)
+                .map(|k| response(&out[9600..], f + k as f32 * 3.0).0.powi(2))
+                .sum::<f64>()
+        };
+        let (a, i) = (make("formant", 200.0), make("formant", 1131.0));
+        assert!(band(&a, 1080.0) > 5.0 * band(&a, 1870.0));
+        assert!(band(&i, 1870.0) > 5.0 * band(&i, 1080.0));
+        let c = make("comb", 500.0);
+        for k in [1.0, 2.0, 3.0] {
+            assert!(band(&c, 500.0 * k) > 10.0 * band(&c, 500.0 * (k + 0.5)));
+        }
+        // コムの置き場が無ければ素通し。使う長さは種類で決まる
+        assert_eq!(
+            ModFxState::default().process(&c, &mut [], 0.3, 0.1),
+            (0.3, 0.1)
+        );
+        assert_eq!((a.buf_use(), c.buf_use()), (0, FL_BUF));
     }
 
     #[test]

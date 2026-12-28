@@ -3,6 +3,8 @@
 //! PolyBLEP オシレータ(saw / square はエイリアシング低減済み、triangle は帯域制限した矩形の積分)
 //! → SVF(TPT 型)フィルタ → ADSR。フィルタエンベロープでアタック時に
 //! カットオフが開く、いわゆる「アナログシンセの基本形」。
+//! 2 本目のオシレータ(ずらした音程・ハードシンク)、矩形波のパルス幅(変調も)、音程のエンベロープ、
+//! ゲーム機の金属的な雑音(lfsr)を足せる。どれも既定では使わず、計算も飛ばす(従来と同じ音・同じ速さ)。
 //! 左右の広がり・揺らぎ・フィルタの種類・LFO などの共通部品は [`crate::tone`]。
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +35,8 @@ pub enum NoiseColor {
     Pink,
     /// さらに低い方に寄る(-6dB/オクターブ。風・ゴー)
     Brown,
+    /// ゲーム機の音源の、短い周期で繰り返すシフトレジスタの雑音(弾いた高さで鳴る金属的なビー・ジー)
+    Lfsr,
 }
 
 impl NoiseColor {
@@ -40,6 +44,7 @@ impl NoiseColor {
         match s {
             "pink" => NoiseColor::Pink,
             "brown" => NoiseColor::Brown,
+            "lfsr" => NoiseColor::Lfsr,
             _ => NoiseColor::White,
         }
     }
@@ -77,9 +82,38 @@ pub struct SubtractiveParams {
     pub crackle: f32,
     /// リニアゲイン(dB から変換済み)
     pub gain: f32,
+    /// 矩形波のパルス幅 0.05..=0.95(0.5 で対称 = 従来)。2 本目のオシレータの矩形波にも効く
+    pub pulse_width: f32,
+    /// 2 本目のオシレータの量 0..=1(0 = 使わない)
+    pub osc2_level: f32,
+    pub osc2_waveform: Waveform,
+    /// 2 本目の音程のずれ(半音)と、細かいずれ(セント)
+    pub osc2_semi: f32,
+    pub osc2_detune: f32,
+    /// 元の波形の周期ごとに 2 本目の位相を頭に戻す(ハードシンク)
+    pub osc2_sync: bool,
     /// 広がり・揺らぎ・フィルタの種類・LFO など(既定値は従来と同じ音)
     pub tone: crate::tone::ToneParams,
 }
+
+impl SubtractiveParams {
+    /// 2 本目のオシレータの高さの、元の波形に対する比
+    fn osc2_ratio(&self) -> f32 {
+        ((self.osc2_semi + self.osc2_detune * 0.01) / 12.0).exp2()
+    }
+
+    /// 2 本目のオシレータかパルス幅を使っているか(使っていなければ従来の計算のまま)
+    fn is_extended(&self) -> bool {
+        self.osc2_level > 0.0
+            || (self.waveform == Waveform::Square
+                && (self.pulse_width != 0.5 || self.tone.mods.iter().any(|m| m.depth[PW] != 0.0)))
+    }
+}
+
+/// モジュレーターの行き先([`crate::tone::MOD_DEST_NAMES`])のパルス幅の番号
+const PW: usize = crate::tone::MOD_DESTS - 1;
+/// パルス幅の範囲(これより細いと音が消える)
+const PW_RANGE: (f32, f32) = (0.05, 0.95);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EnvStage {
@@ -134,7 +168,7 @@ impl ArtMod {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct SubtractiveVoice {
     freq: f32,
     amp: f32,
@@ -155,6 +189,14 @@ pub struct SubtractiveVoice {
     click: f32,
     /// triangle の積分の値(声部ごと)
     tri: [f32; MAX_UNISON],
+    /// 2 本目のオシレータの位相と、triangle の積分の値(シンク中は、角の補正の次のサンプルへの持ち越し)
+    phases2: [f32; MAX_UNISON],
+    aux2: [f32; MAX_UNISON],
+    /// パルス幅(制御レートで求めた値の間をなめらかにつなぐ)
+    pw: crate::tone::Ramp,
+    /// lfsr の雑音: シフトレジスタと、今の段の中の位置 0..1
+    lfsr: u16,
+    lfsr_pos: f32,
     // ADSR
     stage: EnvStage,
     env: f32,
@@ -210,7 +252,184 @@ fn poly_blep<const N: usize>(t: &[f32; N], dt: &[f32; N]) -> [f32; N] {
     out
 }
 
+/// 位相 `ph` の矩形波(幅 `pw`。角の折り返しを抑え、幅で変わる直流のずれを引いたもの)
+#[inline(always)]
+fn pulse<const N: usize>(ph: &[f32; N], dt: &[f32; N], pw: f32) -> [f32; N] {
+    // 下がる角からの位相
+    let mut fall = [0.0f32; N];
+    for i in 0..N {
+        fall[i] = if ph[i] + (1.0 - pw) >= 1.0 {
+            ph[i] - pw
+        } else {
+            ph[i] + (1.0 - pw)
+        };
+    }
+    let (a, b) = (poly_blep(ph, dt), poly_blep(&fall, dt));
+    let dc = 2.0 * pw - 1.0;
+    let mut out = [0.0f32; N];
+    for i in 0..N {
+        let raw = if ph[i] < pw { 1.0 } else { -1.0 };
+        out[i] = raw + a[i] - b[i] - dc;
+    }
+    out
+}
+
+/// 位相 1 周ぶん進める(`dt` は 1 未満)
+#[inline(always)]
+fn advance<const N: usize>(ph: &mut [f32; N], dt: &[f32; N]) {
+    for i in 0..N {
+        let next = ph[i] + dt[i];
+        ph[i] = next - if next >= 1.0 { 1.0 } else { 0.0 };
+    }
+}
+
+/// 2 本目のオシレータの、シンクしないときの 1 サンプル(声部ごと)。`tri` は triangle の積分の値
+#[inline(always)]
+fn free_osc<const N: usize>(
+    wave: Waveform,
+    ph: &mut [f32; N],
+    dt: &[f32; N],
+    pw: f32,
+    tri: &mut [f32; N],
+) -> [f32; N] {
+    let mut s = [0.0f32; N];
+    match wave {
+        Waveform::Saw => {
+            let b = poly_blep(ph, dt);
+            for i in 0..N {
+                s[i] = 2.0 * ph[i] - 1.0 - b[i];
+            }
+        }
+        Waveform::Sine => {
+            for i in 0..N {
+                s[i] = crate::sine::sin(ph[i] * std::f32::consts::TAU);
+            }
+        }
+        Waveform::Square => s = pulse(ph, dt, pw),
+        Waveform::Triangle => {
+            let sq = pulse(ph, dt, 0.5);
+            for i in 0..N {
+                let naive = 4.0 * (ph[i] - 0.5).abs() - 1.0;
+                tri[i] = tri[i] * 0.999 + naive * 0.001 - 4.0 * dt[i] * sq[i];
+                s[i] = tri[i];
+            }
+        }
+    }
+    advance(ph, dt);
+    s
+}
+
+/// ハードシンクするオシレータ 1 本の 1 サンプル。波形の段差(自分の周期の角と、元の波形の周期での巻き戻し)を
+/// 1 つずつ見つけて、前後 1 サンプルずつの帯域制限の補正を掛ける。`carry` は次のサンプルへの補正の持ち越し
+struct Synced {
+    wave: Waveform,
+    pw: f32,
+    out: f32,
+    carry: f32,
+}
+
+impl Synced {
+    /// 補正なしの波形の値
+    #[inline]
+    fn naive(&self, ph: f32) -> f32 {
+        match self.wave {
+            Waveform::Saw => 2.0 * ph - 1.0,
+            Waveform::Square => (if ph < self.pw { 1.0 } else { -1.0 }) - (2.0 * self.pw - 1.0),
+            Waveform::Triangle => 4.0 * (ph - 0.5).abs() - 1.0,
+            Waveform::Sine => crate::sine::sin(ph * std::f32::consts::TAU),
+        }
+    }
+
+    /// 今のサンプルから `t`(0..=1)サンプル後に高さ `jump` の段差がある
+    #[inline]
+    fn step(&mut self, jump: f32, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        self.out += jump * (1.0 - t) * (1.0 - t) * 0.5;
+        self.carry -= jump * t * t * 0.5;
+    }
+
+    /// 位相 `ph` を時刻 `t0` から `span` サンプルぶん進める(途中の自分の角を拾う)
+    #[inline]
+    fn run(&mut self, ph: f32, dt: f32, t0: f32, span: f32) -> f32 {
+        let end = ph + dt * span;
+        let square = self.wave == Waveform::Square;
+        if square && ph < self.pw && end >= self.pw {
+            self.step(-2.0, t0 + (self.pw - ph) / dt);
+        }
+        if end < 1.0 {
+            return end;
+        }
+        match self.wave {
+            Waveform::Saw => self.step(-2.0, t0 + (1.0 - ph) / dt),
+            Waveform::Square => self.step(2.0, t0 + (1.0 - ph) / dt),
+            _ => {}
+        }
+        let end = end - 1.0;
+        if square && end >= self.pw {
+            self.step(-2.0, t0 + (1.0 - ph + self.pw) / dt);
+        }
+        end
+    }
+}
+
+/// シンクする 2 本目の 1 サンプル。`master`・`mdt` は元の波形の位相(進める前)と進み
+#[inline]
+fn synced_osc(
+    (wave, pw): (Waveform, f32),
+    (master, mdt): (f32, f32),
+    ph: &mut f32,
+    dt: f32,
+    carry: &mut f32,
+) -> f32 {
+    let mut o = Synced {
+        wave,
+        pw,
+        out: *carry,
+        carry: 0.0,
+    };
+    o.out += o.naive(*ph);
+    if master + mdt >= 1.0 {
+        let t = ((1.0 - master) / mdt).clamp(0.0, 1.0);
+        let end = o.run(*ph, dt, 0.0, t);
+        let jump = o.naive(0.0) - o.naive(end);
+        o.step(jump, t);
+        *ph = o.run(0.0, dt, t, 1.0 - t);
+    } else {
+        *ph = o.run(*ph, dt, 0.0, 1.0);
+    }
+    *carry = o.carry;
+    o.out
+}
+
+/// lfsr の雑音の、1 周の段の数(この周期で繰り返すので、弾いた高さの金属的な音程が付く)
+const LFSR_PERIOD: f32 = 93.0;
+/// 1 サンプルに進む段の数の上限(高い音で計算が増えすぎないように)
+const LFSR_MAX_STEPS: f32 = 4.0;
+/// 1 周のうち上がっている段の数・その平均(引いて直流をなくす)・音量を白色雑音にそろえる倍率
+const LFSR_ONES: f32 = 16.0;
+const LFSR_MEAN: f32 = LFSR_ONES * 2.0 / LFSR_PERIOD - 1.0;
+const LFSR_GAIN: f32 = 0.7;
+
 impl SubtractiveVoice {
+    /// 短い周期のシフトレジスタの雑音(ファミコンの短周期モード)。`base` の高さで 1 周する。
+    /// 1 サンプルの間に変わった値は、長さで重み付けした平均にする(折り返しを抑える)
+    fn lfsr_noise(&mut self, base: f32) -> f32 {
+        let inc = (base * LFSR_PERIOD / self.sample_rate).clamp(1e-4, LFSR_MAX_STEPS);
+        let level = |reg: u16| if reg & 1 == 1 { 1.0f32 } else { -1.0 };
+        let (mut left, mut acc) = (inc, 0.0f32);
+        while self.lfsr_pos + left >= 1.0 {
+            let part = 1.0 - self.lfsr_pos;
+            acc += level(self.lfsr) * part;
+            left -= part;
+            self.lfsr_pos = 0.0;
+            let bit = (self.lfsr ^ (self.lfsr >> 6)) & 1;
+            self.lfsr = (self.lfsr >> 1) | (bit << 14);
+        }
+        acc += level(self.lfsr) * left;
+        self.lfsr_pos += left;
+        (acc / inc - LFSR_MEAN) * LFSR_GAIN
+    }
+
     /// −1〜1 の白色雑音(xorshift32)
     fn white(&mut self) -> f32 {
         let mut x = self.rng;
@@ -253,6 +472,22 @@ impl SubtractiveVoice {
         for (t, ph) in tri.iter_mut().zip(&phases) {
             *t = 4.0 * (ph - 0.5).abs() - 1.0;
         }
+        // 2 本目: シンクするなら元の波形と同じ頭から、しないなら 1/4 周ずらす(重なりすぎも打ち消しもしない)
+        let mut phases2 = [0.0f32; MAX_UNISON];
+        let mut aux2 = [0.0f32; MAX_UNISON];
+        if p.osc2_level > 0.0 {
+            let ratio = p.osc2_ratio();
+            for i in 0..MAX_UNISON {
+                phases2[i] = if p.osc2_sync {
+                    (phases[i] * ratio).fract()
+                } else {
+                    (phases[i] + 0.25).fract()
+                };
+                if p.osc2_waveform == Waveform::Triangle && !p.osc2_sync {
+                    aux2[i] = 4.0 * (phases2[i] - 0.5).abs() - 1.0;
+                }
+            }
+        }
         SubtractiveVoice {
             freq,
             amp: vel * art.amp_mul,
@@ -265,6 +500,11 @@ impl SubtractiveVoice {
             brown: 0.0,
             click: 0.0,
             tri,
+            phases2,
+            aux2,
+            pw: crate::tone::Ramp::new(p.pulse_width),
+            lfsr: 1,
+            lfsr_pos: 0.0,
             stage: EnvStage::Attack,
             env: 0.0,
             vel,
@@ -297,6 +537,7 @@ impl SubtractiveVoice {
     pub fn skip_attack(&mut self, p: &SubtractiveParams) {
         self.env = (p.sustain * self.art.sustain_mul).clamp(0.35, 1.0);
         self.stage = EnvStage::Decay;
+        self.tone.skip_pitch_env();
     }
 
     pub fn finished(&self) -> bool {
@@ -326,19 +567,24 @@ impl SubtractiveVoice {
         // 波形と声部数の見分けは 1 回だけ。声部は 1・4・8 本ずつまとめて計算する(余った分は捨てる)
         let n = (p.unison as usize).clamp(1, MAX_UNISON);
         macro_rules! by_lanes {
-            ($wave:expr) => {
+            ($wave:expr, $ext:expr) => {
                 match n {
-                    1 => self.render::<{ $wave }, 1>(p, mid, side, stop),
-                    2..=4 => self.render::<{ $wave }, 4>(p, mid, side, stop),
-                    _ => self.render::<{ $wave }, 8>(p, mid, side, stop),
+                    1 => self.render::<{ $wave }, 1, { $ext }>(p, mid, side, stop),
+                    2..=4 => self.render::<{ $wave }, 4, { $ext }>(p, mid, side, stop),
+                    _ => self.render::<{ $wave }, 8, { $ext }>(p, mid, side, stop),
                 }
             };
         }
-        match p.waveform {
-            Waveform::Saw => by_lanes!(SAW),
-            Waveform::Square => by_lanes!(SQUARE),
-            Waveform::Triangle => by_lanes!(TRIANGLE),
-            Waveform::Sine => by_lanes!(SINE),
+        // 2 本目のオシレータ・パルス幅を使う音だけ別のループにする(使わない音の計算は従来のまま)
+        match (p.waveform, p.is_extended()) {
+            (Waveform::Saw, false) => by_lanes!(SAW, false),
+            (Waveform::Square, false) => by_lanes!(SQUARE, false),
+            (Waveform::Triangle, false) => by_lanes!(TRIANGLE, false),
+            (Waveform::Sine, false) => by_lanes!(SINE, false),
+            (Waveform::Saw, true) => by_lanes!(SAW, true),
+            (Waveform::Square, true) => by_lanes!(SQUARE, true),
+            (Waveform::Triangle, true) => by_lanes!(TRIANGLE, true),
+            (Waveform::Sine, true) => by_lanes!(SINE, true),
         }
     }
 
@@ -385,11 +631,17 @@ impl SubtractiveVoice {
                 self.freq,
             )
             .clamp(40.0, sr * 0.45);
-        self.coefs = crate::tone::SvfCoefs::new(fc, self.tone.resonance(p.resonance), sr);
+        let res = self.tone.resonance(p.resonance);
+        self.coefs = self.tone.coefs(tp, fc, res, sr);
+        self.pw.aim(
+            (p.pulse_width + self.tone.pw_add).clamp(PW_RANGE.0, PW_RANGE.1),
+            false,
+        );
     }
 
-    /// 波形 `WAVE`・声部 `LANES` 本(1 / 4 / 8。使うのは unison の数だけ)で作る
-    fn render<const WAVE: u8, const LANES: usize>(
+    /// 波形 `WAVE`・声部 `LANES` 本(1 / 4 / 8。使うのは unison の数だけ)で作る。
+    /// `EXT` は 2 本目のオシレータかパルス幅を使うとき
+    fn render<const WAVE: u8, const LANES: usize, const EXT: bool>(
         &mut self,
         p: &SubtractiveParams,
         mid: &mut [f32],
@@ -423,7 +675,17 @@ impl SubtractiveVoice {
         }
         // 本数で音量が膨らみすぎないよう等パワー正規化
         let norm = (n as f32).sqrt();
-        let bent = self.expr.is_active();
+        let expr = self.expr.is_active();
+        let pitch_env = self.tone.pitch_env_active();
+        let bent = expr || pitch_env;
+        let env_step = if pitch_env {
+            crate::tone::ToneVoice::pitch_env_step(&p.tone, sr)
+        } else {
+            0.0
+        };
+        // 2 本目のオシレータの高さの比(量が 0 なら計算しない)
+        let osc2 = EXT && p.osc2_level > 0.0;
+        let ratio2 = if osc2 { p.osc2_ratio() } else { 1.0 };
         let extras = p.sub > 0.0 || p.noise > 0.0 || p.crackle > 0.0;
         let mut any_stereo = false;
 
@@ -471,6 +733,14 @@ impl SubtractiveVoice {
                 std::array::from_fn(|i| self.phases.get(i).copied().unwrap_or(0.0));
             let mut tri: [f32; LANES] =
                 std::array::from_fn(|i| self.tri.get(i).copied().unwrap_or(0.0));
+            let mut ph2 = [0.0f32; LANES];
+            let mut aux2 = [0.0f32; LANES];
+            if osc2 {
+                ph2 = std::array::from_fn(|i| self.phases2.get(i).copied().unwrap_or(0.0));
+                aux2 = std::array::from_fn(|i| self.aux2.get(i).copied().unwrap_or(0.0));
+            }
+            // この区間の頭の、制御レートの中の位置
+            let ctrl_at = CTRL_RATE - self.ctrl;
             let coefs = self.coefs;
             let amp_mul = self.tone.amp_mul;
             let mut made = run;
@@ -484,12 +754,24 @@ impl SubtractiveVoice {
                 }
                 // ---- ピッチ表現(ビブラート / チョーキング)と LFO・揺らぎの音程 ----
                 if bent {
-                    base = self.freq * self.expr.next_ratio(sr) * self.tone.pitch_ratio;
+                    let ratio = if expr { self.expr.next_ratio(sr) } else { 1.0 };
+                    base = self.freq * ratio * self.tone.pitch_ratio;
+                    if pitch_env {
+                        // 大きく上げても、位相が 1 サンプルに半周を超えて進まないように
+                        base = (base * self.tone.next_pitch_env(&p.tone, env_step)).min(sr * 0.45);
+                    }
                     dt = steps(base);
                 }
+                let pw = if EXT {
+                    self.pw.at(ctrl_at + j as u32)
+                } else {
+                    0.5
+                };
                 // ---- オシレータ(ユニゾン対応) ----
                 let mut s = [0.0f32; LANES];
-                if WAVE == SAW {
+                if EXT && WAVE == SQUARE {
+                    s = pulse(&ph, &dt, pw);
+                } else if WAVE == SAW {
                     let b = poly_blep(&ph, &dt);
                     for i in 0..LANES {
                         s[i] = 2.0 * ph[i] - 1.0 - b[i];
@@ -522,10 +804,21 @@ impl SubtractiveVoice {
                         }
                     }
                 }
-                for i in 0..LANES {
-                    let next = ph[i] + dt[i];
-                    ph[i] = next - if next >= 1.0 { 1.0 } else { 0.0 };
+                // ---- 2 本目のオシレータ(元の波形と量を合わせて、同じ声部の左右の位置に置く) ----
+                let mut s2 = [0.0f32; LANES];
+                if osc2 {
+                    let dt2: [f32; LANES] = std::array::from_fn(|i| (dt[i] * ratio2).min(0.45));
+                    if p.osc2_sync {
+                        let shape = (p.osc2_waveform, pw);
+                        for i in 0..n.min(LANES) {
+                            let master = (ph[i], dt[i]);
+                            s2[i] = synced_osc(shape, master, &mut ph2[i], dt2[i], &mut aux2[i]);
+                        }
+                    } else {
+                        s2 = free_osc(p.osc2_waveform, &mut ph2, &dt2, pw, &mut aux2);
+                    }
                 }
+                advance(&mut ph, &dt);
                 let mut osc = 0.0f32;
                 for s in s.iter().take(n) {
                     osc += s;
@@ -541,6 +834,18 @@ impl SubtractiveVoice {
                 if p.osc_level != 1.0 {
                     osc *= p.osc_level;
                     sd *= p.osc_level;
+                }
+                if osc2 {
+                    let (mut o, mut d) = (0.0f32, 0.0f32);
+                    for (s, pan) in s2.iter().zip(&pan).take(n) {
+                        o += s;
+                        d += s * pan;
+                    }
+                    let g = p.osc2_level / norm;
+                    osc += o * g;
+                    if stereo {
+                        sd += d * g;
+                    }
                 }
                 if extras {
                     osc = self.add_extras(p, osc, base);
@@ -562,6 +867,10 @@ impl SubtractiveVoice {
             }
             self.phases[..n].copy_from_slice(&ph[..n]);
             self.tri[..n].copy_from_slice(&tri[..n]);
+            if osc2 {
+                self.phases2[..n].copy_from_slice(&ph2[..n]);
+                self.aux2[..n].copy_from_slice(&aux2[..n]);
+            }
             self.ctrl -= made as u32;
             at += made;
             if made < run {
@@ -587,10 +896,12 @@ impl SubtractiveVoice {
         }
 
         // ノイズ(息・ざらつき)。ピンクは Paul Kellet の 3 段の近似、ブラウンは漏れのある積分
-        if p.noise > 0.0 {
+        if p.noise > 0.0 && p.noise_color == NoiseColor::Lfsr {
+            osc += self.lfsr_noise(base_freq) * p.noise;
+        } else if p.noise > 0.0 {
             let w = self.white();
             let v = match p.noise_color {
-                NoiseColor::White => w,
+                NoiseColor::White | NoiseColor::Lfsr => w,
                 NoiseColor::Pink => {
                     let b = &mut self.pink;
                     b[0] = 0.99765 * b[0] + w * 0.099_046;
@@ -638,6 +949,12 @@ mod tests {
             sub: 0.0,
             noise: 0.0,
             noise_color: NoiseColor::White,
+            pulse_width: 0.5,
+            osc2_level: 0.0,
+            osc2_waveform: Waveform::Saw,
+            osc2_semi: 0.0,
+            osc2_detune: 7.0,
+            osc2_sync: false,
             osc_level: 1.0,
             crackle: 0.0,
             gain: 0.35,

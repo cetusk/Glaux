@@ -42,6 +42,7 @@ mod resonator;
 mod reverb;
 mod sampler;
 mod sine;
+mod special_filter;
 pub mod stretch;
 pub mod string_pool;
 mod studio;

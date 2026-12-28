@@ -3,7 +3,8 @@
 //! - マルチバンドコンプ: Linkwitz-Riley 4 次(バターワース 2 次の 2 段)で低・中・高の 3 帯域に分け、
 //!   帯域ごとにコンプ(ソフトニー 6dB、ステレオリンクのピーク検出)を掛けて足し戻す。
 //!   低域には高い方の分かれ目のオールパスを掛けて位相をそろえるので、圧縮しなければ
-//!   足し戻した音は元の音と同じ大きさ(周波数特性が平ら)になる
+//!   足し戻した音は元の音と同じ大きさ(周波数特性が平ら)になる。
+//!   `upward` を上げると、大きい音を抑えるのに加えて小さい音を持ち上げる(OTT 風の上下両方向の圧縮)
 //! - トランジェントシェイパー: 速い包絡と遅い包絡の差で「打点(アタック)」と「余韻(サステイン)」を見分け、
 //!   それぞれを持ち上げたり下げたりする。音量のしきい値が無いので、どんな音量の素材にも同じように効く
 //!
@@ -17,6 +18,12 @@ pub const BANDS: usize = 3;
 const CHUNK: usize = 64;
 /// 帯域のコンプの固定のニー(dB)
 const BAND_KNEE_DB: f32 = 6.0;
+/// 小さい音を持ち上げる強さ(しきい値までの距離のうち、`upward` 1 で埋める割合)と、持ち上げる上限(dB)
+const UP_SLOPE: f32 = 0.75;
+const UP_MAX_DB: f32 = 24.0;
+/// これより小さい音は持ち上げない(無音・ヒスを大きくしない)。その上の幅(dB)でなめらかに効き始める
+const UP_FLOOR_DB: f32 = -60.0;
+const UP_FADE_DB: f32 = 12.0;
 
 /// 焼き込み前の値(オートメーションで 1 つ変えたときに作り直す用)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +35,13 @@ pub struct MultibandRaw {
     pub gain_db: [f32; BANDS],
     pub attack_ms: f32,
     pub release_ms: f32,
+    /// 小さい音を持ち上げる量 0..=1(0 = しない)と、それより小さい音を持ち上げるしきい値
+    pub upward: f32,
+    pub up_threshold_db: f32,
+    /// 掛かり具合の全体の量 0..=1(1 = いっぱいに掛ける)
+    pub depth: f32,
+    /// アタックとリリースの時間の倍率(小さいほど速く追う)
+    pub time: f32,
     pub sample_rate: f32,
 }
 
@@ -39,6 +53,11 @@ pub struct MultibandParams {
     hp2: SvfCoeffs,
     ap2: SvfCoeffs,
     bands: [CompressorParams; BANDS],
+    upward: f32,
+    up_threshold_db: f32,
+    /// 掛けない側の割合(1 − depth)と、それをなめらかに動かす係数
+    dry: f32,
+    smooth: f32,
     pub raw: MultibandRaw,
 }
 
@@ -48,12 +67,13 @@ impl MultibandParams {
         let lo = raw.low_freq.clamp(40.0, 1000.0);
         // 高い方の分かれ目は低い方の 1 オクターブ上より上に
         let hi = raw.high_freq.clamp(lo * 2.0, 12_000.0);
+        let time = raw.time.clamp(0.2, 3.0);
         let bands = std::array::from_fn(|b| CompressorParams {
             threshold_db: raw.threshold_db[b].clamp(-60.0, 0.0),
             ratio: raw.ratio[b].clamp(1.0, 20.0),
             knee_db: BAND_KNEE_DB,
-            attack_coef: time_coef(raw.attack_ms, sr),
-            release_coef: time_coef(raw.release_ms, sr),
+            attack_coef: time_coef(raw.attack_ms * time, sr),
+            release_coef: time_coef(raw.release_ms * time, sr),
             makeup: 10.0_f32.powf(raw.gain_db[b].clamp(-24.0, 24.0) / 20.0),
             rms: false,
             rms_coef: 0.0,
@@ -68,8 +88,19 @@ impl MultibandParams {
             hp2: SvfCoeffs::high_pass(sr, hi),
             ap2: SvfCoeffs::all_pass(sr, hi),
             bands,
+            upward: raw.upward.clamp(0.0, 1.0),
+            up_threshold_db: raw.up_threshold_db.clamp(-60.0, -6.0),
+            dry: 1.0 - raw.depth.clamp(0.0, 1.0),
+            smooth: 1.0 - time_coef(5.0, sr),
             raw,
         }
+    }
+
+    /// 大きさ `db` の音を持ち上げる量(dB)
+    #[inline]
+    fn boost_db(&self, db: f32) -> f32 {
+        let gate = ((db - UP_FLOOR_DB) / UP_FADE_DB).clamp(0.0, 1.0);
+        self.upward * ((self.up_threshold_db - db) * UP_SLOPE).clamp(0.0, UP_MAX_DB) * gate
     }
 }
 
@@ -117,13 +148,62 @@ pub struct MultibandState {
     /// 帯域ごとの減衰量の追従(分離したピーク検出の 1 段目・2 段目、dB)
     y1: [f32; BANDS],
     env: [f32; BANDS],
+    /// 持ち上げ: 帯域ごとの音の大きさ(ピークを追って、リリースの速さで下がる)と、いま持ち上げている量(dB)
+    level: [f32; BANDS],
+    up: [f32; BANDS],
+    /// いまの「掛けない側の割合」
+    dry: f32,
+}
+
+/// 持ち上げと抑えの合計 `db`・帯域のゲイン・掛けない側の割合 `dry` から、帯域に掛ける倍率。
+/// 掛けない側にも同じ分割フィルタを通った音を使うので、混ぜても位相の打ち消しが起きない
+#[inline]
+fn extended_gain(db: f32, makeup: f32, dry: f32) -> f32 {
+    let g = 10.0_f32.powf(db / 20.0) * makeup;
+    if dry > 0.0 {
+        g + (1.0 - g) * dry
+    } else {
+        g
+    }
 }
 
 impl MultibandState {
+    /// 持ち上げ・全体の量を使っているか(戻りきるまでの間も含む)。使っていなければ従来の計算のまま
+    #[inline]
+    fn is_extended(&self, p: &MultibandParams) -> bool {
+        p.upward > 0.0 || p.dry > 0.0 || self.dry != 0.0 || self.up != [0.0; BANDS]
+    }
+
+    /// 帯域 `b` の持ち上げる量(dB)を 1 サンプル進める。`peak` はその帯域の今の大きさ
+    #[inline]
+    fn step_up(&mut self, p: &MultibandParams, b: usize, peak: f32) -> f32 {
+        let c = &p.bands[b];
+        let want = if p.upward > 0.0 {
+            self.level[b] = peak.max(c.release_coef * self.level[b]);
+            p.boost_db(20.0 * self.level[b].max(1e-6).log10())
+        } else {
+            self.level[b] = 0.0;
+            0.0
+        };
+        let up = c.attack_coef * self.up[b] + (1.0 - c.attack_coef) * want;
+        self.up[b] = if want == 0.0 && up < 1e-3 { 0.0 } else { up };
+        self.up[b]
+    }
+
+    /// 「掛けない側の割合」を 1 サンプル進める
+    #[inline]
+    fn step_dry(&mut self, p: &MultibandParams) -> f32 {
+        let d = self.dry + (p.dry - self.dry) * p.smooth;
+        self.dry = if (d - p.dry).abs() < 1e-4 { p.dry } else { d };
+        self.dry
+    }
+
     #[inline]
     pub fn process(&mut self, p: &MultibandParams, l: f32, r: f32) -> (f32, f32) {
         let bl = self.split[0].bands(p, l);
         let br = self.split[1].bands(p, r);
+        let ext = self.is_extended(p);
+        let dry = if ext { self.step_dry(p) } else { 0.0 };
         let (mut ol, mut or) = (0.0, 0.0);
         for b in 0..BANDS {
             let c = &p.bands[b];
@@ -131,7 +211,10 @@ impl MultibandState {
             let want = -c.gain_db(20.0 * level.max(1e-6).log10());
             self.y1[b] = want.max(c.release_coef * self.y1[b] + (1.0 - c.release_coef) * want);
             self.env[b] = c.attack_coef * self.env[b] + (1.0 - c.attack_coef) * self.y1[b];
-            let g = 10.0_f32.powf(-self.env[b] / 20.0) * c.makeup;
+            let mut g = 10.0_f32.powf(-self.env[b] / 20.0) * c.makeup;
+            if ext {
+                g = extended_gain(self.step_up(p, b, level) - self.env[b], c.makeup, dry);
+            }
             ol += bl[b] * g;
             or += br[b] * g;
         }
@@ -155,9 +238,36 @@ impl MultibandState {
             self.split_block(p, l, r, &mut bands);
             l.fill(0.0);
             r.fill(0.0);
+            let ext = self.is_extended(p);
+            let mut dry = [0.0f32; CHUNK];
+            if ext {
+                for d in &mut dry[..l.len()] {
+                    *d = self.step_dry(p);
+                }
+            }
             for (b, band) in bands.iter().enumerate() {
                 let c = &p.bands[b];
                 let (mut y1, mut env) = (self.y1[b], self.env[b]);
+                if ext {
+                    for (((l, r), &[x, y]), dry) in
+                        l.iter_mut().zip(r.iter_mut()).zip(band).zip(&dry)
+                    {
+                        let level = x.abs().max(y.abs());
+                        let want = if level < floor[b] {
+                            0.0
+                        } else {
+                            -c.gain_db(20.0 * level.max(1e-6).log10())
+                        };
+                        y1 = want.max(c.release_coef * y1 + (1.0 - c.release_coef) * want);
+                        env = c.attack_coef * env + (1.0 - c.attack_coef) * y1;
+                        let g = extended_gain(self.step_up(p, b, level) - env, c.makeup, *dry);
+                        *l += x * g;
+                        *r += y * g;
+                    }
+                    self.y1[b] = y1;
+                    self.env[b] = env;
+                    continue;
+                }
                 for ((l, r), &[x, y]) in l.iter_mut().zip(r.iter_mut()).zip(band) {
                     let level = x.abs().max(y.abs());
                     let want = if level < floor[b] {
@@ -558,22 +668,152 @@ mod tests {
             gain_db: [0.0; BANDS],
             attack_ms: 10.0,
             release_ms: 100.0,
+            upward: 0.0,
+            up_threshold_db: -36.0,
+            depth: 1.0,
+            time: 1.0,
             sample_rate: 48_000.0,
         }
     }
 
-    fn sine_rms_through(p: &MultibandParams, freq: f32) -> f32 {
+    /// 大きさ `amp` の正弦を通したときの増減(倍率)
+    fn sine_gain(p: &MultibandParams, freq: f32, amp: f32) -> f32 {
         let mut st = MultibandState::default();
         let mut sum = 0.0f64;
         let n = 24_000;
         for i in 0..n {
-            let x = (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * 0.25;
+            let x = (i as f32 * freq * std::f32::consts::TAU / 48_000.0).sin() * amp;
             let (l, _) = st.process(p, x, x);
             if i >= n / 2 {
                 sum += (l * l) as f64;
             }
         }
-        ((sum / (n / 2) as f64) as f32).sqrt() / (0.25 / std::f32::consts::SQRT_2)
+        ((sum / (n / 2) as f64) as f32).sqrt() / (amp / std::f32::consts::SQRT_2)
+    }
+
+    fn sine_rms_through(p: &MultibandParams, freq: f32) -> f32 {
+        sine_gain(p, freq, 0.25)
+    }
+
+    /// 小さい音ほど持ち上げ、大きい音と -60dB より小さい音はそのまま。上限は 24dB
+    #[test]
+    fn upward_lifts_quiet_sounds_but_not_silence() {
+        let gain = |upward: f32, up_threshold_db: f32, f: f32, amp_db: f32| {
+            let p = MultibandParams::new(MultibandRaw {
+                upward,
+                up_threshold_db,
+                ..raw()
+            });
+            20.0 * sine_gain(&p, f, 10.0f32.powf(amp_db / 20.0)).log10()
+        };
+        for f in [60.0, 800.0, 7900.0] {
+            // -44dB は -36dB まで 8dB 足りない → 6dB 上がる。upward 0.5 なら半分
+            let g = gain(1.0, -36.0, f, -44.0);
+            assert!((g - 6.0).abs() < 0.8, "{f}Hz: {g}");
+            let g = gain(0.5, -36.0, f, -44.0);
+            assert!((g - 3.0).abs() < 0.5, "{f}Hz: {g}");
+            // しきい値より大きい音・ノイズゲートの下の音は変わらない
+            assert!(gain(1.0, -36.0, f, -20.0).abs() < 0.3);
+            assert!(gain(1.0, -36.0, f, -70.0).abs() < 0.3);
+            // しきい値を上げても 24dB まで
+            let g = gain(1.0, -6.0, f, -46.0);
+            assert!(g > 20.0 && g < 24.1, "{f}Hz: {g}");
+        }
+        assert_eq!(MultibandParams::new(raw()).boost_db(-45.0), 0.0);
+    }
+
+    /// OTT の使い方: 大きい所は下がり、小さい所は上がって、差が縮む。depth 0 なら元の音のまま
+    #[test]
+    fn ott_narrows_the_range_and_depth_blends_it() {
+        let ott = |depth: f32| {
+            MultibandParams::new(MultibandRaw {
+                threshold_db: [-30.0; BANDS],
+                ratio: [6.0; BANDS],
+                gain_db: [6.0; BANDS],
+                upward: 1.0,
+                depth,
+                ..raw()
+            })
+        };
+        let db = |p: &MultibandParams, amp: f32| 20.0 * sine_gain(p, 800.0, amp).log10();
+        let full = ott(1.0);
+        let (loud, quiet) = (db(&full, 0.5), db(&full, 0.006));
+        assert!(loud < -8.0 && quiet > 8.0, "{loud} / {quiet}");
+        let half = ott(0.5);
+        assert!(db(&half, 0.5) > loud + 3.0 && db(&half, 0.5) < 0.0);
+        assert!(db(&half, 0.006) < quiet - 3.0 && db(&half, 0.006) > 0.0);
+        for amp in [0.5, 0.006] {
+            assert!(db(&ott(0.0), amp).abs() < 0.15);
+        }
+    }
+
+    /// 既定(持ち上げなし・全体の量 1・時間の倍率 1)は、新しいつまみの無い計算とビット単位で同じ。
+    /// まとめて処理しても 1 つずつでも同じ音で、使った後に切ると従来の計算に戻る
+    #[test]
+    fn extended_and_plain_paths_agree() {
+        let r = MultibandRaw {
+            threshold_db: [-30.0, -24.0, -28.0],
+            ratio: [4.0, 3.0, 5.0],
+            gain_db: [2.0, 0.0, 3.0],
+            ..raw()
+        };
+        let x: Vec<f32> = (0..24_000)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let a = if (i / 3000) % 2 == 0 { 0.5 } else { 0.004 };
+                a * ((t * 500.0).sin() + (t * 5000.0).sin() + (t * 40_000.0).sin())
+            })
+            .collect();
+        // つまみを途中で変えながら、まとめて / 1 つずつ通す
+        let run = |sets: &[MultibandRaw], block: bool| {
+            let mut st = MultibandState::default();
+            let mut out = Vec::new();
+            for (k, x) in x.chunks(x.len() / sets.len()).enumerate() {
+                let p = MultibandParams::new(sets[k.min(sets.len() - 1)]);
+                let (mut l, mut r) = (x.to_vec(), x.iter().map(|v| v * 0.6).collect::<Vec<_>>());
+                if block {
+                    for (l, r) in l.chunks_mut(100).zip(r.chunks_mut(100)) {
+                        st.process_block(&p, l, r);
+                    }
+                } else {
+                    for (l, r) in l.iter_mut().zip(&mut r) {
+                        (*l, *r) = st.process(&p, *l, *r);
+                    }
+                }
+                out.extend(l.into_iter().zip(r));
+            }
+            (out, st)
+        };
+        let ott = MultibandRaw {
+            upward: 0.8,
+            depth: 0.7,
+            time: 0.5,
+            ..r
+        };
+        let sets = [r, ott, r, MultibandRaw { depth: 0.4, ..r }];
+        let (a, _) = run(&sets, false);
+        let (b, _) = run(&sets, true);
+        assert!(a == b);
+        assert!(a.iter().all(|v| v.0.is_finite() && v.0.abs() < 4.0));
+        // 使った後に戻すと、状態も従来の計算に戻る
+        let (_, st) = run(&[ott, r], true);
+        assert!(!st.is_extended(&MultibandParams::new(r)));
+        // 持ち上げの計算を通しても、量が 0 なら倍率は従来と同じ
+        for env in [0.0f32, 3.7, 12.0] {
+            assert_eq!(
+                extended_gain(0.0 - env, 1.3, 0.0),
+                10.0_f32.powf(-env / 20.0) * 1.3
+            );
+        }
+    }
+
+    /// `time` はアタックとリリースの時間に掛かる(小さいほど速い)
+    #[test]
+    fn time_scales_attack_and_release() {
+        let of = |time: f32| MultibandParams::new(MultibandRaw { time, ..raw() }).bands[0];
+        assert_eq!(of(1.0).attack_coef, time_coef(10.0, 48_000.0));
+        assert_eq!(of(0.5).attack_coef, time_coef(5.0, 48_000.0));
+        assert_eq!(of(2.0).release_coef, time_coef(200.0, 48_000.0));
     }
 
     #[test]

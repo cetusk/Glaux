@@ -109,6 +109,26 @@ fn main() {
         ),
         60,
     );
+    // 2 本目のオシレータ・パルス幅・ハードシンクと、母音・コムのフィルタ
+    let choose = |mut d: Device, kv: &[(&str, &str)]| {
+        for (k, v) in kv {
+            d.params
+                .insert((*k).into(), ParamValue::Enum((*v).to_owned()));
+        }
+        d
+    };
+    let osc2 = [("osc2_level", 0.8), ("mod1_pw", 0.4), ("mod1_hz", 0.5)];
+    let two = choose(with("subtractive", &osc2), &[("waveform", "square")]);
+    bench("subtractive osc2+PWM", two.clone(), 60);
+    let mut sync = two;
+    sync.params.insert("unison".into(), ParamValue::Float(7.0));
+    sync.params
+        .insert("osc2_sync".into(), ParamValue::Bool(true));
+    bench("subtractive sync unison7", sync, 60);
+    for f in ["formant", "comb"] {
+        let d = choose(with("subtractive", &[]), &[("filter_type", f)]);
+        bench(&format!("subtractive {f}"), d, 60);
+    }
     bench("wavetable", with("wavetable", &[]), 60);
     bench(
         "wavetable unison7",

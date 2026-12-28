@@ -29,6 +29,7 @@ pub mod distortion;
 pub mod drum_transcribe;
 pub mod export;
 pub mod feel;
+pub mod genre;
 pub mod loudness;
 pub mod mastering;
 pub mod midi;

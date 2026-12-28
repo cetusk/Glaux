@@ -738,6 +738,92 @@ async fn critique_mix_finds_problems_and_recipes_fix_them() {
     assert!(!k.contains(&"no_space".to_owned()), "{k:?}");
 }
 
+/// ジャンルで点検の基準が切り替わる: 引数 → 計画のジャンル → 計画の雰囲気の順に決め、使った目安を返す。
+/// 手がかりが無ければ従来の共通の基準
+#[tokio::test]
+async fn critique_mix_and_check_distortion_follow_the_genre() {
+    let fx = setup().await;
+    // 0 dBFS に張り付くほど大きい、歪んだベース
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({
+            "commands": [
+                { "op": "add_track", "track": { "id": "trk_bass01", "name": "Bass", "kind": "midi",
+                  "device": { "type": "builtin", "name": "subtractive",
+                              "params": { "waveform": "square", "cutoff": 3000.0, "sustain": 1.0, "gain_db": 0.0 } },
+                  "effects": [ { "id": "fx_dist0001", "type": "builtin", "name": "distortion",
+                                 "params": { "drive_db": 24.0, "mode": "hard", "level_db": 12.0 } } ],
+                  "clips": [ { "id": "clp_bass01", "name": "b", "start": 0, "length": 3840, "kind": "midi",
+                               "notes": "1:1 1/1 C2; 2:1 1/1 C2" } ] } }
+            ],
+            "label": "割れたベース",
+        }),
+    )
+    .await;
+    ok_json(&r);
+    let has = |v: &Value, kind: &str| {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == kind)
+    };
+    // 計画もジャンルも無い: 従来の基準
+    let v = ok_json(&call(&fx, "critique_mix", json!({})).await);
+    assert_eq!(v["genre_profile"]["name"], "general", "{v}");
+    assert_eq!(v["genre_profile"]["source"], "default");
+    assert!(!has(&v, "track_clipping"), "{v}");
+    assert!(
+        !v["findings"].to_string().contains("genre_"),
+        "ジャンルの指摘が混じっている: {v}"
+    );
+    // 指定すると切り替わる
+    let v = ok_json(&call(&fx, "critique_mix", json!({ "genre": "Dubstep" })).await);
+    assert_eq!(v["genre_profile"]["name"], "dubstep", "{v}");
+    assert_eq!(v["genre_profile"]["source"], "argument");
+    assert_eq!(v["genre_profile"]["expectations"]["heavy"], true);
+    assert!(
+        has(&v, "track_clipping") && has(&v, "sub_distortion"),
+        "{v}"
+    );
+    let v = ok_json(&call(&fx, "critique_mix", json!({ "genre": "jazz" })).await);
+    assert!(has(&v, "genre_plr") && !has(&v, "track_clipping"), "{v}");
+    // 知らない名前は、使える名前を添えて断る
+    for tool in ["critique_mix", "check_distortion"] {
+        let r = call(
+            &fx,
+            tool,
+            json!({ "genre": "xyz", "track_id": "trk_bass01" }),
+        )
+        .await;
+        assert_eq!(r.is_error, Some(true), "{tool}");
+        let text = format!("{:?}", r.content);
+        assert!(text.contains("dubstep"), "{tool}: {text}");
+    }
+    let check = json!({ "track_id": "trk_bass01" });
+    let v = ok_json(&call(&fx, "check_distortion", check.clone()).await);
+    assert_eq!(v["genre_profile"]["source"], "default", "{v}");
+    assert!(v["verdict"].get("genre_note").is_none(), "{v}");
+    // 計画の雰囲気 → 計画のジャンルの順に、詳しい方を使う
+    let plan = |body: Value| json!({ "kind": "song", "name": "曲全体", "why": "ジャンルの確かめ", "body": body });
+    let made = ok_json(&call(&fx, "save_plan", plan(json!({ "mood": ["ambient な霧"] }))).await);
+    let v = ok_json(&call(&fx, "critique_mix", json!({})).await);
+    assert_eq!(v["genre_profile"]["name"], "ambient", "{v}");
+    assert_eq!(v["genre_profile"]["source"], "mood");
+    let mut args = plan(json!({ "mood": ["ambient な霧"], "genre": "重いインダストリアル" }));
+    args["plan_id"] = made["plan"]["plan_id"].clone();
+    ok_json(&call(&fx, "save_plan", args).await);
+    let v = ok_json(&call(&fx, "check_distortion", check).await);
+    assert_eq!(v["genre_profile"]["name"], "industrial", "{v}");
+    assert_eq!(v["genre_profile"]["source"], "plan");
+    assert_eq!(
+        v["verdict"]["status"], "clipping",
+        "割れはどのジャンルでも割れ: {v}"
+    );
+    assert!(v["verdict"]["genre_note"].is_string(), "{v}");
+}
+
 /// 道具の説明は毎回 AI に送るので長さを見張る(apply_commands は以前 5,180 字、合計は 45,000 字あった)。
 /// 基準: 説明は「何をするか・いつ使うか・最小限の制約」だけ(ふつう 200 字、長くても 600 字)。値の目安・返り値の
 /// 読み方・ジャンルの定石は get_guide に置く。1 つの道具に収まらないときは、上限を上げる前に定石集へ移す。
