@@ -41,6 +41,8 @@ export const FX_COLORS: Record<string, string> = Object.fromEntries(
     "pitch_shift",
     "harmonizer",
     "pitch_correct",
+    "vocoder",
+    "grain_delay",
     "sidechain",
     "clap",
   ].map((k) => [k, `var(--fx-${k})`]),
@@ -83,6 +85,8 @@ export const FX_KIND_JA: Record<string, string> = {
   pitch_shift: "ピッチシフト",
   harmonizer: "ハーモナイザー",
   pitch_correct: "ピッチ補正",
+  vocoder: "ボコーダー",
+  grain_delay: "グラニュラーディレイ",
   sidechain: "サイドチェイン",
 };
 
@@ -123,6 +127,8 @@ export const FX_KIND_EN: Record<string, string> = {
   pitch_shift: "Pitch shift",
   harmonizer: "Harmonizer",
   pitch_correct: "Pitch correct",
+  vocoder: "Vocoder",
+  grain_delay: "Granular delay",
   sidechain: "Sidechain",
 };
 
@@ -158,11 +164,13 @@ export const FX_DESC_EN: Record<string, string> = {
   resonator: "Metal resonator. Makes hits, noise and distorted synths ring like steel beams, plates and pipes.",
   eq8: "8-band parametric EQ with per-band types, dynamics and stereo / mid / side processing.",
   saturation: "Saturation (tape / tube / transistor / soft clip). Adds harmonics, warmth and density.",
-  deesser: "De-esser. Turns down vocal sibilance only while it occurs.",
+  deesser: "De-esser. Turns down vocal sibilance only while it occurs; split mode touches just that band and keeps the air above it.",
   gate: "Gate. Closes below a threshold; with a source track, opens only while that track plays.",
   pitch_shift: "Pitch shifter. Moves pitch without changing length (±24 semitones + cents).",
   harmonizer: "Harmonizer. Layers 1–2 voices at a fixed interval (3rds, 5ths…) for harmonies.",
   pitch_correct: "Pitch correction. Pulls a monophonic voice toward the nearest note of the key and scale.",
+  vocoder: "Vocoder. Shapes this synth with another track's voice or drums, band by band, for robot voices and talking pads. Silent until you choose a source track.",
+  grain_delay: "Granular delay. Repeats the recent sound as tiny pitch-shifted grains scattered left and right: shimmer, glitches, cinematic haze.",
   sidechain: "Sidechain compressor. Ducks this track when another track (usually the kick) hits.",
 };
 
@@ -176,13 +184,16 @@ export function fxKindName(kind: string): string | undefined {
   return tr(FX_KIND_JA[kind], FX_KIND_EN[kind]) ?? FX_KIND_JA[kind];
 }
 
-/** 選択肢が空の「検出のトラック」(サイドチェイン・ダイナミック EQ・ゲートの source)は、曲のトラックから選ばせる */
+/** 選択肢が空の「検出のトラック」(サイドチェイン・ダイナミック EQ・ゲート・ボコーダーの source)は、曲のトラックから選ばせる。
+ *  `kind` はエフェクトの種類(ボコーダーは、選ばないと自分の音ではなく無音になる) */
 export function trackChoices(
   p: { name: string; range: { kind: string; choices?: readonly string[] } },
   tracks: { id: string; name: string }[],
+  kind?: string | null,
 ): { value: string; label: string }[] | null {
   if (p.name !== "source" || p.range.kind !== "enum" || (p.range.choices?.length ?? 0) > 0) return null;
-  return [{ value: "", label: tr("なし(自分の音)", "None (own signal)") }, ...tracks.map((t) => ({ value: t.id, label: t.name }))];
+  const none = kind === "vocoder" ? tr("なし(無音)", "None (silent)") : tr("なし(自分の音)", "None (own signal)");
+  return [{ value: "", label: none }, ...tracks.map((t) => ({ value: t.id, label: t.name }))];
 }
 
 /** 選択肢の「ファイルから読み込む…」 */

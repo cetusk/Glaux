@@ -11,8 +11,8 @@
 //! 状態は固定長で、オーディオスレッドでは確保しない。
 
 use crate::effects::{
-    each, each_keyed, run_svf_chain, smooth_coef, time_coef, GrPeak, Smoothed, SvfCoeffs, SvfLanes,
-    SvfState,
+    each, each_keyed, get_flag, run_svf_chain, smooth_coef, time_coef, GrPeak, Smoothed, SvfCoeffs,
+    SvfLanes, SvfState,
 };
 use crate::modfx::{choice, e, f, get};
 use crate::oversample::Halfband;
@@ -609,11 +609,17 @@ impl SaturationState {
 
 // =============================== De-esser ==============================
 
+/// split のときに分ける帯域の幅(Q。中心から上下におよそ 0.6 オクターブ)
+const SPLIT_Q: f32 = 1.2;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeesserParams {
     pub freq: f32,
     pub threshold_db: f32,
     pub range_db: f32,
+    /// 刺さる帯域だけを分けて下げる(false = freq より上をまとめて下げる)
+    pub split: bool,
+    /// 検出のフィルタ(split ならバンドパスで、下げる帯域そのもの)
     hp: SvfCoeffs,
     thr_lin: f32,
     env_att: f32,
@@ -624,14 +630,19 @@ pub struct DeesserParams {
 }
 
 impl DeesserParams {
-    pub fn new(freq: f32, threshold_db: f32, range_db: f32, sr: f32) -> Self {
+    pub fn new(freq: f32, threshold_db: f32, range_db: f32, split: bool, sr: f32) -> Self {
         let freq = freq.clamp(2000.0, 16_000.0).min(sr * 0.45);
         let threshold_db = threshold_db.clamp(-60.0, 0.0);
         DeesserParams {
             freq,
             threshold_db,
             range_db: range_db.clamp(0.0, 24.0),
-            hp: SvfCoeffs::high_pass(sr, freq),
+            split,
+            hp: if split {
+                SvfCoeffs::band_pass_q(sr, freq, SPLIT_Q)
+            } else {
+                SvfCoeffs::high_pass(sr, freq)
+            },
             thr_lin: 10.0_f32.powf(threshold_db / 20.0),
             env_att: time_coef(0.3, sr),
             env_rel: time_coef(40.0, sr),
@@ -670,6 +681,16 @@ impl DeesserState {
         };
         let c = if want > self.reduction { p.att } else { p.rel };
         self.reduction = c * self.reduction + (1.0 - c) * want;
+        if p.split {
+            // 分けた帯域の、下げる分だけを原音から引く(下げていなければ原音のまま。ほかの帯域の位相も動かない)
+            self.coeffs = None;
+            self.shelf = Default::default();
+            if self.reduction < 1e-4 {
+                return (l, r);
+            }
+            let cut = 1.0 - 10.0_f32.powf(-self.reduction / 20.0);
+            return (l - hl * cut, r - hr * cut);
+        }
         // 下げるのは高域シェルフ(下げていないときは素通しの係数で、状態だけ追う)
         if self.count == 0 || self.coeffs.is_none() {
             self.coeffs = Some(SvfCoeffs::high_shelf(p.sr, p.freq, -self.reduction));
@@ -986,6 +1007,14 @@ pub static DEESSER_SPECS: &[ParamSpec] = &[
     f("freq", "周波数", Some("Hz"), 2000.0, 16000.0, 6000.0, "これより上の高域を検出して下げる。女性ボーカルは 6000〜8000、男性は 4000〜6000、ハット・シンバルの刺さりは 8000 以上。"),
     f("threshold_db", "スレッショルド", Some("dB"), -60.0, 0.0, -30.0, "高域の音量がこれを超えたら下げ始める。下げるほど多くの「サ行」に効く。"),
     f("range_db", "レンジ", Some("dB"), 0.0, 24.0, 8.0, "最大でどれだけ下げるか。4〜8 で自然、12 以上は舌足らず(lisp)に聞こえやすい。"),
+    ParamSpec {
+        name: "split",
+        display_name: "帯域だけ下げる",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "入れると、freq のまわりの刺さる帯域だけを検出して下げ、その上の空気感と下の声の芯はそのまま残す\
+            (切ると freq より上をまとめて下げる)。freq を刺さりの真ん中(女性 6000〜9000、男性 4500〜7000)に合わせて使う。",
+    },
 ];
 
 pub static GATE_SPECS: &[ParamSpec] = &[
@@ -1028,7 +1057,7 @@ pub fn catalog() -> Vec<crate::params::InstrumentInfo> {
             つまみは b1_〜b8_ の頭で選ぶ(例 b3_gain_db)。既定は何もしない。"),
         info("saturation", "サチュレーション(tape / tube / transistor / soft_clip)。倍音を足して太さ・温かさ・密度・前に出る感じを作る。\
             小さい音の大きさは変えずに大きい音ほど潰れる。distortion より音楽的で、バス・マスター・ボーカル・ベースに薄く。"),
-        info("deesser", "ディエッサー。ボーカルの「サ行」の刺さり(歯擦音)だけを、出ている間だけ下げる。高域以外の音は変えない。"),
+        info("deesser", "ディエッサー。ボーカルの「サ行」の刺さり(歯擦音)だけを、出ている間だけ下げる。高域以外の音は変えない。split で刺さる帯域だけを狙い、その上の空気感も残す。"),
         info("gate", "ゲート。しきい値より小さい音を閉じる(ドラムのかぶり・ノイズ・残響の尻尾を切る)。source に別トラックを入れると、\
             そのトラックが鳴っている間だけ開く(リズムで刻む)。"),
     ]
@@ -1085,6 +1114,7 @@ pub fn bake(
             get(map, s, "freq"),
             get(map, s, "threshold_db"),
             get(map, s, "range_db"),
+            get_flag(map, s, "split"),
             sr,
         )),
         "gate" => {
@@ -1163,14 +1193,17 @@ impl StudioParams {
                 *p = SaturationParams::new(p.mode, drive_db, tone, mix, out_db, p.sr);
             }
             StudioParams::Deesser(p) => {
-                let (mut fr, mut t, mut r) = (p.freq, p.threshold_db, p.range_db);
+                let (mut fr, mut t, mut r, mut split) =
+                    (p.freq, p.threshold_db, p.range_db, p.split);
                 match name {
                     "freq" => fr = v,
                     "threshold_db" => t = v,
                     "range_db" => r = v,
+                    // 入 / 切は 0.5 を境に
+                    "split" => split = v >= 0.5,
                     _ => return false,
                 }
-                *p = DeesserParams::new(fr, t, r, sr);
+                *p = DeesserParams::new(fr, t, r, split, sr);
             }
             StudioParams::Gate(p) => {
                 let mut a = [
@@ -1403,6 +1436,96 @@ mod tests {
                 st.process(d, sine(8000.0, 0.005)(i), 0.0);
             }
             assert!(st.reduction() < 0.1);
+        }
+    }
+
+    /// split を切った deesser は、split が入る前の計算(ハイパスで検出 → 高域シェルフ)とビット単位で同じ
+    #[test]
+    fn deesser_without_split_is_bit_identical_to_the_original() {
+        for pairs in [
+            vec![],
+            vec![("split", ParamValue::Bool(false))],
+            vec![
+                ("threshold_db", ParamValue::Float(-45.0)),
+                ("range_db", ParamValue::Float(16.0)),
+                ("freq", ParamValue::Float(4500.0)),
+            ],
+        ] {
+            let StudioParams::Deesser(p) = baked("deesser", &pairs) else {
+                panic!("deesser になる");
+            };
+            assert!(!p.split);
+            let hp = SvfCoeffs::high_pass(SR, p.freq);
+            let (mut det, mut shelf) = (SvfState::default(), SvfState::default());
+            let (mut env, mut red, mut co) = (0.0f32, 0.0f32, None);
+            let mut st = DeesserState::default();
+            for i in 0..24_000 {
+                let loud = if i % 6000 < 3000 { 0.5 } else { 0.01 };
+                let x = sine(7000.0, loud)(i) + sine(400.0, 0.3)(i);
+                let lvl = det.process(&hp, 1.0, x).abs();
+                let c = time_coef(if lvl > env { 0.3 } else { 40.0 }, SR);
+                env = c * env + (1.0 - c) * lvl;
+                let want = if env <= 10.0_f32.powf(p.threshold_db / 20.0) {
+                    0.0
+                } else {
+                    ((20.0 * env.log10() - p.threshold_db) * 0.75).min(p.range_db)
+                };
+                let c = time_coef(if want > red { 1.0 } else { 60.0 }, SR);
+                red = c * red + (1.0 - c) * want;
+                if i as u32 % DYN_UPDATE == 0 {
+                    co = Some(SvfCoeffs::high_shelf(SR, p.freq, -red));
+                }
+                let y = shelf.process(&co.unwrap(), 1.0 / DYN_UPDATE as f32, x);
+                assert_eq!(st.process(&p, x, x), (y, y), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_deesser_only_touches_the_sibilant_band() {
+        // 刺さる帯域(7kHz)が鳴っている間に、重なっている別の高さ(400Hz・15kHz)がどれだけ変わるか
+        let level = |x: &[f32], hz: f32| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, v) in x.iter().enumerate() {
+                let t = (i as f64 * hz as f64 * std::f64::consts::TAU) / SR as f64;
+                re += *v as f64 * t.cos();
+                im += *v as f64 * t.sin();
+            }
+            (re * re + im * im).sqrt() as f32
+        };
+        let change = |split: bool| {
+            let p = baked(
+                "deesser",
+                &[
+                    ("freq", 7000.0.into()),
+                    ("range_db", 12.0.into()),
+                    ("split", ParamValue::Bool(split)),
+                ],
+            );
+            let input =
+                |i: usize| sine(7000.0, 0.4)(i) + sine(400.0, 0.2)(i) + sine(15_000.0, 0.02)(i);
+            let mut st = StudioState::default();
+            let (mut x, mut y) = (vec![], vec![]);
+            for i in 0..57_600 {
+                let out = st.process(&p, input(i), input(i), 0.0).0;
+                if i >= 9600 {
+                    x.push(input(i));
+                    y.push(out);
+                }
+            }
+            [400.0, 7000.0, 15_000.0].map(|hz| db(level(&y, hz), level(&x, hz)))
+        };
+        let (old, split) = (change(false), change(true));
+        assert!(split[1] < -9.0, "刺さりが下がる: {split:?}");
+        assert!(split[0].abs() < 0.1, "声の芯は変わらない: {split:?}");
+        // 上の空気感は、シェルフの方式ではまるごと下がり、split ではほとんど残る
+        assert!(old[2] < -9.0 && split[2] > -4.0, "{old:?} / {split:?}");
+        // 小さい音・低い音では、原音とビット単位で同じ
+        let p = baked("deesser", &[("split", ParamValue::Bool(true))]);
+        let mut st = StudioState::default();
+        for i in 0..4800 {
+            let x = sine(8000.0, 0.005)(i) + sine(300.0, 0.3)(i);
+            assert_eq!(st.process(&p, x, x, 0.0), (x, x));
         }
     }
 

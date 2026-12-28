@@ -11,6 +11,10 @@ use glaux_engine::genre::GenreProfile;
 use glaux_engine::mixcheck::MixCheck;
 use serde_json::{json, Value};
 
+/// キックとベースの低域を「打ち消し合っている」とみなす、重なりの割合の下限と、相関の上限
+const PHASE_MIN_OVERLAP: f64 = 0.3;
+const PHASE_BAD_CORR: f64 = -0.15;
+
 /// 曲の頭からの秒 → "小節:拍"(1 始まり)
 pub fn bar_beat(project: &Project, secs: f64) -> String {
     let tick = project.tempo_map.seconds_to_tick_f64(secs).max(0.0) as u64;
@@ -178,6 +182,30 @@ pub fn findings(
                 "fix": { "tool": "apply_recipe", "args": { "recipe": "kick_bass", "kick": k.id.to_string(), "bass": b.id.to_string() },
                          "hint": "ベースをキックで沈める(サイドチェイン)か、キックの音程を主音に合わせる" },
             }));
+        }
+        // 同時に鳴っている間の波形の向き。逆向きなら、音量を上げても低音が出ない
+        if let Some(corr) = check.kick_bass_phase_corr {
+            if ov >= PHASE_MIN_OVERLAP && corr < PHASE_BAD_CORR {
+                let tune = if builtin(k) == Some("drum") {
+                    "device/kick_tune を ±1〜2 半音"
+                } else {
+                    "キックの音程を ±1〜2 半音"
+                };
+                out.push(json!({
+                    "severity": if corr < -0.4 { "warn" } else { "info" },
+                    "kind": "kick_bass_phase",
+                    "track": b.name,
+                    "track_id": b.id.to_string(),
+                    "message": format!(
+                        "キック「{}」とベース「{}」の低域(40〜120 Hz)が逆相で打ち消し合っている(相関 {corr:.2}、キックの {:.0}% の時間で重なる。上げても低音が太くならない)",
+                        k.name, b.name, ov * 100.0
+                    ),
+                    "fix": { "tool": "apply_recipe", "args": { "recipe": "kick_bass", "kick": k.id.to_string(), "bass": b.id.to_string() },
+                             "hint": format!(
+                                 "どれか 1 つ: (1) キックが鳴る間だけベースを沈める(サイドチェイン) (2) {tune}動かす (3) ベースの音の頭を 5〜10ms(10〜20 tick)後ろへ (4) ベースの eq の hp_freq を 30〜45 Hz で動かす(位相が回る)。直したら critique_mix で相関を測り直す"
+                             ) },
+                }));
+            }
         }
     }
 
@@ -514,6 +542,46 @@ mod tests {
                 (get("kind"), get("severity"))
             })
             .collect()
+    }
+
+    /// キックとベースの低域が逆相なら、重なっているときだけ、打ち消しの指摘と直し方を出す
+    #[test]
+    fn opposite_kick_and_bass_phase_is_pointed_out() {
+        let (p, mut check) = crushed();
+        let mut find = |overlap: f64, corr: Option<f64>| {
+            check.kick_bass_overlap = Some(overlap);
+            check.kick_bass_phase_corr = corr;
+            findings(
+                &p,
+                &check,
+                Some(&p.tracks[0]),
+                Some(&p.tracks[1]),
+                None,
+                None,
+            )
+            .into_iter()
+            .find(|f| f["kind"] == "kick_bass_phase")
+        };
+        let bad = find(0.8, Some(-0.7)).expect("逆相は指摘する");
+        assert_eq!(bad["severity"], "warn");
+        assert_eq!(bad["track_id"], json!(p.tracks[1].id.to_string()));
+        assert_eq!(bad["fix"]["tool"], "apply_recipe");
+        assert_eq!(
+            bad["fix"]["args"]["kick"],
+            json!(p.tracks[0].id.to_string())
+        );
+        let hint = bad["fix"]["hint"].as_str().unwrap();
+        assert!(hint.contains("kick_tune") && !hint.contains("  "), "{hint}");
+        assert_eq!(find(0.8, Some(-0.25)).unwrap()["severity"], "info");
+        // 正相・ほぼ無関係・重なりが短い・測れないときは何も言わない
+        for (overlap, corr) in [
+            (0.8, Some(0.9)),
+            (0.8, Some(-0.05)),
+            (0.1, Some(-0.9)),
+            (0.8, None),
+        ] {
+            assert!(find(overlap, corr).is_none(), "{overlap} {corr:?}");
+        }
     }
 
     /// 強く歪ませて潰したベースとドラムの曲(ピークは 0 dBFS の手前)

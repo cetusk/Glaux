@@ -80,6 +80,9 @@
   /* オートメーションのレーンの基準線・未使用の破線 */
   --auto-zero: rgba(255, 255, 255, 0.12);
   --auto-unused: rgba(255, 255, 255, 0.35);
+  /* MIDI の CC のレーン(CC1 モジュレーション・CC11 エクスプレッション)の線 */
+  --auto-cc1: #b48be0;
+  --auto-cc11: #e0a458;
 
   /* ---- 白・黒の重ね(影・薄い線。絵では color("--white", 透明度) / color("--black", 透明度)) ---- */
   --white: #ffffff;
@@ -142,6 +145,8 @@
   --fx-pitch_shift: #b48be0;
   --fx-harmonizer: #c495d8;
   --fx-pitch_correct: #9b7fe0;
+  --fx-vocoder: #d07fc4;
+  --fx-grain_delay: #58b8b0;
   --fx-sidechain: #caa43a;
   --fx-clap: #b07ce8;
   /* ミキサーで選んだ列の印(色の無いトラック) */

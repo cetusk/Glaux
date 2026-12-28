@@ -2603,6 +2603,9 @@ fn adjust_zones(zones: &[crate::multi::Zone], adj: &[KeyAdjust]) -> Vec<crate::m
             m.key_lo = a.key;
             m.key_hi = a.key;
             m.gain *= db_to_amp(a.volume_db);
+            if let Some(cc) = &mut m.cc {
+                std::sync::Arc::make_mut(cc).base *= db_to_amp(a.volume_db);
+            }
             m.play.tune_semis += a.tune_semis;
             if a.veltrack < 1.0 {
                 m.play.veltrack = Some(m.play.veltrack.unwrap_or(1.0) * a.veltrack);
@@ -3080,7 +3083,16 @@ pub fn bake_sf2(
             }
         });
     }
+    let used = |i: usize| {
+        zones
+            .iter()
+            .any(|z| z.cc.as_ref().is_some_and(|c| c.used[i]))
+    };
     crate::multi::MultiSamplerParams {
+        cc: crate::multi::LiveCc {
+            value: [None; 2],
+            used: [used(0), used(1)],
+        },
         zones,
         gain: db_to_amp(get_f32(map, s, "gain_db").clamp(-24.0, 12.0)),
     }
@@ -3264,6 +3276,9 @@ impl crate::InstrumentParams {
             },
             I::Sf2(p) => match name {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 12.0)),
+                // トラックのオートメーション(track/cc1・track/cc11)。割り当てのある音源だけに効く
+                "cc1" => p.cc.value[0] = Some(value.clamp(0.0, 1.0)),
+                "cc11" => p.cc.value[1] = Some(value.clamp(0.0, 1.0)),
                 _ => return false,
             },
             I::Fm(p) => match name {

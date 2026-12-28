@@ -298,7 +298,15 @@ pub(crate) struct PitchExpr {
     curve: PitchCurve,
     /// ノートのビブラートの引数(深さ 0 なら無効。あれば奏法のビブラートの代わり)
     vib: VibratoSpec,
+    /// モジュレーションホイール(CC1)のビブラート: いまの深さ・目標(セント)と位相。両方 0 なら無効
+    wheel: f32,
+    wheel_to: f32,
+    wheel_phase: f32,
 }
+
+/// CC1 を上げきったときのビブラートの深さ(セント。SoundFont の既定と同じ)と速さ(Hz)
+const WHEEL_CENTS: f32 = 50.0;
+const WHEEL_HZ: f32 = 5.5;
 
 const INERT: PitchExpr = PitchExpr {
     vib_cents: 0.0,
@@ -309,6 +317,9 @@ const INERT: PitchExpr = PitchExpr {
     age: 0.0,
     curve: PitchCurve::EMPTY,
     vib: VibratoSpec::NONE,
+    wheel: 0.0,
+    wheel_to: 0.0,
+    wheel_phase: 0.0,
 };
 
 impl PitchExpr {
@@ -343,12 +354,22 @@ impl PitchExpr {
         }
     }
 
+    /// モジュレーションホイール(0〜1)。上げるほどビブラートが深くなる(他の表現に重ねる)
+    pub(crate) fn set_wheel(&mut self, v: f32) {
+        self.wheel_to = v.clamp(0.0, 1.0) * WHEEL_CENTS;
+    }
+
+    fn wheel_on(&self) -> bool {
+        self.wheel != 0.0 || self.wheel_to != 0.0
+    }
+
     /// 効果を持つか(持たないボイスは呼び出しを省ける)。
     pub(crate) fn is_active(&self) -> bool {
         self.vib_cents != 0.0
             || self.bend_start != 1.0
             || !self.curve.is_empty()
             || self.vib.is_active()
+            || self.wheel_on()
     }
 
     /// 現在の周波数比を返し、時間を 1 サンプル進める。
@@ -380,6 +401,16 @@ impl PitchExpr {
             if cents != 0.0 {
                 ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
             }
+        }
+        if self.wheel_on() {
+            // 深さは約 20ms で寄せる(CC の段差をそのまま音程にしない)
+            self.wheel += (self.wheel_to - self.wheel) * (50.0 / sample_rate).min(1.0);
+            if (self.wheel_to - self.wheel).abs() < 0.01 {
+                self.wheel = self.wheel_to;
+            }
+            self.wheel_phase = (self.wheel_phase + WHEEL_HZ / sample_rate).fract();
+            let cents = self.wheel * (self.wheel_phase * std::f32::consts::TAU).sin();
+            ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
         }
         ratio
     }

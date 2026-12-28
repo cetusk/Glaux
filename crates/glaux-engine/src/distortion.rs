@@ -384,6 +384,8 @@ const NON_HARMONIC: &[&str] = &[
     "pitch_shift",
     "harmonizer",
     "pitch_correct",
+    "vocoder",
+    "grain_delay",
 ];
 
 /// 折り返し雑音の「多い」の目安(%)

@@ -797,7 +797,7 @@ pub struct ShapeAutomationParams {
     /// トラック ID。省略でマスター(target は track/volume_db か fx/<マスターのエフェクト ID>/<名前>)。
     #[serde(default)]
     pub track_id: Option<String>,
-    /// 動かすもの: "track/volume_db"・"track/pan"・"device/<つまみ>"(例 device/cutoff)・"fx/<エフェクト ID>/<つまみ>"。
+    /// 動かすもの: "track/volume_db"・"track/pan"・"track/cc1"・"track/cc11"(0〜1)・"device/<つまみ>"(例 device/cutoff)・"fx/<エフェクト ID>/<つまみ>"。
     pub target: String,
     /// 始まり。"小節" か "小節:拍"(1 始まり。例 "9"・"16:3"・"12:2.5")。
     pub start: String,
@@ -2320,12 +2320,11 @@ fn resolve_param_path(track: &glaux_core::Track, t: &str) -> Result<glaux_core::
     Ok(glaux_core::ParamPath::device(t))
 }
 
-/// 内蔵の音源・エフェクトの数のつまみの範囲(最小, 最大)。track/volume_db・track/pan も
+/// 内蔵の音源・エフェクトの数のつまみの範囲(最小, 最大)。track/volume_db・track/pan・track/cc1・track/cc11 も
 fn param_range(track: &glaux_core::Track, path: &glaux_core::ParamPath) -> Option<(f64, f64)> {
     use glaux_core::ParamPath;
     let spec = match path {
-        ParamPath::Track { name } if name == "volume_db" => return Some((-60.0, 12.0)),
-        ParamPath::Track { name } if name == "pan" => return Some((-1.0, 1.0)),
+        ParamPath::Track { name } => return ParamPath::track_range(name),
         ParamPath::Device { name } => {
             let dev = track
                 .device
@@ -14176,6 +14175,7 @@ impl GlauxServer {
                 },
             },
             "kick_bass_overlap": check.kick_bass_overlap,
+            "kick_bass_phase_corr": check.kick_bass_phase_corr,
             "tracks": check.tracks.iter().map(|c| json!({
                 "track": c.name,
                 "peak_db": (c.peak_db * 10.0).round() / 10.0,
@@ -14891,10 +14891,10 @@ impl GlauxServer {
             }
             None => (None, &project.master.automation),
         };
-        let range = match p.target.as_str() {
-            "track/volume_db" => Some((-60.0, 12.0)),
-            "track/pan" => Some((-1.0, 1.0)),
-            path => {
+        let range = match &target {
+            glaux_core::ParamPath::Track { name } => glaux_core::ParamPath::track_range(name),
+            _ => {
+                let path = p.target.as_str();
                 // CLAP のつまみは、初めてのプラグインなら読み込んで調べる(同じスレッドのまま、ほかの要求を逃がす)
                 let list = cpu_bound(|| match track {
                     Some(t) => track_params_json(t),

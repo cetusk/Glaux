@@ -55,7 +55,7 @@ impl From<&str> for ParamValue {
 /// パラメータの所在。JSON では文字列:
 /// - `device/<name>`   トラックの楽器デバイス
 /// - `fx/<fx_id>/<name>` エフェクト
-/// - `track/<name>`    トラック自身(`volume_db`, `pan`)
+/// - `track/<name>`    トラック自身(`volume_db`, `pan`。オートメーションだけの `cc1`・`cc11` も)
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum ParamPath {
@@ -87,6 +87,17 @@ impl ParamPath {
     }
     pub fn track(name: impl Into<String>) -> Self {
         ParamPath::Track { name: name.into() }
+    }
+
+    /// トラック自身のオートメーション(`track/<name>`)の値の範囲。書けない名前なら None。
+    /// `cc1`(モジュレーション)と `cc11`(エクスプレッション)は 0〜1(MIDI の 0〜127)
+    pub fn track_range(name: &str) -> Option<(f64, f64)> {
+        match name {
+            "volume_db" => Some((-60.0, 12.0)),
+            "pan" => Some((-1.0, 1.0)),
+            "cc1" | "cc11" => Some((0.0, 1.0)),
+            _ => None,
+        }
     }
 
     pub fn parse(s: &str) -> Result<Self, IdError> {

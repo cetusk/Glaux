@@ -289,6 +289,24 @@ const LABEL_EN: Record<string, string> = {
   "freq_shift:shift_hz": "Shift",
   "freq_shift:fine_hz": "Fine shift",
   "freq_shift:stereo_invert": "Opposite L/R",
+  // vocoder
+  "vocoder:source": "Modulator track",
+  "vocoder:bands": "Bands",
+  "vocoder:shift": "Formant shift",
+  "vocoder:release_ms": "Release",
+  "vocoder:unvoiced": "Consonants",
+  "vocoder:mix": "Mix",
+  "vocoder:gain_db": "Output",
+  // grain_delay
+  "grain_delay:delay_ms": "Delay time",
+  "grain_delay:grain_ms": "Grain length",
+  "grain_delay:pitch": "Pitch",
+  "grain_delay:feedback": "Feedback",
+  "grain_delay:spray": "Spray",
+  "grain_delay:spread": "Stereo spread",
+  "grain_delay:mix": "Mix",
+  // deesser
+  "deesser:split": "Split band only",
   // resonator
   "resonator:freq_hz": "Base pitch",
   "resonator:gain_db": "Output",
@@ -690,6 +708,22 @@ const DESC_EN: Record<string, string> = {
   "freq_shift:feedback": "Feeds the shifted sound back about 10 ms later. Each pass shifts again, giving a metallic echo that spirals up forever (down if the shift is negative). 0.4-0.6 adds a tail; 0.7 and up becomes a sustained drone.",
   "freq_shift:stereo_invert": "Shifts the right side the opposite way. Very wide, with the swirl turning in opposite directions (it beats when summed to mono).",
   "freq_shift:mix": "Blend with the dry sound. 0.5 swirls the deepest. At 1 only the shifted sound remains: no swirl, just the clash of pitches.",
+  // vocoder
+  "vocoder:source": "ID of the track whose shape is borrowed (trk_xxxxxx), such as a voice or drums. This track (the carrier) then plays with that track's words or rhythm. While empty, the vocoded sound is silent. To hide the original voice, turn that track's volume down (the shape is taken before the volume). Example: set_param path=fx/<fx_id>/source value=\"trk_voc001\"",
+  "vocoder:bands": "Number of frequency bands. 16 makes words easy to follow; 8-10 is a coarse, old-school robot voice.",
+  "vocoder:shift": "Moves the output bands without changing the pitch, so only the character of the voice changes. -3 to -7 is a big, deep monster; +3 to +7 is small and high.",
+  "vocoder:release_ms": "How fast each band falls. 10-30 keeps words crisp, 40-80 is natural, 150+ melts into a pad.",
+  "vocoder:unvoiced": "Adds the modulator's high-frequency hiss (s, sh, t) directly. Raise it when words are hard to follow; too much lets the original voice leak through.",
+  "vocoder:mix": "Blend of the plain carrier and the vocoded sound. 1 is a full robot voice.",
+  "vocoder:gain_db": "Level of the vocoded sound. It gets quiet when the modulator is soft or the carrier has few harmonics; make up for it here.",
+  // grain_delay
+  "grain_delay:delay_ms": "How far back the grains are taken from. 20-80 thickens and blurs, 200-500 echoes, 700+ is a distant afterimage.",
+  "grain_delay:grain_ms": "Length of one grain. 15-40 is gritty and mechanical, 60-120 is natural, 150+ is smooth and pad-like. Use longer grains for low sounds.",
+  "grain_delay:pitch": "Pitch of the grains in semitones. +12 is an octave-up shimmer (rising further with every repeat), +7 a fifth, -12 dark and sinking, 0 keeps the pitch.",
+  "grain_delay:feedback": "How much of the output is fed back. 0 plays once, 0.4-0.6 leaves a tail, 0.8+ hangs on like a cloud (it never runs away).",
+  "grain_delay:spray": "Randomness of grain position and timing. 0 is a regular delay, 0.2-0.4 blurs naturally, 0.7+ scatters the grains.",
+  "grain_delay:spread": "Randomness of grain panning. 0 keeps the original placement; 1 scatters across the full width.",
+  "grain_delay:mix": "Blend of dry sound and grains. 0.15-0.35 for leads and vocals, 0.5+ to dissolve a pad, 1 on a send bus.",
   // resonator
   "resonator:freq_hz": "Pitch of the lowest resonance. 60-180 for heavy steel beams and big plates, 300-800 for pipes and tools, 1000+ for small metal pieces. Tune it to the song's key for pitched hits.",
   "resonator:inharmonic": "How the resonances are spaced. 0 is whole multiples (clear pitch, like a string or pipe), 0.3-0.8 is uneven like steel plates and bars, 1 is the most dissonant.",
@@ -712,6 +746,7 @@ const DESC_EN: Record<string, string> = {
   "deesser:threshold_db": "Starts reducing when the highs exceed this. Lower catches more 's' sounds.",
   "deesser:freq": "Highs above this are detected and reduced. Female vocals 6000-8000, male 4000-6000, harsh hats and cymbals 8000+.",
   "deesser:range_db": "Maximum reduction. 4-8 is natural; 12+ easily sounds lispy.",
+  "deesser:split": "On: detects and reduces only the harsh band around the frequency, leaving the air above and the body of the voice below untouched. Off: reduces everything above the frequency. Set the frequency to the middle of the harshness (female 6000-9000, male 4500-7000).",
   // gate
   "gate:release_ms": "Closing speed. Short cuts off tightly (the classic gate effect); long fades away naturally.",
   "gate:attack_ms": "Opening speed. Shorter emphasizes the attack (too short can click on low sounds).",

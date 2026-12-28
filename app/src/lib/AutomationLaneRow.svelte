@@ -32,7 +32,7 @@
     onClose,
   }: {
     track: Track;
-    /** レーンのパラメータ(track/volume_db, track/pan, device/<名前>, fx/<id>/<名前>) */
+    /** レーンのパラメータ(track/volume_db, track/pan, track/cc1, track/cc11, device/<名前>, fx/<id>/<名前>) */
     target: string;
     pxPerTick: number;
     totalPx: number;
@@ -89,6 +89,28 @@
       : [{ path: "track/pan", label: tr("パン", "Pan"), min: -1, max: 1, unit: "", current: track.pan, int: false, log: false }]),
   ]);
 
+  /// MIDI の CC(MIDI トラックだけ)。値は 0〜1 で持ち、画面には 0〜127 と % で出す
+  const CC: Target[] = $derived(
+    isMaster || track.kind !== "midi"
+      ? []
+      : [
+          { path: "track/cc1", label: tr("CC1 (モジュレーション)", "CC1 (Modulation)"), min: 0, max: 1, unit: "", current: 0, int: false, log: false },
+          { path: "track/cc11", label: tr("CC11 (エクスプレッション)", "CC11 (Expression)"), min: 0, max: 1, unit: "", current: 1, int: false, log: false },
+        ],
+  );
+  const CC_DESC: Record<string, () => string> = {
+    "track/cc1": () =>
+      tr(
+        "CC1: 内蔵音源ではビブラートの深さ、SFZ・プラグインでは音源が決めた動き(強弱の層・音色など)",
+        "CC1: vibrato depth on built-in instruments; whatever the instrument assigns to it on SFZ and plugins (dynamics layers, tone…)",
+      ),
+    "track/cc11": () =>
+      tr("CC11: 演奏の抑揚(エフェクトの前の音量)。127 でそのまま、0 で無音", "CC11: playing dynamics (level before the effects). 127 = unchanged, 0 = silent"),
+  };
+  const isCc = $derived(target in CC_DESC);
+  /** 線・点の色の名前(CC は音量・つまみのレーンと見分けられる色にする) */
+  const lineColor = $derived(target === "track/cc1" ? "--auto-cc1" : target === "track/cc11" ? "--auto-cc11" : "--accent");
+
   let rawTargets = $state<RawTarget[]>([]);
   const paramTargets: Target[] = $derived(rawTargets.map((t) => ({ ...t, label: rawLabel(t) })));
   // 音源・エフェクトの構成が変わったら一覧を取り直す(ノートや音量の変更では変わらない署名で見分ける)
@@ -130,7 +152,7 @@
     };
   });
 
-  const allTargets = $derived([...BUILTIN, ...paramTargets]);
+  const allTargets = $derived([...BUILTIN, ...paramTargets, ...CC]);
   /// つまみが多い(CLAP プラグインは数百)ときの絞り込み
   let paramFilter = $state("");
   const shownTargets = $derived(
@@ -186,7 +208,7 @@
     new Set(track.automation.filter((l) => l.points.length > 0).map((l) => l.target)),
   );
 
-  /// 「+」で開くもの: 描かれているのにまだ開いていないレーン → 音量 → パン → 音源・エフェクトの最初のつまみ
+  /// 「+」で開くもの: 描かれているのにまだ開いていないレーン → 音量 → パン → 音源・エフェクトの最初のつまみ → CC
   const nextTarget = $derived(
     [...lanePaths, ...allTargets.map((t) => t.path)].find((p) => !open.includes(p) && allTargets.some((t) => t.path === p)) ?? null,
   );
@@ -275,7 +297,7 @@
     }
 
     // カーブ(先頭より前・末尾より後は端の値を保持)
-    const accent = color("--accent");
+    const accent = color(lineColor);
     g.strokeStyle = accent;
     g.lineWidth = 1.5;
     g.beginPath();
@@ -350,6 +372,7 @@
     void totalPx;
     void pxPerTick;
     void target;
+    void lineColor;
     void faderValue;
     void selTick;
     void hover?.near;
@@ -404,6 +427,7 @@
   }
 
   function fmt(v: number): string {
+    if (isCc) return `${Math.round(v * 127)} (${Math.round(v * 100)}%)`;
     const digits = cur.int || Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2;
     return `${v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}${cur.unit}`;
   }
@@ -594,17 +618,25 @@
       >
       <button class="btn sm icon ghost close" onclick={onClose} title={tr("レーンを閉じる", "Close lane")} aria-label={tr("レーンを閉じる", "Close lane")}><Icon name="x" /></button>
     </div>
-    {#if paramTargets.length > 0}
+    {#if paramTargets.length > 0 || CC.length > 0}
       <select
         class="param-pick"
-        value={target.startsWith("track/") ? "" : target}
+        value={target.startsWith("track/") && !isCc ? "" : target}
         onchange={(e) => {
           const v = (e.currentTarget as HTMLSelectElement).value;
           if (v) onTarget(v);
         }}
-        title={tr("音色・エフェクトのつまみを時間で動かす(● はレーンが描かれているもの)", "Automate sound/effect parameters over time (● = has automation)")}
+        title={CC_DESC[target]?.() ??
+          tr("音色・エフェクトのつまみ・MIDI の CC を時間で動かす(● はレーンが描かれているもの)", "Automate sound/effect parameters and MIDI CCs over time (● = has automation)")}
       >
         <option value="">{isMaster ? tr("マスターのエフェクトのつまみ…", "Master effect parameters…") : tr("音色・エフェクトのつまみ…", "Sound/effect parameters…")}</option>
+        {#if CC.length > 0}
+          <optgroup label={tr("MIDI の CC(演奏の抑揚)", "MIDI CC (playing dynamics)")}>
+            {#each CC as t (t.path)}
+              <option value={t.path} disabled={openElsewhere(t.path)}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
+            {/each}
+          </optgroup>
+        {/if}
         {#each shownTargets.slice(0, 300) as t (t.path)}
           <option value={t.path} disabled={openElsewhere(t.path)}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
         {/each}

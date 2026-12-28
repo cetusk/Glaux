@@ -797,7 +797,7 @@
                   aria-label={pName(e, p)}
                 />
               {:else if p.range.kind === "enum"}
-                {@const tc = trackChoices(p, project.tracks) ?? irChoices(p, project.assets)}
+                {@const tc = trackChoices(p, project.tracks, e.name) ?? irChoices(p, project.assets)}
                 <select
                   value={String(p.current)}
                   onchange={(ev) => {

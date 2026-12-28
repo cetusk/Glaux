@@ -301,7 +301,7 @@ pub struct TrackMix {
     pub gain_r: f32,
     /// mute / solo 判定の結果。false なら発音しない(`key_only` なら発音だけする)
     pub audible: bool,
-    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq の source)の元なので、
+    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq・vocoder の source)の元なので、
     /// 発音してキーとしてだけ使う(ミックス・センド・エフェクトには入れない)。ソロにしてもダッキングが残る
     pub key_only: bool,
     /// 静的な音量(リニア)とパン。オートメーションと組み合わせるときに使う
@@ -312,6 +312,9 @@ pub struct TrackMix {
     pub vol_db_auto: Vec<AutoPoint>,
     /// track/pan のオートメーション(-1..1)。空ならフェーダー値を使う
     pub pan_auto: Vec<AutoPoint>,
+    /// track/cc1(モジュレーション)と track/cc11(エクスプレッション)のオートメーション(0〜1)。
+    /// プラグインには MIDI の CC として送り、内蔵の音源ではビブラートと音量(SFZ に割り当てがあればその動き)になる
+    pub cc_auto: [Vec<AutoPoint>; 2],
     /// device/<param> のオートメーション(raw 値)。ブロックレートで
     /// `InstrumentParams::set_continuous` に流し込む(フィルタスイープ等)
     pub device_auto: Vec<(String, Vec<AutoPoint>)>,
@@ -354,6 +357,18 @@ impl TrackMix {
     #[inline]
     pub fn plays(&self) -> bool {
         self.audible || self.key_only
+    }
+
+    /// CC1(`i` = 0)/ CC11(`i` = 1)のオートメーションを、音源の割り当て(SFZ)で鳴らすか
+    #[inline]
+    pub fn cc_in_instrument(&self, i: usize) -> bool {
+        !self.cc_auto[i].is_empty() && self.instrument.uses_cc(i)
+    }
+
+    /// 鳴っている途中で音源のつまみが動くか(レンダラは値を当てた写しを読む)
+    #[inline]
+    pub fn moves_instrument(&self) -> bool {
+        !self.device_auto.is_empty() || self.cc_in_instrument(0) || self.cc_in_instrument(1)
     }
 }
 
@@ -2720,14 +2735,14 @@ fn build_inner(
         }
         set
     };
-    // サイドチェインの元のトラック(sidechain・dynamic_eq の source。外したエフェクトは除く)
+    // サイドチェインの元のトラック(sidechain・dynamic_eq・vocoder の source。外したエフェクトは除く)
     let key_sources: std::collections::HashSet<usize> = project
         .tracks
         .iter()
         .flat_map(|t| t.effects.iter())
         .chain(project.master.effects.iter())
         .filter(|e| !e.bypass && !e.ui.parked)
-        .filter(|e| matches!(&e.source, glaux_core::PluginSource::Builtin { name } if name == "sidechain" || name == "dynamic_eq"))
+        .filter(|e| matches!(&e.source, glaux_core::PluginSource::Builtin { name } if ["sidechain", "dynamic_eq", "vocoder"].contains(&name.as_str())))
         .filter_map(|e| match e.params.get("source") {
             Some(glaux_core::ParamValue::Enum(id)) if !id.is_empty() => resolve_track(id).map(|i| i as usize),
             _ => None,
@@ -2808,6 +2823,7 @@ fn build_inner(
                 base_pan: t.pan,
                 vol_db_auto: bake_lane(t, "volume_db"),
                 pan_auto: bake_lane(t, "pan"),
+                cc_auto: [bake_lane(t, "cc1"), bake_lane(t, "cc11")],
                 device_auto: bake_device_lanes(t),
                 fx_auto,
                 instrument,
@@ -3295,6 +3311,135 @@ mod tests {
         let mut muted = solo.clone();
         muted.tracks[1].mute = true;
         assert!(!build_playback_data(&muted, 48_000.0, &bank).tracks[1].key_only);
+    }
+
+    /// 1 つのトラックに、値の決まった `track/<name>` のオートメーションを付ける
+    fn with_track_lane(mut project: Project, name: &str, points: &[(u64, f64)]) -> Project {
+        project.tracks[0]
+            .automation
+            .push(glaux_core::AutomationLane {
+                target: ParamPath::track(name),
+                points: points
+                    .iter()
+                    .map(|&(t, value)| glaux_core::AutomationPoint {
+                        tick: Tick(t),
+                        value,
+                        curve: glaux_core::Curve::Linear,
+                    })
+                    .collect(),
+            });
+        project
+    }
+
+    /// ボコーダー: source のトラックが鳴っている間だけキャリアが鳴り、キャリアをソロにしても同じに鳴る
+    #[test]
+    fn vocoder_is_driven_by_its_source_even_when_soloed() {
+        use crate::export::render_project;
+        // キャリア(2 秒の長い音)と、頭の 1 秒だけ鳴る声
+        let mut project = project_with_notes(vec![note(0, 3840, 45, 110)]);
+        let mut voice = Track::new(TrackId::new(), "Voice", TrackKind::Midi);
+        let mut clip = Clip::new_midi(ClipId::new(), "v", Tick(0), Tick(3840));
+        if let ClipContent::Midi { notes, .. } = &mut clip.content {
+            *notes = vec![note(0, 1440, 57, 120)];
+        }
+        voice.clips.push(clip);
+        let mut fx = glaux_core::Effect::builtin(glaux_core::FxId::new(), "vocoder");
+        fx.params.insert(
+            "source".into(),
+            glaux_core::ParamValue::Enum(voice.id.to_string()),
+        );
+        project.tracks[0].effects.push(fx);
+        project.tracks.push(voice);
+        let bank = SampleBank::default();
+        // 声そのものは聞こえない大きさに(キーはフェーダー前なので効く)
+        project.tracks[1].volume_db = -150.0;
+        let mixed = render_project(&project, 48_000.0, &bank).unwrap();
+        let (on, off) = (
+            rms_of(&mixed[24_000..60_000]),
+            rms_of(&mixed[130_000..150_000]),
+        );
+        assert!(on > 0.005 && off < on * 0.02, "声あり {on} / 声なし {off}");
+        let mut solo = project.clone();
+        solo.tracks[0].solo = true;
+        let data = build_playback_data(&solo, 48_000.0, &bank);
+        assert!(!data.tracks[1].audible && data.tracks[1].key_only);
+        let got = render_project(&solo, 48_000.0, &bank).unwrap();
+        let diff = mixed
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-3, "ソロでも同じに鳴り、声は混ざらない: {diff}");
+        // source が無ければ(mix 1)無音
+        let mut lost = project.clone();
+        lost.tracks[0].effects[0].params.remove("source");
+        let lost = render_project(&lost, 48_000.0, &bank).unwrap();
+        assert!(rms_of(&lost) < 1e-6);
+    }
+
+    /// track/cc11 は楽器の音量(値の 2 乗)、track/cc1 はビブラート。どちらも 1・0 なら元の音のまま
+    #[test]
+    fn cc_lanes_shape_the_builtin_instruments() {
+        use crate::export::render_project;
+        let bank = SampleBank::default();
+        for device in [
+            "subtractive",
+            "wavetable",
+            "fm",
+            "fm4",
+            "additive",
+            "pluck",
+            "drum",
+        ] {
+            let mut base = project_with_notes(vec![note(0, 3840, 45, 110)]);
+            base.tracks[0].device = Some(glaux_core::Device::builtin(device));
+            let render = |p: &Project| render_project(p, 48_000.0, &bank).unwrap();
+            let plain = render(&base);
+            // 中立の値では音が変わらない(ビット単位)
+            let neutral = with_track_lane(base.clone(), "cc11", &[(0, 1.0)]);
+            let neutral = with_track_lane(neutral, "cc1", &[(0, 0.0)]);
+            assert!(render(&neutral) == plain, "{device}");
+            // 半分の値は −12dB。0 なら無音
+            let half = render(&with_track_lane(base.clone(), "cc11", &[(0, 0.5)]));
+            // 小さい音ほど書き出しの終わりの無音が早く切られるので、長さをそろえて比べる
+            let n = half.len().min(plain.len());
+            let db = 20.0 * (rms_of(&half[..n]) / rms_of(&plain[..n])).log10();
+            assert!((db + 12.04).abs() < 0.05, "{device}: {db}");
+            let mute = render(&with_track_lane(base.clone(), "cc11", &[(0, 0.0)]));
+            assert!(rms_of(&mute) < 1e-6, "{device}");
+            // ホイールを上げると音程が揺れる(ドラムは何もしない)
+            let wheel = render(&with_track_lane(base.clone(), "cc1", &[(0, 1.0)]));
+            assert_eq!(wheel == plain, device == "drum", "{device}");
+            assert!(
+                (rms_of(&wheel) / rms_of(&plain) - 1.0).abs() < 0.3,
+                "{device}"
+            );
+        }
+    }
+
+    /// 描いた CC11 が、なめらかに・狙いの位置で効く(だんだん大きくなる弦の抑揚)
+    #[test]
+    fn cc11_ramps_follow_the_drawn_curve() {
+        use crate::export::render_project;
+        let bank = SampleBank::default();
+        let mut base = project_with_notes(vec![note(0, 3840, 57, 110)]);
+        let mut d = glaux_core::Device::builtin("subtractive");
+        d.params.insert("sustain".into(), 1.0.into());
+        d.params.insert("filter_env".into(), 0.0.into());
+        base.tracks[0].device = Some(d);
+        let ramp = with_track_lane(base.clone(), "cc11", &[(0, 0.0), (3840, 1.0)]);
+        let data = build_playback_data(&ramp, 48_000.0, &bank);
+        assert_eq!(data.tracks[0].cc_auto[1].len(), 2);
+        let (a, b) = (
+            render_project(&base, 48_000.0, &bank).unwrap(),
+            render_project(&ramp, 48_000.0, &bank).unwrap(),
+        );
+        for at in [24_000usize, 48_000, 72_000] {
+            let w = at * 2 - 2400..at * 2 + 2400;
+            let got = rms_of(&b[w.clone()]) / rms_of(&a[w]);
+            let want = (at as f32 / 96_000.0).powi(2);
+            assert!((got / want - 1.0).abs() < 0.08, "{at}: {got} / {want}");
+        }
     }
 
     #[test]

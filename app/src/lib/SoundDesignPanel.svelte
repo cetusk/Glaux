@@ -758,7 +758,7 @@
         {p.current ? tr("オン", "On") : tr("オフ", "Off")}</label
       >
     {:else}
-      {@const tc = trackChoices(p, project.tracks) ?? irChoices(p, project.assets) ?? sampleChoices(p, project.assets)}
+      {@const tc = trackChoices(p, project.tracks, kind) ?? irChoices(p, project.assets) ?? sampleChoices(p, project.assets)}
       <select
         value={String(p.current)}
         onchange={(e) => {

@@ -97,7 +97,7 @@ fn no_effect_touches_the_heap_while_processing() {
 }
 
 /// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクト、disperser・freq_shift・母音とコムの
-/// auto_filter・小さい音を持ち上げる multiband・リバーブのダッキングとフリーズ・アンプの各キャビネットは、鳴っている途中でつまみをオートメーションで動かしても
+/// auto_filter・小さい音を持ち上げる multiband・ボコーダー・グラニュラーディレイ・帯域だけの deesser・リバーブのダッキングとフリーズ・アンプの各キャビネットは、鳴っている途中でつまみをオートメーションで動かしても
 /// (係数を求め直しても)ヒープを使わない
 #[test]
 fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
@@ -136,6 +136,18 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
         (
             bake("multiband", &[("upward", ParamValue::Float(1.0))]),
             ["upward", "up_threshold_db", "depth", "time"],
+        ),
+        (
+            bake("vocoder", &[("mix", ParamValue::Float(0.8))]),
+            ["bands", "shift", "release_ms", "unvoiced"],
+        ),
+        (
+            bake("grain_delay", &[("mix", ParamValue::Float(1.0))]),
+            ["delay_ms", "grain_ms", "pitch", "spray"],
+        ),
+        (
+            bake("deesser", &[("split", ParamValue::Bool(true))]),
+            ["freq", "threshold_db", "range_db", "split"],
         ),
     ];
     for mode in ["formant", "comb"] {

@@ -297,6 +297,7 @@ pub fn build_zones_shared(
                 env,
                 modu,
                 play: ZonePlay::default(),
+                cc: None,
             });
         }
     }

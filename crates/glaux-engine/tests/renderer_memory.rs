@@ -111,6 +111,17 @@ fn song() -> Project {
             "points": [ { "tick": 0, "value": -12.0 }, { "tick": 3840, "value": -3.0 } ]
         }))
         .unwrap(),
+        // モジュレーション(ビブラート)とエクスプレッション
+        serde_json::from_value(json!({
+            "target": "track/cc1",
+            "points": [ { "tick": 0, "value": 0.0 }, { "tick": 3840, "value": 1.0 } ]
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "target": "track/cc11",
+            "points": [ { "tick": 0, "value": 0.4 }, { "tick": 1920, "value": 1.0 } ]
+        }))
+        .unwrap(),
     ];
     // 入力 → 歪みと EQ に分かれて出口で合流
     let mut bass = playing("Bass", "fm", &[36, 43], &["distortion", "resonance"]);
@@ -191,7 +202,15 @@ fn grown() -> Project {
         "Extra",
         "wavetable",
         &[72, 76],
-        &["resonator", "delay", "eq", "auto_filter"],
+        &[
+            "resonator",
+            "delay",
+            "eq",
+            "auto_filter",
+            "vocoder",
+            "grain_delay",
+            "deesser",
+        ],
     );
     set_device(
         &mut extra,
@@ -201,6 +220,21 @@ fn grown() -> Project {
         "mode".into(),
         serde_json::from_value(json!("comb")).unwrap(),
     );
+    // ドラムの形で刻まれるボコーダー(原音も残す)と、帯域だけの deesser
+    for (fx, key, v) in [
+        (4, "source", json!(p.tracks[2].id.to_string())),
+        (4, "mix", json!(0.6)),
+        (6, "split", json!(true)),
+        (6, "threshold_db", json!(-50.0)),
+    ] {
+        let v = serde_json::from_value(v).unwrap();
+        extra.effects[fx].params.insert(key.into(), v);
+    }
+    extra.automation = vec![serde_json::from_value(json!({
+        "target": format!("fx/{}/pitch", extra.effects[5].id),
+        "points": [ { "tick": 0, "value": -12.0 }, { "tick": 3840, "value": 19.0 } ]
+    }))
+    .unwrap()];
     p.tracks.push(extra);
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));
     let bus2 = p.tracks[7].id.clone();

@@ -59,10 +59,11 @@ pub fn block_step(data: &PlaybackData) -> usize {
 
 fn has_block_automation(data: &PlaybackData) -> bool {
     !data.master_fx_auto.is_empty()
-        || data
-            .tracks
-            .iter()
-            .any(|t| !t.device_auto.is_empty() || !t.fx_auto.is_empty())
+        || data.tracks.iter().any(|t| {
+            !t.device_auto.is_empty()
+                || !t.fx_auto.is_empty()
+                || t.cc_auto.iter().any(|a| !a.is_empty())
+        })
 }
 
 /// 同時発音数(全トラック合計)。超えると古い音を短いフェードで奪う(ボイススティール)
@@ -760,6 +761,10 @@ pub const MAX_PLUGIN_LANES: usize = 32;
 /// プラグインのパラメータ・ピッチカーブを送る間隔(サンプル)
 const PLUGIN_CTRL_STEP: usize = 64;
 
+/// CC1・CC11 を、まだプラグインへ送っていない印と、位置が飛んだので送り直す印
+const CC_UNSENT: u8 = u8::MAX;
+const CC_RESEND: u8 = u8::MAX - 1;
+
 /// プラグインの遅延補正で遅らせられる上限(サンプル)。48kHz で約 0.17 秒
 const MAX_PDC: usize = 8192;
 
@@ -821,6 +826,8 @@ fn take_out<V>(voices: &mut Vec<V>, i: usize, gone: &mut impl FnMut(V)) {
 struct Segment<'a> {
     data: &'a PlaybackData,
     inst_scratch: &'a [glaux_dsp::InstrumentParams],
+    /// トラックごとのモジュレーションホイール(CC1 のオートメーションがあるトラックだけ)
+    wheel: &'a [f32; MAX_TRACKS],
     sr: f32,
     hard_limit: u64,
     legato_gain_k: f32,
@@ -895,9 +902,13 @@ impl Segment<'_> {
         };
         let inst = match layer {
             Some(l) => &l.instrument,
-            None if !mix.device_auto.is_empty() && ti < MAX_TRACKS => &self.inst_scratch[ti],
+            None if mix.moves_instrument() && ti < MAX_TRACKS => &self.inst_scratch[ti],
             None => &mix.instrument,
         };
+        // CC1: 割り当てを持たない音源ではビブラートの深さ
+        if !mix.cc_auto[0].is_empty() && ti < MAX_TRACKS && !inst.uses_cc(0) {
+            v.state.set_mod_wheel(self.wheel[ti]);
+        }
         let mut at = a;
         while at < b {
             // 「離す・消し始める・消し終わる」の手前までを一気に描く
@@ -1356,6 +1367,11 @@ pub struct Renderer {
     clock: u64,
     /// プラグインのオートメーションで最後に送った値(トラック × レーン。NaN = 未送信)
     plugin_auto_last: Vec<[f32; MAX_PLUGIN_LANES]>,
+    /// プラグインへ最後に送った CC1・CC11 の値(0〜127。[`CC_UNSENT`] = まだ送っていない)
+    cc_sent: [[u8; 2]; MAX_TRACKS],
+    /// CC1 の値(内蔵音源のビブラート)と、CC11 の音量のなめらかな追従(NaN = 最初の値から)・読む位置
+    wheel: [f32; MAX_TRACKS],
+    expression: [(f32, usize); MAX_TRACKS],
     /// CLAP のつまみに送っている変調(起動時に確保): 外れたら変調を 0 に戻す・値を元に戻すため
     mod_sent: Vec<ModSent>,
     /// ピッチカーブ付きのノートに振るノート ID
@@ -1528,6 +1544,14 @@ fn eval_auto(points: &[AutoPoint], cursor: &mut usize, pos: u64) -> f32 {
         Curve::Linear => a.value + (b.value - a.value) * t,
         Curve::Exponential => a.value + (b.value - a.value) * t * t,
     }
+}
+
+/// オートメーションの `pos` での値(位置を覚えずに 1 回だけ読むとき)
+fn auto_at(points: &[AutoPoint], pos: u64) -> f32 {
+    let mut cursor = points
+        .partition_point(|p| p.sample <= pos)
+        .saturating_sub(1);
+    eval_auto(points, &mut cursor, pos)
 }
 
 /// オートメーションの値を CLAP エフェクトのパラメータ(`clap:<id>`)として積む(ブロック頭の 1 回)。
@@ -1903,6 +1927,9 @@ impl Renderer {
             track_plugin: [None; MAX_TRACKS],
             clock: 0,
             plugin_auto_last: vec![[f32::NAN; MAX_PLUGIN_LANES]; MAX_TRACKS],
+            cc_sent: [[CC_UNSENT; 2]; MAX_TRACKS],
+            wheel: [0.0; MAX_TRACKS],
+            expression: [(f32::NAN, 0); MAX_TRACKS],
             mod_sent: Vec::with_capacity(cap(MAX_MOD_SENT)),
             next_note_id: 1,
             timed: Vec::with_capacity(cap(MAX_TIMED_NOTES)),
@@ -2248,6 +2275,7 @@ impl Renderer {
             }
             self.next_beat = None; // シークで戻ったら拍を取り直す
             self.auto_cursors = [(0, 0); MAX_TRACKS];
+            self.expression = [(f32::NAN, 0); MAX_TRACKS];
             self.master_cursor = 0;
             self.next_event = data.events.partition_point(|e| e.start < self.pos);
             // 位置をまたいでいる音(鳴らし直すトラックのもの)の最初の添字まで戻す
@@ -2320,6 +2348,12 @@ impl Renderer {
             self.plugins_all_off(true);
             for l in self.plugin_auto_last.iter_mut() {
                 *l = [f32::NAN; MAX_PLUGIN_LANES];
+            }
+            for s in self.cc_sent.iter_mut().flatten() {
+                // 送ったことのあるトラックだけ、送り直しの印にする(レーンを消したときに戻せるように)
+                if *s != CC_UNSENT {
+                    *s = CC_RESEND;
+                }
             }
             for m in self.mod_sent.iter_mut() {
                 m.last = f32::NAN;
@@ -2515,10 +2549,19 @@ impl Renderer {
             self.fx_scratch[s] = Some(p);
         }
         for (ti, mix) in data.tracks.iter().take(MAX_TRACKS).enumerate() {
-            if mix.device_auto.is_empty() {
+            if !mix.cc_auto[0].is_empty() {
+                self.wheel[ti] = auto_at(&mix.cc_auto[0], self.pos).clamp(0.0, 1.0);
+            }
+            if !mix.moves_instrument() {
                 continue;
             }
             self.inst_scratch[ti] = mix.instrument.clone();
+            for (i, name) in ["cc1", "cc11"].into_iter().enumerate() {
+                if mix.cc_in_instrument(i) {
+                    let v = auto_at(&mix.cc_auto[i], self.pos);
+                    self.inst_scratch[ti].set_continuous(name, v);
+                }
+            }
             for (name, points) in &mix.device_auto {
                 let mut cursor = points.partition_point(|p| p.sample <= self.pos);
                 cursor = cursor.saturating_sub(1);
@@ -2775,7 +2818,7 @@ impl Renderer {
                         );
                         // 発音時パラメータ(pluck 等)にもスイープ中の値を反映する
                         let ti = e.track as usize;
-                        let inst = if !mix.device_auto.is_empty() && ti < MAX_TRACKS {
+                        let inst = if mix.moves_instrument() && ti < MAX_TRACKS {
                             &self.inst_scratch[ti]
                         } else {
                             &mix.instrument
@@ -2955,6 +2998,7 @@ impl Renderer {
             let mut seg = Segment {
                 data,
                 inst_scratch: &self.inst_scratch,
+                wheel: &self.wheel,
                 sr,
                 hard_limit,
                 legato_gain_k,
@@ -3034,6 +3078,7 @@ impl Renderer {
         }
 
         // 2. トラックごとに エフェクトチェーン → 音量/パン(ブロック単位。CLAP エフェクトもここで通す)
+        self.apply_expression(data, frames, ntracks, sr);
         self.process_track_chains(data, frames, ntracks, sr);
         // 3. マスターのエフェクト → マスター音量 → ソフトクリップ
         let t_master = self.stopwatch();
@@ -3071,6 +3116,44 @@ impl Renderer {
     // ---- CLAP プラグイン ----
 
     // ---- エフェクトチェーン(ブロック単位) ----
+
+    /// CC11(エクスプレッション)のオートメーション: 楽器の音(エフェクトの前)に音量として掛ける。
+    /// エフェクトの前なので、抑えた所では歪みやコンプの掛かりも浅くなる(演奏の強弱と同じ)。
+    /// 値の 2 乗(MIDI の決まりの曲線。0.5 で −12dB)。プラグインには CC として送ってあり、
+    /// 割り当てを持つ SFZ は音源の側で鳴らすので、ここでは掛けない
+    fn apply_expression(&mut self, data: &PlaybackData, frames: usize, ntracks: usize, sr: f32) {
+        let k = gain_smooth_coef(sr);
+        for (ti, mix) in data.tracks.iter().take(ntracks).enumerate() {
+            let points = &mix.cc_auto[1];
+            if points.is_empty() || mix.plugin.is_some() || mix.cc_in_instrument(1) {
+                continue;
+            }
+            let (mut gain, mut cursor) = self.expression[ti];
+            // 位置が戻っていたら読み直す
+            if points
+                .get(cursor)
+                .is_none_or(|p| p.sample > self.blk_pos[0])
+            {
+                cursor = 0;
+            }
+            for f in 0..frames {
+                let pos = self.blk_pos[f];
+                if f > 0 && pos < self.blk_pos[f - 1] {
+                    cursor = 0;
+                }
+                let v = eval_auto(points, &mut cursor, pos).clamp(0.0, 1.0);
+                let target = v * v;
+                if gain.is_nan() {
+                    gain = target;
+                } else {
+                    gain += (target - gain) * k;
+                }
+                self.blk_mono[ti][f] *= gain;
+                self.blk_side[ti][f] *= gain;
+            }
+            self.expression[ti] = (gain, cursor);
+        }
+    }
 
     /// トラックごとに 入力(楽器 + プラグイン出力)→ エフェクトチェーン → 音量/パン を通し、
     /// 出力先(マスター前の合算か、グループのバス)とセンド先のバスへ送る。送る側を受ける側より先に
@@ -4015,6 +4098,9 @@ impl Renderer {
                 }
                 continue;
             };
+            for (i, points) in mix.cc_auto.iter().enumerate() {
+                self.collect_plugin_cc(ti, slot, i, points, frames, playing);
+            }
             if mix.plugin_auto.is_empty() && mix.plugin_mods.is_empty() {
                 continue;
             }
@@ -4083,6 +4169,46 @@ impl Renderer {
                 }
             }
             self.mod_sent.swap_remove(i);
+        }
+    }
+
+    /// CC1・CC11 のオートメーションを MIDI の CC として送る(0〜127 の値が変わったときと、位置が飛んだ直後)。
+    /// レーンが無くなったら、既定の値(CC1 は 0、CC11 は 127)へ 1 度だけ戻す
+    fn collect_plugin_cc(
+        &mut self,
+        ti: usize,
+        slot: usize,
+        i: usize,
+        points: &[AutoPoint],
+        frames: usize,
+        playing: bool,
+    ) {
+        let cc = glaux_dsp::LIVE_CCS[i];
+        let notes = &mut self.plugin_notes[slot];
+        let mut send = |time: usize, v: u8| {
+            if notes.len() < MAX_EVENTS {
+                notes.push(NoteMsg::Midi {
+                    time: time as u32,
+                    data: [0xB0, cc, v],
+                });
+            }
+        };
+        let sent = &mut self.cc_sent[ti][i];
+        if points.is_empty() {
+            if *sent != CC_UNSENT {
+                send(0, if cc == 11 { 127 } else { 0 });
+                *sent = CC_UNSENT;
+            }
+            return;
+        }
+        let steps = if playing { frames } else { 1 };
+        for f in (0..steps).step_by(PLUGIN_CTRL_STEP) {
+            let v = auto_at(points, self.pos + if playing { f as u64 } else { 0 });
+            let v = (v.clamp(0.0, 1.0) * 127.0).round() as u8;
+            if v != *sent {
+                *sent = v;
+                send(f, v);
+            }
         }
     }
 
@@ -4960,6 +5086,61 @@ mod tests {
 
     /// レガートの続き: シンセは直前の音の声のまま次の音へ移り(声は 1 つ・強さはなめらかに寄る)、
     /// 撥弦は今までどおり 2 つの声の受け渡しでつなぐ
+    /// CC1・CC11 のレーンは、プラグインへ MIDI の CC として、値が変わったときだけ送る。
+    /// 位置が飛んだら送り直し、レーンを消したら既定の値へ戻す
+    #[test]
+    fn cc_lanes_are_sent_to_plugins_as_midi() {
+        let shared = Arc::new(Shared::new(PlaybackData::default()));
+        let mut r = Renderer::new(shared);
+        let point = |sample, value| AutoPoint {
+            sample,
+            value,
+            curve: Curve::Linear,
+        };
+        let sent = |r: &mut Renderer, i: usize, pts: &[AutoPoint], pos: u64, playing: bool| {
+            r.plugin_notes[3].clear();
+            r.pos = pos;
+            r.collect_plugin_cc(5, 3, i, pts, 512, playing);
+            r.plugin_notes[3]
+                .iter()
+                .map(|m| match *m {
+                    NoteMsg::Midi { time, data } => (time, data),
+                    ref other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        // 再生の頭: 最初の値を 1 度だけ
+        let flat = [point(0, 0.5)];
+        assert_eq!(sent(&mut r, 0, &flat, 0, true), [(0, [0xB0, 1, 64])]);
+        assert_eq!(sent(&mut r, 0, &flat, 512, true), []);
+        // 動いている間は、値が変わった所で(時刻つき)
+        let ramp = [point(0, 0.0), point(12_700, 1.0)];
+        let first = sent(&mut r, 1, &ramp, 0, true);
+        assert_eq!(first[0], (0, [0xB0, 11, 0]));
+        assert!(first.len() >= 4, "{first:?}");
+        assert!(first
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1[2] < w[1].1[2]));
+        assert_eq!(
+            sent(&mut r, 1, &ramp, 20_000, false),
+            [(0, [0xB0, 11, 127])],
+            "止めていても、その位置の値にする"
+        );
+        // 範囲の外の値は 0〜127 に収める
+        assert_eq!(
+            sent(&mut r, 0, &[point(0, 7.0)], 0, true),
+            [(0, [0xB0, 1, 127])]
+        );
+        // 位置が飛んだ後は、同じ値でも送り直す
+        r.cc_sent[5][1] = CC_RESEND;
+        assert_eq!(sent(&mut r, 1, &ramp, 20_000, true), [(0, [0xB0, 11, 127])]);
+        // レーンを消すと既定の値(CC1 は 0、CC11 は 127)へ 1 度だけ
+        assert_eq!(sent(&mut r, 0, &[], 0, true), [(0, [0xB0, 1, 0])]);
+        assert_eq!(sent(&mut r, 1, &[], 0, true), [(0, [0xB0, 11, 127])]);
+        assert_eq!(sent(&mut r, 0, &[], 0, true), []);
+        assert_eq!(r.cc_sent[4], [CC_UNSENT; 2], "使わないトラックには触らない");
+    }
+
     #[test]
     fn legato_moves_the_same_synth_voice_and_plucks_still_crossfade() {
         use glaux_core::{
@@ -5137,6 +5318,7 @@ mod tests {
                 base_pan: 0.0,
                 vol_db_auto: vec![],
                 pan_auto: vec![],
+                cc_auto: Default::default(),
                 device_auto: vec![],
                 fx_auto: vec![],
                 instrument: test_instrument(),

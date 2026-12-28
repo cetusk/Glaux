@@ -56,9 +56,12 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   ドラムパターンやリフは 1〜2 小節を作ってループにし、resize_clip で伸ばすのが速い。ループの範囲より後ろのノートは鳴らない。\n\
 - set_clip_stretch {id, stretch}: 音声クリップのテンポ追従。{mode: \"follow\", original_bpm} で素材を original_bpm の演奏として扱い、\n\
   曲のテンポを変えても拍がずれないよう音程を保ったまま伸縮する(録音・取り込みのときの曲のテンポを入れる)。{mode: \"none\"} で解除。\n\
-- set_automation_points {track, target, points}: target は \"track/volume_db\" / \"track/pan\" / \"device/<パラメータ名>\"(list_params の連続値。\n\
+- set_automation_points {track, target, points}: target は \"track/volume_db\" / \"track/pan\" / \"track/cc1\"・\"track/cc11\"(0〜1。下の行)/ \"device/<パラメータ名>\"(list_params の連続値。\n\
   値はパラメータと同じ単位)/ \"fx/<エフェクト ID>/<パラメータ名>\"。points は [{tick, value, curve?}](curve は linear / hold / exponential)。\n\
   フェードイン・ビルドアップの音量・左右の揺れ・フィルタのスイープに。レーンがあるとフェーダー・つまみの値より優先。空の配列でレーンを消す。\n\
+  \"track/cc11\"(エクスプレッション)= 演奏の抑揚。エフェクトの前で効くので、歪み・残響のかかり方も一緒に変わる(1 = そのまま、0.5 = 約 −12 dB、\n\
+  0 = 無音)。\"track/cc1\"(モジュレーションホイール)= 内蔵音源ではビブラートの深さ、割り当てのある SFZ では強弱の層や音色、CLAP / VST3 では\n\
+  プラグインが決めた動き(MIDI の CC として送る)。どちらも MIDI トラックだけ。値は 0〜127 ではなく 0〜1。\n\
   マスターは set_master_automation_points {target, points}(\"track/volume_db\" で曲全体のフェードアウト、\"fx/<マスターのエフェクト ID>/<名前>\")。\n\
 - set_clip_plan {clip, plan: {id, rev, digest} | null}: クリップがどの旋律の計画の版から作られたか(get_plan の plan_id・rev・digest)。\n\
   計画が先に進むと get_plan で plan_ahead と出る。\n\
@@ -349,6 +352,9 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   retrig: note は音ごとに揺れ直す(刻むワブル)、song は曲の拍に固定(長い音で速さを替えるとき)。\n\
 - fm4: 4 オペレーターの FM(8 アルゴリズム)。DX のエレピ(既定)・ベル・ブラス・オルガン・FM ベース。モジュレーターの level が明るさ、\n\
   その decay を短くすると頭だけ明るい打鍵の音。2 オペレーターの fm で足りなければこちら。\n\
+- 弦・管・歌うリードの抑揚は、ノートの強さだけでなく track/cc11(膨らみ)と track/cc1(ビブラート・強弱の層)のオートメーションで描く。\n\
+  長い音は 0.5 前後から 0.9 へ膨らませて戻し、句の山で最大に。音量のフェーダー(track/volume_db)はミックス用に空けておく\n\
+  (shape_automation の target にも使える。例: {target: \"track/cc11\", shape: \"swell\", from: 0.5, to: 1.0})。\n\
 - additive: 加算合成(部分音 最大 64 本)。tilt で明るさ、odd_even -1 でクラリネット風、formant_db・formant_hz で声のような母音、\n\
   damping で撥弦・打鍵の減衰、inharmonic でベル。澄んだパッドに向く(部分音が多いほど重い)。\n\
 - granular: 取り込んだ音声から粒を切り出して重ねる。import_sample の instrument: \"granular\" で素材を入れ、position(どこを)・\n\
@@ -425,6 +431,13 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - freq_shift(周波数シフター): 全部の成分を同じ Hz だけずらす(pitch_shift と違い倍音が崩れる)。shift_hz 0・fine_hz 0.1〜2・mix 0.5 で\n\
   終わりのないうねり、±20〜100 で不穏な濁り、±200 以上で鐘・機械の声。feedback 0.4〜0.7 で上がり(負なら下がり)続けるらせん。\n\
   stereo_invert で左右が逆へ動き大きく広がる(モノラルで打ち消すので主役・低域には使わない)。ドローン・ダークアンビエントに。\n\
+- しゃべるシンセ・ロボット声は vocoder: 音程を決める側(キャリア。倍音の多いノコギリ波の和音・ベース)のトラックに挿し、source に声の\n\
+  トラックの ID を入れる(空だと無音)。声のトラックは音量を下げて隠す(ミュートすると形も届かない)。聞き取りにくければ bands 16・release_ms 20〜40・\n\
+  unvoiced 0.3〜0.5。shift −3〜−7 で怪物、+3〜+7 で小さな声。source をドラムにすると、パッドがリズムの形で刻まれる。\n\
+  手本はプリセット「ボコーダー・キャリア(ロボット声用)」。\n\
+- grain_delay(グラニュラーディレイ): 少し前の音を粒にして重ね直す。pitch 12・feedback 0.5〜0.7 → reverb で昇っていくシマー、\n\
+  pitch −12 で沈む残像、grain_ms 15〜40・spray 0.7 以上でグリッチ、pitch 0・spray 0.3 で輪郭のにじんだディレイ。低域は先に eq の hp_freq で切る。\n\
+  手本はプリセット「グラニュラー・シネマティックパッド」「グラニュラーグリッチ・プラック」。\n\
 - 残響を凍らせる: reverb の freeze を、和音が鳴っている所の直後にオートメーション(fx/<id>/freeze、0.5 以上でオン)で入れると、\n\
   響きが止まったままのドローンになる(初めからオンだと残響は無音)。手本はプリセット「フリーズシネマティックパッド」。\n\
 - 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
@@ -519,15 +532,18 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   リバーブの返りは 300Hz〜8kHz、ディレイの返りは 400Hz〜6kHz に絞る。kick_bass は mode: duck(ベース全体が沈む)か dynamic_eq(60Hz だけ沈む)。\n\
 - 仕上げの前に critique_mix(低域の広がり・クリック・キックとベース・True Peak・モノ・刺さり・こもり・かぶり・止まった音)。\n\
   warn は fix の道具で直し、もう一度呼んで確かめる。\n\
+- キックとベースの位相: critique_mix の kick_bass_phase_corr = 同時に鳴っている間の 40〜120 Hz の波形の相関(1 = 足し合わされる、\n\
+  0 前後 = ふつう、負 = 打ち消し合って上げても太くならない。null = ほとんど重ならない)。−0.15 より下で kick_bass_phase の指摘が出る。直し方は、\n\
+  サイドチェインで重ねない → キックの音程を ±1〜2 半音 → ベースの頭を 5〜10 ms 後ろへ、の順に 1 つずつ試して測り直す。\n\
 - ジャンルの耳: critique_mix・check_distortion は genre(省略で曲全体の計画の genre・mood から推測)で基準を変え、使った目安を\n\
   genre_profile に返す(source が default なら共通の基準)。dubstep / industrial / metal = 低いクレスト(4〜6 dB)は狙いとして責めず、\n\
   0 dBFS への張り付き・3〜5 kHz の刺さりを見る。dubstep / trap / industrial = 厚い低域(0.55〜0.65)はよく、左右の位相とサブの割れを見る。\n\
   jazz / classical / ambient = PLR 12 以上の自然な強弱を残す。目安に合わせること自体を目的にせず、狙いと違うときに使う。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
-  clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
+  clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct / vocoder / grain_delay)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
-  歌のサ行の刺さりは deesser、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
+  歌のサ行の刺さりは deesser(split: true で freq のまわりの帯域だけを下げ、その上の空気感を残す。freq は刺さりの真ん中に)、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
   コンプの癖は character(vca = バスのまとまり、fet = ドラム・歌を前へ、opto = なめらか)、頭の山を確実に取るなら lookahead_ms。\n\
   ディレイは sync(1/4・1/8d など)でテンポに合わせ、type で tape(揺れて丸く飽和)・bbd(暗く温かい)・multitap(刻み)。\n\
   リバーブの character は hall(長く広い)・chamber(密で明るい)・shimmer(オクターブ上へ昇る)・metallic(短い鉄の箱)も。\n\
@@ -562,7 +578,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   (list_params の sounding)。ユーザーがつないだ表は読んでから、必要な線だけを足し引きする。\n\
 - バランス: analyze_audio {per_track: true} で各トラックのラウドネスと帯域。主役は伴奏より 2〜4dB 上 / 帯域の重心が被る\n\
   トラックは EQ で住み分け / それでも埋もれるなら伴奏側に sidechain。音量を上げる前に被りを削ることを検討する。\n\
-- 時間変化: set_automation_points(target: track/volume_db・track/pan・device/<パラメータ>・fx/<id>/<パラメータ>)。\n\
+- 時間変化: set_automation_points(target: track/volume_db・track/pan・track/cc1・track/cc11・device/<パラメータ>・fx/<id>/<パラメータ>)。\n\
   曲全体のフェードやマスターのエフェクトは set_master_automation_points。\n\
 - ミックス調整は「checkpoint → 編集 → compare_mix {checkpoint} で前後を比べる → 微調整」のループで行う。\n\
 - 単体と全体の両方で聴く: 1 つのトラックを直すときは、まず単体(analyze_audio track_ids に 1 つ)で傷(クリック・歪み・こもり)を見て、\n\

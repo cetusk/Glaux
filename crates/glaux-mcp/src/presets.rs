@@ -1537,12 +1537,129 @@ fn factory_presets() -> Vec<Preset> {
                 fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
             ],
         ),
+        preset(
+            "グラニュラー・シネマティックパッド",
+            "粒になって昇っていく映画のパッド。grain_delay(1 オクターブ上・左右に散る)→ 長いホール。きらめきの量は\
+            grain_delay の mix、昇り続ける長さは feedback、暗くするなら pitch -12。和音を 2〜4 小節の長さで。\
+            track/cc11 のオートメーションで膨らませると映える",
+            subtractive_with(
+                &[
+                    ("unison", 5.0),
+                    ("detune", 12.0),
+                    ("spread", 0.7),
+                    ("analog", 0.3),
+                    ("cutoff", 1400.0),
+                    ("resonance", 0.1),
+                    ("filter_env", 0.2),
+                    ("attack", 0.6),
+                    ("decay", 1.5),
+                    ("sustain", 0.8),
+                    ("release", 1.6),
+                    ("gain_db", -7.0),
+                ],
+                &[("waveform", "saw"), ("filter_type", "lp24")],
+            ),
+            vec![
+                fx("eq", &[("hp_freq", 120.0)]),
+                fx(
+                    "grain_delay",
+                    &[
+                        ("delay_ms", 380.0),
+                        ("grain_ms", 140.0),
+                        ("pitch", 12.0),
+                        ("feedback", 0.55),
+                        ("spray", 0.4),
+                        ("spread", 0.8),
+                        ("mix", 0.4),
+                    ],
+                ),
+                fx_with(
+                    "reverb",
+                    &[
+                        ("mix", 0.4),
+                        ("size", 0.85),
+                        ("damping", 0.4),
+                        ("modulation", 0.3),
+                        ("low_mult", 0.7),
+                    ],
+                    &[("character", "hall")],
+                ),
+            ],
+        ),
+        preset(
+            "グラニュラーグリッチ・プラック",
+            "短い音の後ろで、細かい粒がばらばらに散るグリッチ。IDM・ローファイ・映像の電子音に。16 分〜8 分の短い音で、\
+            すき間を空けて書く。散り方は grain_delay の spray、粗さは grain_ms(短いほどざらつく)",
+            subtractive_with(
+                &[
+                    ("cutoff", 900.0),
+                    ("resonance", 0.25),
+                    ("filter_env", 0.6),
+                    ("filter_decay", 0.12),
+                    ("attack", 0.002),
+                    ("decay", 0.25),
+                    ("sustain", 0.0),
+                    ("release", 0.15),
+                    ("gain_db", -3.0),
+                ],
+                &[("waveform", "saw"), ("filter_type", "lp24")],
+            ),
+            vec![
+                fx(
+                    "grain_delay",
+                    &[
+                        ("delay_ms", 180.0),
+                        ("grain_ms", 28.0),
+                        ("pitch", 0.0),
+                        ("feedback", 0.5),
+                        ("spray", 0.85),
+                        ("spread", 1.0),
+                        ("mix", 0.4),
+                    ],
+                ),
+                fx("reverb", &[("mix", 0.15), ("size", 0.4)]),
+            ],
+        ),
+        preset(
+            "ボコーダー・キャリア(ロボット声用)",
+            "シンセが喋るロボット声のキャリア(音程を決める側)。**vocoder の source に声のトラックの ID を入れるまでは無音**\
+            (set_param path=fx/<id>/source)。和音か歌の旋律を長い音で弾き、言葉は声のトラックに任せる。元の声は音量を下げて隠す。\
+            聞き取りにくければ unvoiced、太さは shift",
+            subtractive_with(
+                &[
+                    ("unison", 3.0),
+                    ("detune", 10.0),
+                    ("spread", 0.3),
+                    ("cutoff", 14000.0),
+                    ("resonance", 0.0),
+                    ("filter_env", 0.0),
+                    ("attack", 0.005),
+                    ("decay", 0.1),
+                    ("sustain", 1.0),
+                    ("release", 0.15),
+                    ("gain_db", -6.0),
+                ],
+                &[("waveform", "saw")],
+            ),
+            vec![
+                fx(
+                    "vocoder",
+                    &[
+                        ("bands", 16.0),
+                        ("release_ms", 35.0),
+                        ("unvoiced", 0.35),
+                        ("mix", 1.0),
+                    ],
+                ),
+                fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
+            ],
+        ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v13";
+const FACTORY_VERSION: &str = "v14";
 
 /// 出荷時プリセットを導入・更新する(アプリ起動時に呼ぶ)。
 /// - マーカーが現行版: 何もしない(ユーザーが削除したものを復活させない)
@@ -1896,6 +2013,72 @@ mod tests {
         }
     }
 
+    /// ボコーダーのキャリアの手本: source を選ぶまでは無音で、選ぶとその音の形で鳴る(割れない)。
+    /// グラニュラーの手本は、粒のディレイの後ろに響きを置く
+    #[test]
+    fn vocoder_and_granular_presets_follow_their_descriptions() {
+        use glaux_core::{Clip, ClipId, Project, Tick, TrackId, TrackKind};
+        use glaux_dsp::EffectParams;
+        let all = factory_presets();
+        let get = |name: &str| all.iter().find(|p| p.name == name).expect(name);
+        let pad = get("グラニュラー・シネマティックパッド");
+        let names: Vec<String> = pad.effects.iter().map(|e| source_name(&e.source)).collect();
+        assert_eq!(names, ["eq", "grain_delay", "reverb"]);
+
+        // 声の代わりに、はじめの 1 秒だけ鳴る音をモジュレーターにする
+        let mut project = Project::new("t");
+        for (name, len) in [("Voice", 1920u64), ("Carrier", 7680)] {
+            let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);
+            t.device = Some(Device::builtin("subtractive"));
+            let mut clip = Clip::new_midi(ClipId::new(), "c", Tick(0), Tick(7680));
+            clip.notes_mut().unwrap().push(
+                serde_json::from_value(serde_json::json!({
+                    "id": glaux_core::NoteId::new(), "pos": 0, "dur": len, "pitch": 45, "vel": 110
+                }))
+                .unwrap(),
+            );
+            t.clips.push(clip);
+            project.tracks.push(t);
+        }
+        let (voice, carrier) = (project.tracks[0].id.clone(), project.tracks[1].clone());
+        for c in apply_commands(&carrier, get("ボコーダー・キャリア(ロボット声用)"))
+        {
+            project.apply(&c).unwrap();
+        }
+        let fx = project.tracks[1].effects[0].clone();
+        assert!(matches!(
+            glaux_dsp::bake_effect(&fx, 48_000.0, &|_| None),
+            Some(EffectParams::Vocoder(_))
+        ));
+        // キャリアだけを聴く(ソロでもモジュレーターは届く)
+        project.tracks[1].solo = true;
+        let level = |p: &Project| {
+            let out = glaux_engine::render_project(p, 48_000.0, &Default::default()).unwrap();
+            // 終わりの無音は書き出しで切られるので、無い所は 0 とみなす
+            let rms = |a: usize, b: usize| {
+                let sum: f32 = (a * 2..b * 2)
+                    .map(|i| out.get(i).map_or(0.0, |x| x * x))
+                    .sum();
+                (sum / (2 * (b - a)) as f32).sqrt()
+            };
+            let peak = out.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            (rms(12_000, 40_000), rms(110_000, 180_000), peak)
+        };
+        let (quiet, _, _) = level(&project);
+        assert!(quiet < 1e-5, "{quiet}");
+        project
+            .apply(&Command::SetParam {
+                track: carrier.id.clone(),
+                path: glaux_core::ParamPath::effect(fx.id.clone(), "source"),
+                value: glaux_core::ParamValue::Enum(voice.to_string()),
+            })
+            .unwrap();
+        let (talking, after, peak) = level(&project);
+        assert!(talking > 0.02, "{talking}");
+        assert!(after < talking * 0.01, "{after} / {talking}");
+        assert!(peak < 0.9, "{peak}");
+    }
+
     /// 割れない歪み・金属の手本: 保存した形から読み戻しても同じで、鳴り、0 dBFS を超えず、狙いの音になっている
     #[test]
     fn clean_distortion_and_metal_presets_are_loud_but_never_clip() {
@@ -1918,6 +2101,8 @@ mod tests {
             ("メタルハイゲインギター", 40, 480),
             ("フリーズシネマティックパッド", 57, 1920),
             ("シューゲイザー・歪み前リバーブギター", 52, 1920),
+            ("グラニュラー・シネマティックパッド", 57, 1920),
+            ("グラニュラーグリッチ・プラック", 60, 240),
         ] {
             let preset = load(tmp.path(), name).unwrap();
             let mut project = Project::new("t");
@@ -1954,13 +2139,14 @@ mod tests {
                 impact.peak_db, impact.with_fx.loudness_lufs, v.thd_pct, v.aliasing_pct,
                 probe.sub_thd_pct, v.status, v.problems
             );
+            // 粒を重ねるディレイは音程をずらした成分を足すので、倍音の割合は判定に使わない
             // 歪みを挿していない音色は「歪みなし」、ほかは「音楽的な歪み」。ギターアンプは音の全部を
             // 深く歪ませるもの(サブの試験音も割れる)なので、判定は見ずに音量と音割れだけを確かめる
             let has = |fx: &str| {
                 (track.effects.iter())
                     .any(|e| matches!(&e.source, PluginSource::Builtin { name } if name == fx))
             };
-            if !has("amp") {
+            if !has("amp") && !has("grain_delay") {
                 let want = if has("distortion") {
                     Status::Musical
                 } else {

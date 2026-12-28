@@ -9,7 +9,10 @@
 //! モジュレーション LFO(ピッチ / フィルタ)、モジュレーションエンベロープ
 //! (ピッチ / フィルタ)に対応した([`ZoneMod`])。これらは 32 サンプルごとの
 //! 制御レートで評価する(pow / tan をサンプルごとに呼ばない)。
-//! CC 経由のモジュレータ(モジュレーションホイール等)は未対応。
+//!
+//! CC1(モジュレーションホイール)と CC11(エクスプレッション)は、SFZ の opcode で音量・フィルタ・音程が
+//! 割り当てられていれば、鳴っている途中でも効く([`ZoneCc`])。トラックにオートメーションが無ければ、
+//! 読み込み時に既定値で決めた音のまま(計算も変わらない)。
 
 use crate::expr::PitchExpr;
 use glaux_core::Articulation;
@@ -121,6 +124,65 @@ pub struct Zone {
     pub modu: ZoneMod,
     /// 鳴らす条件と鳴り方(SFZ の opcode 由来。SoundFont は既定のまま)
     pub play: ZonePlay,
+    /// CC1 / CC11 の割り当て(SFZ の `volume_oncc1` など。無ければ None)
+    pub cc: Option<Arc<ZoneCc>>,
+}
+
+/// 動かせる CC の番号([`ZoneCc`]・[`LiveCc`] の並び)
+pub const LIVE_CCS: [u8; 2] = [1, 11];
+/// CC の値を焼き込む点の数(0〜127 を等分)
+pub const CC_POINTS: usize = 33;
+
+/// ゾーンの、CC1 / CC11 で動く分(SFZ の opcode を値ごとに計算しておいた表。間は直線でつなぐ)
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneCc {
+    /// この CC がこのゾーンの音を動かすか
+    pub used: [bool; 2],
+    /// CC の既定値(0〜1)。片方だけ動かすとき、もう片方はこの値
+    pub default: [f32; 2],
+    /// CC1 / CC11 の分を除いたゾーンの音量(リニア)
+    pub base: f32,
+    /// 掛ける音量(リニア)
+    pub gain: [[f32; CC_POINTS]; 2],
+    /// カットオフのずれ(セント)
+    pub cutoff: [[f32; CC_POINTS]; 2],
+    /// 既定値からの音程のずれ(セント)
+    pub tune: [[f32; CC_POINTS]; 2],
+}
+
+impl ZoneCc {
+    fn at(table: &[f32; CC_POINTS], v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0) * (CC_POINTS - 1) as f32;
+        let i = (x as usize).min(CC_POINTS - 2);
+        table[i] + (table[i + 1] - table[i]) * (x - i as f32)
+    }
+
+    /// CC の値での (ゾーンの音量, カットオフのずれ, 音程のずれ)
+    fn eval(&self, live: &LiveCc) -> (f32, f32, f32) {
+        let (mut gain, mut cutoff, mut tune) = (self.base, 0.0, 0.0);
+        for i in 0..2 {
+            let v = live.value[i].unwrap_or(self.default[i]);
+            gain *= Self::at(&self.gain[i], v);
+            cutoff += Self::at(&self.cutoff[i], v);
+            tune += Self::at(&self.tune[i], v);
+        }
+        (gain, cutoff, tune)
+    }
+}
+
+/// トラックのオートメーションで動かす CC1 / CC11 の値
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveCc {
+    /// いまの値(0〜1)。オートメーションが無ければ None(読み込み時の既定値の音のまま)
+    pub value: [Option<f32>; 2],
+    /// 音源がこの CC を割り当てているか(割り当てていれば、共通のビブラート・音量の代わりにこちらで鳴らす)
+    pub used: [bool; 2],
+}
+
+impl LiveCc {
+    fn moving(&self) -> bool {
+        self.value.iter().any(Option::is_some)
+    }
 }
 
 /// ゾーンを鳴らす条件と鳴り方(SFZ の seq・rand・group・off_by・one_shot・pitch_keytrack)
@@ -237,11 +299,13 @@ pub struct MultiSamplerParams {
     pub zones: Arc<Vec<Zone>>,
     /// 全体ゲイン(gain_db から変換済み)
     pub gain: f32,
+    /// CC1 / CC11
+    pub cc: LiveCc,
 }
 
 impl PartialEq for MultiSamplerParams {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.zones, &other.zones) && self.gain == other.gain
+        Arc::ptr_eq(&self.zones, &other.zones) && self.gain == other.gain && self.cc == other.cc
     }
 }
 
@@ -270,8 +334,14 @@ struct ZonePlayer {
     /// 音量エンベロープの 1 サンプルあたりの係数(減衰・リリース。発音時に計算)
     decay_coef: f32,
     release_coef: f32,
-    /// ゾーンの音量(ゾーンのゲイン × ベロシティ曲線の補正)
+    /// ゾーンの音量(ゾーンのゲイン × ベロシティ曲線の補正)。CC で動くときは `gain_to` へ寄せる
     gain: f32,
+    gain_to: f32,
+    /// ベロシティ曲線の補正だけ(CC で音量を求め直すときに掛ける)
+    vel_gain: f32,
+    /// CC によるカットオフと音程のずれ(セント)
+    cc_cutoff: f32,
+    cc_tune: f32,
     /// ワンショット・チョーク(ゾーンの `ZonePlay` から写す)
     one_shot: bool,
     group: u32,
@@ -296,6 +366,18 @@ struct ZonePlayer {
 }
 
 impl ZonePlayer {
+    /// CC1 / CC11 の値から、音量の目標とカットオフ・音程のずれを求める。割り当ての無いゾーンなら false
+    fn apply_cc(&mut self, z: &Zone, live: &LiveCc) -> bool {
+        let Some(cc) = &z.cc else {
+            return false;
+        };
+        let (gain, cutoff, tune) = cc.eval(live);
+        self.gain_to = gain * self.vel_gain;
+        self.cc_cutoff = cutoff;
+        self.cc_tune = tune;
+        true
+    }
+
     /// モジュレーションエンベロープを `dt` 秒ぶん進めて現在値(0..1)を返す。
     fn advance_menv(&mut self, m: &ZoneMod, released: bool, dt: f32) -> f32 {
         if released && self.menv_stage != STAGE_RELEASE {
@@ -339,14 +421,15 @@ impl ZonePlayer {
         let vib = if t >= m.vib_delay { vib } else { 0.0 };
         let lfo = if t >= m.mod_delay { lfo } else { 0.0 };
 
-        let cents = vib * m.vib_to_pitch + lfo * m.mod_to_pitch + menv * m.env_to_pitch;
+        let cents =
+            vib * m.vib_to_pitch + lfo * m.mod_to_pitch + menv * m.env_to_pitch + self.cc_tune;
         self.pitch_mul = if cents == 0.0 {
             1.0
         } else {
             (2.0_f64).powf(cents as f64 / 1200.0)
         };
 
-        let fc_cents = lfo * m.mod_to_filter + menv * m.env_to_filter;
+        let fc_cents = lfo * m.mod_to_filter + menv * m.env_to_filter + self.cc_cutoff;
         let fc = m.cutoff_hz * (2.0_f32).powf(fc_cents / 1200.0);
         if fc >= 13_000.0 {
             self.filter_on = false;
@@ -379,6 +462,7 @@ impl ZonePlayer {
             .loop_range
             .filter(|(ls, le)| le > ls && !(z.loop_until_release && released));
         let attack = 1.0 / (z.env.attack.max(0.001) * sr);
+        let gain_k = (200.0 / sr).min(1.0);
         for (j, (o, ratio)) in out.iter_mut().zip(ratio).enumerate() {
             if let Some((ls, le)) = looped {
                 if self.pos >= le {
@@ -429,6 +513,13 @@ impl ZonePlayer {
                 }
             }
             *o += s * self.env * self.gain;
+            if self.gain != self.gain_to {
+                // CC で動く音量は約 5ms で寄せる
+                self.gain += (self.gain_to - self.gain) * gain_k;
+                if (self.gain - self.gain_to).abs() < 1e-5 {
+                    self.gain = self.gain_to;
+                }
+            }
         }
         out.len()
     }
@@ -515,6 +606,7 @@ impl MultiVoice {
             }
             let semis =
                 (pitch as f64 - z.root as f64) * z.play.keytrack as f64 + z.play.tune_semis as f64;
+            let vel_gain = z.play.vel_gain(vel);
             let mut pl = ZonePlayer {
                 active: true,
                 zone: i as u16,
@@ -527,13 +619,20 @@ impl MultiVoice {
                 decay_coef: sf2_env_coef(z.env.decay.max(0.005), sample_rate),
                 release_coef: sf2_env_coef(z.env.release.max(0.005), sample_rate),
                 pitch_mul: 1.0,
-                gain: z.gain * z.play.vel_gain(vel),
+                gain: z.gain * vel_gain,
+                gain_to: z.gain * vel_gain,
+                vel_gain,
                 one_shot: z.play.one_shot,
                 group: z.play.group,
                 off_by: z.play.off_by,
                 ..ZonePlayer::default()
             };
-            if !z.modu.is_inert() {
+            let by_cc = p.cc.moving() && pl.apply_cc(z, &p.cc);
+            if by_cc {
+                // 鳴り始めから、いまの CC の値の音量で
+                pl.gain = pl.gain_to;
+            }
+            if by_cc || !z.modu.is_inert() {
                 modulated = true;
                 pl.update_control(z, 0.0, 0.0, 0.0, false, sample_rate);
             }
@@ -636,8 +735,9 @@ impl MultiVoice {
                     *r = self.expr.next_ratio(sr) as f64;
                 }
             }
-            if self.modulated && self.age % CTRL_RATE == 0 {
-                self.control(p);
+            let moving = p.cc.moving();
+            if (self.modulated || moving) && self.age % CTRL_RATE == 0 {
+                self.control(p, moving);
             }
             self.age = self.age.wrapping_add(run as u32);
 
@@ -671,7 +771,7 @@ impl MultiVoice {
     }
 
     /// 制御レート: LFO を進め、各ゾーンのピッチ倍率とフィルタ係数を更新
-    fn control(&mut self, p: &MultiSamplerParams) {
+    fn control(&mut self, p: &MultiSamplerParams, moving: bool) {
         let sr = self.sample_rate;
         let t = self.age as f32 / sr;
         let vib = (self.vib_phase * std::f32::consts::TAU).sin();
@@ -684,7 +784,9 @@ impl MultiVoice {
             let Some(z) = p.zones.get(pl.zone as usize) else {
                 continue;
             };
-            if z.modu.is_inert() {
+            let by_cc =
+                (moving && pl.apply_cc(z, &p.cc)) || pl.cc_cutoff != 0.0 || pl.cc_tune != 0.0;
+            if !by_cc && z.modu.is_inert() {
                 continue;
             }
             pl.update_control(z, t, vib, lfo, self.released, sr);
@@ -733,6 +835,7 @@ mod tests {
             env: env(),
             modu: ZoneMod::default(),
             play: ZonePlay::default(),
+            cc: None,
         }
     }
 
@@ -749,6 +852,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p, 69, 1.0, Articulation::Normal, sr);
         let held: Vec<f32> = (0..9_600).map(|_| v.next(&p)).collect();
@@ -815,6 +919,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![zone(0, 59, 48.0, low), zone(60, 127, 72.0, high)]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let render = |pitch: u8| {
             let mut v = MultiVoice::start(&p, pitch, 1.0, Articulation::Normal, 48_000.0);
@@ -839,10 +944,12 @@ mod tests {
         let p_loop = MultiSamplerParams {
             zones: Arc::new(vec![looped]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let p_once = MultiSamplerParams {
             zones: Arc::new(vec![zone(0, 127, 57.0, data)]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let late = |p: &MultiSamplerParams| {
             let mut v = MultiVoice::start(p, 57, 1.0, Articulation::Normal, 48_000.0);
@@ -861,6 +968,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p, 57, 1.0, Articulation::Normal, 48_000.0);
         for _ in 0..9_600 {
@@ -908,6 +1016,7 @@ mod tests {
             let p = MultiSamplerParams {
                 zones: Arc::new(vec![z]),
                 gain: 1.0,
+                cc: Default::default(),
             };
             let mut v = MultiVoice::start(&p, 57, 1.0, Articulation::Normal, 48_000.0);
             (0..9_600).map(|_| v.next(&p)).collect::<Vec<f32>>()
@@ -930,6 +1039,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p, 57, 1.0, Articulation::Normal, 48_000.0);
         let out: Vec<f32> = (0..48_000).map(|_| v.next(&p)).collect();
@@ -962,6 +1072,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p, 57, 1.0, Articulation::Normal, 48_000.0);
         let out: Vec<f32> = (0..48_000).map(|_| v.next(&p)).collect();
@@ -981,10 +1092,12 @@ mod tests {
         let p2 = MultiSamplerParams {
             zones: Arc::new(vec![zone(0, 127, 57.0, a.clone()), zone(0, 127, 57.0, b)]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let p1 = MultiSamplerParams {
             zones: Arc::new(vec![zone(0, 127, 57.0, a)]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let level = |p: &MultiSamplerParams| {
             let mut v = MultiVoice::start(p, 57, 1.0, Articulation::Normal, 48_000.0);
@@ -1014,6 +1127,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z1, z2]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let freq = |variant: u32| {
             let mut v = MultiVoice::start_variant(&p, 60, 1.0, Articulation::Normal, sr, variant);
@@ -1030,6 +1144,7 @@ mod tests {
         let p2 = MultiSamplerParams {
             zones: Arc::new(vec![r1, r2]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let v_low = MultiVoice::start_variant(&p2, 62, 1.0, Articulation::Normal, sr, 0);
         let v_high = MultiVoice::start_variant(&p2, 62, 1.0, Articulation::Normal, sr, 0xC000_0000);
@@ -1044,6 +1159,7 @@ mod tests {
         let p3 = MultiSamplerParams {
             zones: Arc::new(vec![open, closed]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p3, 46, 1.0, Articulation::Normal, sr);
         for _ in 0..100 {
@@ -1096,6 +1212,7 @@ mod tests {
         let p = MultiSamplerParams {
             zones: Arc::new(vec![z]),
             gain: 1.0,
+            cc: Default::default(),
         };
         let mut v = MultiVoice::start(&p, 60, 1.0, Articulation::Normal, sr);
         let mut n = 0;

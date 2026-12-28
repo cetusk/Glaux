@@ -163,6 +163,7 @@ fn zones(k: usize, rng: &mut Rng) -> Vec<Zone> {
                 veltrack: (rng.next() < 0.3).then_some(0.8),
                 ..ZonePlay::default()
             },
+            cc: None,
         });
     }
     out

@@ -15,9 +15,12 @@
 //! - 選び方: `seq_length` `seq_position`(ラウンドロビン)`lorand` `hirand`
 //! - 止め方: `group` `off_by`(チョーク)、`loop_mode=one_shot`
 //! - フィルタ: `cutoff` `resonance`(ローパスのみ)
+//! - CC: `<opcode>_onccN` と `<curve>` を CC の既定値で評価して焼き込む。トラックに CC1 / CC11 のオートメーション
+//!   (`track/cc1`・`track/cc11`)があれば、音量・`cutoff`・音程の割り当てと `xfin_loccN` などの層の切り替えが
+//!   鳴っている途中でも動く([`live_cc`])
 //! - 読み飛ばす region: `trigger=release` / `legato`、CC の条件(`locc` が 0 より上)、既定以外のキースイッチ
 
-use glaux_dsp::{Zone, ZoneEnv, ZoneMod, ZonePlay};
+use glaux_dsp::{Zone, ZoneCc, ZoneEnv, ZoneMod, ZonePlay, CC_POINTS, LIVE_CCS};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -552,6 +555,11 @@ fn by_cc_product(r: &Region, name: &str, f: impl Fn(f64, f64) -> f64) -> f64 {
 }
 
 fn cc_terms<'a>(r: &'a Region, name: &'a str) -> impl Iterator<Item = (f64, f64)> + 'a {
+    cc_ops(r, name).map(move |(v, n, curve)| (v, curve_value(r, curve, cc_default(r, n))))
+}
+
+/// opcode `name` の CC の割り当て(値・CC 番号・カーブの番号)
+fn cc_ops<'a>(r: &'a Region, name: &'a str) -> impl Iterator<Item = (f64, u32, i64)> + 'a {
     r.iter().filter_map(move |(k, v)| {
         let rest = k.strip_prefix(name)?;
         // 書き方は _onccN / _ccN / ccN(SFZ 1 の ampeg_releasecc64 など)
@@ -561,11 +569,97 @@ fn cc_terms<'a>(r: &'a Region, name: &'a str) -> impl Iterator<Item = (f64, f64)
             .or_else(|| rest.strip_prefix("cc"))?;
         let n: u32 = n.parse().ok()?;
         let curve = num(r, &format!("{name}_curvecc{n}")).map_or(0, |c| c as i64);
-        Some((
-            v.trim().parse::<f64>().ok()?,
-            curve_value(r, curve, cc_default(r, n)),
-        ))
+        Some((v.trim().parse::<f64>().ok()?, n, curve))
     })
+}
+
+/// 重ねた層の切り替え(`xfin_loccN` / `xfin_hiccN` で入ってきて、`xfout_loccN` / `xfout_hiccN` で消える)の、
+/// CC の値 `cc`(0〜127)での音量(リニア)。割り当てが無ければ None
+fn cc_crossfade(r: &Region, n: u32, cc: f64) -> Option<f64> {
+    let edge = |k: &str| num(r, &format!("{k}cc{n}"));
+    // 既定は音量の和がそろう(パワーの)曲線
+    let linear = r
+        .get("xf_cccurve")
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("gain"));
+    let shape = |t: f64| {
+        let t = t.clamp(0.0, 1.0);
+        if linear {
+            t
+        } else {
+            t.sqrt()
+        }
+    };
+    let mut gain = None;
+    if let (Some(lo), Some(hi)) = (edge("xfin_lo"), edge("xfin_hi")) {
+        let t = if hi > lo {
+            (cc - lo) / (hi - lo)
+        } else {
+            f64::from(cc >= hi)
+        };
+        gain = Some(shape(t));
+    }
+    if let (Some(lo), Some(hi)) = (edge("xfout_lo"), edge("xfout_hi")) {
+        let t = if hi > lo {
+            (hi - cc) / (hi - lo)
+        } else {
+            f64::from(cc <= lo)
+        };
+        gain = Some(gain.unwrap_or(1.0) * shape(t));
+    }
+    gain
+}
+
+/// CC1 / CC11 の割り当て(音量・フィルタ・音程・層の切り替え)を、値ごとの表にする。
+/// どちらも使わない region なら None。`amp` は CC の分を除いた音量(リニア)
+fn live_cc(r: &Region, amp: f64) -> Option<Arc<ZoneCc>> {
+    let mut out = ZoneCc {
+        used: [false; 2],
+        default: [0.0; 2],
+        base: 1.0,
+        gain: [[1.0; CC_POINTS]; 2],
+        cutoff: [[0.0; CC_POINTS]; 2],
+        tune: [[0.0; CC_POINTS]; 2],
+    };
+    let mut base = amp;
+    // 動かさない CC(音量 cc7 など)の分は、既定値のまま音量に入れる
+    let fixed = |n: u32| !LIVE_CCS.iter().any(|c| *c as u32 == n);
+    let mut db = 0.0;
+    for (v, n, curve) in cc_ops(r, "volume").filter(|o| fixed(o.1)) {
+        db += v * curve_value(r, curve, cc_default(r, n));
+    }
+    for (v, n, curve) in cc_ops(r, "amplitude").filter(|o| fixed(o.1)) {
+        base *= v / 100.0 * curve_value(r, curve, cc_default(r, n));
+    }
+    out.base = (base * 10.0_f64.powf(db / 20.0)) as f32;
+    for (i, n) in LIVE_CCS.iter().map(|n| *n as u32).enumerate() {
+        let def = cc_default(r, n).clamp(0.0, 127.0);
+        out.default[i] = (def / 127.0) as f32;
+        let ops = |name: &'static str| cc_ops(r, name).filter(move |o| o.1 == n);
+        out.used[i] = ["volume", "amplitude", "cutoff", "tune", "pitch"]
+            .into_iter()
+            .any(|name| ops(name).next().is_some())
+            || cc_crossfade(r, n, def).is_some();
+        if !out.used[i] {
+            continue;
+        }
+        let sum = |name: &'static str, cc: f64| -> f64 {
+            ops(name).map(|(v, _, c)| v * curve_value(r, c, cc)).sum()
+        };
+        for k in 0..CC_POINTS {
+            let cc = 127.0 * k as f64 / (CC_POINTS - 1) as f64;
+            let amp: f64 = ops("amplitude")
+                .map(|(v, _, c)| v / 100.0 * curve_value(r, c, cc))
+                .product();
+            let vol = sum("volume", cc).clamp(-144.0, 48.0);
+            out.gain[i][k] =
+                (amp * 10.0_f64.powf(vol / 20.0) * cc_crossfade(r, n, cc).unwrap_or(1.0)) as f32;
+            out.cutoff[i][k] = sum("cutoff", cc) as f32;
+            // 音程は、既定値の分がもうゾーンに入っている
+            let tune = |name| sum(name, cc) - sum(name, def);
+            out.tune[i][k] = (tune("tune") + tune("pitch")) as f32;
+        }
+    }
+    (out.used != [false; 2]).then(|| Arc::new(out))
 }
 
 /// region の波形の、.sfz のあるフォルダからの相対パス(区切りは `/`。*sine などの内蔵の発音器は None)
@@ -691,6 +785,15 @@ pub fn build_zones(
         // amplitude_ccN は CC の値に比例して掛かる(既定値で評価。音量 cc7 の既定 100 なら約 -2dB)
         let amplitude = (num(r, "amplitude").unwrap_or(100.0).clamp(0.0, 100.0) / 100.0
             * by_cc_product(r, "amplitude", |v, x| v / 100.0 * x)) as f32;
+        let cc = live_cc(
+            r,
+            num(r, "amplitude").unwrap_or(100.0).clamp(0.0, 100.0) / 100.0
+                * 10.0_f64.powf(
+                    (num(r, "volume").unwrap_or(0.0) + num(r, "group_volume").unwrap_or(0.0))
+                        .clamp(-144.0, 24.0)
+                        / 20.0,
+                ),
+        );
         let env = ZoneEnv {
             attack: (val(r, "ampeg_attack", 0.0) as f32).clamp(0.001, 10.0),
             hold: (val(r, "ampeg_hold", 0.0) as f32).clamp(0.0, 10.0),
@@ -755,6 +858,7 @@ pub fn build_zones(
             env,
             modu,
             play,
+            cc,
         });
     }
     if zones.is_empty() {
@@ -1253,6 +1357,60 @@ mod tests {
     }
 
     #[test]
+    fn cc1_and_cc11_become_live_tables() {
+        let text = "
+            <region> sample=a.wav key=60 volume=-6 amplitude_oncc11=100 volume_oncc7=6
+            <region> sample=soft.wav key=61 xfout_locc1=0 xfout_hicc1=127
+            <region> sample=loud.wav key=61 xfin_locc1=0 xfin_hicc1=127 cutoff=500 cutoff_oncc1=4800 tune_oncc1=100
+            <region> sample=plain.wav key=62 cutoff_oncc74=1200
+        ";
+        let rs = parse(text, &mut no_include).unwrap();
+        let zs = build_zones(&rs, Path::new("lib"), &mut WaveCache::new(), &mut fake).unwrap();
+        // 既定値(cc11 = 127)での音量は、CC の分を除いた音量 × 表の値と同じ
+        let a = zs[0].cc.as_ref().unwrap();
+        assert_eq!(a.used, [false, true]);
+        assert!((a.base * a.gain[1][CC_POINTS - 1] - zs[0].gain).abs() < 1e-5);
+        assert_eq!(a.gain[1][0], 0.0);
+        // 層の切り替え: 読み込み時の音量は今までどおり(割り引かない)、動かすと一方が消えて一方が出る
+        assert_eq!((zs[1].gain, zs[2].gain), (1.0, 1.0));
+        let (soft, loud) = (zs[1].cc.as_ref().unwrap(), zs[2].cc.as_ref().unwrap());
+        assert_eq!((soft.gain[0][0], loud.gain[0][0]), (1.0, 0.0));
+        assert_eq!(
+            (soft.gain[0][CC_POINTS - 1], loud.gain[0][CC_POINTS - 1]),
+            (0.0, 1.0)
+        );
+        assert_eq!(loud.cutoff[0][CC_POINTS - 1], 4800.0);
+        assert_eq!(loud.tune[0][CC_POINTS - 1], 100.0);
+        assert!(zs[3].cc.is_none(), "ほかの CC だけなら表は作らない");
+
+        // 鳴らしている途中で動かす(波形は一定値なので、出力がそのまま音量になる)
+        let mut p = glaux_dsp::InstrumentParams::Sf2(glaux_dsp::MultiSamplerParams {
+            zones: Arc::new(vec![Zone {
+                loop_range: Some((0.0, 900.0)),
+                ..zs[0].clone()
+            }]),
+            gain: 1.0,
+            cc: Default::default(),
+        });
+        let mut v = glaux_dsp::VoiceState::start(&p, 261.6, 60, 1.0, Default::default(), 48_000.0);
+        let (mut m, mut s) = ([0.0f32; 4800], [0.0f32; 4800]);
+        v.render_block(&p, &mut m, &mut s, false);
+        let full = m[4799];
+        assert!(full > 0.01);
+        assert!(p.set_continuous("cc11", 0.5));
+        v.render_block(&p, &mut m, &mut s, false);
+        assert!((m[4799] / full - 0.5).abs() < 0.02, "{} / {full}", m[4799]);
+        let step = m
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < full * 0.02, "段差なく寄る: {step}");
+        assert!(p.set_continuous("cc11", 0.0));
+        v.render_block(&p, &mut m, &mut s, false);
+        assert!(m[4799].abs() < full * 1e-3);
+    }
+
+    #[test]
     fn silence_regions_carry_choke_groups() {
         // Big Rusty Drums の形: クローズの鍵盤に、音のあるゾーン(group 11)と無音のゾーン(group 15)。
         // オープン(46)は 15 で止まる
@@ -1269,6 +1427,7 @@ mod tests {
         let p = glaux_dsp::MultiSamplerParams {
             zones: Arc::new(zs),
             gain: 1.0,
+            cc: Default::default(),
         };
         let open = glaux_dsp::MultiVoice::start(&p, 46, 1.0, Default::default(), 48_000.0);
         let closed = glaux_dsp::MultiVoice::start(&p, 42, 1.0, Default::default(), 48_000.0);
@@ -1365,7 +1524,11 @@ mod tests {
         // 16bit で持つ(縮小版を含めても f32 の波形 1 本より小さい。左右差成分は持たない)
         assert!(zones[0].data.bytes() < zones[0].data.len() * 4);
         drop(again);
-        let p = glaux_dsp::MultiSamplerParams { zones, gain: 1.0 };
+        let p = glaux_dsp::MultiSamplerParams {
+            zones,
+            gain: 1.0,
+            cc: Default::default(),
+        };
         let crossings = |variant: u32| {
             let mut v = glaux_dsp::MultiVoice::start_variant(
                 &p,

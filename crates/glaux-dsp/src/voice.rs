@@ -59,6 +59,12 @@ impl InstrumentParams {
                 | InstrumentParams::Granular(_)
         )
     }
+
+    /// 音源が CC1(`i` = 0)/ CC11(`i` = 1)に自分の割り当てを持つか(SFZ の `volume_oncc1` など)。
+    /// 持たなければ、エンジンが共通のビブラート・音量として効かせる
+    pub fn uses_cc(&self, i: usize) -> bool {
+        matches!(self, InstrumentParams::Sf2(p) if p.cc.used.get(i).copied().unwrap_or(false))
+    }
 }
 
 impl Default for InstrumentParams {
@@ -196,6 +202,23 @@ impl VoiceState {
             VoiceState::Wavetable(v) => v.expr.set_vibrato(spec),
             VoiceState::Sampler(v) => v.expr.set_vibrato(spec),
             VoiceState::Sf2(v) => v.expr.set_vibrato(spec),
+            VoiceState::Drum(_) => {}
+        }
+    }
+
+    /// モジュレーションホイール(CC1、0〜1)。上げるほどビブラートが深くなる(ドラムは無視)。
+    /// 鳴っている途中で何度呼んでもよい
+    pub fn set_mod_wheel(&mut self, wheel: f32) {
+        match self {
+            VoiceState::Subtractive(v) => v.expr.set_wheel(wheel),
+            VoiceState::Pluck(v) => v.expr.set_wheel(wheel),
+            VoiceState::Fm(v) => v.expr.set_wheel(wheel),
+            VoiceState::Fm4(v) => v.expr.set_wheel(wheel),
+            VoiceState::Granular(v) => v.expr.set_wheel(wheel),
+            VoiceState::Additive(v) => v.expr.set_wheel(wheel),
+            VoiceState::Wavetable(v) => v.expr.set_wheel(wheel),
+            VoiceState::Sampler(v) => v.expr.set_wheel(wheel),
+            VoiceState::Sf2(v) => v.expr.set_wheel(wheel),
             VoiceState::Drum(_) => {}
         }
     }

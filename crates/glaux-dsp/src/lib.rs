@@ -29,6 +29,7 @@ mod effects;
 mod expr;
 mod fm;
 mod fm4;
+mod grain_delay;
 mod granular;
 pub mod limiter;
 mod modfx;
@@ -49,6 +50,7 @@ mod studio;
 mod subtractive;
 pub mod tone;
 pub mod varispeed;
+mod vocoder;
 mod voice;
 mod wave;
 mod wavetable;
@@ -67,7 +69,10 @@ pub use expr::{articulation_cents, articulation_moves_pitch, NoteShape, PitchCur
 pub use fm::{FmParams, FmVoice};
 pub use fm4::{Fm4Op, Fm4Params, Fm4Voice};
 pub use granular::{GrainWindow, GranularParams, GranularVoice};
-pub use multi::{MultiSamplerParams, MultiVoice, Zone, ZoneEnv, ZoneMod, ZonePlay, MAX_LAYERS};
+pub use multi::{
+    LiveCc, MultiSamplerParams, MultiVoice, Zone, ZoneCc, ZoneEnv, ZoneMod, ZonePlay, CC_POINTS,
+    LIVE_CCS, MAX_LAYERS,
+};
 pub use params::{
     articulations_for, bake_granular, bake_instrument, bake_sampler, bake_sf2, instrument_catalog,
     instrument_params, parse_key_adjust, sampler_orig_bpm, ArticulationInfo, InstrumentInfo,
