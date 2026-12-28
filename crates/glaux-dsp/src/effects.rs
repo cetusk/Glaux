@@ -10,6 +10,7 @@
 //! - 処理は区間ごと([`EffectState::process_block`]。エンジンはこれを使う)か、ステレオ 1 サンプルずつ
 //!   ([`EffectState::process`])。どちらもビット単位で同じ音になる
 
+use crate::oversample::DistCurve;
 use crate::zerobuf::ZeroBuf;
 use glaux_core::{ParamMap, ParamRange, ParamSpec, ParamValue};
 
@@ -692,6 +693,77 @@ pub struct DistortionParams {
     pub level: f32,
     /// ドライブ・ミックス・レベルの平滑化
     pub smooth: f32,
+    /// 低域の分離・オーバーサンプリング・自動の音量合わせ・歪みの形
+    pub ext: DistortionExt,
+}
+
+/// 歪みの追加のつまみ(どれも既定では効かず、以前からの歪みと同じ音)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistortionExt {
+    /// どれも既定のまま(以前からの処理をそのまま通す)
+    pub plain: bool,
+    /// これより下は歪ませない(Hz。0 で分けない)
+    pub low_cut: f32,
+    /// 分ける Linkwitz-Riley(同じものを 2 段。足すと平ら)
+    pub split_lp: SvfCoeffs,
+    pub split_hp: SvfCoeffs,
+    /// 歪みを 2 倍のレートで回す
+    pub oversample: bool,
+    pub auto_gain: bool,
+    pub mode: DistCurve,
+    /// 自動の音量合わせで歪んだ音に掛ける倍率(auto_gain が切なら 1)
+    pub comp: f32,
+    /// 上下が非対称な形で出る直流を除く係数(約 10 Hz。歪みを回すレート用)
+    pub dc: f32,
+    /// ドライブ(dB)・トーン(Hz)の生の値
+    pub drive_db: f32,
+    pub tone_hz: f32,
+}
+
+/// 自動の音量合わせの基準の入力(サインのピーク。−6 dBFS)
+const AUTO_GAIN_REF: f64 = 0.5;
+
+/// 基準の大きさのサインを歪ませたとき、実効値が元と同じになる倍率(1 以下)。
+/// 決まった計算(三角関数 32 回)だけで求めるので、オーディオスレッドから呼んでよい
+fn auto_gain_of(mode: DistCurve, drive: f32) -> f32 {
+    const N: usize = 32;
+    let (mut sum, mut sq) = (0.0f64, 0.0f64);
+    for i in 0..N {
+        let x = (std::f64::consts::TAU * (i as f64 + 0.5) / N as f64).sin() * AUTO_GAIN_REF;
+        let y = mode.value(x * drive as f64);
+        sum += y;
+        sq += y * y;
+    }
+    // 直流(非対称な形で出る)は後で除くので数えない
+    let var = sq / N as f64 - (sum / N as f64).powi(2);
+    let want = AUTO_GAIN_REF * std::f64::consts::FRAC_1_SQRT_2;
+    (want / var.max(1e-9).sqrt()).min(1.0) as f32
+}
+
+impl DistortionParams {
+    /// 生の値(`ext.drive_db` など)から係数を求め直す
+    fn refresh(&mut self, sample_rate: f32) {
+        let tau = std::f32::consts::TAU;
+        let e = &mut self.ext;
+        e.low_cut = e.low_cut.clamp(0.0, 400.0);
+        e.plain = e.low_cut <= 0.0 && !e.oversample && !e.auto_gain && e.mode == DistCurve::Tanh;
+        let rate = if e.oversample {
+            2.0 * sample_rate
+        } else {
+            sample_rate
+        };
+        self.drive = 10.0_f32.powf(e.drive_db.clamp(0.0, 40.0) / 20.0);
+        // 1 次 LP: coef = exp(-2π fc / sr)
+        self.tone_coef = (-tau * e.tone_hz.clamp(500.0, 12000.0) / rate).exp();
+        e.split_lp = SvfCoeffs::low_pass(sample_rate, e.low_cut.max(10.0));
+        e.split_hp = SvfCoeffs::high_pass(sample_rate, e.low_cut.max(10.0));
+        e.dc = 1.0 - (-tau * 10.0 / rate).exp();
+        e.comp = if e.auto_gain {
+            auto_gain_of(e.mode, self.drive)
+        } else {
+            1.0
+        };
+    }
 }
 
 // =============================== Amp ===================================
@@ -905,8 +977,10 @@ pub enum EffectParams {
     /// 畳み込みリバーブ。本体([`crate::convolver::ConvEngine`])は再生データが持ち、エンジンが通す
     Convolution(ConvParams),
     Resonance(crate::resonance::ResonanceParams),
+    /// 金属・胴鳴りのレゾネーター
+    Resonator(crate::resonator::ResonatorParams),
     VirtualBass(crate::dynamics::VirtualBassParams),
-    /// 変調系・質感系(clipper / bitcrush / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper)
+    /// 変調系・質感系(clipper / bitcrush / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / ring_mod)
     Mod(crate::modfx::ModFxParams),
     /// スタジオ系(eq8 / saturation / deesser / gate)
     Studio(crate::studio::StudioParams),
@@ -935,6 +1009,7 @@ enum EffectKind {
     DynamicEq,
     Convolution,
     Resonance,
+    Resonator,
     VirtualBass,
     Mod(u8),
     Studio(u8),
@@ -964,9 +1039,9 @@ pub struct EffectState {
     key_was_above: bool,
     // Distortion のトーン用 1 次 LP(2ch)
     tone_lp: [f32; 2],
-    // Distortion の折り返し対策(tanh の ADAA、2ch)
-    adaa: [crate::oversample::AdaaTanh; 2],
-    // Tape の飽和を 2 倍のレートで回す(2ch)
+    // Distortion の折り返し対策(ADAA、2ch)
+    adaa: [crate::oversample::AdaaShaper; 2],
+    // Tape の飽和・Distortion を 2 倍のレートで回す(2ch)
     tape_os: [crate::oversample::Halfband; 2],
     // Amp のフィルタ群(2ch)
     amp: [AmpChState; 2],
@@ -994,6 +1069,8 @@ pub struct EffectState {
     width: Option<Box<crate::width::WidthState>>,
     dyn_eq: crate::dynamics::DynEqState,
     resonance: Option<Box<crate::resonance::ResonanceState>>,
+    /// 共振の係数の追従など(遅延線の本体は buf)
+    resonator: Option<Box<crate::resonator::ResonatorState>>,
     virtual_bass: crate::dynamics::VirtualBassState,
     /// 変調系・質感系の状態
     modfx: crate::modfx::ModFxState,
@@ -1001,7 +1078,7 @@ pub struct EffectState {
     studio: crate::studio::StudioState,
     pitch: Option<Box<crate::pitch::PitchState>>,
     /// つまみの平滑化(ミックス・ゲインなど。種類ごとに使い方が違う)
-    sm: [Smoothed; 3],
+    sm: [Smoothed; 4],
     /// 曲の 1 サンプルあたりの tick(テンポに合わせるディレイ用。停止中は 0)
     clock_tps: f64,
     /// ディレイ: いまの長さ(なめらかに追う)・テンポに合わせた最後の長さ・tape の低域の削り・bbd の 2 段目のローパス
@@ -1038,6 +1115,7 @@ impl EffectState {
             limiter: Some(Default::default()),
             width: Some(Default::default()),
             resonance: Some(Default::default()),
+            resonator: Some(Default::default()),
             pitch: Some(Default::default()),
             ..Self::empty()
         }
@@ -1057,6 +1135,7 @@ impl EffectState {
             limiter: matches!(p, EffectParams::Limiter(_)).then(Default::default),
             width: matches!(p, EffectParams::Width(_)).then(Default::default),
             resonance: matches!(p, EffectParams::Resonance(_)).then(Default::default),
+            resonator: matches!(p, EffectParams::Resonator(_)).then(Default::default),
             pitch: matches!(p, EffectParams::Pitch(_)).then(Default::default),
             ..Self::empty()
         };
@@ -1071,6 +1150,7 @@ impl EffectState {
                 EffectParams::Limiter(_) => self.limiter.is_some(),
                 EffectParams::Width(_) => self.width.is_some(),
                 EffectParams::Resonance(_) => self.resonance.is_some(),
+                EffectParams::Resonator(_) => self.resonator.is_some(),
                 EffectParams::Pitch(_) => self.pitch.is_some(),
                 _ => true,
             }
@@ -1094,6 +1174,7 @@ impl EffectState {
             EffectParams::Compressor(c) if c.ext.lookahead > 0 => DLY_LEN * 2,
             EffectParams::Reverb(_) => crate::reverb::FdnState::new().buf_len(),
             EffectParams::Mod(crate::modfx::ModFxParams::Flanger { .. }) => crate::modfx::FL_BUF,
+            EffectParams::Resonator(rp) => rp.buf_len(),
             _ => 0,
         }
     }
@@ -1113,6 +1194,10 @@ impl EffectState {
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self
                 .pitch
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .resonator
                 .as_ref()
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self.resonance.as_ref().map_or(0, |v| v.bytes())
@@ -1163,6 +1248,7 @@ impl EffectState {
             width: None,
             dyn_eq: Default::default(),
             resonance: None,
+            resonator: None,
             virtual_bass: Default::default(),
             modfx: Default::default(),
             studio: Default::default(),
@@ -1223,6 +1309,7 @@ impl EffectState {
             EffectParams::DynamicEq(_) => EffectKind::DynamicEq,
             EffectParams::Convolution(_) => EffectKind::Convolution,
             EffectParams::Resonance(_) => EffectKind::Resonance,
+            EffectParams::Resonator(_) => EffectKind::Resonator,
             EffectParams::VirtualBass(_) => EffectKind::VirtualBass,
             EffectParams::Mod(m) => EffectKind::Mod(m.kind()),
             EffectParams::Studio(s) => EffectKind::Studio(s.kind()),
@@ -1292,6 +1379,9 @@ impl EffectState {
             if let (EffectKind::Resonance, Some(s)) = (kind, &mut self.resonance) {
                 s.reset();
             }
+            if let (EffectKind::Resonator, Some(s)) = (kind, &mut self.resonator) {
+                **s = Default::default();
+            }
             self.virtual_bass = Default::default();
             if matches!(kind, EffectKind::Mod(_)) {
                 self.modfx.reset();
@@ -1341,7 +1431,10 @@ impl EffectState {
             EffectParams::Eq(eq) => self.eq_block(eq, l, r),
             EffectParams::Compressor(c) => each(l, r, |l, r| self.compressor(c, l, r)),
             EffectParams::Reverb(rv) => self.reverb_block(rv, l, r),
-            EffectParams::Distortion(d) => each(l, r, |l, r| self.distortion(d, l, r)),
+            EffectParams::Distortion(d) if d.ext.plain => {
+                each(l, r, |l, r| self.distortion(d, l, r))
+            }
+            EffectParams::Distortion(d) => each(l, r, |l, r| self.distortion_ext(d, l, r)),
             EffectParams::Amp(a) => {
                 // 左右は互いに関わらないので、片方ずつ
                 for (buf, st) in [l, r].into_iter().zip(&mut self.amp) {
@@ -1375,6 +1468,11 @@ impl EffectState {
                     each(l, r, |l, r| s.process(rp, l, r));
                 }
             }
+            EffectParams::Resonator(rp) => {
+                if let Some(s) = &mut self.resonator {
+                    s.process_block(rp, &mut self.buf, l, r);
+                }
+            }
             EffectParams::VirtualBass(vb) => self.virtual_bass.process_block(vb, l, r),
             EffectParams::Mod(m) => self.modfx.process_block(m, &mut self.buf, l, r),
             EffectParams::Studio(sp) => self.studio.process_block(sp, l, r, key),
@@ -1395,7 +1493,8 @@ impl EffectState {
             EffectParams::Eq(eq) => self.eq(eq, l, r),
             EffectParams::Compressor(c) => self.compressor(c, l, r),
             EffectParams::Reverb(rv) => self.reverb(rv, l, r),
-            EffectParams::Distortion(d) => self.distortion(d, l, r),
+            EffectParams::Distortion(d) if d.ext.plain => self.distortion(d, l, r),
+            EffectParams::Distortion(d) => self.distortion_ext(d, l, r),
             EffectParams::Amp(a) => {
                 let [sl, sr] = &mut self.amp;
                 (amp_channel(a, l, sl), amp_channel(a, r, sr))
@@ -1416,6 +1515,10 @@ impl EffectState {
             EffectParams::DynamicEq(d) => self.dyn_eq.process(d, l, r, key),
             EffectParams::Resonance(rp) => match &mut self.resonance {
                 Some(s) => s.process(rp, l, r),
+                None => (l, r),
+            },
+            EffectParams::Resonator(rp) => match &mut self.resonator {
+                Some(s) => s.process(rp, &mut self.buf, l, r),
                 None => (l, r),
             },
             EffectParams::VirtualBass(vb) => self.virtual_bass.process(vb, l, r),
@@ -1598,13 +1701,61 @@ impl EffectState {
         let level = self.sm[2].next(d.level, d.smooth);
         let mut shape = |x: f32, ch: usize| {
             // tanh を ADAA で(強く歪ませた高い音の折り返しを減らす。遅れは 0.5 サンプル)
-            let wet = self.adaa[ch].process(x * drive);
+            let wet = self.adaa[ch].tanh(x * drive);
             // 歪みで出た高域のギラつきをトーンで丸める(1 次 LP)
             self.tone_lp[ch] += (wet - self.tone_lp[ch]) * (1.0 - d.tone_coef);
             let toned = self.tone_lp[ch];
             (x * (1.0 - mix) + toned * mix) * level
         };
         (shape(l, 0), shape(r, 1))
+    }
+
+    /// 低域を分ける・2 倍のレートで回す・音量を合わせる・形を選ぶ、のどれかを使う歪み
+    #[inline]
+    fn distortion_ext(&mut self, d: &DistortionParams, l: f32, r: f32) -> (f32, f32) {
+        let e = &d.ext;
+        let drive = self.sm[0].next(d.drive, d.smooth);
+        let mix = self.sm[1].next(d.mix, d.smooth);
+        let level = self.sm[2].next(d.level, d.smooth);
+        let comp = self.sm[3].next(e.comp, d.smooth);
+        let mut out = [l, r];
+        for (ch, x) in out.iter_mut().enumerate() {
+            // 低域はそのまま通し、上だけを歪ませる(LR4。mix 0 なら足して平ら)
+            let (low, high) = if e.low_cut > 0.0 {
+                let [a, b, c, f, _] = &mut self.eq[ch];
+                let low = a.process(&e.split_lp, d.smooth, *x);
+                let high = c.process(&e.split_hp, d.smooth, *x);
+                (
+                    b.process(&e.split_lp, d.smooth, low),
+                    f.process(&e.split_hp, d.smooth, high),
+                )
+            } else {
+                (0.0, *x)
+            };
+            let (adaa, tone_lp, dc) = (
+                &mut self.adaa[ch],
+                &mut self.tone_lp[ch],
+                &mut self.dly_hp[ch],
+            );
+            let shape = |u: f32| {
+                let mut wet = adaa.process(u * drive, e.mode);
+                if e.mode == DistCurve::Asymmetric {
+                    *dc += (wet - *dc) * e.dc;
+                    wet -= *dc;
+                }
+                *tone_lp += (wet - *tone_lp) * (1.0 - d.tone_coef);
+                // 原音との混ぜ合わせも同じレートの中で(遅れをそろえて打ち消しを防ぐ)
+                u * (1.0 - mix) + *tone_lp * comp * mix
+            };
+            let high = if e.oversample {
+                self.tape_os[ch].run(high, shape)
+            } else {
+                let mut shape = shape;
+                shape(high)
+            };
+            *x = (low + high) * level;
+        }
+        (out[0], out[1])
     }
 
     #[inline]
@@ -2892,6 +3043,47 @@ pub static DISTORTION_SPECS: &[ParamSpec] = &[
         },
         description: "出力音量。歪ませると音圧が上がるのでここで戻す。",
     },
+    ParamSpec {
+        name: "mode",
+        display_name: "歪みの形",
+        unit: None,
+        range: ParamRange::Enum {
+            choices: &["tanh", "asymmetric", "fold", "hard"],
+            default: "tanh",
+        },
+        description: "tanh は丸く潰れる標準の歪み(奇数倍音)。asymmetric は偶数倍音も混ざって太く温かい。\
+            fold は超えた分を折り返して金属的にうねる(ワブル・インダストリアル。drive_db 6〜18 が使いやすい)。\
+            hard は天井で切る硬くタイトな歪み。tanh 以外は oversample も入れるとよい。",
+    },
+    ParamSpec {
+        name: "low_cut",
+        display_name: "低域を残す",
+        unit: Some("Hz"),
+        range: ParamRange::Float {
+            min: 0.0,
+            max: 400.0,
+            default: 0.0,
+            skew: None,
+        },
+        description: "これより低い音を歪ませずに通し、上だけを歪ませて足し直す(0 で分けない)。\
+            ベースは 80〜150 にすると、サブが割れず・濁らず、中高域だけ凶暴になる。",
+    },
+    ParamSpec {
+        name: "oversample",
+        display_name: "高品質(2 倍)",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "2 倍のサンプルレートで歪ませ、折り返し雑音(元の音程と関係のないジャリジャリした\
+            デジタルの割れ)を減らす。drive_db 18 以上・高い音・fold / hard では true がよい。",
+    },
+    ParamSpec {
+        name: "auto_gain",
+        display_name: "音量を自動で合わせる",
+        unit: None,
+        range: ParamRange::Bool { default: false },
+        description: "drive_db を上げた分だけ歪んだ音を下げ、音量とピークの暴走(後段・マスターの音割れ)を防ぐ。\
+            歪みの深さだけを聴き比べられる。使うときは level_db を 0 前後に。",
+    },
 ];
 
 pub static AMP_SPECS: &[ParamSpec] = &[
@@ -3293,6 +3485,7 @@ pub fn effect_params_spec(name: &str) -> Option<&'static [ParamSpec]> {
         "dynamic_eq" => Some(DYNAMIC_EQ_SPECS),
         "convolution" => Some(CONVOLUTION_SPECS),
         "resonance" => Some(RESONANCE_SPECS),
+        "resonator" => Some(crate::resonator::RESONATOR_SPECS),
         "virtual_bass" => Some(VIRTUAL_BASS_SPECS),
         other => crate::modfx::specs(other)
             .or_else(|| crate::studio::specs(other))
@@ -3328,7 +3521,8 @@ pub fn effect_catalog() -> Vec<crate::params::InstrumentInfo> {
             name: "distortion",
             description: "ディストーション/サチュレーションペダル。EDM の荒い質感、\
                 ドラムの太さ足し、アンプ(amp)前段のブースターに。エレキギターの\
-                本格的な歪みは pluck + amp を使う。",
+                本格的な歪みは pluck + amp を使う。ベース・ワブルは low_cut 80〜150 +\
+                oversample + auto_gain で、サブを割らずに中高域だけ歪ませる。",
             params: DISTORTION_SPECS,
             articulations: &[],
         },
@@ -3430,6 +3624,7 @@ pub fn effect_catalog() -> Vec<crate::params::InstrumentInfo> {
             params: VIRTUAL_BASS_SPECS,
             articulations: &[],
         },
+        crate::resonator::catalog(),
     ]
     .into_iter()
     .chain(crate::modfx::catalog())
@@ -3480,6 +3675,18 @@ fn get_choice<'a>(map: &'a ParamMap, specs: &[ParamSpec], name: &str) -> &'a str
 /// コンプの検出側のハイパス(20Hz 以下なら掛けない)
 fn comp_sc_hpf(hz: f32, sample_rate: f32) -> Option<SvfCoeffs> {
     (hz > 20.0).then(|| SvfCoeffs::high_pass(sample_rate, hz.min(1000.0)))
+}
+
+/// 入 / 切のパラメータ(無ければ既定。数で書かれていれば 0.5 以上で入)
+fn get_flag(map: &ParamMap, specs: &[ParamSpec], name: &str) -> bool {
+    match map.get(name) {
+        Some(ParamValue::Bool(b)) => *b,
+        Some(v) if v.as_f64().is_some() => v.as_f64().is_some_and(|v| v >= 0.5),
+        _ => matches!(
+            specs.iter().find(|s| s.name == name).map(|s| &s.range),
+            Some(ParamRange::Bool { default: true })
+        ),
+    }
 }
 
 fn get(map: &ParamMap, specs: &[ParamSpec], name: &str) -> f32 {
@@ -3593,13 +3800,26 @@ impl EffectParams {
                 *p = ReverbParams::new(p.mix, raw);
                 p.gate = gate;
             }
-            EffectParams::Distortion(p) => match name {
-                "drive_db" => p.drive = db(v.clamp(0.0, 40.0)),
-                "tone" => p.tone_coef = (-tau * v.clamp(500.0, 12000.0) / sample_rate).exp(),
-                "mix" => p.mix = v.clamp(0.0, 1.0),
-                "level_db" => p.level = db(v.clamp(-24.0, 6.0)),
-                _ => return false,
-            },
+            EffectParams::Distortion(p) => {
+                match name {
+                    "mix" => {
+                        p.mix = v.clamp(0.0, 1.0);
+                        return true;
+                    }
+                    "level_db" => {
+                        p.level = db(v.clamp(-24.0, 6.0));
+                        return true;
+                    }
+                    "drive_db" => p.ext.drive_db = v,
+                    "tone" => p.ext.tone_hz = v,
+                    "low_cut" => p.ext.low_cut = v,
+                    // 入 / 切は 0.5 を境に
+                    "oversample" => p.ext.oversample = v >= 0.5,
+                    "auto_gain" => p.ext.auto_gain = v >= 0.5,
+                    _ => return false,
+                }
+                p.refresh(sample_rate);
+            }
             EffectParams::Amp(p) => match name {
                 "gain_db" => p.gain = db(v.clamp(0.0, 54.0)),
                 "tone" => {
@@ -3697,6 +3917,7 @@ impl EffectParams {
                 }
                 *p = crate::resonance::ResonanceParams::new(d, t, lo, hi, rel, m, w, sample_rate);
             }
+            EffectParams::Resonator(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::Convolution(p) => match name {
                 "mix" => p.mix = v.clamp(0.0, 1.0),
                 "wet_db" => p.wet = db(v.clamp(-24.0, 12.0)),
@@ -3892,15 +4113,33 @@ pub fn bake_effect(
         }
         "distortion" => {
             let s = DISTORTION_SPECS;
-            let tone_hz = get(map, s, "tone").clamp(500.0, 12000.0);
-            Some(EffectParams::Distortion(DistortionParams {
-                drive: 10.0_f32.powf(get(map, s, "drive_db").clamp(0.0, 40.0) / 20.0),
-                // 1 次 LP: coef = exp(-2π fc / sr)
-                tone_coef: (-std::f32::consts::TAU * tone_hz / sample_rate).exp(),
+            let mut d = DistortionParams {
+                drive: 1.0,
+                tone_coef: 0.0,
                 mix: get(map, s, "mix").clamp(0.0, 1.0),
                 level: 10.0_f32.powf(get(map, s, "level_db").clamp(-24.0, 6.0) / 20.0),
                 smooth: smooth_coef(sample_rate),
-            }))
+                ext: DistortionExt {
+                    plain: true,
+                    low_cut: get(map, s, "low_cut"),
+                    split_lp: SvfCoeffs::identity(),
+                    split_hp: SvfCoeffs::identity(),
+                    oversample: get_flag(map, s, "oversample"),
+                    auto_gain: get_flag(map, s, "auto_gain"),
+                    mode: match get_choice(map, s, "mode") {
+                        "asymmetric" => DistCurve::Asymmetric,
+                        "fold" => DistCurve::Fold,
+                        "hard" => DistCurve::Hard,
+                        _ => DistCurve::Tanh,
+                    },
+                    comp: 1.0,
+                    dc: 0.0,
+                    drive_db: get(map, s, "drive_db"),
+                    tone_hz: get(map, s, "tone"),
+                },
+            };
+            d.refresh(sample_rate);
+            Some(EffectParams::Distortion(d))
         }
         "amp" => {
             let s = AMP_SPECS;
@@ -4057,6 +4296,9 @@ pub fn bake_effect(
                 ),
             ))
         }
+        "resonator" => Some(EffectParams::Resonator(
+            crate::resonator::ResonatorParams::from_map(map, sample_rate),
+        )),
         "width" => {
             let s = WIDTH_SPECS;
             Some(EffectParams::Width(crate::width::WidthParams::new(
@@ -4134,6 +4376,22 @@ mod tests {
             ("reverb", "high_mult", 1.6),
             ("reverb", "early", 0.5),
             ("distortion", "drive_db", 30.0),
+            ("distortion", "low_cut", 120.0),
+            ("distortion", "tone", 2000.0),
+            ("distortion", "oversample", 1.0),
+            ("distortion", "auto_gain", 1.0),
+            ("resonator", "freq_hz", 90.0),
+            ("resonator", "inharmonic", 0.2),
+            ("resonator", "decay", 0.97),
+            ("resonator", "damping_hz", 9000.0),
+            ("resonator", "stereo", 1.0),
+            ("resonator", "gain_db", -6.0),
+            ("resonator", "mix", 0.8),
+            ("ring_mod", "freq_hz", 440.0),
+            ("ring_mod", "stereo_offset", 12.0),
+            ("ring_mod", "lfo_rate", 6.0),
+            ("ring_mod", "lfo_depth", 0.3),
+            ("ring_mod", "mix", 1.0),
             ("amp", "tone", 0.2),
             ("sidechain", "duck_db", 12.0),
             ("delay", "time_ms", 250.0),
@@ -4487,6 +4745,283 @@ mod tests {
         assert!(rms_through(&quiet, 220.0, 9600) < driven_rms * 0.3);
     }
 
+    /// 左だけを通した結果(`len` サンプル、-1〜1 の入力)
+    fn left(p: &EffectParams, len: usize, input: impl Fn(usize) -> f32) -> Vec<f32> {
+        run(p, |i| (input(i), 0.0), len)
+            .into_iter()
+            .map(|s| s.0)
+            .collect()
+    }
+
+    fn sine(hz: f32, amp: f32) -> impl Fn(usize) -> f32 {
+        move |i| (i as f64 * hz as f64 * std::f64::consts::TAU / 48_000.0).sin() as f32 * amp
+    }
+
+    /// 周波数 f の成分の振幅(Hann 窓)
+    fn tone_level(x: &[f32], f: f64) -> f64 {
+        let (mut re, mut im, mut sum) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, v) in x.iter().enumerate() {
+            let t = std::f64::consts::TAU * i as f64;
+            let w = 0.5 - 0.5 * (t / x.len() as f64).cos();
+            re += *v as f64 * w * (t * f / 48_000.0).cos();
+            im += *v as f64 * w * (t * f / 48_000.0).sin();
+            sum += w;
+        }
+        2.0 * (re * re + im * im).sqrt() / sum
+    }
+
+    fn db_of(a: f64, b: f64) -> f64 {
+        20.0 * (a / b).log10()
+    }
+
+    fn with(mut e: Effect, extra: &[(&str, ParamValue)]) -> EffectParams {
+        for (k, v) in extra {
+            e.params.insert((*k).to_owned(), v.clone());
+        }
+        bake(&e).unwrap()
+    }
+
+    /// 追加のつまみが既定なら、以前からの歪み(tanh の ADAA → 1 次 LP → 混ぜる → レベル)とビット単位で同じ
+    #[test]
+    fn distortion_defaults_are_bit_identical_to_the_original() {
+        for (drive_db, tone, mix, level_db) in [
+            (12.0, 4500.0, 1.0, -6.0),
+            (0.0, 500.0, 0.3, 0.0),
+            (33.0, 12_000.0, 0.7, 6.0),
+        ] {
+            let base = effect(
+                "distortion",
+                &[
+                    ("drive_db", drive_db),
+                    ("tone", tone),
+                    ("mix", mix),
+                    ("level_db", level_db),
+                ],
+            );
+            let explicit = with(
+                base.clone(),
+                &[
+                    ("low_cut", ParamValue::Float(0.0)),
+                    ("oversample", ParamValue::Bool(false)),
+                    ("auto_gain", ParamValue::Bool(false)),
+                    ("mode", ParamValue::Enum("tanh".into())),
+                ],
+            );
+            let p = bake(&base).unwrap();
+            assert_eq!(p, explicit);
+            let input = |i: usize| {
+                let n = ((i as u32).wrapping_mul(2_654_435_761) >> 8) as f32 / (1u32 << 24) as f32;
+                (sine(220.0, 0.6)(i) + n * 0.2, sine(3300.0, 0.9)(i))
+            };
+            let got = run(&p, input, 9600);
+            // 以前の処理を書き写したもの
+            let drive = 10.0_f32.powf(drive_db as f32 / 20.0);
+            let level = 10.0_f32.powf(level_db as f32 / 20.0);
+            let coef = (-std::f32::consts::TAU * tone as f32 / 48_000.0).exp();
+            let mix = mix as f32;
+            let mut adaa = [crate::oversample::AdaaTanh::default(); 2];
+            let mut lp = [0.0f32; 2];
+            for (i, got) in got.iter().enumerate() {
+                let (l, r) = input(i);
+                let mut want = [0.0f32; 2];
+                for (ch, x) in [l, r].into_iter().enumerate() {
+                    let wet = adaa[ch].process(x * drive);
+                    lp[ch] += (wet - lp[ch]) * (1.0 - coef);
+                    want[ch] = (x * (1.0 - mix) + lp[ch] * mix) * level;
+                }
+                assert_eq!(
+                    (got.0.to_bits(), got.1.to_bits()),
+                    (want[0].to_bits(), want[1].to_bits()),
+                    "{i}"
+                );
+            }
+        }
+    }
+
+    /// low_cut で、サブ(50 Hz)は大きさも形もそのまま残り、中域だけが歪む。2 音でも濁らない
+    #[test]
+    fn distortion_low_cut_keeps_the_sub_clean() {
+        let fx = |low_cut: f64| {
+            with(
+                effect(
+                    "distortion",
+                    &[("drive_db", 24.0), ("level_db", 0.0), ("low_cut", low_cut)],
+                ),
+                &[],
+            )
+        };
+        let thd = |x: &[f32], f0: f64| {
+            let h: f64 = (2..=10)
+                .map(|k| tone_level(x, f0 * k as f64).powi(2))
+                .sum::<f64>();
+            h.sqrt() / tone_level(x, f0)
+        };
+        let sub = |p: &EffectParams| left(p, 96_000, sine(50.0, 0.6))[48_000..].to_vec();
+        let (off, on) = (sub(&fx(0.0)), sub(&fx(150.0)));
+        eprintln!(
+            "50 Hz の歪み率: 分けない {:.1} % / 150 Hz で分ける {:.2} %",
+            thd(&off, 50.0) * 100.0,
+            thd(&on, 50.0) * 100.0
+        );
+        assert!(thd(&off, 50.0) > 0.25, "{}", thd(&off, 50.0));
+        assert!(thd(&on, 50.0) < 0.05, "{}", thd(&on, 50.0));
+        // 上の帯域へ漏れたごく小さい分も drive で持ち上がるので、少しだけ増える(音量合わせを入れれば 0.7 dB まで)
+        let kept = db_of(tone_level(&on, 50.0), 0.6);
+        assert!((0.0..1.6).contains(&kept), "サブの大きさ {kept:.2} dB");
+        let auto = with(
+            effect(
+                "distortion",
+                &[("drive_db", 24.0), ("level_db", 0.0), ("low_cut", 150.0)],
+            ),
+            &[
+                ("auto_gain", ParamValue::Bool(true)),
+                ("oversample", ParamValue::Bool(true)),
+            ],
+        );
+        let kept = db_of(tone_level(&sub(&auto), 50.0), 0.6);
+        eprintln!("サブの大きさ(auto_gain) {kept:.2} dB");
+        assert!(kept.abs() < 0.7, "サブの大きさ {kept:.2} dB");
+        // 中域は歪む
+        let mid = left(&fx(150.0), 96_000, sine(600.0, 0.6))[48_000..].to_vec();
+        assert!(thd(&mid, 600.0) > 0.2);
+        // サブ + 中域: サブが中域を揺らす相互変調(600 ± 100 Hz)が大きく減る
+        let both = |p: &EffectParams| {
+            let (a, b) = (sine(50.0, 0.5), sine(600.0, 0.2));
+            let y = left(p, 96_000, |i| a(i) + b(i))[48_000..].to_vec();
+            (tone_level(&y, 500.0) + tone_level(&y, 700.0)) / tone_level(&y, 600.0)
+        };
+        let (a, b) = (both(&fx(0.0)), both(&fx(150.0)));
+        assert!(b < a * 0.1, "相互変調 {a:.3} → {b:.3}");
+        // 歪ませなければ(mix 0)、分けて足しても音の大きさは平ら
+        let flat = with(
+            effect(
+                "distortion",
+                &[("mix", 0.0), ("level_db", 0.0), ("low_cut", 150.0)],
+            ),
+            &[],
+        );
+        for hz in [40.0, 100.0, 150.0, 220.0, 1000.0, 8000.0] {
+            let y = left(&flat, 48_000, sine(hz, 0.5))[24_000..].to_vec();
+            let d = db_of(tone_level(&y, hz as f64), 0.5);
+            assert!(d.abs() < 0.1, "{hz}Hz: {d:.2} dB");
+        }
+    }
+
+    /// 倍音の並びにない成分(折り返し雑音)の割合(dB)。1 秒の中で丸ごと周期になる高さで測る
+    fn alias_db(p: &EffectParams, hz: usize, amp: f32) -> f64 {
+        let y = left(p, 96_000, sine(hz as f32, amp))[48_000..].to_vec();
+        let (mut all, mut harm) = (0.0f64, 0.0f64);
+        let total: f64 = y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / y.len() as f64;
+        for k in 1..=(23_999 / hz) {
+            // 端数が無いので、窓なしの内積で正確に取れる
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, v) in y.iter().enumerate() {
+                let t = std::f64::consts::TAU * ((i * hz * k) % 48_000) as f64 / 48_000.0;
+                re += *v as f64 * t.cos();
+                im += *v as f64 * t.sin();
+            }
+            harm += 2.0 * (re * re + im * im) / (y.len() as f64).powi(2);
+        }
+        let dc = (y.iter().map(|v| *v as f64).sum::<f64>() / y.len() as f64).powi(2);
+        all += total - dc;
+        10.0 * ((all - harm).max(1e-14) / all).log10()
+    }
+
+    #[test]
+    fn distortion_oversampling_lowers_aliasing_in_every_mode() {
+        for mode in ["tanh", "asymmetric", "fold", "hard"] {
+            let p = |os: bool| {
+                with(
+                    effect("distortion", &[("drive_db", 24.0), ("tone", 12_000.0)]),
+                    &[
+                        ("mode", ParamValue::Enum(mode.into())),
+                        ("oversample", ParamValue::Bool(os)),
+                    ],
+                )
+            };
+            for hz in [1973usize, 4703] {
+                let (a, b) = (alias_db(&p(false), hz, 0.6), alias_db(&p(true), hz, 0.6));
+                eprintln!("{mode} {hz} Hz: 折り返し {a:.1} dB → 2 倍で {b:.1} dB");
+                assert!(b < a - 6.0, "{mode} {hz}: {a:.1} → {b:.1} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn distortion_auto_gain_tames_level_and_peak() {
+        let peak_rms = |p: &EffectParams, amp: f32| {
+            let y = left(p, 48_000, sine(110.0, amp))[24_000..].to_vec();
+            let peak = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let rms = (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+            (peak, rms)
+        };
+        for mode in ["tanh", "asymmetric", "fold", "hard"] {
+            for drive in [0.0, 12.0, 24.0, 36.0] {
+                let p = |on: bool| {
+                    with(
+                        effect("distortion", &[("drive_db", drive), ("level_db", 0.0)]),
+                        &[
+                            ("mode", ParamValue::Enum(mode.into())),
+                            ("auto_gain", ParamValue::Bool(on)),
+                        ],
+                    )
+                };
+                let (off, on) = (peak_rms(&p(false), 0.5), peak_rms(&p(true), 0.5));
+                eprintln!(
+                    "{mode} {drive} dB: ピーク {:.2} → {:.2}、実効値 {:.3} → {:.3}",
+                    off.0, on.0, off.1, on.1
+                );
+                // 実効値は元の音(−6 dBFS のサイン)の ±2 dB、ピークは元の +1.5 dB まで
+                let d = db_of(on.1 as f64, 0.5 * std::f64::consts::FRAC_1_SQRT_2);
+                assert!(d.abs() < 2.0, "{mode} {drive}: {d:.1} dB");
+                assert!(on.0 < 0.6, "{mode} {drive}: ピーク {}", on.0);
+                if drive >= 24.0 && mode != "fold" {
+                    assert!(on.0 < off.0 * 0.65, "{mode} {drive}: {off:?} {on:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distortion_modes_have_their_own_harmonics() {
+        let harmonics = |mode: &str, drive: f64| {
+            let p = with(
+                effect("distortion", &[("drive_db", drive), ("level_db", 0.0)]),
+                &[("mode", ParamValue::Enum(mode.into()))],
+            );
+            let y = left(&p, 96_000, sine(200.0, 0.5))[48_000..].to_vec();
+            let dc = y.iter().sum::<f32>() / y.len() as f32;
+            assert!(dc.abs() < 2e-3, "{mode}: 直流 {dc}");
+            let base = tone_level(&y, 200.0);
+            [2.0, 3.0].map(|k| tone_level(&y, 200.0 * k) / base)
+        };
+        let [e, o] = harmonics("tanh", 12.0);
+        assert!(e < 1e-3 && o > 0.05, "tanh は奇数だけ: {e} {o}");
+        let [e, _] = harmonics("asymmetric", 12.0);
+        assert!(e > 0.02, "asymmetric は偶数が混ざる: {e}");
+        // −6 dBFS なら 6 dB 上げてもまだ切れない(hard は天井までまっすぐ)
+        let [e, o] = harmonics("hard", 5.0);
+        assert!(e < 1e-3 && o < 1e-3, "{e} {o}");
+        let [_, o] = harmonics("fold", 15.0);
+        assert!(o > 0.5, "fold は折り返して倍音が主役になる: {o}");
+    }
+
+    /// 新しいエフェクトを足しても、1 スロット分の状態は大きくならない(再生用はこれを数百個持つ)
+    #[test]
+    fn effect_state_stays_small() {
+        let size = std::mem::size_of::<EffectState>();
+        eprintln!(
+            "EffectState {size} バイト / EffectParams {} バイト",
+            std::mem::size_of::<EffectParams>()
+        );
+        assert!(size <= 6400, "{size}");
+        // レゾネーターの遅延線は共用のバッファに収まり、リバーブやディレイより小さい
+        let r = bake(&effect("resonator", &[])).unwrap();
+        assert!(EffectState::buf_needed(&r, true) <= EffectState::FULL_BUF / 4);
+        let hi = bake_effect(&effect("resonator", &[]), 192_000.0, &|_| None).unwrap();
+        assert!(EffectState::buf_needed(&hi, true) <= EffectState::FULL_BUF);
+    }
+
     #[test]
     fn sidechain_ducks_only_when_key_is_loud() {
         let p = bake(&effect(
@@ -4744,6 +5279,7 @@ mod tests {
             "trance_gate",
             "auto_filter",
             "volume_shaper",
+            "ring_mod",
         ] {
             assert!(names.contains(&n), "{n}");
             assert!(effect_params_spec(n).is_some());

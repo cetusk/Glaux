@@ -38,6 +38,7 @@ mod params;
 mod pitch;
 mod pluck;
 pub mod resonance;
+mod resonator;
 mod reverb;
 mod sampler;
 mod sine;

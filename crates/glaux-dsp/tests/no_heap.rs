@@ -96,6 +96,67 @@ fn no_effect_touches_the_heap_while_processing() {
     }
 }
 
+/// 歪みの追加のつまみ(低域の分離・2 倍・自動の音量・形)と金属のエフェクトは、鳴っている途中で
+/// つまみをオートメーションで動かしても(係数を求め直しても)ヒープを使わない
+#[test]
+fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
+    use glaux_core::ParamValue;
+    let bake = |name: &str, params: &[(&str, ParamValue)]| {
+        let mut e = Effect::builtin(FxId::new(), name);
+        for (k, v) in params {
+            e.params.insert((*k).to_owned(), v.clone());
+        }
+        bake_effect(&e, 48_000.0, &|_| None).unwrap()
+    };
+    let choice = |s: &str| ParamValue::Enum(s.into());
+    let mut cases = vec![
+        (
+            bake("resonator", &[("decay", ParamValue::Float(0.98))]),
+            ["freq_hz", "inharmonic", "decay", "damping_hz"],
+        ),
+        (
+            bake(
+                "ring_mod",
+                &[
+                    ("waveform", choice("square")),
+                    ("lfo_rate", ParamValue::Float(5.0)),
+                ],
+            ),
+            ["freq_hz", "lfo_depth", "stereo_offset", "mix"],
+        ),
+    ];
+    for mode in ["tanh", "asymmetric", "fold", "hard"] {
+        cases.push((
+            bake(
+                "distortion",
+                &[
+                    ("mode", choice(mode)),
+                    ("low_cut", ParamValue::Float(120.0)),
+                    ("oversample", ParamValue::Bool(true)),
+                    ("auto_gain", ParamValue::Bool(true)),
+                ],
+            ),
+            ["drive_db", "low_cut", "tone", "mix"],
+        ));
+    }
+    let mut st = EffectState::default();
+    let (mut l, mut r) = (noise(24_000), noise(24_000));
+    for (k, (mut p, names)) in cases.into_iter().enumerate() {
+        let n = heap_uses(|| {
+            st.ensure_kind(&p);
+            for (i, (l, r)) in l.chunks_mut(128).zip(r.chunks_mut(128)).enumerate() {
+                for (j, name) in names.iter().enumerate() {
+                    assert!(p.set_continuous(name, ((i + j) % 40) as f32 * 0.5, 48_000.0));
+                }
+                st.process_block(&p, l, r, None);
+            }
+            st.flush(&p);
+        });
+        assert_eq!(n, 0, "{k} 番目");
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{k} 番目");
+    }
+}
+
 /// 声ごとのモジュレーターを 2 本とも全部の行き先へ掛け、鳴っている途中でつまみも動かす
 #[test]
 fn voice_modulators_never_touch_the_heap() {

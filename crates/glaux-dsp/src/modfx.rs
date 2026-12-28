@@ -1,5 +1,5 @@
 //! 変調系・質感系のエフェクト(段階 3 で足したもの): clipper / bitcrush / tremolo(オートパン)/ phaser /
-//! flanger / trance_gate / auto_filter / volume_shaper。
+//! flanger / trance_gate / auto_filter / volume_shaper / ring_mod。
 //!
 //! テンポに合わせる LFO・型は、エンジンがブロックごとに渡す曲の位置(tick)から位相を出す
 //! (`ModFxState::set_clock`)。停止中は位置が進まないので止まったまま。
@@ -96,6 +96,43 @@ pub enum FilterMode {
     Band,
 }
 
+/// リングモジュレーターの掛ける波(キャリア)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingWave {
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+}
+
+impl RingWave {
+    /// 位相 `ph`(0〜1)の値(−1〜1)。`inc` は 1 サンプルあたりの位相の進み。
+    /// 段差のある波は、段差を 2 サンプルでならす(PolyBLEP。折り返しの雑音を減らす)
+    #[inline]
+    fn at(self, ph: f32, inc: f32) -> f32 {
+        let blep = |t: f32| {
+            if t < inc {
+                let x = t / inc;
+                x + x - x * x - 1.0
+            } else if t > 1.0 - inc {
+                let x = (t - 1.0) / inc;
+                x * x + x + x + 1.0
+            } else {
+                0.0
+            }
+        };
+        match self {
+            RingWave::Sine => (TAU * ph).sin(),
+            RingWave::Triangle => Shape::Triangle.at(ph),
+            RingWave::Saw => 2.0 * ph - 1.0 - blep(ph),
+            RingWave::Square => {
+                let base = if ph < 0.5 { 1.0 } else { -1.0 };
+                base + blep(ph) - blep((ph + 0.5).fract())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaperCurve {
     /// 素早く沈んで指数的に戻る(Kickstart 型)
@@ -164,6 +201,19 @@ pub enum ModFxParams {
         curve: ShaperCurve,
         release: f32,
     },
+    RingMod {
+        /// キャリアの高さ(Hz)と、右だけ上げる量(Hz)
+        freq: f32,
+        offset: f32,
+        wave: RingWave,
+        /// キャリアの高さの揺れ(1 サンプルあたりの位相の進み・幅オクターブ)
+        lfo_inc: f32,
+        lfo_depth: f32,
+        mix: f32,
+        /// 掛けた音の直流を除くハイパス(入力とキャリアが同じ高さだと直流が出る)
+        dc: SvfCoeffs,
+        sr: f32,
+    },
 }
 
 /// 状態
@@ -194,6 +244,8 @@ pub struct ModFxState {
     os: [crate::oversample::Halfband; 2],
     /// つまみの平滑化
     sm: [Smoothed; 2],
+    /// ring_mod のキャリアの位相(左右)
+    carrier: [f32; 2],
 }
 
 impl Default for ModFxState {
@@ -215,6 +267,7 @@ impl Default for ModFxState {
             env: 0.0,
             os: [crate::oversample::Halfband::default(); 2],
             sm: Default::default(),
+            carrier: [0.0; 2],
         }
     }
 }
@@ -235,6 +288,7 @@ impl ModFxState {
         self.coef_count = 0;
         self.env = 0.0;
         self.sm = Default::default();
+        self.carrier = [0.0; 2];
     }
 
     /// このブロックの頭の曲の位置(tick)と、1 サンプルあたりの tick(停止中は 0)
@@ -479,6 +533,34 @@ impl ModFxState {
                     (l * g, r * g)
                 })
             }
+            ModFxParams::RingMod {
+                freq,
+                offset,
+                wave,
+                lfo_inc,
+                lfo_depth,
+                mix,
+                dc,
+                sr,
+            } => self.run(l, r, |st, l, r| {
+                let mix = st.sm[0].next(mix, SMOOTH_K);
+                let depth = st.sm[1].next(lfo_depth, SMOOTH_K);
+                let mut sway = 1.0;
+                if depth > 0.0 && lfo_inc > 0.0 {
+                    sway = (depth * (TAU * st.phase).sin()).exp2();
+                    st.phase = (st.phase + lfo_inc).fract();
+                }
+                let mut out = [l, r];
+                for (ch, x) in out.iter_mut().enumerate() {
+                    let hz = (freq + offset * ch as f32) * sway;
+                    let inc = (hz / sr).min(0.45);
+                    let c = wave.at(st.carrier[ch], inc);
+                    st.carrier[ch] = (st.carrier[ch] + inc).fract();
+                    let wet = st.svf[ch].process(&dc, 1.0, *x * c);
+                    *x += (wet - *x) * mix;
+                }
+                (out[0], out[1])
+            }),
         }
     }
 }
@@ -521,6 +603,32 @@ pub(crate) const fn f(
             max,
             default,
             skew: None,
+        },
+        description,
+    }
+}
+
+/// [`f`] の、つまみの動きを低い側に寄せる版(周波数など。`skew` は 1 より小さいほど低い側が細かい)
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn fs(
+    name: &'static str,
+    display_name: &'static str,
+    unit: Option<&'static str>,
+    min: f64,
+    max: f64,
+    default: f64,
+    skew: f64,
+    description: &'static str,
+) -> ParamSpec {
+    ParamSpec {
+        name,
+        display_name,
+        unit,
+        range: ParamRange::Float {
+            min,
+            max,
+            default,
+            skew: Some(skew),
         },
         description,
     }
@@ -734,6 +842,15 @@ pub static VOLUME_SHAPER_SPECS: &[ParamSpec] = &[
     f("release", "戻る長さ", None, 0.05, 1.0, 0.6, "周期のうち戻るまでの割合。"),
 ];
 
+pub static RING_MOD_SPECS: &[ParamSpec] = &[
+    fs("freq_hz", "キャリアの高さ", Some("Hz"), 10.0, 4000.0, 180.0, 0.4, "掛け合わせる波の高さ。元の音の倍音の上下にこの幅だけ離れた成分ができる。10〜30 で震え・うなり、100〜400 で重い金属・ロボットの声、1000 以上で甲高い鐘。曲の音程と割り切れない高さほど不協和で金属的。"),
+    e("waveform", "キャリアの波", &["sine", "triangle", "saw", "square"], "sine", "sine は和と差の 2 本だけで澄んだ金属、triangle は少し荒く、saw・square は成分が密で凶暴。"),
+    f("lfo_rate", "揺れの速さ", Some("Hz"), 0.0, 20.0, 0.0, "キャリアの高さを揺らす速さ。0 で揺らさない(lfo_depth も上げる)。"),
+    f("lfo_depth", "揺れの深さ", Some("oct"), 0.0, 1.0, 0.0, "キャリアの高さを揺らす幅(オクターブ)。0.05〜0.2 できしみ、0.5 以上でサイレンのようにうねる。"),
+    f("stereo_offset", "左右のずれ", Some("Hz"), 0.0, 100.0, 0.0, "右のキャリアだけ高くする量。1〜5 でゆっくり回るうねり、20 以上で左右が別の金属になる。低音の主役には 0。"),
+    f("mix", "ミックス", None, 0.0, 1.0, 0.5, "原音と混ぜる割合。1 で元の音程が消えて金属音だけに、0.2〜0.5 で音程を残したざらつき。"),
+];
+
 pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
     Some(match name {
         "clipper" => CLIPPER_SPECS,
@@ -744,6 +861,7 @@ pub fn specs(name: &str) -> Option<&'static [ParamSpec]> {
         "trance_gate" => TRANCE_GATE_SPECS,
         "auto_filter" => AUTO_FILTER_SPECS,
         "volume_shaper" => VOLUME_SHAPER_SPECS,
+        "ring_mod" => RING_MOD_SPECS,
         _ => return None,
     })
 }
@@ -764,6 +882,7 @@ pub fn catalog() -> Vec<crate::params::InstrumentInfo> {
         info("trance_gate", "トランスゲート。16 分の型で音を刻む(パッド・コードをリズムにする)。テンポに合わせる。"),
         info("auto_filter", "動くフィルター。LFO(テンポ同期)か入ってくる音量でカットオフを動かす。ビルドのハイパス、オートワウ、うねるベース。"),
         info("volume_shaper", "音量シェイパー。周期の頭で沈めて戻す(キックに合わせたポンピングをサイドチェイン無しで)。ベース・パッド・コードに。"),
+        info("ring_mod", "リングモジュレーター。発振器を掛け合わせ、元の音の倍音から上下に外れた成分を作る(FM より不協和な金属・ロボット・機械の音)。打撃・ノイズ・ベースをインダストリアルに。後ろに resonator や distortion を足すと重くなる。"),
     ]
 }
 
@@ -855,6 +974,21 @@ pub fn bake(name: &str, map: &ParamMap, sr: f32) -> Option<ModFxParams> {
             },
             release: get(map, s, "release").clamp(0.05, 1.0),
         },
+        "ring_mod" => ModFxParams::RingMod {
+            freq: get(map, s, "freq_hz").clamp(10.0, 4000.0),
+            offset: get(map, s, "stereo_offset").clamp(0.0, 100.0),
+            wave: match choice(map, s, "waveform") {
+                "triangle" => RingWave::Triangle,
+                "saw" => RingWave::Saw,
+                "square" => RingWave::Square,
+                _ => RingWave::Sine,
+            },
+            lfo_inc: get(map, s, "lfo_rate").clamp(0.0, 20.0) / sr,
+            lfo_depth: get(map, s, "lfo_depth").clamp(0.0, 1.0),
+            mix: get(map, s, "mix").clamp(0.0, 1.0),
+            dc: SvfCoeffs::high_pass(sr, 12.0),
+            sr,
+        },
         _ => return None,
     })
 }
@@ -871,6 +1005,7 @@ impl ModFxParams {
             ModFxParams::TranceGate { .. } => 5,
             ModFxParams::AutoFilter { .. } => 6,
             ModFxParams::VolumeShaper { .. } => 7,
+            ModFxParams::RingMod { .. } => 8,
         }
     }
 
@@ -958,6 +1093,21 @@ impl ModFxParams {
             ModFxParams::VolumeShaper { depth, release, .. } => match name {
                 "depth_db" => *depth = db(-v.clamp(0.0, 36.0)),
                 "release" => *release = v.clamp(0.05, 1.0),
+                _ => return false,
+            },
+            ModFxParams::RingMod {
+                freq,
+                offset,
+                lfo_inc,
+                lfo_depth,
+                mix,
+                ..
+            } => match name {
+                "freq_hz" => *freq = v.clamp(10.0, 4000.0),
+                "stereo_offset" => *offset = v.clamp(0.0, 100.0),
+                "lfo_rate" => *lfo_inc = v.clamp(0.0, 20.0) / sr,
+                "lfo_depth" => *lfo_depth = v.clamp(0.0, 1.0),
+                "mix" => *mix = v.clamp(0.0, 1.0),
                 _ => return false,
             },
         }
@@ -1112,6 +1262,73 @@ mod tests {
         let p = bake("flanger", &ParamMap::new(), SR).unwrap();
         let mut st = ModFxState::default();
         assert_eq!(st.process(&p, &mut [], 0.5, 0.25), (0.5, 0.25));
+    }
+
+    /// 周波数 f の成分の大きさ(Hann 窓。サインの振幅)
+    fn level(x: &[f32], f: f64) -> f64 {
+        let (mut re, mut im, mut sum) = (0.0f64, 0.0f64, 0.0f64);
+        for (i, v) in x.iter().enumerate() {
+            let t = std::f64::consts::TAU * i as f64;
+            let w = 0.5 - 0.5 * (t / x.len() as f64).cos();
+            re += *v as f64 * w * (t * f / SR as f64).cos();
+            im += *v as f64 * w * (t * f / SR as f64).sin();
+            sum += w;
+        }
+        2.0 * (re * re + im * im).sqrt() / sum
+    }
+
+    #[test]
+    fn ring_mod_makes_sum_and_difference_sidebands() {
+        let sine = |hz: f32| move |i: usize| (i as f32 * hz * TAU / SR).sin() * 0.8;
+        let p = |extra: &[(&str, ParamValue)]| {
+            let mut m = map(&[
+                ("freq_hz", ParamValue::Float(180.0)),
+                ("mix", ParamValue::Float(1.0)),
+            ]);
+            m.extend(map(extra));
+            bake("ring_mod", &m, SR).unwrap()
+        };
+        let left = |v: Vec<(f32, f32)>| v[9600..].iter().map(|s| s.0).collect::<Vec<_>>();
+        // 1000 Hz に 180 Hz を掛けると、820 と 1180 だけになる(元の高さは消える)
+        let out = left(run(&p(&[]), 57_600, 120.0, sine(1000.0)));
+        for f in [820.0, 1180.0] {
+            assert!(
+                (level(&out, f) - 0.4).abs() < 0.01,
+                "{f}: {}",
+                level(&out, f)
+            );
+        }
+        assert!(level(&out, 1000.0) < 0.001);
+        // 半分混ぜれば元の高さが残る
+        let half = p(&[("mix", ParamValue::Float(0.5))]);
+        let out = left(run(&half, 57_600, 120.0, sine(1000.0)));
+        assert!((level(&out, 1000.0) - 0.4).abs() < 0.01);
+        assert!((level(&out, 820.0) - 0.2).abs() < 0.01);
+        // 矩形波は 3 倍の所にも(1000 ± 540)
+        let sq = p(&[("waveform", ParamValue::Enum("square".into()))]);
+        let out = left(run(&sq, 57_600, 120.0, sine(1000.0)));
+        assert!(level(&out, 460.0) > 0.1 && level(&out, 1540.0) > 0.1);
+        // 入力とキャリアが同じ高さでも、直流はたまらない
+        let out = left(run(&p(&[]), 57_600, 120.0, sine(180.0)));
+        let dc = out.iter().sum::<f32>() / out.len() as f32;
+        assert!(dc.abs() < 1e-3, "{dc}");
+        // 右のキャリアだけ 40 Hz 上がる
+        let st = run(
+            &p(&[("stereo_offset", ParamValue::Float(40.0))]),
+            57_600,
+            120.0,
+            sine(1000.0),
+        );
+        let right: Vec<f32> = st[9600..].iter().map(|s| s.1).collect();
+        assert!((level(&right, 1220.0) - 0.4).abs() < 0.01);
+        assert!(level(&right, 1180.0) < 0.01);
+        // 揺らすと側帯波が広がる
+        let sway = p(&[
+            ("lfo_rate", ParamValue::Float(5.0)),
+            ("lfo_depth", ParamValue::Float(0.5)),
+        ]);
+        let out = left(run(&sway, 57_600, 120.0, sine(1000.0)));
+        assert!(level(&out, 1180.0) < 0.25, "{}", level(&out, 1180.0));
     }
 
     #[test]

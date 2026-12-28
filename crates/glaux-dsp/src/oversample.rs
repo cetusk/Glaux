@@ -106,9 +106,121 @@ impl AdaaTanh {
     }
 }
 
+/// 歪みの形([`AdaaShaper`] が使う)。どれも小さい音の傾きは 1 前後で、出力は ±1 に収まる
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DistCurve {
+    /// tanh(奇数倍音。[`AdaaTanh`] と同じ形)
+    #[default]
+    Tanh,
+    /// 上は tanh、下は早めに潰れる(偶数倍音が混ざる)
+    Asymmetric,
+    /// ±1 を超えた分を折り返す(サイン折り返し)
+    Fold,
+    /// ±1 で切る
+    Hard,
+}
+
+/// Asymmetric の下側が潰れる早さ(1/1.6 = 0.625 で頭打ち)
+const ASYM: f64 = 1.6;
+
+impl DistCurve {
+    pub fn value(self, x: f64) -> f64 {
+        match self {
+            DistCurve::Tanh => x.tanh(),
+            DistCurve::Asymmetric if x >= 0.0 => x.tanh(),
+            DistCurve::Asymmetric => (x * ASYM).tanh() / ASYM,
+            DistCurve::Fold => (x * std::f64::consts::FRAC_PI_2).sin(),
+            DistCurve::Hard => x.clamp(-1.0, 1.0),
+        }
+    }
+
+    /// 不定積分(どれも 0 で 0)
+    fn integral(self, x: f64) -> f64 {
+        use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
+        match self {
+            DistCurve::Tanh => ln_cosh(x),
+            DistCurve::Asymmetric if x >= 0.0 => ln_cosh(x),
+            DistCurve::Asymmetric => ln_cosh(x * ASYM) / (ASYM * ASYM),
+            DistCurve::Fold => FRAC_2_PI * (1.0 - (x * FRAC_PI_2).cos()),
+            DistCurve::Hard => {
+                let a = x.abs();
+                if a <= 1.0 {
+                    0.5 * x * x
+                } else {
+                    a - 0.5
+                }
+            }
+        }
+    }
+}
+
+/// 形を選べる 1 次 ADAA(1 チャンネル分)。[`Halfband::run`] の中(2 倍のレート)でも使える
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdaaShaper {
+    adaa: AdaaTanh,
+    curve: DistCurve,
+}
+
+impl AdaaShaper {
+    /// tanh([`AdaaTanh::process`] そのまま)
+    #[inline]
+    pub fn tanh(&mut self, x: f32) -> f32 {
+        self.switch(DistCurve::Tanh);
+        self.adaa.process(x)
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32, curve: DistCurve) -> f32 {
+        self.switch(curve);
+        let x = x as f64;
+        let f = curve.integral(x);
+        let dx = x - self.adaa.x1;
+        let y = if dx.abs() < 1e-5 {
+            curve.value(0.5 * (x + self.adaa.x1))
+        } else {
+            (f - self.adaa.f1) / dx
+        };
+        self.adaa.x1 = x;
+        self.adaa.f1 = f;
+        y as f32
+    }
+
+    /// 形が変わったら、覚えている積分の値を新しい形で求め直す(前の形の値と引き算すると大きな段差になる)
+    #[inline]
+    fn switch(&mut self, curve: DistCurve) {
+        if self.curve != curve {
+            self.curve = curve;
+            self.adaa.f1 = curve.integral(self.adaa.x1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaper_curves_follow_their_shape_and_switch_without_a_jump() {
+        use DistCurve::*;
+        for curve in [Tanh, Asymmetric, Fold, Hard] {
+            // ゆっくりした音では、ADAA は形そのもの(半サンプルの遅れだけ)
+            let mut ad = AdaaShaper::default();
+            for i in 0..4800 {
+                let x = sine(50.0, i, 48_000.0) * 3.0;
+                let y = ad.process(x, curve);
+                assert!(y.abs() <= 1.0 + 1e-6, "{curve:?}");
+                let want = curve.value(x as f64) as f32;
+                assert!((y - want).abs() < 0.02, "{curve:?} {i}: {y} / {want}");
+            }
+        }
+        // 鳴っている途中で形を替えても、±1 の外へ飛ばない
+        let mut ad = AdaaShaper::default();
+        for i in 0..4000 {
+            let curve = [Tanh, Fold, Hard, Asymmetric][(i / 7) % 4];
+            let y = ad.process(sine(440.0, i, 48_000.0) * 20.0, curve);
+            assert!(y.abs() <= 1.0 + 1e-6, "{i}: {y}");
+        }
+    }
 
     /// de Soras の設計法で係数を求め直し、表の値と一致することを確かめる(表の出どころの記録)
     #[test]

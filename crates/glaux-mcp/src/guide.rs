@@ -70,6 +70,8 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
         "workflow",
         "曲を作る工程と点検表",
         "打ち込みの機械っぽさ・平板さは、AI が作った曲で実際に多かった弱点。次の工程で作る。\n\
+ユーザーが具体的なフレーズ・変則リズム・攻めた音作りを明示したときは、write_* の型に無理やり押し込めず、\n\
+apply_commands で直接手彫りしてよい(型は指示が無いときの出発点)。\n\
 0. 決め手(ジャンル・雰囲気・長さ・テンポ・編成・主役のパート・参考曲)が指示から読み取れなければ、作る前に ask_user で尋ねる\n\
    (原則 1 回・4 問まで・選択肢は 2〜4 個。推測できるおすすめを先頭に。指示から分かることは尋ねない)。\n\
 1. 計画: set_song_plan で計画書を書く。区間の名前・小節数・盛り上がり(energy 0〜10)・鳴らすトラックの名前・役割\n\
@@ -390,6 +392,16 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   ロック・ダブステップのベース、ドラムバスの音圧)/ bitcrush(ローファイ・ゲーム機)/ amp(ギター)。歪ませる前に低域を\n\
   ハイパスで分け(低域は歪ませず中域だけ)、歪みの後に EQ で 3〜5 kHz の耳に痛い所と 8 kHz 以上のざらつきを整える。\n\
   和音・ベースと重なるパートを強く歪ませると相互変調で濁る(単音のリード・ベースの上の帯域に使う)。\n\
+- 歪みと音割れの使い分け: 狙った歪みは倍音(thd_pct)が増えるだけで、ピークに余裕がある。音割れは 0 dBFS 超え・折り返し・サブの割れ。\n\
+  ベース・ワブルを割らずに激しくするなら distortion の low_cut 80〜150(下のサブを歪ませず通す)+ oversample: true(折り返しを減らす)+\n\
+  auto_gain: true(drive_db を上げても音量が跳ねない。level_db は 0 前後)。mode は tanh(丸い)/ asymmetric(偶数倍音で太く)/\n\
+  fold(金属的に折り返す)/ hard(硬い)。手本はプリセット「クリーン低域ワブルベース」。\n\
+- インダストリアル・重い金属音: 軽い FM ベルにしない(高い比・長い余韻・高域だけの音は鐘に聞こえる)。順に、\n\
+  1. 頭 = 雑音・打撃の短いアタック(noise、decay 0.05〜0.1)。2. 胴 = サインの低い層(set_layer。50〜100 Hz、decay 0.2〜0.4)。\n\
+  3. 鳴り = resonator(freq_hz 60〜180、inharmonic 0.7〜1、decay 0.85〜0.95、damping_hz 3000〜6000 で鈍く重い鉄)。\n\
+  4. きしみ = ring_mod(80〜400 Hz、曲の音程と割り切れない高さ。mix 0.3〜0.7。lfo_depth 0.1〜0.2 でこする音)。\n\
+  5. 固め = distortion(mode fold か asymmetric、oversample・auto_gain: true、low_cut 80〜100)。6. 狭い金属の部屋 = reverb\n\
+  (size 0.2〜0.3、mix 0.1〜0.2、damping 低め)。手本はプリセット「インダストリアル金属打撃」「金属スクレープ」「重機のクランク」。\n\
 - 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
   ベースは平たくなる。critique_mix の squashed_drums も見る。\n\
 - 言葉の調整: 「明るく・太く・遠く・柔らかく」は set_character、細かい追い込みは refine_by_words(聴き比べながらつまみを決める)。\n\
@@ -480,7 +492,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - 仕上げの前に critique_mix(低域の広がり・クリック・キックとベース・True Peak・モノ・刺さり・こもり・かぶり・止まった音)。\n\
   warn は fix の道具で直し、もう一度呼んで確かめる。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
-  clipper / bitcrush / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
+  clipper / bitcrush / ring_mod / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
   歌のサ行の刺さりは deesser、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
@@ -489,6 +501,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   リバーブの character は hall(長く広い)・chamber(密で明るい)・shimmer(オクターブ上へ昇る)も。\
   低域の濁りは low_mult 0.5〜0.8、長い残響の金属的な鳴きは modulation 0.2〜0.5、部屋の距離感は early 0.3〜0.6。\n\
   歌のハモりは harmonizer、音程補正は pitch_correct(key・scale を曲に合わせる。speed_ms 0〜5 でケロケロ)、音程の移調は pitch_shift。\n\
+- resonance は鳴きを抑える処理、resonator は金属の響きを足す処理(名前が似ているが逆)。\n\
 - distortion はシンセ・ドラム等の歪み。エレキギターの歪みは amp(instruments を参照)。\n\
 - 空間: 複数のトラックに同じリバーブ・ディレイを掛けるなら、バス(add_track kind: \"bus\" + リバーブ mix 1.0)を作り、\n\
   各トラックから set_send で送る(トラックごとに挿すより空間がまとまり軽い)。\n\
@@ -498,9 +511,15 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   オートメーション、LFO は depth)、ファンクのオートワウは auto_filter bandpass + env_amount 2〜3、エレピの揺れは tremolo\n\
   (stereo 1 でオートパン)・phaser。質感: 音圧は clipper(ドラムバス・マスターの前に drive 2〜6)、ローファイ・ゲーム機は bitcrush、\n\
   80 年代のスネアは reverb の gate_ms 150〜300。\n\
-- 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる。impact(エフェクトを全部外した音との差): crest_change_db・\n\
+- 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる。まず verdict.status: clean / musical(歪みは深いが割れていない。\n\
+  そのままでよい)/ harsh(折り返し・サブの割れ)/ clipping(音割れ)。problems に理由と直し方。\n\
+  音割れの印(impact): clipped_samples と max_consecutive_clips(0 dBFS への張り付き。3 連続以上は硬い割れ)、over_soft_clip_db(この 1 本で\n\
+  マスターのクリップ防止を超えた量)→ drive ではなく level_db・gain_db を下げる。without_fx.peak_db も 0 を超えるなら音源側が原因。\n\
+  折り返し(probe): aliasing_pct・high_tone_aliasing_pct = 整数倍でない成分。3 % を超えたら oversample: true\n\
+  (ring_mod・bitcrush・変調系が狙って作る成分は数えない)。sub_thd_pct が 25 % を超えたらサブが割れている → low_cut 80〜150。\n\
+- 潰れの読み方: impact(エフェクトを全部外した音との差): crest_change_db・\n\
   attack_change_db が −3 dB より下なら潰しすぎ、high_change_db(4 kHz 以上)が +3 dB を超えたらざらつく・刺さる、flatness_change が\n\
-  +0.05 を超えたら濁っている。probe(-30〜0 dBFS の試験音): thd_pct = 1 音の歪み率、imd_pct = 2 音の相互変調(高いと和音が濁る)、\n\
+  +0.05 を超えたら濁っている。probe(-30〜0 dBFS の試験音を fx_links のとおりに通す): thd_pct = 1 音の歪み率、imd_pct = 2 音の相互変調(高いと和音が濁る)、\n\
   compression_db = 小さい音に対する押さえ込み、even_minus_odd_db = プラスは温かい・マイナスは硬い。トラックの実際のピークの所の値を見る。\n\
   和音のパート・ベースと重なるパートは imd_pct を低く(歪みは単音のリード・ベースの上の帯域に)。\n\
 - エフェクトのつながり(ノード表示の線): 並列(原音 + リバーブ、パラレル・コンプ)にしたいときは set_fx_links で\n\

@@ -12,6 +12,7 @@ const LABEL_EN: Record<string, string> = {
   "attack": "Attack",
   "attack_db": "Attack",
   "attack_ms": "Attack",
+  "auto_gain": "Auto gain",
   "bits": "Bit depth",
   "brightness": "Brightness",
   "cab": "Cabinet",
@@ -22,6 +23,7 @@ const LABEL_EN: Record<string, string> = {
   "crackle": "Crackle",
   "curve": "Curve",
   "cutoff": "Cutoff",
+  "damping_hz": "High damping",
   "decay": "Decay",
   "decay_ms": "Decay",
   "decorrelate": "Decorrelate",
@@ -50,6 +52,7 @@ const LABEL_EN: Record<string, string> = {
   "formant_hz": "Formant freq",
   "formant_width": "Formant width",
   "freq": "Frequency",
+  "freq_hz": "Frequency",
   "gain_db": "Gain",
   "gate_ms": "Gate",
   "grain_ms": "Grain size",
@@ -95,6 +98,7 @@ const LABEL_EN: Record<string, string> = {
   "loop_end": "Loop end",
   "loop_start": "Loop start",
   "loop_xfade_ms": "Loop crossfade",
+  "low_cut": "Clean lows below",
   "low_gain_db": "Low gain",
   "low_hz": "Low limit",
   "low_mult": "Low decay ×",
@@ -173,6 +177,7 @@ const LABEL_EN: Record<string, string> = {
   "orig_bpm": "Original tempo",
   "osc_level": "Osc level",
   "output_db": "Output",
+  "oversample": "High quality (2×)",
   "partials": "Partials",
   "pattern": "Pattern",
   "pick": "Pick",
@@ -211,6 +216,7 @@ const LABEL_EN: Record<string, string> = {
   "spread": "Spread",
   "stages": "Stages",
   "stereo": "Stereo",
+  "stereo_offset": "Stereo offset",
   "sub": "Sub osc",
   "sustain": "Sustain",
   "sustain_db": "Sustain",
@@ -256,6 +262,12 @@ const LABEL_EN: Record<string, string> = {
   "virtual_bass:freq": "Bass limit",
   // volume_shaper
   "volume_shaper:sync": "Period",
+  // ring_mod
+  "ring_mod:freq_hz": "Carrier freq",
+  "ring_mod:waveform": "Carrier wave",
+  // resonator
+  "resonator:freq_hz": "Base pitch",
+  "resonator:gain_db": "Output",
 };
 
 /** つまみの説明の英語(`kind:name` か `name` で引く) */
@@ -488,6 +500,10 @@ const DESC_EN: Record<string, string> = {
   "distortion:mix": "Blend of the dry and distorted sound. 1.0 is fully distorted; 0.3-0.6 is parallel distortion that keeps the core of the dry sound.",
   "distortion:drive_db": "Depth of the distortion. 6-12 for warm saturation, 18-30 for rock distortion, 30+ for metal and extreme distortion. For guitar-like sounds, a square wave plus high drive is the go-to.",
   "distortion:level_db": "Output level. Distortion raises the loudness, so bring it back down here.",
+  "distortion:mode": "tanh is the standard smooth distortion (odd harmonics). asymmetric mixes in even harmonics for a fat, warm sound. fold folds back whatever exceeds the limit for metallic, writhing tones (wobbles, industrial; 6-18 dB of drive works best). hard cuts at the ceiling, tight and edgy. Turn on High quality with anything but tanh.",
+  "distortion:low_cut": "Everything below this passes through clean; only what is above gets distorted, then both are summed (0 = no split). On bass, 80-150 keeps the sub from breaking up or getting muddy while the mids and highs go wild.",
+  "distortion:oversample": "Distorts at twice the sample rate to cut aliasing (harsh digital grit unrelated to the note). Recommended above 18 dB of drive, on high notes, and with fold / hard.",
+  "distortion:auto_gain": "Turns the distorted sound down as the drive goes up, so level and peaks don't run away and clip later effects or the master. Lets you compare only the amount of distortion. Set Level to around 0 when this is on.",
   // amp
   "amp:gain_db": "Depth of distortion (preamp gain). Up to 10 is clean, 15-25 crunch, around 30 overdrive, 40+ metal-level high gain. More gain also lengthens the sustain.",
   "amp:tone": "Brightness after the distortion. Lower for fat and round; higher for an edgy, chunky bite.",
@@ -616,6 +632,21 @@ const DESC_EN: Record<string, string> = {
   "volume_shaper:sync": "Ducking period (1/4 = every quarter note = pumping in time with a four-on-the-floor kick).",
   "volume_shaper:depth_db": "How much it ducks at the start of each period. 6-12 for bass and pads; 18+ for obvious pumping.",
   "volume_shaper:curve": "pump ducks fast and recovers smoothly (like sidechain compression), linear recovers in a straight line, gate stays down until just before it recovers.",
+  // ring_mod
+  "ring_mod:freq_hz": "Pitch of the oscillator the sound is multiplied by. New partials appear this far above and below each harmonic. 10-30 for shudder and growl, 100-400 for heavy metal and robot voices, 1000+ for shrill bells. The less it fits the key, the more dissonant and metallic.",
+  "ring_mod:waveform": "sine adds just the sum and difference (clear metal), triangle is slightly rougher, saw and square are dense and vicious.",
+  "ring_mod:lfo_rate": "How fast the carrier pitch sways. 0 = still (raise LFO depth as well).",
+  "ring_mod:lfo_depth": "How far the carrier pitch sways, in octaves. 0.05-0.2 creaks; 0.5+ wails like a siren.",
+  "ring_mod:stereo_offset": "Raises the carrier on the right side only. 1-5 for a slowly rotating beat; 20+ makes each side a different metal. Keep it at 0 on the main bass.",
+  "ring_mod:mix": "Blend with the dry sound. At 1 the original pitch disappears and only metal remains; 0.2-0.5 keeps the pitch and adds grit.",
+  // resonator
+  "resonator:freq_hz": "Pitch of the lowest resonance. 60-180 for heavy steel beams and big plates, 300-800 for pipes and tools, 1000+ for small metal pieces. Tune it to the song's key for pitched hits.",
+  "resonator:inharmonic": "How the resonances are spaced. 0 is whole multiples (clear pitch, like a string or pipe), 0.3-0.8 is uneven like steel plates and bars, 1 is the most dissonant.",
+  "resonator:decay": "How long it rings. 0.7 is a short clunk, 0.9 a clang, 0.97+ rings on and on. Lower base pitches ring longer at the same value.",
+  "resonator:damping_hz": "How quickly the highs die away. 1000-3000 for heavy, dull iron; 8000+ for sharp, bright metal.",
+  "resonator:stereo": "Spreads the resonances left and right with a slight detune. 0 = identical on both sides (for low hits and mono playback).",
+  "resonator:mix": "Blend of dry sound and resonance. 0.3-0.6 keeps the core of the hit; 1 is resonance only.",
+  "resonator:gain_db": "Level after the effect. It gets louder when the input matches the resonances, so check the peak.",
   // eq8
   "eq8:output_db": "Level after the EQ. Bring big boosts back down so you can compare without being fooled by loudness differences.",
   "eq8:dyn_attack_ms": "How fast dynamic bands start moving.",

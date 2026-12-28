@@ -5536,11 +5536,11 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "歪み・押さえ込みを数で確かめる(歪み系・コンプ・リミッタを掛けたあとに使う)。impact = \
-        エフェクトありと全部外した音の比較(crest_change_db・attack_change_db が −3 dB より下なら潰しすぎ、\
-        high_change_db が +3 dB を超えたらざらつき)。probe = 内蔵エフェクトの列に試験音を -30〜0 dBFS で通した歪み率・\
-        相互変調・押さえ込み。drive やゲインを決めるときに、トラックの実際のピークと突き合わせる。読み方は get_guide \
-        mix。"
+        description = "狙った歪みか、事故の音割れかを数で見分ける(歪み系・コンプ・リミッタを掛けたあとに使う)。verdict.status = \
+        clean / musical(歪みは深いが割れていない。そのままでよい)/ harsh(折り返し・低域の割れ)/ clipping(0 dBFS 超え・\
+        マスターのクリップ防止を踏む)と直し方。impact = エフェクトありと全部外した音の比較とクリップの指標(peak_db・\
+        clipped_samples・max_consecutive_clips・over_soft_clip_db)。probe = 内蔵エフェクトのつながりに試験音を \
+        -30〜0 dBFS で通した倍音(thd_pct)・折り返し(aliasing_pct)・相互変調・押さえ込み。読み方は get_guide mix。"
     )]
     async fn check_distortion(&self, params: Parameters<CheckDistortionParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("check_distortion");
@@ -5574,8 +5574,10 @@ impl GlauxServer {
         })
         .await
         .map_err(|e| e.to_string())?;
+        let verdict = glaux_engine::distortion::verdict(impact.as_ref().ok(), &probe);
         Ok(JsonText(json!({
             "project_version": version,
+            "verdict": verdict,
             "impact": match impact {
                 Ok(i) => serde_json::to_value(i).map_err(|e| e.to_string())?,
                 Err(e) => json!({ "error": e }),

@@ -1,5 +1,5 @@
 //! レンダラの置き場: 書き出し・解析用(曲が使う分だけ)が再生用(上限まで)と同じ音を出し、ずっと小さいこと。
-//! 再生用は、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
+//! 再生用は、金属のレゾネーター・リングモジュレーター・2 倍の速さの歪みも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
 
 use glaux_core::{
     Clip, ClipId, Device, Effect, FxId, NoteId, Project, Tick, Track, TrackId, TrackKind,
@@ -112,9 +112,24 @@ fn song() -> Project {
         ]))
         .unwrap(),
     );
+    // 低域を分けて 2 倍の速さで折り返す歪み
+    for (k, v) in [
+        ("mode", json!("fold")),
+        ("low_cut", json!(120.0)),
+        ("oversample", json!(true)),
+        ("auto_gain", json!(true)),
+    ] {
+        let v = serde_json::from_value(v).unwrap();
+        bass.effects[0].params.insert(k.into(), v);
+    }
     let dynamics = ["transient", "phaser", "gate", "sidechain"];
     let drums = playing("Drums", "drum", &[36, 42, 38, 42], &dynamics);
-    let pluck = playing("Pluck", "pluck", &[52, 55, 59], &["flanger", "amp"]);
+    let pluck = playing(
+        "Pluck",
+        "pluck",
+        &[52, 55, 59],
+        &["flanger", "amp", "ring_mod"],
+    );
     p.tracks = vec![lead, bass, drums, pluck, bus, space];
     p.master.effects = ["multiband", "limiter"]
         .map(|f| Effect::builtin(FxId::new(), f))
@@ -129,7 +144,12 @@ fn grown() -> Project {
         .effects
         .insert(0, Effect::builtin(FxId::new(), "reverb"));
     p.tracks[2].effects[1] = Effect::builtin(FxId::new(), "pitch");
-    let extra = playing("Extra", "wavetable", &[72, 76], &["autopan", "delay", "eq"]);
+    let extra = playing(
+        "Extra",
+        "wavetable",
+        &[72, 76],
+        &["resonator", "delay", "eq"],
+    );
     p.tracks.push(extra);
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));
     let bus2 = p.tracks[7].id.clone();

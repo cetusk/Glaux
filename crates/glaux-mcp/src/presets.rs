@@ -275,6 +275,28 @@ fn factory_presets() -> Vec<Preset> {
             .map(|(k, v)| ((*k).to_owned(), float(*v)))
             .collect(),
     };
+    // 低域を分けて 2 倍の速さで歪ませる distortion(選択肢・オンオフのつまみも入れる)
+    let split_dist = |mode: &str, low_cut: f64, params: &[(&str, f64)]| {
+        let mut e = fx("distortion", params);
+        e.params.insert("low_cut".to_owned(), float(low_cut));
+        e.params.insert(
+            "mode".to_owned(),
+            glaux_core::ParamValue::Enum(mode.to_owned()),
+        );
+        for k in ["oversample", "auto_gain"] {
+            e.params
+                .insert(k.to_owned(), glaux_core::ParamValue::Bool(true));
+        }
+        e
+    };
+    // 層: 名前・移調・音量
+    let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
+        let mut l = glaux_core::Layer::new(device);
+        l.name = name.to_owned();
+        l.transpose = transpose;
+        l.volume_db = volume_db;
+        l
+    };
     let preset = |name: &str, desc: &str, device: Device, effects: Vec<PresetEffect>| Preset {
         format: PRESET_FORMAT.to_owned(),
         version: PRESET_VERSION,
@@ -991,12 +1013,211 @@ fn factory_presets() -> Vec<Preset> {
             p.layers = vec![pad, bell];
             p
         },
+        // ---- 割れない歪み・インダストリアルの金属の手本 ----
+        preset(
+            "クリーン低域ワブルベース",
+            "割れない歪みの手本。distortion が low_cut 120 Hz より下(サブ)を歪ませずに通し、上だけを 2 倍の速さで深く歪ませ、\
+            auto_gain で音量を保つ。うねりは mod1 の 8 分(mod1_rate 2)。深くするなら drive_db を、音量は level_db で",
+            wavetable_with(
+                "analog",
+                &[
+                    ("position", 0.75),
+                    ("unison", 1.0),
+                    ("cutoff", 240.0),
+                    ("resonance", 0.25),
+                    ("mod1_rate", 2.0),
+                    ("mod1_cutoff", 0.75),
+                    ("attack", 0.002),
+                    ("sustain", 1.0),
+                    ("release", 0.06),
+                    ("gain_db", -9.0),
+                ],
+                &[("filter_type", "lp24")],
+            ),
+            vec![split_dist(
+                "tanh",
+                120.0,
+                &[("drive_db", 24.0), ("tone", 7000.0), ("level_db", 0.0)],
+            )],
+        ),
+        {
+            let mut p = preset(
+                "インダストリアル金属打撃",
+                "鉄骨を叩いたような重い一撃。短い雑音のアタック + サインの胴(層)を resonator(割り切れない共振)で鳴らし、\
+                歪みと狭い金属の部屋で固める。C1〜C3 を短い音で。胴の太さは層「低域の胴」、響きの高さは resonator の freq_hz",
+                noise_dev(
+                    "white",
+                    &[
+                        ("noise", 0.9),
+                        ("cutoff", 2600.0),
+                        ("resonance", 0.2),
+                        ("attack", 0.001),
+                        ("decay", 0.07),
+                        ("sustain", 0.0),
+                        ("release", 0.05),
+                        ("filter_env", 0.5),
+                        ("gain_db", -4.0),
+                    ],
+                ),
+                vec![
+                    fx(
+                        "resonator",
+                        &[
+                            ("freq_hz", 95.0),
+                            ("inharmonic", 0.8),
+                            ("decay", 0.93),
+                            ("damping_hz", 4200.0),
+                            ("stereo", 0.35),
+                            ("mix", 0.55),
+                            ("gain_db", 3.0),
+                        ],
+                    ),
+                    split_dist(
+                        "asymmetric",
+                        90.0,
+                        &[("drive_db", 24.0), ("tone", 6500.0), ("level_db", 2.0)],
+                    ),
+                    fx(
+                        "reverb",
+                        &[("mix", 0.16), ("size", 0.22), ("damping", 0.25), ("early", 0.6)],
+                    ),
+                ],
+            );
+            let mut body = device(
+                "subtractive",
+                &[
+                    ("attack", 0.001),
+                    ("decay", 0.28),
+                    ("sustain", 0.0),
+                    ("release", 0.1),
+                    ("cutoff", 900.0),
+                    ("gain_db", -4.0),
+                ],
+            );
+            body.params.insert(
+                "waveform".to_owned(),
+                glaux_core::ParamValue::Enum("sine".to_owned()),
+            );
+            p.layers = vec![layer("低域の胴", 0, 0.0, body)];
+            p
+        },
+        preset(
+            "金属スクレープ",
+            "金属をこする・引きずるような、きしみ続ける音。粗いテーブル(digital)を ring_mod で割り切れない成分に砕き、\
+            resonator で胴を鳴らし、折り返して(fold)歪ませる。長い音・グライドで。きしみは ring_mod の lfo_depth",
+            wavetable_with(
+                "digital",
+                &[
+                    ("position", 0.55),
+                    ("warp_amount", 0.4),
+                    ("cutoff", 5200.0),
+                    ("lfo1_rate", 0.7),
+                    ("lfo1_depth", 0.45),
+                    ("attack", 0.03),
+                    ("sustain", 0.9),
+                    ("release", 0.25),
+                    ("gain_db", -12.0),
+                ],
+                &[("warp", "bend"), ("lfo1_target", "position"), ("lfo1_shape", "random")],
+            ),
+            vec![
+                fx(
+                    "ring_mod",
+                    &[
+                        ("freq_hz", 173.0),
+                        ("lfo_rate", 3.7),
+                        ("lfo_depth", 0.18),
+                        ("stereo_offset", 4.0),
+                        ("mix", 0.75),
+                    ],
+                ),
+                fx(
+                    "resonator",
+                    &[
+                        ("freq_hz", 140.0),
+                        ("inharmonic", 0.9),
+                        ("decay", 0.9),
+                        ("damping_hz", 6500.0),
+                        ("stereo", 0.6),
+                        ("mix", 0.5),
+                    ],
+                ),
+                split_dist(
+                    "fold",
+                    100.0,
+                    &[("drive_db", 16.0), ("tone", 6000.0), ("level_db", 2.0)],
+                ),
+                fx("reverb", &[("mix", 0.14), ("size", 0.25), ("damping", 0.3)]),
+            ],
+        ),
+        {
+            let mut p = preset(
+                "重機のクランク",
+                "機械の歯車・鎖が噛み合う「ガコン」。割り切れない比の FM を低く短く鳴らし、ring_mod と resonator で鉄の塊に。\
+                軽いベルにしないため、比は低く(1.41)余韻は短い。16 分の変則的な刻みやスネアの重ねに。C1〜C3 で",
+                device(
+                    "fm",
+                    &[
+                        ("ratio", 1.41),
+                        ("index", 7.0),
+                        ("index_decay", 0.09),
+                        ("index_sustain", 0.15),
+                        ("feedback", 0.45),
+                        ("attack", 0.001),
+                        ("decay", 0.22),
+                        ("sustain", 0.0),
+                        ("release", 0.06),
+                        ("gain_db", -7.0),
+                    ],
+                ),
+                vec![
+                    fx("ring_mod", &[("freq_hz", 87.0), ("mix", 0.45)]),
+                    fx(
+                        "resonator",
+                        &[
+                            ("freq_hz", 75.0),
+                            ("inharmonic", 1.0),
+                            ("decay", 0.88),
+                            ("damping_hz", 3200.0),
+                            ("stereo", 0.3),
+                            ("mix", 0.5),
+                            ("gain_db", 2.0),
+                        ],
+                    ),
+                    split_dist(
+                        "hard",
+                        80.0,
+                        &[("drive_db", 28.0), ("tone", 5000.0), ("level_db", 4.0)],
+                    ),
+                    fx("reverb", &[("mix", 0.12), ("size", 0.2), ("gate_ms", 180.0)]),
+                ],
+            );
+            p.layers = vec![layer(
+                "鎖の雑音",
+                0,
+                -8.0,
+                noise_dev(
+                    "white",
+                    &[
+                        ("noise", 0.7),
+                        ("crackle", 0.4),
+                        ("cutoff", 5000.0),
+                        ("attack", 0.001),
+                        ("decay", 0.12),
+                        ("sustain", 0.0),
+                        ("release", 0.05),
+                        ("gain_db", -8.0),
+                    ],
+                ),
+            )];
+            p
+        },
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v10";
+const FACTORY_VERSION: &str = "v11";
 
 /// 出荷時プリセットを導入・更新する(アプリ起動時に呼ぶ)。
 /// - マーカーが現行版: 何もしない(ユーザーが削除したものを復活させない)
@@ -1248,6 +1469,63 @@ mod tests {
             let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             assert!(rms > 0.01, "{}: 小さすぎる {rms}", preset.name);
             assert!(peak < 1.0, "{}: 割れる {peak}", preset.name);
+        }
+    }
+
+    /// 割れない歪み・金属の手本: 保存した形から読み戻しても同じで、鳴り、0 dBFS を超えず、狙いの音になっている
+    #[test]
+    fn clean_distortion_and_metal_presets_are_loud_but_never_clip() {
+        use glaux_core::{
+            Clip, ClipContent, ClipId, Note, NoteId, Project, Tick, TrackId, TrackKind,
+        };
+        use glaux_engine::distortion::{fx_impact, fx_probe, verdict, Status};
+        let tmp = tempfile::tempdir().unwrap();
+        ensure_factory(tmp.path());
+        for (name, pitch, dur) in [
+            ("クリーン低域ワブルベース", 33, 1920u64),
+            ("インダストリアル金属打撃", 36, 240),
+            ("金属スクレープ", 40, 1920),
+            ("重機のクランク", 36, 240),
+        ] {
+            let preset = load(tmp.path(), name).unwrap();
+            let mut project = Project::new("t");
+            let mut track = Track::new(TrackId::new(), "M", TrackKind::Midi);
+            let mut clip = Clip::new_midi(ClipId::new(), "c", Tick(0), Tick(3840));
+            if let ClipContent::Midi { notes, .. } = &mut clip.content {
+                notes.extend((0..2u64).map(|i| Note {
+                    id: NoteId::new(),
+                    pos: Tick(i * 1920),
+                    dur: Tick(dur),
+                    pitch,
+                    vel: 120,
+                    articulation: Default::default(),
+                    pitch_curve: vec![],
+                    glide_ms: None,
+                    vibrato: None,
+                    volume_curve: vec![],
+                    brightness_curve: vec![],
+                    condition: None,
+                    locked: false,
+                }));
+            }
+            track.clips.push(clip);
+            project.tracks.push(track.clone());
+            for c in apply_commands(&track, &preset) {
+                project.apply(&c).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+            let track = project.tracks[0].clone();
+            let impact = fx_impact(&project, &track.id, None, &Default::default()).unwrap();
+            let probe = fx_probe(&track);
+            let v = verdict(Some(&impact), &probe);
+            println!(
+                "{name}: ピーク {:.1} dBFS / {:.1} LUFS / 倍音 {:.0} % / 折り返し {:.2} % / サブの歪み {:?} % / {:?} {:?}",
+                impact.peak_db, impact.with_fx.loudness_lufs, v.thd_pct, v.aliasing_pct,
+                probe.sub_thd_pct, v.status, v.problems
+            );
+            assert_eq!(v.status, Status::Musical, "{name}: {v:?}");
+            assert_eq!(impact.clip.clipped_samples, 0, "{name}");
+            assert!(impact.peak_db < -0.9, "{name}: {}", impact.peak_db);
+            assert!(impact.peak_db > -15.0, "{name}: 小さい {}", impact.peak_db);
         }
     }
 
