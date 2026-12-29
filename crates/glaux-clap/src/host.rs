@@ -206,6 +206,8 @@ pub struct HostMain<'a> {
     pub dirty: Cell<bool>,
     /// 音声ポート・ノートポートの構成が変わった(作り直しが必要)
     pub ports_changed: Cell<bool>,
+    /// 処理の遅れが変わった(読み直しが必要)
+    pub latency_changed: Cell<bool>,
     /// プリセットの読み込み結果(読み込めた / 失敗の理由)
     pub preset_result: std::cell::RefCell<Option<Result<(), String>>>,
     /// プラグインが頼んだタイマー(ID・周期・次に呼ぶ時刻)と、次に配る ID
@@ -214,6 +216,22 @@ pub struct HostMain<'a> {
     /// プラグインが見張ってほしい fd とその条件
     #[cfg(unix)]
     pub fds: std::cell::RefCell<Vec<(i32, clack_extensions::posix_fd::FdFlags)>>,
+}
+
+impl HostMain<'_> {
+    pub fn new() -> Self {
+        HostMain {
+            _shared: std::marker::PhantomData,
+            dirty: Cell::new(false),
+            ports_changed: Cell::new(false),
+            latency_changed: Cell::new(false),
+            preset_result: Default::default(),
+            timers: Default::default(),
+            next_timer: Cell::new(1),
+            #[cfg(unix)]
+            fds: Default::default(),
+        }
+    }
 }
 
 /// プラグインが頼んだタイマー 1 つ
@@ -342,5 +360,22 @@ impl HostParamsImplMainThread for HostMain<'_> {
 }
 
 impl HostLatencyImpl for HostMain<'_> {
-    fn changed(&self) {}
+    /// 決まりでは起動の最中か再起動の後にだけ変わるが、鳴らしたまま知らせてくるプラグインもあるので読み直す
+    fn changed(&self) {
+        self.latency_changed.set(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// プラグインが遅れの変化を知らせたら、読み直しの印が付く(読むのは `ClapImpl::poll`)
+    #[test]
+    fn a_latency_change_asks_for_a_reread() {
+        let h = HostMain::new();
+        assert!(!h.latency_changed.get());
+        h.changed();
+        assert!(h.latency_changed.get());
+    }
 }

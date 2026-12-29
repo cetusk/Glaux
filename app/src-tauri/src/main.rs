@@ -1368,7 +1368,7 @@ async fn record_start(
         // カウントインの長さ: 現在位置の拍子で bars 小節
         let (project, _) = state.handle.get_project_shared().await?;
         let count_in = Tick(
-            bar_ticks_at(&project, engine.playhead_tick()) * count_in_bars.unwrap_or(1) as u64,
+            bar_ticks_at(&project, engine.position_tick()) * count_in_bars.unwrap_or(1) as u64,
         );
         let clip_start = engine
             .start_recording(
@@ -1896,7 +1896,7 @@ async fn midi_record_start(
         let engine = state.engine()?.clone();
         let (project, _) = state.handle.get_project_shared().await?;
         let count_in = Tick(
-            bar_ticks_at(&project, engine.playhead_tick()) * count_in_bars.unwrap_or(1) as u64,
+            bar_ticks_at(&project, engine.position_tick()) * count_in_bars.unwrap_or(1) as u64,
         );
         let clip_start = engine
             .start_midi_recording(count_in, metronome.unwrap_or(true))
@@ -2293,7 +2293,7 @@ async fn calibrate_start(state: State<'_, AppState>) -> Result<Value, String> {
             return Err(t("録音中は較正できません", "Can't calibrate while recording").to_owned());
         }
         let (project, _) = state.handle.get_project_shared().await?;
-        let saved = engine.playhead_tick();
+        let saved = engine.position_tick();
         engine.pause();
         engine.seek_tick(Tick(0));
         engine.set_click_only(true);
@@ -4953,6 +4953,7 @@ fn main() -> Result<()> {
             // AI のツール呼び出し状況 → フロントエンドイベント(「AI 作業中」表示)
             let app_handle = app.handle().clone();
             let mut activity_rx = handle.subscribe_activity();
+            let activity_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     use tokio::sync::broadcast::error::RecvError;
@@ -4960,7 +4961,11 @@ fn main() -> Result<()> {
                         Ok(ev) => {
                             let _ = app_handle.emit("ai-activity", &ev);
                         }
-                        Err(RecvError::Lagged(_)) => continue,
+                        // 取りこぼした中に完了の通知があると点いたままになるので、今の状況を送り直す
+                        Err(RecvError::Lagged(_)) => {
+                            let _ =
+                                app_handle.emit("ai-activity", &activity_handle.current_activity());
+                        }
                         Err(RecvError::Closed) => break,
                     }
                 }

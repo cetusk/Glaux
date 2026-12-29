@@ -35,11 +35,43 @@ pub struct ProjectChanged {
 }
 
 /// AI(MCP クライアント)のツール呼び出し状況。UI の「AI 作業中」表示に使う。
-/// `busy` は進行中の呼び出しが 1 つ以上あるか。`tool` はこのイベントを起こした呼び出し。
-#[derive(Clone, Debug, serde::Serialize)]
+/// 呼び出しの開始と終了のたびに送る(エラー・panic・取り消しで終わっても送る)。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct AiActivity {
+    /// 進行中の呼び出しがあればいちばん新しいもの、無ければ最後に終わったもの
     pub tool: String,
+    /// 進行中の呼び出しが 1 つ以上あるか
     pub busy: bool,
+    /// 進行中の呼び出しの数
+    pub in_flight: usize,
+}
+
+/// 進行中の呼び出し。数の増減と通知の順番がずれないように、同じロックの中で両方を行う
+/// (別々だと、終了と開始が重なったとき「作業中なのに busy=false」が最後に届くことがある)
+#[derive(Default)]
+struct ActiveCalls {
+    next: u64,
+    running: Vec<(u64, String)>,
+    /// 最後に送った状況
+    last: AiActivity,
+}
+
+impl ActiveCalls {
+    fn notify(&mut self, tx: &broadcast::Sender<AiActivity>, ended: Option<String>) {
+        let tool = self.running.last().map(|(_, t)| t.clone()).or(ended);
+        self.last = AiActivity {
+            tool: tool.unwrap_or_default(),
+            busy: !self.running.is_empty(),
+            in_flight: self.running.len(),
+        };
+        let _ = tx.send(self.last.clone());
+    }
+}
+
+type SharedCalls = std::sync::Arc<std::sync::Mutex<ActiveCalls>>;
+
+fn lock_calls(calls: &SharedCalls) -> std::sync::MutexGuard<'_, ActiveCalls> {
+    calls.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 履歴の一覧の 1 ページ。
@@ -411,7 +443,7 @@ pub struct SessionHandle {
     tx: mpsc::UnboundedSender<Request>,
     events: broadcast::Sender<ProjectChanged>,
     activity: broadcast::Sender<AiActivity>,
-    active_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    active_calls: SharedCalls,
     /// AI から人への質問(ask_user)。画面のチャットが質問のカードとして出す
     questions: broadcast::Sender<serde_json::Value>,
 }
@@ -419,19 +451,17 @@ pub struct SessionHandle {
 /// ツール呼び出し 1 件の進行を表す RAII ガード。
 /// 生成時に「開始」、drop 時に「終了」を購読者へ通知する。
 pub struct ActivityGuard {
-    tool: String,
+    id: u64,
     activity: broadcast::Sender<AiActivity>,
-    active_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    active_calls: SharedCalls,
 }
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        let remaining = self.active_calls.fetch_sub(1, Ordering::SeqCst) - 1;
-        let _ = self.activity.send(AiActivity {
-            tool: self.tool.clone(),
-            busy: remaining > 0,
-        });
+        let mut calls = lock_calls(&self.active_calls);
+        let at = calls.running.iter().position(|(id, _)| *id == self.id);
+        let ended = at.map(|i| calls.running.remove(i).1);
+        calls.notify(&self.activity, ended);
     }
 }
 
@@ -463,7 +493,7 @@ impl SessionHandle {
             tx,
             events,
             activity,
-            active_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_calls: SharedCalls::default(),
             questions,
         }
     }
@@ -489,17 +519,22 @@ impl SessionHandle {
         self.activity.subscribe()
     }
 
+    /// 今の AI のツール呼び出し状況。通知を取りこぼした(`Lagged`)ときの取り直し用
+    pub fn current_activity(&self) -> AiActivity {
+        lock_calls(&self.active_calls).last.clone()
+    }
+
     /// ツール呼び出しの開始を記録する。返り値のガードを呼び出しの間保持し、
     /// drop で終了が通知される(MCP ツール実装が呼ぶ)。
     pub fn begin_activity(&self, tool: &str) -> ActivityGuard {
-        use std::sync::atomic::Ordering;
-        self.active_calls.fetch_add(1, Ordering::SeqCst);
-        let _ = self.activity.send(AiActivity {
-            tool: tool.to_owned(),
-            busy: true,
-        });
+        let mut calls = lock_calls(&self.active_calls);
+        let id = calls.next;
+        calls.next += 1;
+        calls.running.push((id, tool.to_owned()));
+        calls.notify(&self.activity, None);
+        drop(calls);
         ActivityGuard {
-            tool: tool.to_owned(),
+            id,
             activity: self.activity.clone(),
             active_calls: self.active_calls.clone(),
         }

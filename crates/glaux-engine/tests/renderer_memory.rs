@@ -236,6 +236,10 @@ fn grown() -> Project {
     }))
     .unwrap()];
     p.tracks.push(extra);
+    // CC の割り当てを持つ SFZ の層(本体のシンセは割り当てを持たない)
+    let sfz: Device =
+        serde_json::from_value(json!({ "type": "sfz", "instrument": "cc.sfz" })).unwrap();
+    p.tracks[0].layers.push(glaux_core::Layer::new(sfz));
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));
     let bus2 = p.tracks[7].id.clone();
     p.tracks[6].output = Some(bus2);
@@ -243,7 +247,25 @@ fn grown() -> Project {
 }
 
 fn data(p: &Project) -> PlaybackData {
-    build_playback_data(p, SR, &SampleBank::default())
+    // CC1 / CC11 の割り当てを持つ SFZ(1 秒ののこぎり波)
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(dir.join("a.wav"), spec).unwrap();
+    for i in 0..48_000 {
+        w.write_sample(((i % 160) as i16 - 80) * 100).unwrap();
+    }
+    w.finalize().unwrap();
+    let sfz = "<region> sample=a.wav cutoff=400 cutoff_oncc1=6000 amplitude_oncc11=100";
+    std::fs::write(dir.join("cc.sfz"), sfz).unwrap();
+    let mut bank = SampleBank::default().with_sfz_dir(dir);
+    bank.sync(p, dir);
+    build_playback_data(p, SR, &bank)
 }
 
 fn run(r: &mut Renderer, blocks: usize) -> Vec<f32> {
@@ -302,6 +324,10 @@ fn the_offline_renderer_is_small_and_sounds_exactly_the_same() {
 #[test]
 fn the_live_renderer_never_touches_the_heap_while_playing_or_swapping_songs() {
     let songs = [song(), grown(), song(), Project::new("e"), grown()].map(|p| Arc::new(data(&p)));
+    assert!(
+        songs[1].tracks[0].splits_expression(),
+        "層の SFZ が CC11 の割り当てを持つ"
+    );
     let shared = Arc::new(Shared::new(Default::default()));
     let mut r = Renderer::new(shared.clone());
     let mut out = vec![0.0f32; BLOCK * 2];

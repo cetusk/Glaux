@@ -301,7 +301,7 @@ pub struct TrackMix {
     pub gain_r: f32,
     /// mute / solo 判定の結果。false なら発音しない(`key_only` なら発音だけする)
     pub audible: bool,
-    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq・vocoder の source)の元なので、
+    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq・vocoder・gate の source)の元なので、
     /// 発音してキーとしてだけ使う(ミックス・センド・エフェクトには入れない)。ソロにしてもダッキングが残る
     pub key_only: bool,
     /// 静的な音量(リニア)とパン。オートメーションと組み合わせるときに使う
@@ -369,6 +369,16 @@ impl TrackMix {
     #[inline]
     pub fn moves_instrument(&self) -> bool {
         !self.device_auto.is_empty() || self.cc_in_instrument(0) || self.cc_in_instrument(1)
+    }
+
+    /// CC11 を自分の割り当てで鳴らす音源と、共通の音量で鳴らす音源が、本体と層で混ざっているか。
+    /// 混ざっていれば、共通の音量はトラックの合算ではなく、割り当てを持たない声にだけ掛ける
+    #[inline]
+    pub fn splits_expression(&self) -> bool {
+        !self.cc_auto[1].is_empty() && self.plugin.is_none() && {
+            let body = self.instrument.uses_cc(1);
+            self.layers.iter().any(|l| l.instrument.uses_cc(1) != body)
+        }
     }
 }
 
@@ -2735,14 +2745,14 @@ fn build_inner(
         }
         set
     };
-    // サイドチェインの元のトラック(sidechain・dynamic_eq・vocoder の source。外したエフェクトは除く)
+    // サイドチェインの元のトラック(sidechain・dynamic_eq・vocoder・gate の source。外したエフェクトは除く)
     let key_sources: std::collections::HashSet<usize> = project
         .tracks
         .iter()
         .flat_map(|t| t.effects.iter())
         .chain(project.master.effects.iter())
         .filter(|e| !e.bypass && !e.ui.parked)
-        .filter(|e| matches!(&e.source, glaux_core::PluginSource::Builtin { name } if ["sidechain", "dynamic_eq", "vocoder"].contains(&name.as_str())))
+        .filter(|e| matches!(&e.source, glaux_core::PluginSource::Builtin { name } if ["sidechain", "dynamic_eq", "vocoder", "gate"].contains(&name.as_str())))
         .filter_map(|e| match e.params.get("source") {
             Some(glaux_core::ParamValue::Enum(id)) if !id.is_empty() => resolve_track(id).map(|i| i as usize),
             _ => None,
@@ -3375,6 +3385,51 @@ mod tests {
         lost.tracks[0].effects[0].params.remove("source");
         let lost = render_project(&lost, 48_000.0, &bank).unwrap();
         assert!(rms_of(&lost) < 1e-6);
+    }
+
+    /// ノイズゲート: source のトラックが鳴っている間だけ開き、ゲートのトラックをソロにしても同じに鳴る
+    #[test]
+    fn gate_is_opened_by_its_source_even_when_soloed() {
+        use crate::export::render_project;
+        // パッド(2 秒の長い音)と、頭の 1 秒だけ鳴るキー
+        let mut project = project_with_notes(vec![note(0, 3840, 57, 100)]);
+        let mut key = Track::new(TrackId::new(), "Key", TrackKind::Midi);
+        let mut clip = Clip::new_midi(ClipId::new(), "k", Tick(0), Tick(3840));
+        if let ClipContent::Midi { notes, .. } = &mut clip.content {
+            *notes = vec![note(0, 1440, 45, 120)];
+        }
+        key.clips.push(clip);
+        // キーそのものは聞こえない大きさに(キーはフェーダー前なので効く)
+        key.volume_db = -150.0;
+        let mut fx = glaux_core::Effect::builtin(glaux_core::FxId::new(), "gate");
+        fx.params.insert(
+            "source".into(),
+            glaux_core::ParamValue::Enum(key.id.to_string()),
+        );
+        project.tracks[0].effects.push(fx);
+        project.tracks.push(key);
+        let bank = SampleBank::default();
+        let mixed = render_project(&project, 48_000.0, &bank).unwrap();
+        let (on, off) = (
+            rms_of(&mixed[24_000..60_000]),
+            rms_of(&mixed[110_000..130_000]),
+        );
+        assert!(on > 0.005 && off < on * 0.1, "開 {on} / 閉 {off}");
+        let mut solo = project.clone();
+        solo.tracks[0].solo = true;
+        let data = build_playback_data(&solo, 48_000.0, &bank);
+        assert!(!data.tracks[1].audible && data.tracks[1].key_only);
+        let got = render_project(&solo, 48_000.0, &bank).unwrap();
+        let diff = mixed
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-3, "ソロでも同じに鳴り、キーは混ざらない: {diff}");
+        // 外した(バイパスした)ゲートの source は、キーとして鳴らさない
+        solo.tracks[0].effects[0].bypass = true;
+        let data = build_playback_data(&solo, 48_000.0, &bank);
+        assert!(!data.tracks[1].plays());
     }
 
     /// track/cc11 は楽器の音量(値の 2 乗)、track/cc1 はビブラート。どちらも 1・0 なら元の音のまま
@@ -4362,6 +4417,87 @@ mod tests {
         project.tracks[0].layers = vec![sub];
         let after = lvl(&project);
         assert!(after > before * 1.5, "before={before} after={after}");
+    }
+
+    /// 重ねた層の SFZ も、CC1 / CC11 の割り当て(カットオフ・音量)で動く。本体と割り当ての有無が違えば、
+    /// 共通の音量(値の 2 乗)は割り当てを持たない側にだけ掛かる
+    #[test]
+    fn layered_sfz_follows_its_own_cc_assignments() {
+        use crate::export::render_project;
+        use glaux_core::{Device, Layer, ParamValue, PluginSource};
+        let dir = tempfile::tempdir().unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(dir.path().join("a.wav"), spec).unwrap();
+        for i in 0..96_000 {
+            w.write_sample(((i % 160) as i16 - 80) * 50).unwrap();
+        }
+        w.finalize().unwrap();
+        std::fs::write(
+            dir.path().join("cc.sfz"),
+            "<region> sample=a.wav cutoff=400 cutoff_oncc1=6000 amplitude_oncc11=100",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("plain.sfz"), "<region> sample=a.wav").unwrap();
+        let sfz = |file: &str| Device {
+            source: PluginSource::Sfz {
+                instrument: file.into(),
+                cc: Default::default(),
+            },
+            params: Default::default(),
+        };
+        let mut sine = Device::builtin("subtractive");
+        sine.params
+            .insert("waveform".into(), ParamValue::Enum("sine".into()));
+        let song = |body: &Device, layers: &[&Device], cc1: f64, cc11: &[(u64, f64)]| {
+            let mut p = project_with_notes(vec![note(0, 960, 60, 90), note(1440, 960, 64, 90)]);
+            p.tracks[0].device = Some(body.clone());
+            p.tracks[0].layers = layers.iter().map(|d| Layer::new((*d).clone())).collect();
+            let p = with_track_lane(p, "cc1", &[(0, cc1)]);
+            with_track_lane(p, "cc11", cc11)
+        };
+        let ramp: &[(u64, f64)] = &[(0, 0.2), (1920, 1.0), (2400, 0.5)];
+        let (cc, plain) = (sfz("cc.sfz"), sfz("plain.sfz"));
+        let mut bank = SampleBank::default().with_sfz_dir(dir.path());
+        bank.sync(&song(&cc, &[&plain], 0.0, ramp), dir.path());
+        let render = |p: &Project| render_project(p, 48_000.0, &bank).unwrap();
+        // 2 つの音の和との差(聞こえる音の大きさに対する割合)
+        let off = |got: &[f32], a: &[f32], b: &[f32]| {
+            let at = |x: &[f32], i: usize| x.get(i).copied().unwrap_or(0.0);
+            let n = got.len().max(a.len()).max(b.len());
+            let d: Vec<f32> = (0..n).map(|i| at(got, i) - at(a, i) - at(b, i)).collect();
+            rms_of(&d) / rms_of(got)
+        };
+        for cc1 in [0.0, 1.0] {
+            let alone = |d: &Device| render(&song(d, &[], cc1, ramp));
+            let (s, c, p) = (alone(&sine), alone(&cc), alone(&plain));
+            // 層だけが割り当てを持つ・本体だけが持つ・両方持つ・どちらも持たない
+            for (body, layer, a, b) in [
+                (&sine, &cc, &s, &c),
+                (&cc, &sine, &c, &s),
+                (&cc, &plain, &c, &p),
+                (&cc, &cc, &c, &c),
+                (&sine, &plain, &s, &p),
+            ] {
+                let e = off(&render(&song(body, &[layer], cc1, ramp)), a, b);
+                assert!(e < 1e-3, "cc1={cc1}: {:?} + {:?}: {e}", body, layer);
+            }
+        }
+        // CC1 で層のフィルタが開く
+        let open = |cc1| render(&song(&sine, &[&cc], cc1, &[(0, 1.0)]));
+        let moved = off(&open(1.0), &open(0.0), &[]);
+        assert!(moved > 0.05, "{moved}");
+        // 声ごとに音量を掛けるのは、割り当ての有無が混ざるときだけ
+        let splits = |body, layer| {
+            let data = build_playback_data(&song(body, &[layer], 0.0, ramp), 48_000.0, &bank);
+            data.tracks[0].splits_expression()
+        };
+        assert!(splits(&sine, &cc) && splits(&cc, &plain));
+        assert!(!splits(&cc, &cc) && !splits(&sine, &plain));
     }
 
     #[test]

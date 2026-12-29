@@ -52,6 +52,8 @@ impl Marks {
 struct Slot {
     id: u32,
     can_modulate: bool,
+    /// プラグインが知らせるだけのもの(メーターなど)。動いても曲の変更ではない
+    readonly: bool,
     /// 基準値(つまみの本当の位置)
     base: AtomicU64,
     /// 変調のずれ
@@ -91,6 +93,7 @@ impl ParamTable {
             .map(|(id, can_modulate, value)| Slot {
                 id,
                 can_modulate,
+                readonly: false,
                 base: AtomicU64::new(value.to_bits()),
                 offset: AtomicU64::new(0),
                 reach: AtomicU64::new(0),
@@ -116,6 +119,13 @@ impl ParamTable {
             }
         }
         new
+    }
+
+    /// 読み取り専用のつまみの印を付ける(作った直後に)
+    pub fn set_readonly(&mut self, ids: &[u32]) {
+        for s in self.slots.iter_mut() {
+            s.readonly = ids.contains(&s.id);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -208,6 +218,27 @@ impl ParamTable {
         } else {
             v
         }
+    }
+
+    /// プラグインが処理の中で自分から出した値(`outputParameterChanges`)を基準値にし、画面の側へ伝える印を付ける。
+    /// 自分の変調の跳ね返り・変わっていない値は何もしない。曲の状態が変わった(読み取り専用でない)なら true。
+    /// オーディオスレッドから呼ぶ
+    pub fn output(&self, i: usize, v: f64) -> bool {
+        // 状態の読み込みを待っている間の値は、前の状態のものかもしれない(済んだら全部読み直す)
+        if !v.is_finite() || self.is_waiting() {
+            return false;
+        }
+        let new = self.settled(i, v.clamp(0.0, 1.0));
+        if (new - self.base(i)).abs() <= SAME {
+            return false;
+        }
+        self.set_base(i, new);
+        self.mark_gui(i);
+        // 変調は新しい基準値に掛け直す
+        if self.is_modulated(i) {
+            self.mark_audio(i);
+        }
+        !self.slots[i].readonly
     }
 
     /// 状態を書き出すときに基準値を添えるか(書き出した中身には、揺れた値か送る前の値が入っている)
@@ -338,6 +369,38 @@ mod tests {
         t.refresh(|_| 0.95);
         assert_eq!(t.base(i), 0.95);
         assert_eq!(taken(&t), vec![i]);
+    }
+
+    #[test]
+    fn values_the_plugin_outputs_become_the_base() {
+        let mut t = table();
+        t.set_readonly(&[2]);
+        let (meter, i) = (t.index(2).unwrap(), t.index(9).unwrap());
+        let shown = |t: &ParamTable| {
+            let mut v = Vec::new();
+            t.take_gui(|i| v.push(i));
+            v
+        };
+        assert!(t.output(i, 0.8));
+        assert_eq!((t.base(i), shown(&t), taken(&t)), (0.8, vec![i], vec![]));
+        // 同じ値・壊れた値は何もしない。範囲の外は収める
+        assert!(!t.output(i, 0.8) && !t.output(i, f64::NAN));
+        assert!(shown(&t).is_empty());
+        assert!(t.output(i, 7.0));
+        assert_eq!((t.base(i), shown(&t)), (1.0, vec![i]));
+        // 読み取り専用(メーター)は画面へ伝えるだけ
+        assert!(!t.output(meter, 0.6));
+        assert_eq!((t.base(meter), shown(&t)), (0.6, vec![meter]));
+        // 変調中: 跳ね返った揺れは基準値にせず、それを超えて動いたら変調を掛け直す
+        t.set_base(i, 0.5);
+        t.set_offset(i, 0.1);
+        assert!(!t.output(i, 0.6));
+        assert!(t.output(i, 0.2));
+        assert_eq!((t.base(i), taken(&t)), (0.2, vec![i]));
+        // 状態の読み込みを待っている間は受け取らない
+        t.set_waiting(true);
+        assert!(!t.output(i, 0.9));
+        assert_eq!(t.base(i), 0.2);
     }
 
     #[test]

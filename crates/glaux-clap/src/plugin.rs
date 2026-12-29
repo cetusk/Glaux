@@ -18,8 +18,8 @@ use clack_host::events::event_types::{
 use clack_host::events::Match;
 use clack_host::events::{EventFlags, EventHeader};
 use clack_host::prelude::*;
-use std::cell::Cell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// 1 回の `process` で渡せる最大フレーム数。これを超える長さは分割して処理する
 pub const MAX_FRAMES: usize = 4096;
@@ -171,6 +171,8 @@ fn host_info() -> Result<HostInfo, ClapError> {
 pub struct ClapImpl {
     instance: PluginInstance<GlauxHost>,
     pub id: String,
+    /// プラグインが申告した処理の遅れ(サンプル)。処理窓口と共有する
+    latency: Arc<AtomicU32>,
     /// 画面を開いているか(浮動ウィンドウならプラグイン自身のウィンドウ)
     gui_open: bool,
     /// 画面を入れているホスト側のウィンドウ(埋め込み方式のとき)
@@ -199,16 +201,7 @@ impl ClapImpl {
                 event_loop: crate::host::runs_event_loop(),
                 ..Default::default()
             },
-            |_| HostMain {
-                _shared: std::marker::PhantomData,
-                dirty: Cell::new(false),
-                ports_changed: Cell::new(false),
-                preset_result: Default::default(),
-                timers: Default::default(),
-                next_timer: Cell::new(1),
-                #[cfg(unix)]
-                fds: Default::default(),
-            },
+            |_| HostMain::new(),
             &entry,
             &c_id,
             &host_info()?,
@@ -217,6 +210,7 @@ impl ClapImpl {
         Ok(ClapImpl {
             instance,
             id: id.to_owned(),
+            latency: Default::default(),
             gui_open: false,
             #[cfg(any(windows, target_os = "linux"))]
             window: None,
@@ -245,11 +239,7 @@ impl ClapImpl {
         };
         let total = |layout: &[u32]| layout.iter().sum::<u32>() as usize;
         // 処理の遅延(サンプル)。起動後に問い合わせる(CLAP の決まり)
-        let latency = self
-            .instance
-            .access_shared_handler(|h| h.latency.get().copied().flatten())
-            .map(|ext| ext.get(&self.instance.plugin_handle()))
-            .unwrap_or(0);
+        self.read_latency();
         // 変調できるパラメータ(オーディオスレッドで二分探索する。ここで確保して渡す)
         let infos = self.param_infos();
         let mut modulatable: Vec<u32> = infos
@@ -261,7 +251,7 @@ impl ClapImpl {
         modulatable.sort_unstable();
         per_note.sort_unstable();
         Ok(ClapProcImpl {
-            latency,
+            latency: self.latency.clone(),
             modulatable,
             per_note,
             processor: Some(processor.into()),
@@ -279,6 +269,17 @@ impl ClapImpl {
             failed: false,
             sleeping: false,
         })
+    }
+
+    /// 処理の遅れを尋ね、処理窓口と共有している値に置く(メインスレッドで呼ぶ)
+    fn read_latency(&mut self) {
+        self.instance
+            .access_handler(|h| h.latency_changed.set(false));
+        let ext = self
+            .instance
+            .access_shared_handler(|h| h.latency.get().copied().flatten());
+        let latency = ext.map_or(0, |ext| ext.get(&self.instance.plugin_handle()));
+        self.latency.store(latency, Ordering::Release);
     }
 
     /// オーディオスレッドから戻ってきた処理窓口を受け取って止める。
@@ -769,6 +770,10 @@ impl ClapImpl {
         self.run_timers();
         #[cfg(unix)]
         self.run_fds();
+        // 遅れが変わったと知らせてきたら、鳴らしたまま補正に反映する(尋ねてよいのは起動中だけ)
+        if self.is_active() && self.instance.access_handler(|h| h.latency_changed.get()) {
+            self.read_latency();
+        }
     }
 
     /// 時刻の来たタイマーを呼ぶ(遅れたら次は今から 1 周期後)
@@ -880,8 +885,8 @@ pub struct ClapProcImpl {
     steady: u64,
     /// 曲の進み具合(テンポ・拍子・位置)。ブロックの頭でエンジンが渡す。None なら渡さない
     transport: Option<HostTransport>,
-    /// プラグインが申告した処理の遅延(サンプル)
-    latency: u32,
+    /// プラグインが申告した処理の遅延(サンプル)。変わったらメインスレッドが置き直す
+    latency: Arc<AtomicU32>,
     /// 非破壊の変調を受けるパラメータ / 1 音ごとの変調も受けるパラメータ(昇順)
     modulatable: Vec<u32>,
     per_note: Vec<u32>,
@@ -1157,7 +1162,7 @@ impl ClapProcImpl {
         let inputs = self
             .in_ports
             .with_input_buffers(self.in_bufs.iter_mut().map(|port| AudioPortBuffer {
-                latency: 0,
+                latency: Default::default(),
                 channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(|ch| {
                     let is_constant = constant(&ch[..n]);
                     InputChannel {
@@ -1169,7 +1174,7 @@ impl ClapProcImpl {
         let mut outputs = self
             .out_ports
             .with_output_buffers(self.out_bufs.iter_mut().map(|port| AudioPortBuffer {
-                latency: 0,
+                latency: Default::default(),
                 channels: AudioPortBufferType::f32_output_only(
                     port.iter_mut().map(|ch| &mut ch[..n]),
                 ),
@@ -1238,7 +1243,7 @@ impl ClapProcImpl {
 
     /// プラグインが申告した処理の遅延(サンプル。起動時に取得)。
     pub fn latency(&self) -> u32 {
-        self.latency
+        self.latency.load(Ordering::Acquire)
     }
 
     /// そのパラメータが非破壊の変調(ParamMod)を受けるか
@@ -1254,7 +1259,7 @@ impl ClapProcImpl {
     /// テスト用: 遅延の申告を差し替える。
     #[doc(hidden)]
     pub fn set_latency_for_test(&mut self, samples: u32) {
-        self.latency = samples;
+        self.latency.store(samples, Ordering::Release);
     }
 
     /// これまでに処理したフレーム数(プラグインへ渡している時刻)。

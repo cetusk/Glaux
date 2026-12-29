@@ -153,19 +153,36 @@ fn degree(c: char, chord: &Chord, root: u8) -> u8 {
     }
 }
 
-/// `to` へ近づく経過音(`from` に近い側から)
-fn approach_note(from: u8, to: u8, how: Approach, scale: Option<&[u8]>) -> u8 {
+/// 音階で `to` の隣にある音(`up` なら上の隣)。`to` 自身は含まない。音階が空なら半音隣
+fn scale_neighbor(to: u8, up: bool, scale: &[u8]) -> i32 {
+    let step = if up { 1 } else { -1 };
+    (1..12)
+        .map(|d| to as i32 + step * d)
+        .find(|p| scale.contains(&(p.rem_euclid(12) as u8)))
+        .unwrap_or(to as i32 + step)
+}
+
+/// `to` へ近づく経過音(`from` に近い側から)。`range` は使ってよい音域(両端を含む)
+fn approach_note(from: u8, to: u8, how: Approach, scale: Option<&[u8]>, range: (i32, i32)) -> u8 {
     let up = from > to;
     match (how, scale) {
         (Approach::Scale, Some(sc)) => {
             // 音階の隣の音(上から近づくなら上の隣、下からなら下の隣)
-            let mut p = to as i32;
-            loop {
-                p += if up { 1 } else { -1 };
-                if sc.contains(&(p.rem_euclid(12) as u8)) || (p - to as i32).abs() >= 2 {
-                    break;
+            let near = scale_neighbor(to, up, sc);
+            // 5 音音階などは隣が 3〜4 半音離れていることがある(長調・短調では起きない)。その側からでは
+            // 近づく感じが出ないので、反対側の隣が近ければそちらから。音域を外れるときも反対側から
+            let gap = |p: i32| (p - to as i32).abs();
+            let fits = |p: i32| (range.0..=range.1).contains(&p);
+            let p = if gap(near) <= 2 {
+                near
+            } else {
+                let other = scale_neighbor(to, !up, sc);
+                if fits(other) && (gap(other) < gap(near) || !fits(near)) {
+                    other
+                } else {
+                    near
                 }
-            }
+            };
             p.clamp(0, 127) as u8
         }
         _ => {
@@ -210,6 +227,8 @@ pub fn render(
             .find_map(|s| s.chord)
             .map(|c| roots[c])
     };
+    // 経過音は音域の下へ全音まで出てよい
+    let approach_range = (opts.low as i32 - 2, opts.high as i32);
     let mut out: Vec<BassNote> = Vec::new();
     let vel = |accent: i32| (opts.velocity as i32 + accent).clamp(1, 127) as u8;
     match (pattern, kick) {
@@ -275,6 +294,7 @@ pub fn render(
                                     opts.approach
                                 },
                                 opts.scale.as_deref(),
+                                approach_range,
                             ),
                             None => tones[0],
                         }
@@ -361,7 +381,13 @@ pub fn render(
                     // 経過音: 区間の最後の 8 分に打つ音を、次の根音へ近づける音に
                     if opts.approach != Approach::None && pos + opts.beat / 2 >= span_end {
                         if let Some(nr) = next_root(si).filter(|nr| *nr != roots[ci]) {
-                            pitch = approach_note(pitch, nr, opts.approach, opts.scale.as_deref());
+                            pitch = approach_note(
+                                pitch,
+                                nr,
+                                opts.approach,
+                                opts.scale.as_deref(),
+                                approach_range,
+                            );
                         }
                     }
                     out.push(BassNote {
@@ -521,6 +547,77 @@ mod tests {
         let fourth = out.iter().find(|n| n.pos == 3 * 960).unwrap().pitch;
         assert_eq!((fourth as i32 - g as i32).abs(), 1);
         assert!(out.iter().all(|n| n.pos % 960 == 0));
+    }
+
+    /// どの音階でも、経過音は音階の音で、次の根音の隣(5 音音階の広い隙間は近い側から)
+    #[test]
+    fn scale_approaches_stay_in_every_scale() {
+        use crate::harmony::{scale_pitch_classes, SCALES};
+        let wide = (0, 127);
+        for (name, _) in SCALES {
+            for tonic in 0..12u8 {
+                let sc = scale_pitch_classes(tonic, name);
+                for to in (40..52u8).filter(|p| sc.contains(&(p % 12))) {
+                    for from in [to - 5, to + 5] {
+                        let p = approach_note(from, to, Approach::Scale, Some(&sc), wide);
+                        let ctx = format!("{name} {tonic}: {from} → {p} → {to}");
+                        assert!(sc.contains(&(p % 12)) && p != to, "{ctx}");
+                        let (dn, up) = (
+                            to as i32 - scale_neighbor(to, false, &sc),
+                            scale_neighbor(to, true, &sc) - to as i32,
+                        );
+                        let gap = (p as i32 - to as i32).abs();
+                        assert!(gap == dn.min(up) || gap <= 2, "{ctx}");
+                        // 長調・短調はこれまでどおり、来た側の隣
+                        if ["major", "minor"].contains(name) {
+                            assert_eq!(p > to, from > to, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        // 都節(C Db F G Ab): F へは下からでも G から(Db は 4 半音も離れている)
+        let miyako = scale_pitch_classes(0, "miyako");
+        let near = |from, to, range| approach_note(from, to, Approach::Scale, Some(&miyako), range);
+        assert_eq!(near(36, 41, wide), 43);
+        // C へは半音上の Db から
+        assert_eq!(near(43, 36, wide), 37);
+        // 近い側が音域の外なら、離れていても中の音
+        assert_eq!(near(36, 41, (30, 42)), 37);
+        // 音階の外の根音(借用和音)へも音階の音から
+        let p = near(36, 39, wide);
+        assert!(miyako.contains(&(p % 12)), "{p}");
+    }
+
+    /// 琉球・フリジアンドミナントの進行で、歩くベースと 8 分のベースの経過音が音階を外れない
+    #[test]
+    fn modal_basslines_keep_to_the_scale() {
+        use crate::harmony::{parse_scale, scale_pitch_classes};
+        for (key, names) in [
+            ("C ryukyu", ["C", "F", "G", "C"]),
+            ("E phrygian dominant", ["E", "F", "E", "Am"]),
+            ("D yonanuki", ["D", "A", "Bm", "D"]),
+        ] {
+            let (tonic, mode) = parse_scale(key).unwrap();
+            let sc = scale_pitch_classes(tonic, mode);
+            let (spans, chords, bars) = setup(&names);
+            let o = Options {
+                approach: Approach::Scale,
+                scale: Some(sc.clone()),
+                ..opts()
+            };
+            for pat in ["walking", "root8"] {
+                let (pat, _) = parse_pattern(pat).unwrap();
+                let out = render(&spans, &chords, &bars, &[], &pat, &o, None).unwrap();
+                for bar in 1..names.len() as u64 {
+                    let head = out.iter().find(|n| n.pos == bar * BAR).unwrap();
+                    let last = out.iter().rfind(|n| n.pos < bar * BAR).unwrap();
+                    assert!(sc.contains(&(last.pitch % 12)), "{key}: {last:?}");
+                    assert_ne!(last.pitch, head.pitch, "{key}");
+                    assert!((26..=52).contains(&last.pitch), "{key}: {last:?}");
+                }
+            }
+        }
     }
 
     #[test]

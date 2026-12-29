@@ -106,6 +106,12 @@ pub struct Shared {
     pub playing: AtomicBool,
     /// 現在の再生位置(サンプル)。レンダラが書き、UI が読む
     pub pos: AtomicU64,
+    /// 遅延補正(PDC)を含めた、出口までの遅れの合計(サンプル。トラック・バスの補正 + マスターのエフェクト)。
+    /// レンダラが書く。0 なら `heard_pos` は `pos` と同じ
+    pub out_latency: AtomicU32,
+    /// 出口に出ている音の再生位置(サンプル)。再生中は `pos` より `out_latency` だけ手前。レンダラが書き、UI が読む。
+    /// ループの折り返しの直後は折り返す前の位置、鳴らし始め・シークの直後はその位置のまま待つ
+    pub heard_pos: AtomicU64,
     /// シーク要求(サンプル)。`NO_SEEK` なら要求なし。UI が書き、レンダラが消費する
     pub seek: AtomicU64,
     /// ノート試聴要求(パック形式)。UI が書き、レンダラがカウンタ変化で検出する。
@@ -508,6 +514,8 @@ impl Shared {
             listen: arc_swap::ArcSwapOption::empty(),
             playing: AtomicBool::new(false),
             pos: AtomicU64::new(0),
+            out_latency: AtomicU32::new(0),
+            heard_pos: AtomicU64::new(0),
             seek: AtomicU64::new(NO_SEEK),
             preview: AtomicU64::new(0),
             loop_start: AtomicU64::new(0),
@@ -539,12 +547,27 @@ impl Shared {
         }
     }
 
+    /// 再生位置を外から動かした直後に、レンダラが受け取るのを待たず表示へ反映する
+    pub fn show_pos(&self, sample: u64) {
+        self.pos.store(sample, Ordering::Release);
+        self.heard_pos.store(sample, Ordering::Release);
+    }
+
+    /// 画面に出す再生位置(サンプル)。再生中は遅延補正の分だけ手前(= 出口に出ている音の位置)
+    pub fn shown_pos(&self) -> u64 {
+        if self.playing.load(Ordering::Acquire) {
+            self.heard_pos.load(Ordering::Acquire)
+        } else {
+            self.pos.load(Ordering::Acquire)
+        }
+    }
+
     /// いま聞こえている(と推定される)再生位置(サンプル、小数)。
     /// レンダラは 1 ブロック先まで書いてから `pos` を更新するので、1 ブロック分戻し、
-    /// 前回の書き込みからの経過時間ぶん進める(1 ブロック以内に制限)。概算であり、
+    /// 前回の書き込みからの経過時間ぶん進める(1 ブロック以内に制限)。遅延補正の分も戻す(`heard_pos`)。概算であり、
     /// デバイス固有の出力遅延までは含まない
     pub fn audible_pos(&self) -> f64 {
-        let pos = self.pos.load(Ordering::Acquire) as f64;
+        let pos = self.shown_pos() as f64;
         if !self.playing.load(Ordering::Acquire) {
             return pos;
         }
@@ -670,6 +693,14 @@ struct Click {
 }
 
 impl Click {
+    fn start(downbeat: bool) -> Self {
+        Click {
+            active: true,
+            age: 0,
+            downbeat,
+        }
+    }
+
     fn next(&mut self, sr: f32) -> f32 {
         if !self.active {
             return 0.0;
@@ -683,6 +714,36 @@ impl Click {
         let freq = if self.downbeat { 1500.0 } else { 1000.0 };
         let env = (-t / 0.012).exp();
         0.35 * env * (t * freq * std::f32::consts::TAU).sin()
+    }
+}
+
+/// 遅延補正の分だけ待っているクリックの数の上限(とても速い拍と大きな遅れが重なったときだけ越える)
+const MAX_CLICKS: usize = 16;
+
+/// 遅延補正で曲の音が遅れて出る分だけ、メトロノームのクリックも待たせる列(時計の位置と強拍か)
+#[derive(Default)]
+struct ClickQueue {
+    at: [(u64, bool); MAX_CLICKS],
+    len: usize,
+}
+
+impl ClickQueue {
+    fn push(&mut self, at: u64, downbeat: bool) {
+        if self.len < MAX_CLICKS {
+            self.at[self.len] = (at, downbeat);
+            self.len += 1;
+        }
+    }
+
+    /// 時計が来たクリックを 1 つ取り出す(強拍か)
+    fn pop_due(&mut self, now: u64) -> Option<bool> {
+        if self.len == 0 || self.at[0].0 > now {
+            return None;
+        }
+        let downbeat = self.at[0].1;
+        self.at.copy_within(1..self.len, 0);
+        self.len -= 1;
+        Some(downbeat)
     }
 }
 
@@ -821,6 +882,27 @@ fn take_out<V>(voices: &mut Vec<V>, i: usize, gone: &mut impl FnMut(V)) {
     gone(voices.swap_remove(i));
 }
 
+/// (中央, 左右の差) に音量の曲線を掛ける
+fn scale(curve: &[f32], m: &mut [f32], s: &mut [f32]) {
+    for ((m, s), g) in m.iter_mut().zip(s.iter_mut()).zip(curve) {
+        *m *= g;
+        *s *= g;
+    }
+}
+
+/// この音源の声に自分で掛ける CC11 の音量(トラックの合算に掛けるとき・割り当てを持つ音源では None)
+fn expr_for<'a>(
+    expr: &'a [[f32; VOICE_SEG]],
+    track: usize,
+    mix: &crate::data::TrackMix,
+    inst: &glaux_dsp::InstrumentParams,
+) -> Option<&'a [f32; VOICE_SEG]> {
+    if !mix.splits_expression() || inst.uses_cc(1) {
+        return None;
+    }
+    expr.get(track)
+}
+
 /// ボイスの外で何も起きない 1 区間。ボイスごとに描いてトラックの合算へ足す。
 /// 各関数の `a..b` は区間の中の位置で、`Some(f)` は「`f` の前で鳴り終わった」([`each_voice`])
 struct Segment<'a> {
@@ -828,6 +910,10 @@ struct Segment<'a> {
     inst_scratch: &'a [glaux_dsp::InstrumentParams],
     /// トラックごとのモジュレーションホイール(CC1 のオートメーションがあるトラックだけ)
     wheel: &'a [f32; MAX_TRACKS],
+    /// トラックごとの CC1 / CC11 の今の値(オートメーションがあるものだけ。層の SFZ の割り当て用)
+    cc_now: &'a [[Option<f32>; 2]; MAX_TRACKS],
+    /// トラックごとの、この区間の CC11 の音量([`crate::data::TrackMix::splits_expression`] のトラックだけ)
+    expr: &'a [[f32; VOICE_SEG]],
     sr: f32,
     hard_limit: u64,
     legato_gain_k: f32,
@@ -900,8 +986,16 @@ impl Segment<'_> {
                 None => return Some(a),
             },
         };
+        let moved;
         let inst = match layer {
-            Some(l) => &l.instrument,
+            // 層の SFZ も、CC1 / CC11 の割り当てがあれば今の値で鳴らす
+            Some(l) => {
+                moved = match self.cc_now.get(ti) {
+                    Some(cc) if *cc != [None; 2] => l.instrument.with_cc(*cc),
+                    _ => None,
+                };
+                moved.as_ref().unwrap_or(&l.instrument)
+            }
             None if mix.moves_instrument() && ti < MAX_TRACKS => &self.inst_scratch[ti],
             None => &mix.instrument,
         };
@@ -909,6 +1003,7 @@ impl Segment<'_> {
         if !mix.cc_auto[0].is_empty() && ti < MAX_TRACKS && !inst.uses_cc(0) {
             v.state.set_mod_wheel(self.wheel[ti]);
         }
+        let expr = expr_for(self.expr, ti, mix, inst);
         let mut at = a;
         while at < b {
             // 「離す・消し始める・消し終わる」の手前までを一気に描く
@@ -997,6 +1092,9 @@ impl Segment<'_> {
                     *m *= l.mid;
                 }
             }
+            if let Some(e) = expr {
+                scale(&e[at..at + got], m, s);
+            }
             v.age = v.age.saturating_add(got as u32);
             self.count(v.track, got);
             self.add(ti, at, got, stereo, (mix.gain_l, mix.gain_r));
@@ -1051,6 +1149,12 @@ impl Segment<'_> {
         }
         self.count(ev.track, n);
         if let Some(mix) = self.data.tracks.get(ev.track as usize) {
+            if mix.splits_expression() {
+                if let Some(e) = self.expr.get(ev.track as usize) {
+                    let (m, s) = &mut *self.scratch;
+                    scale(&e[a..a + n], &mut m[..n], &mut s[..n]);
+                }
+            }
             let gains = (mix.gain_l, mix.gain_r);
             self.add(ev.track as usize, a, n, sides.is_some(), gains);
         }
@@ -1087,6 +1191,9 @@ impl Segment<'_> {
             }
             match self.data.tracks.get(v.track as usize) {
                 Some(mix) => {
+                    if let Some(e) = expr_for(self.expr, v.track as usize, mix, &v.instrument) {
+                        scale(&e[at..at + got], &mut m[..got], &mut s[..got]);
+                    }
                     let gains = (mix.gain_l, mix.gain_r);
                     self.add(v.track as usize, at, got, stereo, gains);
                 }
@@ -1372,6 +1479,9 @@ pub struct Renderer {
     /// CC1 の値(内蔵音源のビブラート)と、CC11 の音量のなめらかな追従(NaN = 最初の値から)・読む位置
     wheel: [f32; MAX_TRACKS],
     expression: [(f32, usize); MAX_TRACKS],
+    /// CC1 / CC11 の今の値(レーンがあるものだけ)と、声ごとに掛ける CC11 の音量(1 区間分)
+    cc_now: [[Option<f32>; 2]; MAX_TRACKS],
+    expr_seg: Vec<[f32; VOICE_SEG]>,
     /// CLAP のつまみに送っている変調(起動時に確保): 外れたら変調を 0 に戻す・値を元に戻すため
     mod_sent: Vec<ModSent>,
     /// ピッチカーブ付きのノートに振るノート ID
@@ -1418,6 +1528,12 @@ pub struct Renderer {
     pdc_out: [u32; MAX_TRACKS],
     pdc_in: [u32; MAX_TRACKS],
     pdc_master_in: u32,
+    /// 出口までの遅れの合計(`pdc_master_in` + マスターのエフェクト)
+    out_latency: u32,
+    /// 途切れずに進んでいる再生の始まりと、その前に続いていた区間(始まり, 飛んだ位置。ループの折り返し・
+    /// 予約した飛び。鳴らし始め・シークなら無し)。出口に出ている音の位置を求めるのに使う
+    run_start: u64,
+    run_before: Option<(u64, u64)>,
     /// テスト用: 各トラックの出力先(バスかマスター)へ書くときの遅らせる量
     pdc_delay: [u32; MAX_TRACKS],
     /// 送り先(バス)ごとの輪状バッファと、マスター前の合算の輪状バッファ。位置は全部で共通
@@ -1507,6 +1623,7 @@ pub struct Renderer {
     /// メトロノーム: 次のクリック位置と発音中のクリック
     next_beat: Option<crate::data::Beat>,
     click: Click,
+    clicks: ClickQueue,
     /// ボイスごとにまとめて描く区間の長さの上限([`VOICE_SEG`]。テストでは 1 にして 1 サンプルずつ回した音と比べる)
     max_seg: usize,
     /// `pos` に対応する音楽的位置(tick)。データ差し替え(テンポ変更)時に
@@ -1615,6 +1732,8 @@ struct Needs {
     graph: usize,
     branch: usize,
     plugins: usize,
+    /// CC11 の音量を声ごとに掛けるための曲線の数
+    expr: usize,
     /// スロットごと
     fx: Vec<FxNeed>,
 }
@@ -1628,6 +1747,7 @@ impl Needs {
             graph: crate::data::MAX_GRAPH_NODES + 1,
             branch: BRANCH_RINGS,
             plugins: MAX_PLUGINS,
+            expr: MAX_TRACKS,
             fx: (0..MAX_EFFECT_SLOTS).map(|_| FxNeed::Any).collect(),
         }
     }
@@ -1694,6 +1814,11 @@ impl Needs {
             graph,
             branch: branch.min(BRANCH_RINGS),
             plugins: if plugins { MAX_PLUGINS } else { 0 },
+            expr: if tracks.iter().any(|t| t.splits_expression()) {
+                tracks.len()
+            } else {
+                0
+            },
             fx,
         }
     }
@@ -1808,6 +1933,7 @@ impl Renderer {
             + self.live_voices.capacity() * size_of::<LiveVoice>()
             + self.inst_scratch.capacity() * size_of::<glaux_dsp::InstrumentParams>()
             + self.fx_scratch.capacity() * size_of::<Option<EffectParams>>()
+            + self.expr_seg.capacity() * size_of::<[f32; VOICE_SEG]>()
             + self
                 .plugin_notes
                 .iter()
@@ -1835,6 +1961,9 @@ impl Renderer {
         grow(&mut self.branch_rings, n.branch);
         grow(&mut self.plugin_out, n.plugins);
         grow(&mut self.inst_scratch, n.tracks);
+        if self.expr_seg.len() < n.expr {
+            self.expr_seg.resize(n.expr, [1.0; VOICE_SEG]);
+        }
         grow(&mut self.fx_scratch, n.fx.len());
         // 足りない音のバッファと、その長さ
         let mut bufs: Vec<(&mut ZeroBuf, usize)> = Vec::new();
@@ -1930,6 +2059,8 @@ impl Renderer {
             cc_sent: [[CC_UNSENT; 2]; MAX_TRACKS],
             wheel: [0.0; MAX_TRACKS],
             expression: [(f32::NAN, 0); MAX_TRACKS],
+            cc_now: [[None; 2]; MAX_TRACKS],
+            expr_seg: Vec::new(),
             mod_sent: Vec::with_capacity(cap(MAX_MOD_SENT)),
             next_note_id: 1,
             timed: Vec::with_capacity(cap(MAX_TIMED_NOTES)),
@@ -1957,6 +2088,9 @@ impl Renderer {
             pdc_out: [0; MAX_TRACKS],
             pdc_in: [0; MAX_TRACKS],
             pdc_master_in: 0,
+            out_latency: 0,
+            run_start: 0,
+            run_before: None,
             pdc_delay: [0; MAX_TRACKS],
             route_ring: Vec::new(),
             route_live: [0; MAX_TRACKS],
@@ -2011,6 +2145,7 @@ impl Renderer {
             stop_pos: 0,
             next_beat: None,
             click: Click::default(),
+            clicks: ClickQueue::default(),
             max_seg: VOICE_SEG,
             last_tick: 0.0,
             last_call: None,
@@ -2228,9 +2363,17 @@ impl Renderer {
         if seek != NO_SEEK {
             self.pos = seek;
             resync = true;
+            self.begin_run();
         } else if swapped && !data.tempo.is_empty() {
             // テンポが変わっていても音楽的位置(tick)を保つ
+            let old = self.pos;
             self.pos = data.tick_to_sample(self.last_tick);
+            if self.pos != old {
+                // 音は途切れていないので、同じ長さだけ前から続いていたことにする
+                let played = old.saturating_sub(self.run_start);
+                self.run_before = Some((self.pos.saturating_sub(played), self.pos));
+                self.run_start = self.pos;
+            }
         }
         if resync {
             // 以前は鳴っている音を全部消していた(AI の編集やつまみの操作のたびに音が切れ、途中の音も戻らなかった)。
@@ -2421,8 +2564,11 @@ impl Renderer {
             // 別の位置から鳴らし始めると、その音が一瞬鳴ってしまうので消す。同じ位置からなら続きとして残す
             self.flush_effects(data);
         }
-        if playing && !self.was_playing && !resync {
-            self.resync_audio(data);
+        if playing && !self.was_playing {
+            self.begin_run();
+            if !resync {
+                self.resync_audio(data);
+            }
         }
         if !playing && self.was_playing {
             // 止めたらプラグインで鳴っている曲のノートを離す
@@ -2434,6 +2580,7 @@ impl Renderer {
         if !playing {
             self.voices.clear();
             self.audio_voices.clear();
+            self.clicks.len = 0;
             if self.preview_voices.is_empty()
                 && self.live_voices.is_empty()
                 && self.timed.is_empty()
@@ -2493,6 +2640,7 @@ impl Renderer {
             }
         } else {
             self.next_beat = None;
+            self.clicks.len = 0;
         }
 
         // 音色パラメータのオートメーション: ブロック頭で評価してスクラッチに適用する
@@ -2549,8 +2697,12 @@ impl Renderer {
             self.fx_scratch[s] = Some(p);
         }
         for (ti, mix) in data.tracks.iter().take(MAX_TRACKS).enumerate() {
-            if !mix.cc_auto[0].is_empty() {
-                self.wheel[ti] = auto_at(&mix.cc_auto[0], self.pos).clamp(0.0, 1.0);
+            self.cc_now[ti] = std::array::from_fn(|i| {
+                let points = &mix.cc_auto[i];
+                (!points.is_empty()).then(|| auto_at(points, self.pos).clamp(0.0, 1.0))
+            });
+            if let Some(v) = self.cc_now[ti][0] {
+                self.wheel[ti] = v;
             }
             if !mix.moves_instrument() {
                 continue;
@@ -2669,6 +2821,13 @@ impl Renderer {
         for b in self.blk_direct.iter_mut() {
             b[..frames].fill(0.0);
         }
+        // 遅延補正の量(出口までの遅れはクリックの待ちにも使うので、発音より先に決める)
+        self.compute_pdc(data, ntracks);
+        let click_wait = if click_only {
+            0
+        } else {
+            self.out_latency as u64
+        };
         let mut scratch = ([0.0f32; VOICE_SEG], [0.0f32; VOICE_SEG]);
         let t_voices = self.stopwatch();
         self.voice_samples = [0; MAX_TRACKS];
@@ -2708,6 +2867,8 @@ impl Renderer {
                 self.shared
                     .last_jump
                     .write(self.clock + frame as u64, self.pos, to);
+                self.run_before = Some((self.run_start, self.pos));
+                self.run_start = to;
                 self.pos = to;
                 self.voices.retain_mut(|v| {
                     // 奪われてフェード中の音は、折り返しを機に消す
@@ -2734,11 +2895,13 @@ impl Renderer {
             // メトロノーム: 拍の位置でクリックを鳴らす
             if let Some(b) = self.next_beat {
                 if playing && self.pos >= b.sample {
-                    self.click = Click {
-                        active: true,
-                        age: 0,
-                        downbeat: b.downbeat,
-                    };
+                    if click_wait > 0 {
+                        // 曲の音は遅延補正の分だけ遅れて出るので、クリックも同じだけ待たせて揃える
+                        self.clicks
+                            .push(self.clock + frame as u64 + click_wait, b.downbeat);
+                    } else {
+                        self.click = Click::start(b.downbeat);
+                    }
                     self.next_beat = data.next_beat(self.pos + 1);
                 }
             }
@@ -2899,8 +3062,14 @@ impl Renderer {
                             let pitch =
                                 (e.pitch as i32 + layer.transpose as i32).clamp(0, 127) as u8;
                             let freq = e.freq * 2f32.powf(layer.transpose as f32 / 12.0);
+                            // 層の SFZ の CC の割り当ては、鳴らし始めから今の値で
+                            let moved = self
+                                .cc_now
+                                .get(ti)
+                                .and_then(|cc| layer.instrument.with_cc(*cc));
+                            let inst = moved.as_ref().unwrap_or(&layer.instrument);
                             let mut state = VoiceState::start_variant(
-                                &layer.instrument,
+                                inst,
                                 freq,
                                 pitch,
                                 e.amp,
@@ -2926,7 +3095,7 @@ impl Renderer {
                                 state.set_vibrato(&x.vibrato);
                             }
                             if fade_in > 0 {
-                                state.skip_attack(&layer.instrument);
+                                state.skip_attack(inst);
                             }
                             self.voices.push(Voice {
                                 end: e.end,
@@ -2995,10 +3164,13 @@ impl Renderer {
                 until(n.at, now);
             }
 
+            self.fill_expression(data, len, ntracks, playing, sr);
             let mut seg = Segment {
                 data,
                 inst_scratch: &self.inst_scratch,
                 wheel: &self.wheel,
+                cc_now: &self.cc_now,
+                expr: &self.expr_seg,
                 sr,
                 hard_limit,
                 legato_gain_k,
@@ -3051,7 +3223,10 @@ impl Renderer {
             );
 
             // クリックはマスターエフェクト・マスター音量を通さず直接足す
-            for c in &mut self.blk_click[frame..frame + len] {
+            for (at, c) in (now..).zip(&mut self.blk_click[frame..frame + len]) {
+                if let Some(downbeat) = self.clicks.pop_due(at) {
+                    self.click = Click::start(downbeat);
+                }
                 *c = self.click.next(sr);
             }
             for p in &mut self.blk_pos[frame..frame + len] {
@@ -3120,12 +3295,16 @@ impl Renderer {
     /// CC11(エクスプレッション)のオートメーション: 楽器の音(エフェクトの前)に音量として掛ける。
     /// エフェクトの前なので、抑えた所では歪みやコンプの掛かりも浅くなる(演奏の強弱と同じ)。
     /// 値の 2 乗(MIDI の決まりの曲線。0.5 で −12dB)。プラグインには CC として送ってあり、
-    /// 割り当てを持つ SFZ は音源の側で鳴らすので、ここでは掛けない
+    /// 割り当てを持つ SFZ は音源の側で鳴らすので、ここでは掛けない(層と混ざるときは [`Self::fill_expression`])
     fn apply_expression(&mut self, data: &PlaybackData, frames: usize, ntracks: usize, sr: f32) {
         let k = gain_smooth_coef(sr);
         for (ti, mix) in data.tracks.iter().take(ntracks).enumerate() {
             let points = &mix.cc_auto[1];
-            if points.is_empty() || mix.plugin.is_some() || mix.cc_in_instrument(1) {
+            if points.is_empty()
+                || mix.plugin.is_some()
+                || mix.cc_in_instrument(1)
+                || mix.splits_expression()
+            {
                 continue;
             }
             let (mut gain, mut cursor) = self.expression[ti];
@@ -3155,6 +3334,42 @@ impl Renderer {
         }
     }
 
+    /// 本体と層で、CC11 の割り当てを持つ SFZ と持たない音源が混ざるトラックの、これから描く区間の音量。
+    /// 割り当てを持たない声にだけ [`Segment`] が掛ける(混ざらなければ [`Self::apply_expression`] で合算に掛ける)
+    fn fill_expression(
+        &mut self,
+        data: &PlaybackData,
+        len: usize,
+        ntracks: usize,
+        playing: bool,
+        sr: f32,
+    ) {
+        let k = gain_smooth_coef(sr);
+        let tracks = data.tracks.iter().take(ntracks).enumerate();
+        for (ti, mix) in tracks.filter(|(_, m)| m.splits_expression()) {
+            let points = &mix.cc_auto[1];
+            let (mut gain, mut cursor) = self.expression[ti];
+            if points.get(cursor).is_none_or(|p| p.sample > self.pos) {
+                cursor = 0;
+            }
+            let Some(curve) = self.expr_seg.get_mut(ti) else {
+                continue;
+            };
+            for (j, g) in curve[..len].iter_mut().enumerate() {
+                let pos = self.pos + if playing { j as u64 } else { 0 };
+                let v = eval_auto(points, &mut cursor, pos).clamp(0.0, 1.0);
+                let target = v * v;
+                if gain.is_nan() {
+                    gain = target;
+                } else {
+                    gain += (target - gain) * k;
+                }
+                *g = gain;
+            }
+            self.expression[ti] = (gain, cursor);
+        }
+    }
+
     /// トラックごとに 入力(楽器 + プラグイン出力)→ エフェクトチェーン → 音量/パン を通し、
     /// 出力先(マスター前の合算か、グループのバス)とセンド先のバスへ送る。送る側を受ける側より先に
     /// 処理する順([`PlaybackData::order`])で回し、遅延補正は送り先の輪状バッファの書く位置で揃える。
@@ -3170,7 +3385,6 @@ impl Renderer {
         let mut mix_r = std::mem::take(&mut self.mix_r);
         let mut fl = std::mem::take(&mut self.fx_l);
         let mut fr = std::mem::take(&mut self.fx_r);
-        self.compute_pdc(data, ntracks);
         let pos = self.ring_pos;
         ring_add(
             &mut self.master_ring,
@@ -3706,7 +3920,7 @@ impl Renderer {
                 .unwrap_or(0);
             lat[ti] = inst + plan_graph(ti, &mix.effects, mix.fx_graph.as_ref(), self);
         }
-        plan_graph(
+        let master_lat = plan_graph(
             MAX_TRACKS,
             &data.master_effects,
             data.master_fx_graph.as_ref(),
@@ -3732,6 +3946,10 @@ impl Renderer {
         }
         self.pdc_in = inn;
         self.pdc_master_in = master_in.min(MAX_PDC as u32 - 1);
+        self.out_latency = self.pdc_master_in.saturating_add(master_lat);
+        self.shared
+            .out_latency
+            .store(self.out_latency, Ordering::Release);
         for &ti in &order[..n] {
             let ti = ti as usize;
             let target = match data.tracks[ti].output {
@@ -4689,10 +4907,32 @@ impl Renderer {
         out
     }
 
+    /// 途切れない再生がここから始まる(鳴らし始め・シーク)
+    fn begin_run(&mut self) {
+        self.run_start = self.pos;
+        self.run_before = None;
+    }
+
+    /// 出口に出ている音の再生位置。遅延補正が無い・止まっているなら `pos` のまま
+    fn heard_pos(&self) -> u64 {
+        let lat = self.out_latency as u64;
+        if lat == 0 || !self.was_playing {
+            return self.pos;
+        }
+        let run = self.pos.saturating_sub(self.run_start);
+        match self.run_before {
+            _ if run >= lat => self.pos - lat,
+            // 飛ぶ前の音がまだ出ている
+            Some((start, from)) => from.saturating_sub(lat - run).max(start),
+            None => self.run_start,
+        }
+    }
+
     /// 再生位置を UI・MIDI 受信側へ公開する(書いた時刻とブロック長も添える)。
     fn publish_pos(&self, frames: usize) {
         let sh = &self.shared;
         sh.pos.store(self.pos, Ordering::Release);
+        sh.heard_pos.store(self.heard_pos(), Ordering::Release);
         sh.block_frames.store(frames as u32, Ordering::Release);
         // 書き出し・解析では、聞こえている位置([`Shared::audible_pos`])を誰も見ない
         if !self.slim {
@@ -6715,6 +6955,94 @@ mod tests {
         shared.seek.store(0, Ordering::Release);
         let block = render_block(&mut r, 1440);
         assert!(rms(&block) > 0.05, "戻った小節でもクリックが鳴るはず");
+    }
+
+    /// 先読みのリミッタをトラックとマスターに挿した 2 トラックの曲(出口までの遅れがある)と、その遅れ
+    fn delayed_song() -> (PlaybackData, u32) {
+        let mut p = two_pads();
+        let limiter = || glaux_core::Effect::builtin(glaux_core::FxId::new(), "limiter");
+        p.tracks[0].effects.push(limiter());
+        p.master.effects.push(limiter());
+        let lat = glaux_dsp::limiter::LimiterParams::new(0.0, -1.0, 100.0, 48_000.0).latency();
+        assert!(lat > 0);
+        ((*build(&p)).clone(), lat * 2)
+    }
+
+    /// 遅延補正が無ければ、画面の再生ヘッドは描いた位置と完全に同じ(折り返し・シーク・停止を含めて)
+    #[test]
+    fn shown_position_is_unchanged_without_latency() {
+        let shared = Arc::new(Shared::new((*build(&two_pads())).clone()));
+        shared.loop_start.store(1_000, Ordering::Release);
+        shared.loop_end.store(9_000, Ordering::Release);
+        let mut r = Renderer::new(shared.clone());
+        for k in 0..60 {
+            shared.playing.store(k % 20 > 2, Ordering::Release);
+            if k == 30 {
+                shared.seek.store(4_321, Ordering::Release);
+            }
+            let _ = render_block(&mut r, 333);
+            let pos = shared.pos.load(Ordering::Acquire);
+            assert_eq!(shared.heard_pos.load(Ordering::Acquire), pos, "{k}");
+            assert_eq!(shared.shown_pos(), pos, "{k}");
+        }
+        assert_eq!(shared.out_latency.load(Ordering::Acquire), 0);
+    }
+
+    /// 出口までの遅れ(トラックの補正 + マスターのエフェクト)の分だけ、画面の再生ヘッドが手前になる
+    #[test]
+    fn shown_position_follows_the_sound_at_the_output() {
+        let (data, lat) = delayed_song();
+        let lat64 = lat as u64;
+        let shared = Arc::new(Shared::new(data));
+        let mut r = Renderer::new(shared.clone());
+        let step = |r: &mut Renderer, frames: usize| {
+            let _ = render_block(r, frames);
+            (shared.pos.load(Ordering::Acquire), shared.shown_pos())
+        };
+        assert_eq!(step(&mut r, 480), (0, 0), "止まっている間は同じ");
+        shared.playing.store(true, Ordering::Release);
+        // 鳴らし始めは、音が出口に届くまで始めの位置のまま
+        assert_eq!(step(&mut r, 32), (32, 0));
+        assert_eq!(shared.out_latency.load(Ordering::Acquire), lat);
+        let (pos, shown) = step(&mut r, 4_800);
+        assert_eq!(shown, pos - lat64);
+        // シークしたら、新しい位置から
+        shared.seek.store(48_000, Ordering::Release);
+        assert_eq!(step(&mut r, 32), (48_032, 48_000));
+        assert_eq!(step(&mut r, 4_800).1, 52_832 - lat64);
+        // ループの折り返しの直後は、まだ折り返す前の音が出ている
+        shared.loop_start.store(24_000, Ordering::Release);
+        shared.loop_end.store(60_000, Ordering::Release);
+        assert_eq!(step(&mut r, 60_000 - 52_832 + 10), (24_010, 60_010 - lat64));
+        assert_eq!(step(&mut r, lat as usize), (24_010 + lat64, 24_010));
+        // 止めたら描いた位置(次はそこから鳴る)
+        shared.playing.store(false, Ordering::Release);
+        assert_eq!(step(&mut r, 480), (24_010 + lat64, 24_010 + lat64));
+    }
+
+    /// 曲の音が遅れて出る分だけメトロノームのクリックも遅らせる。較正中(クリックだけ)は遅らせない
+    #[test]
+    fn clicks_wait_for_the_delayed_song() {
+        let first_sound = |click_only: bool| {
+            let (mut data, lat) = delayed_song();
+            // 曲の音は出さず、クリックだけを見る
+            data.events = Default::default();
+            let shared = Arc::new(Shared::new(data));
+            shared.playing.store(true, Ordering::Release);
+            shared.metronome.store(true, Ordering::Release);
+            shared.click_only.store(click_only, Ordering::Release);
+            let mut r = Renderer::new(shared);
+            let out: Vec<f32> = (0..100).flat_map(|_| render_block(&mut r, 333)).collect();
+            let onset = |from: usize| {
+                let hit = out[from * 2..].iter().position(|x| x.abs() > 1e-4);
+                from + hit.expect("クリックが鳴る") / 2
+            };
+            (onset(0), onset(20_000), lat as usize)
+        };
+        let (a, b, _) = first_sound(true);
+        let (c, d, lat) = first_sound(false);
+        assert_eq!((c - a, d - b), (lat, lat));
+        assert_eq!(b - a, 24_000, "120 BPM の 1 拍");
     }
 
     #[test]

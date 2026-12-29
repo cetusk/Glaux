@@ -1071,6 +1071,59 @@ async fn events_fire_for_ui_subscribers() {
     let finished = activity.recv().await.unwrap();
     assert!(!finished.busy);
     assert!(changes.try_recv().is_err());
+
+    // エラーで終わっても、完了まで必ず届く
+    let r = call(
+        &fx,
+        "write_bassline",
+        json!({ "track_id": "trk_none", "chords": "Am" }),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(activity.recv().await.unwrap().in_flight, 1);
+    assert_eq!(activity.recv().await.unwrap().in_flight, 0);
+}
+
+/// 呼び出しが重なっても、進行中の数と「最後の 1 つが終わった」が正しく届く(画面の AI インジケータ用)
+#[tokio::test]
+async fn activity_counts_overlapping_calls() {
+    let fx = setup().await;
+    let mut rx = fx.handle.subscribe_activity();
+    assert!(!fx.handle.current_activity().busy);
+    let a = fx.handle.begin_activity("render_mixdown");
+    let b = fx.handle.begin_activity("get_history");
+    assert_eq!(fx.handle.current_activity().in_flight, 2);
+    drop(b);
+    drop(a);
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        let e = rx.recv().await.unwrap();
+        assert_eq!(e.busy, e.in_flight > 0);
+        got.push((e.tool, e.in_flight));
+    }
+    let want = [
+        ("render_mixdown", 1),
+        ("get_history", 2),
+        // 残っている方の名前を出す
+        ("render_mixdown", 1),
+        ("render_mixdown", 0),
+    ];
+    assert_eq!(got, want.map(|(t, n)| (t.to_owned(), n)));
+
+    // たくさんのスレッドから重なっても、最後に届くのは「作業中でない」
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let h = fx.handle.clone();
+            std::thread::spawn(move || (0..10).for_each(|_| drop(h.begin_activity("x"))))
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    let mut last = None;
+    while let Ok(e) = rx.try_recv() {
+        last = Some(e);
+    }
+    assert_eq!(last.map(|e| e.in_flight), Some(0));
+    assert_eq!(fx.handle.current_activity().in_flight, 0);
 }
 
 #[tokio::test]
@@ -4547,6 +4600,49 @@ async fn write_bassline_follows_the_chords_the_kick_and_slides() {
                 && n.glide_ms == Some(80.0)),
         "{v}"
     );
+    // 旋法・5 音音階のキー: ローマ数字が読め、歩くベースの経過音は音階の音
+    for (key, chords, roots, scale) in [
+        (
+            "D dorian",
+            "i | IV | i | IV",
+            [2, 7, 2, 7],
+            vec![2, 4, 5, 7, 9, 11, 0],
+        ),
+        (
+            "C ryukyu",
+            "I | IV | V | I",
+            [0, 5, 7, 0],
+            vec![0, 4, 5, 7, 11],
+        ),
+        (
+            "E phrygian dominant",
+            "E | F | E | F",
+            [4, 5, 4, 5],
+            vec![4, 5, 8, 9, 11, 0, 2],
+        ),
+    ] {
+        ok_json(&call(&fx, "undo", json!({})).await);
+        let v = ok_json(
+            &call(
+                &fx,
+                "write_bassline",
+                json!({ "track_id": "trk_bas003", "chords": chords, "key": key, "pattern": "walking" }),
+            )
+            .await,
+        );
+        let (project, _) = fx.handle.get_project().await.unwrap();
+        let ns = project.tracks[2].clips[0].notes().unwrap();
+        for (bar, root) in roots.iter().enumerate() {
+            let head = bar as u64 * 3840;
+            let n = ns.iter().find(|n| n.pos.0 == head).unwrap();
+            assert_eq!(n.pitch % 12, *root, "{key}: {v}");
+            if bar > 0 {
+                let before = ns.iter().rfind(|n| n.pos.0 < head).unwrap();
+                assert!(scale.contains(&(before.pitch % 12)), "{key}: {before:?}");
+                assert_ne!(before.pitch, n.pitch, "{key}");
+            }
+        }
+    }
     // 読めない型はエラー
     let r = call(
         &fx,

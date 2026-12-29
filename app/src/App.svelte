@@ -151,17 +151,16 @@
     });
   }
   // AI の作業表示:
-  //   calling = ツール実行中(明るく点滅)
-  //   session = 呼び出しの合間(考え中。次の呼び出しが来なければ一定時間で消灯)
-  // アプリからは「指示を出した瞬間」は見えないため、最初のツール呼び出し〜
-  // 最後の呼び出し + SESSION_LINGER_MS を「AI の作業時間」として近似する。
+  //   calling = ツール実行中(明るく点滅)。進行中の呼び出しがある間は、長くかかっても点けたまま
+  //   session = すべての呼び出しが終わった直後の余韻(続けて呼ばれてもちらつかないように)
+  // 開始と完了は MCP サーバーが必ず知らせる(エラーや取り消しで終わっても)。
   type AiState = "idle" | "calling" | "session";
-  const SESSION_LINGER_MS = 20_000;
+  const CALL_LINGER_MS = 2_500;
   let aiState = $state<AiState>("idle");
   let aiTool = $state("");
 
-  // チャット実行中はターン境界が正確に分かるので、MCP ベースの近似より優先して
-  // インジケータを点灯し続ける(ターミナル等の外部 MCP クライアントは近似のまま)
+  // アプリ内のチャットは指示の始まりと終わりが分かるので、呼び出しの合間(考え中)も点け続ける。
+  // ターミナル等の外部 MCP クライアントは考え中が見えないので、ツールの呼び出しだけで点ける
   const indicator = $derived<AiState>(
     aiState === "calling"
       ? "calling"
@@ -503,11 +502,11 @@
       .onAiActivity((a) => {
         aiTool = a.tool;
         if (idleTimer) clearTimeout(idleTimer);
-        if (a.busy) {
+        if (a.in_flight > 0) {
           aiState = "calling";
         } else {
           aiState = "session";
-          idleTimer = setTimeout(() => (aiState = "idle"), SESSION_LINGER_MS);
+          idleTimer = setTimeout(() => (aiState = "idle"), CALL_LINGER_MS);
         }
       })
       .catch((e) => {

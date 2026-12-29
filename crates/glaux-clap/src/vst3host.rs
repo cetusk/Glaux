@@ -5,6 +5,8 @@
 //! - パラメータは正規化値(0〜1)をそのまま「プラグインの単位」として扱う
 //! - 値を書き換えない変調は規格に無いので、つまみの基準値とずれを自分で持ち、合わせた値を処理側へ送る([`ParamTable`])。
 //!   オートメーションで動いた基準値は、プラグインのスレッドから画面の側(setParamNormalized)へも伝える
+//! - プラグインが処理の中で自分から動かした値(`outputParameterChanges`)も基準値にし、同じ道で画面の側へ伝える
+//! - 音ごとの変調は、つまみに結び付いたノートエクスプレッションがあるプラグインにだけ送る([`NoteMod`])
 //! - 画面での操作(performEdit)はホストが処理側へ渡す決まりなので、ロックの無い輪状の列でオーディオスレッドへ送る
 //! - オーディオスレッドでは確保しない(イベント列・パラメータの列・バッファは起動時に確保して使い回す)
 //! - 入力も出力も無音が続き、送るノート・パラメータも無いあいだは処理を休む([`Idle`])。CLAP の `Sleep` に当たる
@@ -328,7 +330,13 @@ struct Shared {
     /// プラグインが自分で値を変えたので、基準値を読み直す
     reread: AtomicBool,
     dirty: AtomicBool,
+    /// プラグインが処理の中で自分のつまみを動かした(落ち着いてから `dirty` にする)
+    output_moved: AtomicBool,
     restart: AtomicBool,
+    /// プラグインが申告した処理の遅れ(サンプル)。プラグインのスレッドが読んで置き、処理窓口が毎ブロック見る
+    latency: AtomicU32,
+    /// 遅れが変わったと知らせてきたので読み直す
+    latency_stale: AtomicBool,
     /// プラグインが頼んだ画面の大きさ(幅 << 32 | 高さ。0 = なし)
     requested_size: AtomicU64,
     /// 画面を開いている(画面の鍵盤はホストを通らずに鳴り、処理が来ないと固まるものもあるので、休ませない)
@@ -352,7 +360,10 @@ impl Shared {
             syncing: AtomicBool::new(false),
             reread: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            output_moved: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            latency: AtomicU32::new(0),
+            latency_stale: AtomicBool::new(false),
             requested_size: AtomicU64::new(0),
             gui: AtomicBool::new(false),
             holds: AtomicU32::new(0),
@@ -400,6 +411,15 @@ fn read_tail(processor: &ComPtr<IAudioProcessor>, shared: &Shared) {
     // SAFETY: 読み取りだけ
     let tail = unsafe { processor.getTailSamples() };
     shared.tail.store(tail, Ordering::Release);
+}
+
+/// 処理の遅れを尋ねて覚える(プラグインのスレッドで呼ぶ)
+fn read_latency(processor: &ComPtr<IAudioProcessor>, shared: &Shared) {
+    // 尋ねている間に届いた知らせは、次の読み直しで拾う
+    shared.latency_stale.store(false, Ordering::Release);
+    // SAFETY: 読み取りだけ
+    let latency = unsafe { processor.getLatencySamples() };
+    shared.latency.store(latency, Ordering::Release);
 }
 
 // ---- ホスト側の COM のオブジェクト ----
@@ -539,6 +559,10 @@ impl IComponentHandlerTrait for HostContext {
         let restart = (RestartFlags_::kLatencyChanged
             | RestartFlags_::kReloadComponent
             | RestartFlags_::kIoChanged) as u32;
+        if f & RestartFlags_::kLatencyChanged as u32 != 0 {
+            // 決まりでは起動し直してから尋ねるが、もう新しい値を答えるなら先に反映する
+            self.shared.latency_stale.store(true, Ordering::Release);
+        }
         if f & restart != 0 {
             self.shared.restart.store(true, Ordering::Release);
         }
@@ -913,6 +937,8 @@ const MAX_POINTS: usize = 64;
 struct ParamQueue {
     id: Cell<u32>,
     points: RefCell<Vec<(i32, f64)>>,
+    /// 点がいっぱいのとき、断らずに最後の点を新しい値に置き換える(最後の値だけが要る、プラグインからの出力用)
+    keep_last: bool,
 }
 
 impl Class for ParamQueue {
@@ -942,7 +968,16 @@ impl IParamValueQueueTrait for ParamQueue {
     unsafe fn addPoint(&self, offset: int32, value: ParamValue, index: *mut int32) -> tresult {
         let mut p = self.points.borrow_mut();
         if p.len() >= MAX_POINTS {
-            return kResultFalse;
+            return match p.last_mut().filter(|l| self.keep_last && l.0 <= offset) {
+                Some(last) => {
+                    *last = (offset, value);
+                    if !index.is_null() {
+                        *index = (MAX_POINTS - 1) as int32;
+                    }
+                    kResultOk
+                }
+                None => kResultFalse,
+            };
         }
         // 位置の順に並べる(同じ位置なら後の値で上書き)
         match p.iter().position(|(o, _)| *o >= offset) {
@@ -967,13 +1002,15 @@ impl Class for ParamChanges {
 }
 
 impl ParamChanges {
-    fn new() -> Self {
+    /// `keep_last` = プラグインからの出力用([`ParamQueue::keep_last`])
+    fn new(keep_last: bool) -> Self {
         ParamChanges {
             queues: (0..MAX_PARAM_QUEUES)
                 .map(|_| {
                     ComWrapper::new(ParamQueue {
                         id: Cell::new(0),
                         points: RefCell::new(Vec::with_capacity(MAX_POINTS)),
+                        keep_last,
                     })
                 })
                 .collect(),
@@ -1095,6 +1132,72 @@ struct Loading {
 const LOAD_BLOCKS: u64 = 3;
 const LOAD_TIME: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// プラグインが処理の中で動かしたつまみが、これだけ止まったら「状態が変わった」とする。
+/// 鳴っている間ずっと動かし続けるものがあり、動くたびに保存すると曲の履歴があふれる
+const OUTPUT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// つまみに結び付いたノートエクスプレッション。1 音ごとの変調は、これを通して送る
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NoteMod {
+    param: u32,
+    type_id: NoteExpressionTypeID,
+    /// 何もしない値と、範囲
+    default: f64,
+    min: f64,
+    max: f64,
+    /// 値がつまみの位置そのもの(違えば、つまみの位置からのずれ)
+    absolute: bool,
+    /// ずれ 1.0 あたりの値の動き(両側に振れるものは中央から半分ずつ)
+    scale: f64,
+}
+
+impl NoteMod {
+    /// `i` = プラグインが答えた情報。つまみに結び付いていない・途中で動かせない・決まった単位を持つものは使わない
+    fn from_info(i: &NoteExpressionTypeInfo) -> Option<NoteMod> {
+        use NoteExpressionTypeInfo_::NoteExpressionTypeFlags_ as F;
+        let has =
+            |f: NoteExpressionTypeInfo_::NoteExpressionTypeFlags| i.flags as u32 & f as u32 != 0;
+        // 音程(±120 半音)と音量(4 倍まで)は値の意味が決まっていて、つまみの位置とは合わない
+        let fixed = [
+            NoteExpressionTypeIDs_::kTuningTypeID as NoteExpressionTypeID,
+            NoteExpressionTypeIDs_::kVolumeTypeID as NoteExpressionTypeID,
+        ];
+        if !has(F::kAssociatedParameterIDValid) || has(F::kIsOneShot) || fixed.contains(&i.typeId) {
+            return None;
+        }
+        let d = &i.valueDesc;
+        // 範囲を書かないプラグインは 0〜1 とみなす
+        let (min, max) = if d.minimum < d.maximum {
+            (d.minimum.clamp(0.0, 1.0), d.maximum.clamp(0.0, 1.0))
+        } else {
+            (0.0, 1.0)
+        };
+        Some(NoteMod {
+            param: i.associatedParameterId,
+            type_id: i.typeId,
+            default: if d.defaultValue.is_finite() {
+                d.defaultValue
+            } else {
+                0.0
+            },
+            min,
+            max,
+            absolute: has(F::kIsAbsolute),
+            scale: if has(F::kIsBipolar) { 0.5 } else { 1.0 },
+        })
+    }
+
+    /// つまみの基準値 `base` から `amount` ずらす値
+    fn value(&self, base: f64, amount: f64) -> f64 {
+        let v = if self.absolute {
+            base + amount
+        } else {
+            self.default + amount * self.scale
+        };
+        v.clamp(self.min, self.max)
+    }
+}
+
 pub struct Vst3Plugin {
     /// 読み込んだ `.vst3`(使っている間は手放さない。試験の偽のプラグインには無い)
     _module: Option<Arc<Module>>,
@@ -1110,6 +1213,8 @@ pub struct Vst3Plugin {
     connection: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
     separate_controller: bool,
     loading: Option<Loading>,
+    /// プラグインが処理の中でつまみを最後に動かした時刻(落ち着くのを待っている間だけ)
+    output_since: Option<std::time::Instant>,
     /// イベントループのスレッドで作ったときの画面の枠(Linux::IRunLoop を出す)
     #[cfg(target_os = "linux")]
     loop_frame: Option<ComWrapper<LoopFrame>>,
@@ -1218,6 +1323,7 @@ impl Vst3Plugin {
             connection,
             separate_controller: separate,
             loading: None,
+            output_since: None,
             #[cfg(target_os = "linux")]
             loop_frame: host.loop_frame,
             active: false,
@@ -1334,7 +1440,7 @@ impl Vst3Plugin {
                 return Err(ClapError::Activate("VST3: setActive が失敗しました".into()));
             }
             self.active = true;
-            let latency = self.processor.getLatencySamples();
+            read_latency(&self.processor, &self.shared);
             read_tail(&self.processor, &self.shared);
             // MIDI のコントローラー(ペダル・ベンドなど)が割り当てられたパラメータ
             let mut midi_map = [u32::MAX; 130];
@@ -1351,15 +1457,16 @@ impl Vst3Plugin {
                     }
                 }
             }
-            Ok(Vst3Processor::new(
+            let mut p = Vst3Processor::new(
                 self.processor.clone(),
                 self.shared.clone(),
                 self.renew_table(),
                 layout,
                 sample_rate,
-                latency,
                 midi_map,
-            ))
+            );
+            p.note_mods = self.note_mods();
+            Ok(p)
         }
     }
 
@@ -1379,17 +1486,46 @@ impl Vst3Plugin {
         self.active
     }
 
+    /// 1 音ごとに動かせるつまみ(ID の昇順。同じつまみに複数あれば先のもの)
+    fn note_mods(&self) -> Vec<NoteMod> {
+        let Some(c) = self
+            .controller
+            .as_ref()
+            .and_then(|c| c.cast::<INoteExpressionController>())
+        else {
+            return vec![];
+        };
+        // SAFETY: 読み取りだけ(ノートはいつも 1 つ目のバスの 1 チャンネル目へ送る)
+        let mut mods: Vec<NoteMod> = unsafe {
+            (0..c.getNoteExpressionCount(0, 0))
+                .filter_map(|i| {
+                    let mut info: NoteExpressionTypeInfo = std::mem::zeroed();
+                    (c.getNoteExpressionInfo(0, 0, i, &mut info) == kResultOk)
+                        .then(|| NoteMod::from_info(&info))
+                        .flatten()
+                })
+                .collect()
+        };
+        mods.sort_by_key(|m| m.param);
+        mods.dedup_by_key(|m| m.param);
+        mods
+    }
+
     /// つまみの基準値の表を今のつまみの並びで作り直す(変調していたものは引き継ぐ)
     fn renew_table(&mut self) -> Arc<ParamTable> {
         self.sync_controller();
+        let infos = self.infos();
         let params = self.controller.as_ref().map_or_else(Vec::new, |c| {
-            self.infos()
-                .into_iter()
+            infos
+                .iter()
                 // SAFETY: 読み取りだけ
                 .map(|p| (p.id, p.modulatable, unsafe { c.getParamNormalized(p.id) }))
                 .collect()
         });
-        let t = Arc::new(ParamTable::new(params, self.shared.table().as_deref()));
+        let mut t = ParamTable::new(params, self.shared.table().as_deref());
+        let readonly: Vec<u32> = infos.iter().filter(|p| p.readonly).map(|p| p.id).collect();
+        t.set_readonly(&readonly);
+        let t = Arc::new(t);
         if let Some(l) = &mut self.loading {
             l.since = std::time::Instant::now();
             t.set_waiting(true);
@@ -1437,6 +1573,17 @@ impl Vst3Plugin {
         }
     }
 
+    /// プラグインが処理の中で動かしたつまみが落ち着いたら、状態が変わったことにする
+    fn settle_outputs(&mut self, now: std::time::Instant) {
+        if self.shared.output_moved.swap(false, Ordering::AcqRel) {
+            self.output_since = Some(now);
+        }
+        let settled = |t: &mut std::time::Instant| now.duration_since(*t) >= OUTPUT_SETTLE;
+        if self.output_since.take_if(settled).is_some() {
+            self.shared.dirty.store(true, Ordering::Release);
+        }
+    }
+
     pub fn param_infos(&mut self) -> Vec<ParamInfo> {
         self.infos()
     }
@@ -1445,6 +1592,7 @@ impl Vst3Plugin {
         let Some(c) = &self.controller else {
             return vec![];
         };
+        let note_mods = self.note_mods();
         // SAFETY: 読み取りだけ
         unsafe {
             (0..c.getParameterCount())
@@ -1457,6 +1605,7 @@ impl Vst3Plugin {
                     let has = |f: ParameterInfo_::ParameterFlags| flags & f as u32 != 0;
                     let automatable = has(ParameterInfo_::ParameterFlags_::kCanAutomate);
                     let readonly = has(ParameterInfo_::ParameterFlags_::kIsReadOnly);
+                    let modulatable = automatable && !readonly;
                     Some(ParamInfo {
                         id: p.id,
                         name: wstr(&p.title),
@@ -1466,8 +1615,8 @@ impl Vst3Plugin {
                         default: p.defaultNormalizedValue,
                         stepped: p.stepCount > 0,
                         automatable,
-                        modulatable: automatable && !readonly,
-                        per_note: false,
+                        modulatable,
+                        per_note: modulatable && note_mods.iter().any(|m| m.param == p.id),
                         hidden: has(ParameterInfo_::ParameterFlags_::kIsHidden),
                         readonly,
                     })
@@ -1843,9 +1992,13 @@ impl Vst3Plugin {
         GuiEvent::None
     }
 
-    /// 画面の側へのつまみの値の反映、残響の長さの読み直しと、プラグインが頼んだタイマーと fd の見張り(Linux)を回す
+    /// 画面の側へのつまみの値の反映、遅れと残響の長さの読み直しと、プラグインが頼んだタイマーと fd の見張り(Linux)を回す
     pub fn poll(&mut self) {
         self.sync_controller();
+        self.settle_outputs(std::time::Instant::now());
+        if self.active && self.shared.latency_stale.load(Ordering::Acquire) {
+            read_latency(&self.processor, &self.shared);
+        }
         if self.active && self.shared.tail_stale.load(Ordering::Acquire) {
             read_tail(&self.processor, &self.shared);
         }
@@ -2045,10 +2198,13 @@ pub struct Vst3Processor {
     out_bus: Vec<AudioBusBuffers>,
     events: ComWrapper<EventList>,
     params: ComWrapper<ParamChanges>,
+    /// プラグインが自分から動かしたつまみを書いてもらう列
+    out_params: ComWrapper<ParamChanges>,
+    /// 1 音ごとに動かせるつまみ(ID の昇順)
+    note_mods: Vec<NoteMod>,
     context: ProcessContext,
     transport: Option<HostTransport>,
     sample_rate: f64,
-    latency: u32,
     steady: u64,
     processing: bool,
     failed: bool,
@@ -2069,7 +2225,6 @@ impl Vst3Processor {
         table: Arc<ParamTable>,
         layout: Layout,
         sample_rate: f64,
-        latency: u32,
         midi_map: [u32; 130],
     ) -> Self {
         let alloc = |chs: &[u32]| -> Vec<Vec<Vec<f32>>> {
@@ -2115,11 +2270,12 @@ impl Vst3Processor {
             events: ComWrapper::new(EventList {
                 events: RefCell::new(Vec::with_capacity(MAX_EVENTS)),
             }),
-            params: ComWrapper::new(ParamChanges::new()),
+            params: ComWrapper::new(ParamChanges::new(false)),
+            out_params: ComWrapper::new(ParamChanges::new(true)),
+            note_mods: Vec::new(),
             context,
             transport: None,
             sample_rate,
-            latency,
             steady: 0,
             processing: false,
             failed: false,
@@ -2151,13 +2307,13 @@ impl Vst3Processor {
         }
     }
 
-    fn expression(&self, offset: i32, type_id: NoteExpressionTypeIDs, note_id: u32, value: f64) {
+    fn expression(&self, offset: i32, type_id: NoteExpressionTypeID, note_id: u32, value: f64) {
         self.push_event(Self::note_event(
             offset,
             Event_::EventTypes_::kNoteExpressionValueEvent,
             Event__type0 {
                 noteExpressionValue: NoteExpressionValueEvent {
-                    typeId: type_id as NoteExpressionTypeID,
+                    typeId: type_id,
                     noteId: note_id as i32,
                     value: value.clamp(0.0, 1.0),
                 },
@@ -2185,6 +2341,51 @@ impl Vst3Processor {
             .add(self.table.id(i), offset, self.table.value(i))
         {
             self.table.mark_audio(i);
+        }
+    }
+
+    fn note_mod(&self, id: u32) -> Option<&NoteMod> {
+        let i = self.note_mods.binary_search_by_key(&id, |m| m.param).ok()?;
+        self.note_mods.get(i)
+    }
+
+    /// 1 音ごとの変調を、つまみに結び付いたノートエクスプレッションで送る
+    fn modulate_note(&self, offset: i32, id: u32, note_id: u32, amount: f64) {
+        let (Some(m), Some(i)) = (self.note_mod(id), self.table.index(id)) else {
+            return;
+        };
+        // 基準値が分からない間は、つまみの位置そのものを送る型では送れない
+        if !amount.is_finite() || (m.absolute && self.table.is_waiting()) {
+            return;
+        }
+        self.expression(
+            offset,
+            m.type_id,
+            note_id,
+            m.value(self.table.base(i), amount),
+        );
+    }
+
+    /// プラグインが処理の中で自分から動かしたつまみを受け取る(確保しない)。
+    /// このブロックでホストが値を送ったつまみは、ホストの値を残す(送った値の跳ね返りで戻さない)
+    fn take_outputs(&self) {
+        let sent = &self.params.queues[..self.params.used.get()];
+        let mut moved = false;
+        for q in &self.out_params.queues[..self.out_params.used.get()] {
+            let id = q.id.get();
+            // 1 ブロックの中で動いた最後の値だけでよい(処理の側にはもう入っている)
+            let Some(&(_, v)) = q.points.borrow().last() else {
+                continue;
+            };
+            if sent.iter().any(|p| p.id.get() == id) {
+                continue;
+            }
+            if let Some(i) = self.table.index(id) {
+                moved |= self.table.output(i, v);
+            }
+        }
+        if moved {
+            self.shared.output_moved.store(true, Ordering::Release);
         }
     }
 
@@ -2221,6 +2422,7 @@ impl Vst3Processor {
             }
             self.events.events.borrow_mut().clear();
             self.params.clear();
+            self.out_params.clear();
             // 画面での操作
             while let Some((id, v)) = self.shared.edits.pop() {
                 self.set_param(id, 0, v, false);
@@ -2261,8 +2463,12 @@ impl Vst3Processor {
                         }
                     }
                     NoteMsg::Param { id, value, .. } => self.set_param(id, t, value, true),
-                    // 1 音ごとの変調は受けない(`can_modulate_per_note` が false なので送られてこない)
-                    NoteMsg::ParamMod { note: Some(_), .. } => {}
+                    NoteMsg::ParamMod {
+                        id,
+                        amount,
+                        note: Some((_, note_id)),
+                        ..
+                    } => self.modulate_note(t, id, note_id, amount),
                     NoteMsg::ParamMod { id, amount, .. } => {
                         if let Some(i) = self.table.index(id) {
                             self.table.set_offset(i, amount);
@@ -2294,19 +2500,19 @@ impl Vst3Processor {
                         note_id, semitones, ..
                     } => self.expression(
                         t,
-                        NoteExpressionTypeIDs_::kTuningTypeID,
+                        NoteExpressionTypeIDs_::kTuningTypeID as NoteExpressionTypeID,
                         note_id,
                         0.5 + semitones / 240.0,
                     ),
                     NoteMsg::Volume { note_id, gain, .. } => self.expression(
                         t,
-                        NoteExpressionTypeIDs_::kVolumeTypeID,
+                        NoteExpressionTypeIDs_::kVolumeTypeID as NoteExpressionTypeID,
                         note_id,
                         gain / 4.0,
                     ),
                     NoteMsg::Brightness { note_id, value, .. } => self.expression(
                         t,
-                        NoteExpressionTypeIDs_::kBrightnessTypeID,
+                        NoteExpressionTypeIDs_::kBrightnessTypeID as NoteExpressionTypeID,
                         note_id,
                         value,
                     ),
@@ -2360,7 +2566,10 @@ impl Vst3Processor {
                     .params
                     .as_com_ref::<IParameterChanges>()
                     .map_or(std::ptr::null_mut(), |r| r.as_ptr()),
-                outputParameterChanges: std::ptr::null_mut(),
+                outputParameterChanges: self
+                    .out_params
+                    .as_com_ref::<IParameterChanges>()
+                    .map_or(std::ptr::null_mut(), |r| r.as_ptr()),
                 inputEvents: if self.layout.events {
                     self.events
                         .as_com_ref::<IEventList>()
@@ -2372,6 +2581,7 @@ impl Vst3Processor {
                 processContext: &mut self.context,
             };
             let _ = self.processor.process(&mut data);
+            self.take_outputs();
             self.table.count_block();
         }
         // パラメータで残響の長さが変わりうるので、プラグインが受け取ったあとに読み直してもらう
@@ -2473,7 +2683,7 @@ impl Vst3Processor {
         } else {
             secs(IDLE_ENDLESS_SECS)
         };
-        if self.idle.quiet >= wait + u64::from(self.latency) {
+        if self.idle.quiet >= wait + u64::from(self.latency()) {
             self.idle.asleep = true;
             self.idle.since_beat = 0;
         }
@@ -2539,8 +2749,9 @@ impl Vst3Processor {
         Some((&mut first[..], rest.first_mut().map(|v| &mut v[..])))
     }
 
+    /// プラグインが申告した処理の遅れ(サンプル)。鳴らしている間に変わることがある
     pub fn latency(&self) -> u32 {
-        self.latency
+        self.shared.latency.load(Ordering::Acquire)
     }
 
     /// 規格に変調は無いが、ホストが基準値とずれを分けて持つので、自動化できるつまみなら受けられる
@@ -2548,13 +2759,13 @@ impl Vst3Processor {
         self.table.can_modulate(id)
     }
 
-    /// 1 音ごとには送り分けられない
-    pub fn can_modulate_per_note(&self, _id: u32) -> bool {
-        false
+    /// 1 音ごとに送り分けられるか(つまみに結び付いたノートエクスプレッションがあるものだけ)
+    pub fn can_modulate_per_note(&self, id: u32) -> bool {
+        self.note_mod(id).is_some()
     }
 
     pub fn set_latency_for_test(&mut self, samples: u32) {
-        self.latency = samples;
+        self.shared.latency.store(samples, Ordering::Release);
     }
 
     pub fn frames_processed(&self) -> u64 {
@@ -2768,7 +2979,6 @@ mod tests {
                 table,
                 layout,
                 SR,
-                0,
                 [u32::MAX; 130],
             );
             Rig {
@@ -3010,7 +3220,7 @@ mod tests {
 
     #[test]
     fn param_changes_sort_points_and_reuse_queues() {
-        let pc = ParamChanges::new();
+        let pc = ParamChanges::new(false);
         pc.add(7, 100, 0.5);
         pc.add(7, 10, 0.2);
         pc.add(9, 0, 2.0);

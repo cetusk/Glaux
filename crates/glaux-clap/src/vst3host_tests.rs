@@ -81,6 +81,9 @@ impl Values {
     }
 }
 
+/// プラグインが 1 ブロックで動かすつまみ(ID, 点の並び)
+type Moves = (u32, Vec<(i32, f64)>);
+
 /// 音声の部分
 struct Sound {
     values: Arc<Values>,
@@ -91,6 +94,13 @@ struct Sound {
     /// 最後に届いた押し込み(鍵盤, 強さの bits, ノートの ID)と、届いた数
     pressure: [AtomicU32; 3],
     pressures: AtomicUsize,
+    /// 次の処理で自分から出すつまみの値(ID, 点の並び)
+    emit: RefCell<Vec<Moves>>,
+    /// 答える処理の遅れ
+    latency: AtomicU32,
+    /// 最後に届いた音ごとの表現(型, 値の bits, ノートの ID)と、届いた数
+    expression: [AtomicU64; 3],
+    expressions: AtomicUsize,
 }
 
 impl Class for Sound {
@@ -170,7 +180,7 @@ impl IAudioProcessorTrait for Sound {
         kResultOk
     }
     unsafe fn getLatencySamples(&self) -> uint32 {
-        0
+        self.latency.load(R)
     }
     unsafe fn setupProcessing(&self, _: *mut ProcessSetup) -> tresult {
         kResultOk
@@ -207,6 +217,26 @@ impl IAudioProcessorTrait for Sound {
                     self.pressure[2].store(p.noteId as u32, R);
                     self.pressures.fetch_add(1, R);
                 }
+                if e.r#type == Event_::EventTypes_::kNoteExpressionValueEvent as u16 {
+                    let x = e.__field0.noteExpressionValue;
+                    let (kind, value) = (x.typeId, x.value);
+                    self.expression[0].store(u64::from(kind), R);
+                    self.expression[1].store(value.to_bits(), R);
+                    self.expression[2].store(x.noteId as u64, R);
+                    self.expressions.fetch_add(1, R);
+                }
+            }
+        }
+        if let Some(out) = ComRef::from_raw(d.outputParameterChanges) {
+            for (id, points) in self.emit.borrow().iter() {
+                let mut at = 0;
+                let Some(q) = ComRef::from_raw(out.addParameterData(id, &mut at)) else {
+                    continue;
+                };
+                for (o, v) in points {
+                    q.addPoint(*o, *v, &mut at);
+                    self.values.set(*id, *v);
+                }
             }
         }
         kResultOk
@@ -223,6 +253,8 @@ struct Editor {
     echo: AtomicBool,
     sets: AtomicUsize,
     state: RefCell<Vec<u8>>,
+    /// 受けられる音ごとの表現
+    expressions: RefCell<Vec<NoteExpressionTypeInfo>>,
 }
 
 impl Editor {
@@ -246,7 +278,43 @@ impl Editor {
 }
 
 impl Class for Editor {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, INoteExpressionController);
+}
+
+impl INoteExpressionControllerTrait for Editor {
+    unsafe fn getNoteExpressionCount(&self, _: int32, _: int16) -> int32 {
+        self.expressions.borrow().len() as int32
+    }
+    unsafe fn getNoteExpressionInfo(
+        &self,
+        _: int32,
+        _: int16,
+        i: int32,
+        info: *mut NoteExpressionTypeInfo,
+    ) -> tresult {
+        *info = self.expressions.borrow()[i as usize];
+        kResultOk
+    }
+    unsafe fn getNoteExpressionStringByValue(
+        &self,
+        _: int32,
+        _: int16,
+        _: NoteExpressionTypeID,
+        _: NoteExpressionValue,
+        _: *mut String128,
+    ) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getNoteExpressionValueByString(
+        &self,
+        _: int32,
+        _: int16,
+        _: NoteExpressionTypeID,
+        _: *const TChar,
+        _: *mut NoteExpressionValue,
+    ) -> tresult {
+        kResultFalse
+    }
 }
 
 impl IPluginBaseTrait for Editor {
@@ -368,6 +436,10 @@ impl Rig {
             has_queued: AtomicBool::new(false),
             pressure: Default::default(),
             pressures: AtomicUsize::new(0),
+            emit: Default::default(),
+            latency: AtomicU32::new(0),
+            expression: Default::default(),
+            expressions: AtomicUsize::new(0),
         });
         let editor = ComWrapper::new(Editor {
             values: editor_values,
@@ -376,6 +448,7 @@ impl Rig {
             echo: AtomicBool::new(false),
             sets: AtomicUsize::new(0),
             state: RefCell::new(b"ui".to_vec()),
+            expressions: Default::default(),
         });
         let plugin = Vst3Plugin::assemble(
             None,
@@ -426,6 +499,16 @@ impl Rig {
     /// 画面の側の今の値
     fn shown(&self, id: u32) -> f64 {
         self.editor.values.get(id)
+    }
+
+    /// 最後に届いた音ごとの表現(型, 値, ノートの ID)
+    fn expression(&self) -> (u32, f64, u32) {
+        let x = &self.sound.expression;
+        (
+            x[0].load(R) as u32,
+            f64::from_bits(x[1].load(R)),
+            x[2].load(R) as u32,
+        )
     }
 
     /// ホストが答える値
@@ -712,7 +795,6 @@ fn changes_beyond_one_block_arrive_in_the_next() {
         table,
         layout,
         48_000.0,
-        0,
         [u32::MAX; 130],
     );
     let notes: Vec<NoteMsg> = (0..100).map(|i| param(i, 0.5)).collect();
@@ -735,23 +817,35 @@ fn processing_never_touches_the_heap() {
         velocity: 0.8,
         note_id: Some(1),
     };
+    // プラグインの側からも、つまみとメーターを動かし続ける(点は 1 ブロックに入りきらない数)
+    let wave = |a: f64| (0..100).map(|k| (k, a + k as f64 * 1e-3)).collect();
+    *r.sound.emit.borrow_mut() = vec![(20, wave(0.1)), (30, wave(0.7)), (99, wave(0.0))];
+    p.note_mods = vec![NoteMod::from_info(&note_expression(10, 5, 0, 0.0)).unwrap()];
     let n = heap_uses(|| {
         for k in 0..200 {
             let x = (k % 10) as f64 / 10.0;
-            r.plugin.shared.edits.push(20, x);
-            r.plugin.shared.table().unwrap().mark_audio(1);
+            // ホストが 20 番を送るブロックと、プラグインの側だけが動かすブロックを交互に
+            if k % 2 == 0 {
+                r.plugin.shared.edits.push(20, x);
+                r.plugin.shared.table().unwrap().mark_audio(1);
+            }
             p.process(
                 128,
                 &[
                     on,
                     param(10, x),
                     modulate(10, 0.5 - x),
-                    modulate(20, x),
                     NoteMsg::Pressure {
                         time: 9,
                         key: 60,
                         note_id: 1,
                         value: x,
+                    },
+                    NoteMsg::ParamMod {
+                        time: 9,
+                        id: 10,
+                        amount: x,
+                        note: Some((60, 1)),
                     },
                     NoteMsg::Midi {
                         time: 10,
@@ -764,4 +858,223 @@ fn processing_never_touches_the_heap() {
     });
     assert_eq!(n, 0);
     assert_eq!(r.sound.pressures.load(R), 200);
+    assert_eq!(r.sound.expressions.load(R), 200);
+    assert!(r.plugin.shared.output_moved.load(R), "メーターだけではない");
+}
+
+/// つまみ `param` に結び付いた音ごとの表現
+fn note_expression(
+    param: u32,
+    type_id: NoteExpressionTypeID,
+    flags: u32,
+    default: f64,
+) -> NoteExpressionTypeInfo {
+    use NoteExpressionTypeInfo_::NoteExpressionTypeFlags_ as F;
+    // SAFETY: C の構造体で、0 埋めが有効な初期値
+    let mut i: NoteExpressionTypeInfo = unsafe { std::mem::zeroed() };
+    i.typeId = type_id;
+    i.flags = (flags | F::kAssociatedParameterIDValid as u32) as int32;
+    i.associatedParameterId = param;
+    i.valueDesc.defaultValue = default;
+    i.valueDesc.maximum = 1.0;
+    i
+}
+
+/// プラグインが処理の中で自分から動かしたつまみ: 基準値と画面に反映し、落ち着いたら保存する。逆流はしない
+#[test]
+fn parameters_moved_inside_process_reach_the_base_and_the_editor() {
+    for separate in [true, false] {
+        let mut r = Rig::active(separate);
+        r.editor.echo.store(true, R);
+        r.plugin.take_dirty();
+        *r.sound.emit.borrow_mut() = vec![(10, vec![(0, 0.6), (64, 0.8)]), (99, vec![(0, 0.1)])];
+        r.send(&[]);
+        assert_eq!(r.value(10), 0.8, "ブロックの最後の値");
+        assert_eq!(r.shown(10), 0.8);
+        assert!(r.plugin.shared.edits.pop().is_none(), "逆流しない");
+        // 同じ値を出し続けても、画面へは伝え直さない
+        let sets = r.editor.sets.load(R);
+        for _ in 0..5 {
+            r.send(&[]);
+            r.plugin.poll();
+        }
+        assert_eq!(r.editor.sets.load(R), sets);
+        // 動いている間は保存を頼まず、落ち着いてから 1 回だけ
+        assert!(!r.plugin.take_dirty());
+        let later = std::time::Instant::now() + OUTPUT_SETTLE;
+        r.plugin.settle_outputs(later);
+        assert!(r.plugin.take_dirty());
+        r.plugin.settle_outputs(later + OUTPUT_SETTLE);
+        assert!(!r.plugin.take_dirty());
+        // ホストが同じブロックで送ったつまみは、ホストの値を残す
+        r.send(&[param(10, 0.3)]);
+        assert_eq!(r.value(10), 0.3);
+        // 保存した状態から戻しても同じ値
+        r.sound.emit.borrow_mut().clear();
+        r.send(&[param(10, 0.3)]);
+        let state = r.plugin.save_state().unwrap();
+        let mut n = Rig::new(separate);
+        n.plugin.load_state(&state).unwrap();
+        assert_eq!(n.value(10), 0.3);
+    }
+}
+
+#[test]
+fn modulation_and_meters_are_told_apart_from_outputs() {
+    let mut r = Rig::active(true);
+    r.send(&[modulate(10, 0.2)]);
+    r.plugin.take_dirty();
+    // 揺らした値の跳ね返りは基準値にしない
+    *r.sound.emit.borrow_mut() = vec![(10, vec![(0, 0.7)])];
+    r.send(&[]);
+    assert_eq!(r.value(10), 0.5);
+    // 揺れの幅を超えて動かしたら新しい基準値になり、変調はそこから続く
+    *r.sound.emit.borrow_mut() = vec![(10, vec![(0, 0.1)])];
+    r.send(&[]);
+    r.sound.emit.borrow_mut().clear();
+    r.send(&[]);
+    assert_eq!((r.value(10), r.heard(10)), (0.1, 0.3));
+    let later = |r: &mut Rig| {
+        let now = std::time::Instant::now();
+        r.plugin.settle_outputs(now);
+        r.plugin.settle_outputs(now + OUTPUT_SETTLE);
+        r.plugin.take_dirty()
+    };
+    assert!(later(&mut r));
+    // 読み取り専用(メーター)は画面へ伝えるだけで、曲の変更にしない
+    *r.sound.emit.borrow_mut() = vec![(30, vec![(0, 0.9)])];
+    r.send(&[]);
+    r.plugin.poll();
+    assert_eq!(r.shown(30), 0.9);
+    assert!(!later(&mut r));
+    // 状態の読み込みを待っている間は受け取らない
+    let state = r.plugin.save_state().unwrap();
+    *r.sound.emit.borrow_mut() = vec![(20, vec![(0, 0.95)])];
+    r.plugin.load_state(&state).unwrap();
+    r.send(&[]);
+    r.sound.emit.borrow_mut().clear();
+    r.settle();
+    assert!(!later(&mut r));
+}
+
+/// 音ごとの表現の値は VST3 の決まりの範囲(音程 ±120 半音・音量は 4 倍まで・明るさ 0〜1)に直して送る
+#[test]
+fn note_expressions_use_the_ranges_of_the_standard() {
+    use NoteExpressionTypeIDs_ as T;
+    let mut r = Rig::active(true);
+    let (time, note_id) = (3, 77);
+    let tuning = |semitones| NoteMsg::Tuning {
+        time,
+        key: 60,
+        note_id,
+        semitones,
+    };
+    let volume = |gain| NoteMsg::Volume {
+        time,
+        key: 60,
+        note_id,
+        gain,
+    };
+    let bright = |value| NoteMsg::Brightness {
+        time,
+        key: 60,
+        note_id,
+        value,
+    };
+    for (msg, kind, value) in [
+        (tuning(0.0), T::kTuningTypeID, 0.5),
+        (tuning(12.0), T::kTuningTypeID, 0.55),
+        (tuning(-120.0), T::kTuningTypeID, 0.0),
+        (tuning(500.0), T::kTuningTypeID, 1.0),
+        (volume(1.0), T::kVolumeTypeID, 0.25),
+        (volume(4.0), T::kVolumeTypeID, 1.0),
+        (bright(0.5), T::kBrightnessTypeID, 0.5),
+        (bright(-1.0), T::kBrightnessTypeID, 0.0),
+    ] {
+        r.send(&[msg]);
+        let (k, v, id) = r.expression();
+        assert_eq!((k, id), (kind as u32, 77), "{msg:?}");
+        assert!((v - value).abs() < 1e-12, "{msg:?}: {v}");
+    }
+}
+
+/// つまみに結び付いた音ごとの表現を持つプラグインには、音ごとの変調を送り分ける
+#[test]
+fn per_note_modulation_uses_the_associated_expression() {
+    use NoteExpressionTypeIDs_ as T;
+    use NoteExpressionTypeInfo_::NoteExpressionTypeFlags_ as F;
+    let (pan, custom, tune) = (
+        T::kPanTypeID as u32,
+        T::kCustomStart as u32 + 1,
+        T::kTuningTypeID as u32,
+    );
+    let mut r = Rig::new(true);
+    *r.editor.expressions.borrow_mut() = vec![
+        // 位置そのものを送る型(番号の順に並んでいない)・両側に振れるずれ・読み取り専用・決まった単位の音程
+        note_expression(20, custom, F::kIsAbsolute as u32, 0.0),
+        note_expression(10, pan, F::kIsBipolar as u32, 0.5),
+        note_expression(30, custom + 1, 0, 0.0),
+        note_expression(10, tune, F::kIsBipolar as u32, 0.5),
+    ];
+    r.activate();
+    let p = r.proc.as_ref().unwrap();
+    assert!(p.can_modulate_per_note(10) && p.can_modulate_per_note(20));
+    assert!(!p.can_modulate_per_note(99));
+    let infos = r.plugin.param_infos();
+    let per_note: Vec<bool> = infos.iter().map(|p| p.per_note).collect();
+    assert_eq!(
+        per_note,
+        vec![true, true, false],
+        "読み取り専用は動かせない"
+    );
+    let note = |id, amount| NoteMsg::ParamMod {
+        time: 0,
+        id,
+        amount,
+        note: Some((60, 5)),
+    };
+    let mut sent = |msgs: &[NoteMsg]| {
+        r.send(msgs);
+        let (k, v, id) = r.expression();
+        ((k, (v * 1e9).round() / 1e9, id), r.heard(10), r.heard(20))
+    };
+    // ずれ 0.4 は、両側に振れる表現では中央から 0.2。つまみそのものは動かない
+    assert_eq!(sent(&[note(10, 0.4)]), ((pan, 0.7, 5), 0.5, 0.5));
+    assert_eq!(sent(&[note(10, -3.0)]), ((pan, 0.0, 5), 0.5, 0.5));
+    // 位置そのものを送る型は、今の基準値から
+    let moved = [param(20, 0.6), note(20, 0.25)];
+    assert_eq!(sent(&moved), ((custom, 0.85, 5), 0.5, 0.6));
+    // 一度きりの表現・つまみに結び付いていない表現は使わない
+    let mut free = note_expression(10, custom, 0, 0.0);
+    free.flags = 0;
+    assert_eq!(NoteMod::from_info(&free), None);
+    let once = note_expression(10, custom, F::kIsOneShot as u32, 0.0);
+    assert_eq!(NoteMod::from_info(&once), None);
+}
+
+/// 鳴らしている間に遅れが変わったら、プラグインのスレッドで読み直して処理窓口に伝わる
+#[test]
+fn a_latency_change_while_running_reaches_the_processor() {
+    let mut r = Rig::new(true);
+    r.sound.latency.store(64, R);
+    r.activate();
+    let latency = |r: &Rig| r.proc.as_ref().unwrap().latency();
+    assert_eq!(latency(&r), 64);
+    r.sound.latency.store(512, R);
+    r.plugin.poll();
+    assert_eq!(latency(&r), 64, "知らせが来るまでは尋ねない");
+    let h = r.editor.handler.borrow().clone().unwrap();
+    // SAFETY: プラグインからの知らせの再現
+    unsafe { h.restartComponent(RestartFlags_::kLatencyChanged as int32) };
+    r.send(&[]);
+    assert_eq!(latency(&r), 64, "オーディオスレッドでは尋ねない");
+    r.plugin.poll();
+    assert_eq!(latency(&r), 512);
+    // 決まりどおり、起動し直しも頼む。起動し直した後も新しい値
+    assert!(r.plugin.take_restart_requested());
+    let p = r.proc.take().unwrap();
+    r.plugin.deactivate(p);
+    r.sound.latency.store(256, R);
+    r.activate();
+    assert_eq!(latency(&r), 256);
 }

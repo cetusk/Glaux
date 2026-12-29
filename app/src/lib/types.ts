@@ -323,8 +323,12 @@ export interface PresetInfo {
 }
 
 export interface AiActivity {
+  /** 進行中の呼び出しがあればいちばん新しいもの、無ければ最後に終わったもの */
   tool: string;
+  /** 進行中の呼び出しが 1 つ以上あるか */
   busy: boolean;
+  /** 進行中の呼び出しの数 */
+  in_flight: number;
 }
 
 export interface TransportState {

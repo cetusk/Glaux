@@ -65,6 +65,24 @@ impl InstrumentParams {
     pub fn uses_cc(&self, i: usize) -> bool {
         matches!(self, InstrumentParams::Sf2(p) if p.cc.used.get(i).copied().unwrap_or(false))
     }
+
+    /// CC1 / CC11 の今の値を当てた写し。割り当てを持たない・値が無いなら None(そのまま鳴らせばよい)。
+    /// 波形は共有したまま写すので、アロケーションしない(オーディオスレッドで呼べる)
+    pub fn with_cc(&self, value: [Option<f32>; 2]) -> Option<InstrumentParams> {
+        let InstrumentParams::Sf2(p) = self else {
+            return None;
+        };
+        let live: [Option<f32>; 2] = std::array::from_fn(|i| {
+            let v = value[i].filter(|_| p.cc.used[i]);
+            v.map(|v| v.clamp(0.0, 1.0))
+        });
+        if live == [None; 2] {
+            return None;
+        }
+        let mut p = p.clone();
+        p.cc.value = live;
+        Some(InstrumentParams::Sf2(p))
+    }
 }
 
 impl Default for InstrumentParams {

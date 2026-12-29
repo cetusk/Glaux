@@ -115,6 +115,14 @@ struct RecordSession {
     skip_secs: f64,
     /// 録音開始時にメトロノームを自動 ON にした(停止時に戻す)
     metronome_auto: bool,
+    /// メトロノームだけの録音(遅延の較正)
+    click_only: bool,
+}
+
+/// 録音した波形の頭から捨てる長さ(サンプル): 再生が始まるまでの準備時間 + カウントインと
+/// レイテンシ補正 + 曲の音が遅延補正で遅れて聞こえる分
+fn take_offset(lead: f64, skip: f64, pdc: f64, sample_rate: u32) -> u64 {
+    ((lead + (skip + pdc)).max(0.0) * sample_rate as f64) as u64
 }
 
 /// 録音停止の結果。
@@ -329,7 +337,7 @@ impl EngineHandle {
         self.pause();
         self.shared.seek.store(0, Ordering::Release);
         // 停止中はレンダラが seek を消費するまで pos が古いままなので、表示用に即反映
-        self.shared.pos.store(0, Ordering::Release);
+        self.shared.show_pos(0);
     }
 
     pub fn seek_tick(&self, tick: Tick) {
@@ -341,7 +349,7 @@ impl EngineHandle {
         // 巨大な tick(遅いテンポの曲の遠く)でも、「シークなし」の印と取り違えない
         let sample = ((seconds * self.sample_rate()) as u64).min(NO_SEEK - 1);
         self.shared.seek.store(sample, Ordering::Release);
-        self.shared.pos.store(sample, Ordering::Release);
+        self.shared.show_pos(sample);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -466,7 +474,7 @@ impl EngineHandle {
         if slot.is_some() || self.is_midi_recording() {
             return Err(EngineError::Stream("既に録音中です".into()));
         }
-        let now = self.playhead_tick();
+        let now = self.position_tick();
         let clip_start = now + count_in_ticks;
         let count_in_secs = {
             let tempo = self
@@ -503,6 +511,7 @@ impl EngineHandle {
             ready_at: std::time::Instant::now(),
             play_at: None,
             skip_secs: count_in_secs + latency_secs,
+            click_only: self.shared.click_only.load(Ordering::Acquire),
             metronome_auto,
         });
         Ok(clip_start)
@@ -539,7 +548,14 @@ impl EngineHandle {
             .play_at
             .map(|p| p.duration_since(s.ready_at).as_secs_f64())
             .unwrap_or(0.0);
-        let offset_samples = ((lead + s.skip_secs).max(0.0) * result.sample_rate as f64) as u64;
+        // 曲の音は遅延補正の分だけ遅れて聞こえ、演奏もそれに合わせて遅れる。
+        // 較正中のクリックは補正を通らないので入れない(入れると較正の値に混ざる)
+        let pdc_secs = if s.click_only {
+            0.0
+        } else {
+            self.output_latency_secs()
+        };
+        let offset_samples = take_offset(lead, s.skip_secs, pdc_secs, result.sample_rate);
         Ok(RecordOutcome {
             result,
             clip_start: s.clip_start,
@@ -687,7 +703,7 @@ impl EngineHandle {
                 "MIDI 入力が接続されていません(設定で選んでください)".into(),
             ));
         }
-        let clip_start = self.playhead_tick() + count_in_ticks;
+        let clip_start = self.position_tick() + count_in_ticks;
         let metronome_auto = metronome_on && !self.shared.metronome.load(Ordering::Acquire);
         if metronome_on {
             self.shared.metronome.store(true, Ordering::Release);
@@ -1076,11 +1092,25 @@ impl EngineHandle {
         self.shared.metronome.load(Ordering::Acquire)
     }
 
-    /// 再生ヘッド位置(tick)。
+    /// 画面に出す再生ヘッドの位置(tick)。再生中は、遅延補正で遅れて出てくる音の位置に合わせる
+    /// (遅延補正が無ければ [`Self::position_tick`] と同じ)。
     pub fn playhead_tick(&self) -> Tick {
         self.reclaim_graveyard();
-        let pos = self.shared.pos.load(Ordering::Acquire);
-        let seconds = pos as f64 / self.sample_rate();
+        self.sample_to_tick(self.shared.shown_pos())
+    }
+
+    /// これから描く音の位置(tick)。録音を置く位置・後で戻る位置など、曲の処理の基準に使う。
+    pub fn position_tick(&self) -> Tick {
+        self.sample_to_tick(self.shared.pos.load(Ordering::Acquire))
+    }
+
+    /// 出口までの遅延補正の合計(秒)。
+    pub fn output_latency_secs(&self) -> f64 {
+        self.shared.out_latency.load(Ordering::Acquire) as f64 / self.sample_rate()
+    }
+
+    fn sample_to_tick(&self, sample: u64) -> Tick {
+        let seconds = sample as f64 / self.sample_rate();
         self.tempo
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1502,6 +1532,34 @@ mod handle_tests {
         h.take_stats();
         assert_eq!(weak.strong_count(), 0);
         assert!(h.ab_graveyard.lock().unwrap().is_empty());
+    }
+
+    /// 遅延補正の分だけ、画面の位置は手前に・録音の頭は多めに捨てる。補正が無ければこれまでと同じ
+    #[test]
+    fn playhead_and_recording_account_for_the_output_latency() {
+        let h = handle();
+        h.set_project(&song(120.0), Path::new("."));
+        h.seek_tick(Tick(1920));
+        assert_eq!(
+            (h.playhead_tick(), h.position_tick()),
+            (Tick(1920), Tick(1920))
+        );
+        assert_eq!(h.output_latency_secs(), 0.0);
+        assert_eq!(
+            take_offset(0.02, 2.05, 0.0, 44_100),
+            (2.07 * 44_100.0) as u64
+        );
+        // 出口まで 1200 サンプル(25ms)遅れる曲を鳴らしている
+        h.shared.out_latency.store(1_200, Ordering::Release);
+        h.shared.heard_pos.store(48_000 - 1_200, Ordering::Release);
+        h.play();
+        assert_eq!(h.position_tick(), Tick(1920));
+        assert_eq!(h.playhead_tick(), Tick(1920 - 48));
+        assert_eq!(h.output_latency_secs(), 0.025);
+        let extra = take_offset(0.02, 2.05, 0.025, 48_000) - take_offset(0.02, 2.05, 0.0, 48_000);
+        assert!((1_199..=1_201).contains(&extra), "{extra}");
+        h.stop();
+        assert_eq!((h.playhead_tick(), h.position_tick()), (Tick(0), Tick(0)));
     }
 
     #[test]

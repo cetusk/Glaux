@@ -1018,7 +1018,8 @@ pub struct WriteBasslineParams {
     /// 進行を何回繰り返すか(既定 1)。
     #[serde(default)]
     pub repeat: Option<u32>,
-    /// ローマ数字を読むキー。音階に沿う経過音(approach: "scale")にも使う。
+    /// ローマ数字を読むキー。音階に沿う経過音(approach: "scale")にも使う。"D dorian"・"C ryukyu" のような
+    /// 旋法・5 音音階も可(ローマ数字は、短 3 度のある音階なら短調、ほかは長調の度数で読む)。
     #[serde(default)]
     pub key: Option<String>,
     /// 型: root(伸ばし)/ root8(根音の 8 分。既定)/ offbeat(裏拍)/ octave(ディスコ)/ tresillo(3-3-2)/
@@ -1029,7 +1030,8 @@ pub struct WriteBasslineParams {
     /// 音域(既定 "E1-E3"。808 は "C1-C3" くらいまで下げてよい)。
     #[serde(default)]
     pub range: Option<String>,
-    /// 次の和音へ近づく経過音: none(既定)/ chromatic(半音)/ scale(音階。key が要る)。walking は既定で chromatic。
+    /// 次の和音へ近づく経過音: none(既定)/ chromatic(半音)/ scale(音階。key が要る)。walking は既定で chromatic
+    /// (key が長調・短調以外なら scale)。
     #[serde(default)]
     pub approach: Option<String>,
     /// キックのクリップ ID。渡すとキックと同じ位置で根音を鳴らす(pattern より優先)。
@@ -9205,6 +9207,19 @@ impl GlauxServer {
             return Err("MIDI トラックを指定してください".to_owned());
         }
         let (pattern, slide) = bassline::parse_pattern(p.pattern.as_deref().unwrap_or("root8"))?;
+        // キーの音階。長調・短調以外のときは、和音の記号を読むキーを近い方の長調・短調にする
+        let key = p.key.as_deref().map(parse_scale).transpose()?;
+        let modal = key.is_some_and(|(_, mode)| !matches!(mode, "major" | "minor"));
+        let chord_key = p.key.as_deref().map(|s| {
+            let Some((_, mode)) = key.filter(|_| modal) else {
+                return s.to_owned();
+            };
+            let steps = glaux_core::harmony::scale_pitch_classes(0, mode);
+            let minor = steps.contains(&3) && !steps.contains(&4);
+            let s = s.trim();
+            let tonic = chord::parse_pitch_class(s).map_or(s, |(_, used)| &s[..used]);
+            format!("{tonic} {}", if minor { "minor" } else { "major" })
+        });
         let Layout {
             chords,
             spans,
@@ -9216,7 +9231,7 @@ impl GlauxServer {
         } = progression_layout(
             &project,
             &p.chords,
-            p.key.as_deref(),
+            chord_key.as_deref(),
             p.repeat,
             p.bar,
             pattern == bassline::Pattern::Sustain,
@@ -9231,7 +9246,12 @@ impl GlauxServer {
             .map_or_else(|| parse_range(Some("E1-E3")), Ok)?,
             _ => parse_range(Some(p.range.as_deref().unwrap_or("E1-E3")))?,
         };
-        let approach = match p.approach.as_deref().unwrap_or("none") {
+        let default_approach = if modal && pattern == bassline::Pattern::Walking {
+            "scale"
+        } else {
+            "none"
+        };
+        let approach = match p.approach.as_deref().unwrap_or(default_approach) {
             "none" => bassline::Approach::None,
             "chromatic" => bassline::Approach::Chromatic,
             "scale" => bassline::Approach::Scale,
@@ -9241,12 +9261,7 @@ impl GlauxServer {
                 ))
             }
         };
-        let scale = p.key.as_deref().and_then(chord::Key::parse).map(|k| {
-            glaux_core::harmony::scale_pitch_classes(
-                k.tonic,
-                if k.minor { "minor" } else { "major" },
-            )
-        });
+        let scale = key.map(|(tonic, mode)| glaux_core::harmony::scale_pitch_classes(tonic, mode));
         if approach == bassline::Approach::Scale && scale.is_none() {
             return Err("approach: \"scale\" には key が要ります".to_owned());
         }
