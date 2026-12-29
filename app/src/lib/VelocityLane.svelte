@@ -4,7 +4,7 @@
   // 縦棒を上下にドラッグで強さを変え、選択中のノートを掴むと選択中すべてを同じ量だけ増減する
   import * as api from "./api";
   import type { Bar } from "./barMap";
-  import { accentRgb, MAX_CANVAS_PX } from "./pianoRollOps";
+  import { MAX_CANVAS_PX } from "./pianoRollOps";
   import { settings } from "./settings.svelte";
   import type { MidiClip, Note } from "./types";
   import { color } from "./palette";
@@ -85,7 +85,7 @@
       const v = shownVel(n);
       const bh = (v / 127) * (VEL_H - VEL_PAD * 2);
       const isSel = selected.has(n.id);
-      g.fillStyle = isSel ? `rgba(${accentRgb()}, 0.95)` : color("--note", 0.9);
+      g.fillStyle = isSel ? color("--accent", 0.95) : color("--note", 0.9);
       g.fillRect(x, VEL_H - VEL_PAD - bh, w, bh);
       // 頭に丸(掴む場所の目印)
       g.beginPath();

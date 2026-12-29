@@ -4,6 +4,7 @@
   import { selectionStore } from "./selection.svelte";
   import { transportStore } from "./transport.svelte";
   import { claimAb, endAbLoop, ensureAbPlaying, releaseAb, restartAb, startAbLoop } from "./abLoop";
+  import { VirtualRows } from "./virtualRows.svelte";
   import type { Author, EntrySummary } from "./types";
   import { isEn, plural, tr } from "./i18n.svelte";
 
@@ -11,16 +12,48 @@
     entries,
     total,
     redoable = [],
-  }: { entries: EntrySummary[]; total: number; redoable?: EntrySummary[] } = $props();
+    onLoadMore,
+  }: {
+    entries: EntrySummary[];
+    total: number;
+    redoable?: EntrySummary[];
+    /// 履歴をさらに前まで読み込む
+    onLoadMore?: () => Promise<void>;
+  } = $props();
 
-  /// やり直せる(取り消した)編集。上から「一番先にやり直すもの」が最後になるように並べる
-  const redoShown = $derived([...redoable].reverse());
+  type Row = { key: string; kind: "undone" | "entry"; e: EntrySummary } | { key: string; kind: "more" };
 
-  // 新しい順に表示。件数が増えると全件再描画が重くなり(つまみ操作で履歴は
-  // どんどん増える)、再生中の音切れの一因になるため、取得も表示も直近だけに絞る
-  // (api.getHistory の HISTORY_LIMIT 件)
-  const reversed = $derived([...entries].reverse());
+  /// 取得しているのは直近だけ(api.HISTORY_LIMIT 件。つまみ操作で履歴はどんどん増え、毎回全部を取り直すと重い)。
+  /// 残りは一覧の終わりのボタンで読み込む
   const hidden = $derived(Math.max(0, total - entries.length));
+
+  // 上から: やり直せる(取り消した)編集 =「一番先にやり直すもの」が最後、今までの編集 = 新しい順、残りの件数
+  const rows = $derived.by((): Row[] => {
+    const out: Row[] = [];
+    for (let i = redoable.length - 1; i >= 0; i--) out.push({ key: redoable[i].id, kind: "undone", e: redoable[i] });
+    for (let i = entries.length - 1; i >= 0; i--) out.push({ key: entries[i].id, kind: "entry", e: entries[i] });
+    if (hidden > 0) out.push({ key: "more", kind: "more" });
+    return out;
+  });
+
+  // 数千件でも軽いように、見えている行とその前後だけを描く(行の間 6px、見積もりの高さ 74px = 名前が 1 行の編集)
+  const ROW_GAP = 6;
+  const virtual = new VirtualRows(() => rows.map((r) => r.key), ROW_GAP, 74);
+  const start = $derived(virtual.range.start);
+  const shown = $derived(rows.slice(start, virtual.range.end));
+
+  let loadingMore = $state(false);
+  async function loadMore() {
+    if (loadingMore || !onLoadMore) return;
+    loadingMore = true;
+    try {
+      await onLoadMore();
+    } finally {
+      loadingMore = false;
+    }
+  }
+
+  const byId = $derived(new Map(entries.map((e) => [e.id, e])));
 
   /// 既に取り消し済みのエントリ ID(↩ ボタンを出さない)
   const revertedIds = $derived(
@@ -188,63 +221,73 @@
   {#if notice}
     <div class="notice">{notice}</div>
   {/if}
-  <ul>
-    {#each redoShown as e (e.id)}
-      <li class="entry undone" title={tr(`取り消し済み(やり直しで戻せます)\n${e.id}`, `Undone (can be redone)\n${e.id}`)}>
-        <div class="head">
-          <span class="badge {e.author.kind}">{authorLabel(e.author)}</span>
-          <span class="head-right"><span class="time">{tr("取り消し済み", "Undone")}</span></span>
-        </div>
-        <div class="label">{e.label}</div>
-      </li>
-    {/each}
-    {#each reversed as e (e.id)}
-      <li class="entry {e.author.kind}" title={e.id}>
-        <div class="head">
-          <span class="badge {e.author.kind}">{authorLabel(e.author)}</span>
-          <span class="head-right">
-            <span class="time">{timeText(e.timestamp)}</span>
-            <button
-              class="btn sm icon ghost"
-              title={tr(
-                "この編集の前と今を、音量をそろえて聴き比べる(ループ・選んだ範囲、無ければ今の位置から 8 小節)",
-                "Compare before this edit and now at matched levels (loop or selected range, else 8 bars from the current position)",
-              )}
-              aria-label={tr("この編集の前と今を聴き比べる", "Compare before this edit and now")}
-              disabled={abBusy != null}
-              onclick={() => startAb(e)}
-              ><Icon name={abBusy === e.id ? "loader-circle" : "headphones"} /></button
-            >
-            {#if !revertedIds.has(e.id)}
+  <ul use:virtual.attach style="padding-top:{virtual.range.before}px;padding-bottom:{virtual.range.after}px">
+    {#each shown as row, i (row.key)}
+      {#if row.kind === "undone"}
+        {@const e = row.e}
+        <li class="entry undone" title={tr(`取り消し済み(やり直しで戻せます)\n${e.id}`, `Undone (can be redone)\n${e.id}`)} data-key={row.key} aria-setsize={rows.length} aria-posinset={start + i + 1} use:virtual.measure>
+          <div class="head">
+            <span class="badge {e.author.kind}">{authorLabel(e.author)}</span>
+            <span class="head-right"><span class="time">{tr("取り消し済み", "Undone")}</span></span>
+          </div>
+          <div class="label">{e.label}</div>
+        </li>
+      {:else if row.kind === "entry"}
+        {@const e = row.e}
+        <li class="entry {e.author.kind}" title={e.id} data-key={row.key} aria-setsize={rows.length} aria-posinset={start + i + 1} use:virtual.measure>
+          <div class="head">
+            <span class="badge {e.author.kind}">{authorLabel(e.author)}</span>
+            <span class="head-right">
+              <span class="time">{timeText(e.timestamp)}</span>
               <button
                 class="btn sm icon ghost"
                 title={tr(
-                  "この編集だけ打ち消す(後の編集は残す。打ち消し自体も履歴に載り、Ctrl+Z で戻せます)",
-                  "Revert only this edit (later edits are kept; the revert is recorded in history and can be undone with Ctrl+Z)",
+                  "この編集の前と今を、音量をそろえて聴き比べる(ループ・選んだ範囲、無ければ今の位置から 8 小節)",
+                  "Compare before this edit and now at matched levels (loop or selected range, else 8 bars from the current position)",
                 )}
-                aria-label={tr("この編集だけ打ち消す", "Revert only this edit")}
-                onclick={() => revert(e)}><Icon name="eraser" /></button
+                aria-label={tr("この編集の前と今を聴き比べる", "Compare before this edit and now")}
+                disabled={abBusy != null}
+                onclick={() => startAb(e)}
+                ><Icon name={abBusy === e.id ? "loader-circle" : "headphones"} /></button
+              >
+              {#if !revertedIds.has(e.id)}
+                <button
+                  class="btn sm icon ghost"
+                  title={tr(
+                    "この編集だけ打ち消す(後の編集は残す。打ち消し自体も履歴に載り、Ctrl+Z で戻せます)",
+                    "Revert only this edit (later edits are kept; the revert is recorded in history and can be undone with Ctrl+Z)",
+                  )}
+                  aria-label={tr("この編集だけ打ち消す", "Revert only this edit")}
+                  onclick={() => revert(e)}><Icon name="eraser" /></button
+                >
+              {/if}
+            </span>
+          </div>
+          <div class="label">{e.label}</div>
+          <div class="meta">
+            <span>{tr(`${e.targets.length} 対象`, `${plural(e.targets.length, "target")}`)}</span>
+            {#if e.reverts}
+              {@const target = byId.get(e.reverts)}
+              <span class="revert"
+                ><Icon name="eraser" size={11} />{target
+                  ? tr(`「${target.label}」の打ち消し`, `Revert of "${target.label}"`)
+                  : tr("以前の編集の打ち消し", "Revert of an earlier edit")}</span
               >
             {/if}
-          </span>
-        </div>
-        <div class="label">{e.label}</div>
-        <div class="meta">
-          <span>{tr(`${e.targets.length} 対象`, `${plural(e.targets.length, "target")}`)}</span>
-          {#if e.reverts}
-            {@const target = entries.find((x) => x.id === e.reverts)}
-            <span class="revert"
-              ><Icon name="eraser" size={11} />{target
-                ? tr(`「${target.label}」の打ち消し`, `Revert of "${target.label}"`)
-                : tr("以前の編集の打ち消し", "Revert of an earlier edit")}</span
-            >
-          {/if}
-        </div>
-      </li>
+          </div>
+        </li>
+      {:else}
+        <li class="more" data-key={row.key} use:virtual.measure>
+          {tr(`以前の編集が ${hidden} 件あります`, `${plural(hidden, "older edit")}`)}
+          <button
+            class="btn sm"
+            disabled={loadingMore}
+            onclick={loadMore}
+            title={tr("もっと前の編集を読み込んで表示する", "Load and show older edits")}>{tr("さらに読み込む", "Load more")}</button
+          >
+        </li>
+      {/if}
     {/each}
-    {#if hidden > 0}
-      <li class="more">{tr(`…以前の ${hidden} 件は表示を省略(履歴自体は保持されています)`, `…${hidden} older entries hidden (the history itself is kept)`)}</li>
-    {/if}
   </ul>
 </div>
 
@@ -326,6 +369,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    /* 位置は VirtualRows が保つ(ブラウザの自動の位置合わせと二重に動かさない) */
+    overflow-anchor: none;
   }
 
   .entry {
@@ -428,5 +473,8 @@
     color: var(--text-dim);
     padding: 6px 4px;
     list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 </style>

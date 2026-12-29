@@ -8,6 +8,11 @@ import { color } from "./palette";
 /// (見た目は CSS サイズのまま。極端な場合だけ少しぼやける)
 export const MAX_CANVAS_PX = 15000;
 
+/// 鍵盤の列の幅・小節の目盛りの高さ・マーカー(曲の区間)の帯の高さ。帯はマーカーがある曲だけ目盛りの上に出す
+export const KEY_W = 52;
+export const RULER_H = 22;
+export const MARK_H = 16;
+
 export type ArtEntry = { art: Articulation; key: string; label: string };
 
 /// 奏法の表の 1 行。表示名(label)は読むたびに今の言語で選ぶ(言語を切り替えたら描き直される)
@@ -176,20 +181,4 @@ export function simplifyCurve(pts: { t: number; c: number }[]): { tick: number; 
 /// AI の編集の色(CSS の --ai)
 export function aiColor(): string {
   return color("--ai");
-}
-
-/// テーマのアクセント色("r, g, b")。選択・再生ヘッド・ホバーをタイムラインと同じ色で描く
-/// (以前は琥珀色の固定値で、テーマを変えてもピアノロールだけ色が変わらなかった)
-let accentCache = { css: "", rgb: "255, 194, 71" };
-export function accentRgb(): string {
-  const css = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
-  if (css === accentCache.css) return accentCache.rgb;
-  const m = css.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
-  let rgb = accentCache.rgb;
-  if (m) {
-    const h = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
-    rgb = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)).join(", ");
-  }
-  accentCache = { css, rgb };
-  return rgb;
 }
