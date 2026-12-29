@@ -132,6 +132,7 @@ const LABELS: Record<string, ToolLabel> = {
   list_plugins: { short: "プラグイン一覧", doing: "プラグインを確認しています" },
   list_plugin_presets: { short: "プラグインのプリセット一覧", doing: "プラグインのプリセットを探しています" },
   load_plugin_preset: { short: "プラグインのプリセットを適用", doing: "プラグインのプリセットを読み込んでいます" },
+  plugin_state: { short: "プラグインの中の配線・LFO", doing: "プラグインの中の設定を扱っています" },
   refine_plugin_params: { short: "プラグインのつまみを調整", doing: "プラグインのつまみを詰めています" },
   // 素材
   import_sample: { short: "サンプルを取り込み", doing: "サンプルを取り込んでいます" },
@@ -271,6 +272,7 @@ const LABELS_EN: Record<string, ToolLabel> = {
   list_plugins: { short: "List plugins", doing: "checking plugins" },
   list_plugin_presets: { short: "List plugin presets", doing: "browsing plugin presets" },
   load_plugin_preset: { short: "Apply plugin preset", doing: "loading a plugin preset" },
+  plugin_state: { short: "Plugin routing & LFOs", doing: "working on the plugin's internals" },
   refine_plugin_params: { short: "Tweak plugin params", doing: "fine-tuning plugin parameters" },
   // 素材
   import_sample: { short: "Import sample", doing: "importing a sample" },

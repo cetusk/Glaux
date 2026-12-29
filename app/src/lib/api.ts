@@ -761,6 +761,25 @@ export function clapCloseGui(trackId: string | null, fxId: string | null = null)
   return invoke("clap_close_gui", { trackId, fxId });
 }
 
+/** プラグインのプリセットを探すフォルダ(標準の置き場所のほかに足したもの)。env は環境変数で足した分で、画面からは変えられない */
+export interface PresetFolders {
+  paths: string[];
+  env: string[];
+}
+
+export function presetFolders(): Promise<PresetFolders> {
+  return invoke("preset_folders");
+}
+
+export function addPresetFolder(path: string): Promise<PresetFolders> {
+  return invoke("add_preset_folder", { path });
+}
+
+/** 一覧から外す(フォルダは消さない) */
+export function removePresetFolder(path: string): Promise<PresetFolders> {
+  return invoke("remove_preset_folder", { path });
+}
+
 export interface ClapPreset {
   id: string;
   name: string;

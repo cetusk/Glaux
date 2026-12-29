@@ -1763,6 +1763,43 @@ async fn clap_save_state(
     .await
 }
 
+/// プリセットを探すフォルダのうち足したもの。`paths` は画面で、`env` は環境変数で足した分
+fn preset_folders_json(paths: Vec<std::path::PathBuf>) -> Value {
+    json!({ "paths": paths, "env": glaux_engine::preset_paths::from_env() })
+}
+
+#[tauri::command]
+async fn preset_folders() -> Result<Value, String> {
+    guard::catching("preset_folders", async move {
+        off_thread(|| glaux_engine::preset_paths::list().map(preset_folders_json)).await?
+    })
+    .await
+}
+
+/// プリセットを探すフォルダを足す。
+#[tauri::command]
+async fn add_preset_folder(path: String) -> Result<Value, String> {
+    guard::catching("add_preset_folder", async move {
+        off_thread(move || {
+            glaux_engine::preset_paths::add(std::path::Path::new(&path)).map(preset_folders_json)
+        })
+        .await?
+    })
+    .await
+}
+
+/// プリセットを探すフォルダを一覧から外す(フォルダは消さない)。
+#[tauri::command]
+async fn remove_preset_folder(path: String) -> Result<Value, String> {
+    guard::catching("remove_preset_folder", async move {
+        off_thread(move || {
+            glaux_engine::preset_paths::remove(std::path::Path::new(&path)).map(preset_folders_json)
+        })
+        .await?
+    })
+    .await
+}
+
 /// CLAP プラグイン(音源は track_id、エフェクトは fx_id)のプリセット一覧(UI 用に全件)。
 #[tauri::command]
 async fn clap_presets(
@@ -5240,6 +5277,9 @@ fn main() -> Result<()> {
             clap_open_gui,
             clap_close_gui,
             clap_presets,
+            preset_folders,
+            add_preset_folder,
+            remove_preset_folder,
             clap_load_preset,
             set_midi_input,
             set_live_target,

@@ -68,6 +68,11 @@ fn preset_class_id(cid: &TUID) -> String {
     crate::vstpreset::class_id_text(&cid.map(|b| b as u8), cfg!(windows))
 }
 
+/// プラグイン ID(`vst3:…`)から、プリセットのファイルに書かれる形のクラス ID
+pub(crate) fn class_id_of(id: &str) -> Option<String> {
+    parse_id(id).map(|cid| preset_class_id(&cid))
+}
+
 /// 標準の保存場所にある、このプラグインのプリセット(`.vstpreset`)
 pub(crate) fn list_presets(id: &str) -> Vec<crate::PresetEntry> {
     parse_id(id).map_or_else(Vec::new, |cid| {

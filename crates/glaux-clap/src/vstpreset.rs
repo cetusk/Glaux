@@ -101,12 +101,20 @@ pub(crate) fn parse(b: &[u8]) -> Result<VstPreset<'_>, ClapError> {
 
 /// ファイルを読む(大きすぎるものは読まない)
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ClapError> {
+    read_limited(path, MAX_BYTES)
+}
+
+/// `max` バイトまでのファイルを読む
+pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>, ClapError> {
     let fail = |e: std::io::Error| ClapError::State(format!("{}: {e}", path.display()));
     let f = std::fs::File::open(path).map_err(fail)?;
     let mut out = Vec::new();
-    f.take(MAX_BYTES + 1).read_to_end(&mut out).map_err(fail)?;
-    if out.len() as u64 > MAX_BYTES {
-        return Err(bad("大きすぎます"));
+    f.take(max + 1).read_to_end(&mut out).map_err(fail)?;
+    if out.len() as u64 > max {
+        return Err(ClapError::State(format!(
+            "{}: ファイルが大きすぎます",
+            path.display()
+        )));
     }
     Ok(out)
 }
@@ -170,6 +178,11 @@ pub(crate) fn list(class_id: &str) -> Vec<PresetEntry> {
     list_in(&standard_roots(), class_id)
 }
 
+/// 頭を読んで、このクラス ID のプラグインのプリセットか
+pub(crate) fn is_for(path: &Path, class_id: &str) -> bool {
+    read_class_id(path).is_some_and(|id| id.eq_ignore_ascii_case(class_id))
+}
+
 fn list_in(roots: &[(PathBuf, bool)], class_id: &str) -> Vec<PresetEntry> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -177,7 +190,7 @@ fn list_in(roots: &[(PathBuf, bool)], class_id: &str) -> Vec<PresetEntry> {
         let mut files = Vec::new();
         crawl(root, &["vstpreset".to_owned()], 0, &mut files);
         for file in files {
-            if !read_class_id(&file).is_some_and(|id| id.eq_ignore_ascii_case(class_id)) {
+            if !is_for(&file, class_id) {
                 continue;
             }
             // 別の場所が同じフォルダを指していることがある(リンクなど)

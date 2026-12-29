@@ -2846,6 +2846,143 @@ async fn a_plugin_effect_takes_a_sidechain_source() {
     ok_json(&call(&fx, "apply_commands", edit(set("fx_duck01", ""))).await);
 }
 
+/// プラグインの中身の書き換え: 1 件の履歴で入り、取り消しで元のバイト列に戻る。受け付けられなければ曲は変わらない
+#[tokio::test]
+async fn plugin_state_edits_are_one_undoable_entry() {
+    use glaux_clap::testing::{vital_info, VITAL_ID};
+    glaux_engine::plugins::add_plugin_for_test(vital_info());
+    let fx = setup().await;
+    ok_json(&call(&fx, "apply_commands", add_track_args("trk_vital1", "Growl")).await);
+    let edit = |commands: Value| json!({ "label": "v", "commands": commands });
+    let setup = json!([
+        { "op": "set_device", "track": "trk_vital1",
+          "device": { "type": "clap", "plugin_id": VITAL_ID, "params": { "clap:7": 0.5 } } },
+        { "op": "add_effect", "track": "trk_vital1",
+          "effect": { "id": "fx_vital1", "type": "clap", "plugin_id": VITAL_ID } },
+    ]);
+    ok_json(&call(&fx, "apply_commands", edit(setup)).await);
+    let project = || async { fx.handle.get_project().await.unwrap() };
+    let state = |p: &glaux_core::Project, effect: bool| {
+        let t = p.tracks.iter().find(|t| t.id.as_str() == "trk_vital1");
+        let source = if effect {
+            t.unwrap().effects[0].source.clone()
+        } else {
+            t.unwrap().device.clone().unwrap().source
+        };
+        match source {
+            glaux_core::PluginSource::Clap { state, .. } => state,
+            _ => panic!("プラグインのはず"),
+        }
+    };
+    let on = |target: &str, action: &str, params: Value| {
+        let key = if target.starts_with("fx_") {
+            "fx_id"
+        } else {
+            "track_id"
+        };
+        json!({ key: target, "action": action, "params": params })
+    };
+
+    for (target, effect) in [("trk_vital1", false), ("fx_vital1", true)] {
+        let v = ok_json(&call(&fx, "plugin_state", on(target, "inspect", json!({}))).await);
+        assert_eq!(
+            (&v["format"], &v["modulations"]),
+            (&json!("vital"), &json!([]))
+        );
+        let (before, version) = project().await;
+        assert_eq!(state(&before, effect), None);
+
+        let route = json!({ "source": "lfo_1", "destination": "filter_1_cutoff", "amount": 0.4 });
+        let v = ok_json(&call(&fx, "plugin_state", on(target, "set_modulation", route)).await);
+        assert_eq!(v["project_version"], version + 1, "{v}");
+        assert!(
+            v["entry_id"].is_string() || v["entry_id"].is_number(),
+            "{v}"
+        );
+        // 上書きしているつまみがあれば知らせる
+        assert_eq!(v["notes"].to_string().contains("clap:7"), !effect, "{v}");
+        let (first, _) = project().await;
+        let saved = state(&first, effect);
+        assert!(saved.is_some());
+        let v = ok_json(&call(&fx, "plugin_state", on(target, "inspect", json!({}))).await);
+        assert_eq!(v["modulations"][0]["amount"], 0.4);
+
+        let shape = json!({ "lfo": 1, "shape": "shark", "rate": "1/8" });
+        ok_json(&call(&fx, "plugin_state", on(target, "set_lfo_shape", shape)).await);
+        let (_, version) = project().await;
+        // 受け付けられない編集・知らない action は、曲も履歴も変えない
+        for (action, params, why) in [
+            (
+                "set_modulation",
+                json!({ "source": "lfo_1", "destination": "chorus_on" }),
+                "受け付けませんでした",
+            ),
+            ("patch", json!({ "set": { "no_such": 1 } }), "no_such"),
+            ("rewire", json!({}), "action"),
+        ] {
+            let r = call(&fx, "plugin_state", on(target, action, params)).await;
+            assert!(error_text(&r).contains(why), "{}", error_text(&r));
+        }
+        let (p, now) = project().await;
+        assert_eq!(now, version);
+        assert_ne!(state(&p, effect), saved);
+        // 1 つずつ戻すと、バイト列まで元どおり
+        ok_json(&call(&fx, "undo", json!({})).await);
+        assert_eq!(state(&project().await.0, effect), saved);
+        ok_json(&call(&fx, "undo", json!({})).await);
+        assert_eq!(state(&project().await.0, effect), None);
+    }
+    let r = call(&fx, "plugin_state", on("trk_nobody", "inspect", json!({}))).await;
+    assert!(error_text(&r).contains("trk_nobody"));
+}
+
+/// 足したフォルダの `.vital` が一覧に出て、読み込め、取り消せる。ウェーブテーブルも名前で使える
+#[tokio::test]
+async fn vital_presets_in_added_folders_are_loaded() {
+    use glaux_clap::testing::{vital_info, vital_json, vital_table, VITAL_ID};
+    glaux_engine::plugins::add_plugin_for_test(vital_info());
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vital_json();
+    v["preset_name"] = json!("Glaux Reese");
+    v["settings"]["filter_1_cutoff"] = json!(98.0);
+    std::fs::create_dir(dir.path().join("Bass")).unwrap();
+    std::fs::write(dir.path().join("Bass/r.vital"), v.to_string()).unwrap();
+    let table = vital_table("Glaux Growl", 2).to_string();
+    std::fs::write(dir.path().join("Glaux Growl.vitaltable"), table).unwrap();
+    glaux_engine::preset_paths::add_for_test(dir.path().to_owned());
+
+    let fx = setup().await;
+    ok_json(&call(&fx, "apply_commands", add_track_args("trk_vital2", "Reese")).await);
+    let device = json!([{ "op": "set_device", "track": "trk_vital2",
+        "device": { "type": "clap", "plugin_id": VITAL_ID } }]);
+    let args = json!({ "label": "v", "commands": device });
+    ok_json(&call(&fx, "apply_commands", args).await);
+    let find = json!({ "track_id": "trk_vital2", "filter": "glaux reese" });
+    let v = ok_json(&call(&fx, "list_plugin_presets", find).await);
+    assert_eq!(v["matched"], 1, "{v}");
+    assert_eq!(v["presets"][0]["category"], "Bass");
+    let load = json!({ "track_id": "trk_vital2", "preset": v["presets"][0]["id"] });
+    let v = ok_json(&call(&fx, "load_plugin_preset", load).await);
+    assert_eq!(v["preset"], "Glaux Reese");
+    let inspect = json!({ "track_id": "trk_vital2", "action": "inspect", "filter": "wave_frame" });
+    let cutoff = json!({ "track_id": "trk_vital2", "action": "inspect", "filter": "1_cutoff" });
+    let v = ok_json(&call(&fx, "plugin_state", cutoff.clone()).await);
+    assert_eq!(v["settings"]["filter_1_cutoff"], 98.0, "{v}");
+    ok_json(&call(&fx, "plugin_state", inspect).await);
+
+    let list = json!({ "action": "list_wavetables", "filter": "glaux growl" });
+    let v = ok_json(&call(&fx, "plugin_state", list).await);
+    assert_eq!(v["wavetables"][0]["name"], "Glaux Growl", "{v}");
+    let set = json!({ "track_id": "trk_vital2", "action": "set_wavetable",
+        "params": { "osc": 2, "wavetable": "Glaux Growl" } });
+    ok_json(&call(&fx, "plugin_state", set).await);
+    for _ in 0..2 {
+        ok_json(&call(&fx, "undo", json!({})).await);
+    }
+    let v = ok_json(&call(&fx, "plugin_state", cutoff).await);
+    assert_eq!(v["settings"]["filter_1_cutoff"], 60.0, "{v}");
+}
+
 #[tokio::test]
 async fn refine_plugin_params_checks_the_profile_name() {
     let fx = setup().await;

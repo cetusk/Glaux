@@ -725,12 +725,24 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   set_automation_points の値は数だけ。\n\
 - 音色の土台は list_plugin_presets(filter・category で絞る)→ load_plugin_preset。プリセットにはつまみで触れない設定\n\
   (LFO のテンポ同期・モジュレーション)も入っているので、動きのある音はまずプリセットから探す。\n\
+  標準の保存場所の .vstpreset・CLAP が公開するもの・.vital・.fxp(Serum・Surge XT・Sylenth1・Spire)・.phaseplant を探す。別の場所の\n\
+  パックは、ユーザーに設定 → オーディオの「プラグインのプリセット」でフォルダを足してもらう。\n\
+- つまみに出ない配線・LFO の形・ウェーブテーブルは plugin_state {track_id か fx_id, action, params}。まず inspect(filter で絞る)で\n\
+  形式と今の値を見る。宛先の名前が分からなければ filter で探す。変更は履歴 1 件で、受け付けられない編集はエラーになり曲は変わらない。\n\
+  Vital(format: vital):\n\
+  set_modulation {source: \"lfo_1\", destination: \"filter_1_cutoff\", amount: -1〜1, bipolar?, stereo?, power?}(同じ組なら渡した分だけ直す。\n\
+  source は lfo_1〜8・env_1〜6・macro_control_1〜4・velocity・mod_wheel など)/ remove_modulation {source, destination} か {slot} /\n\
+  set_lfo_shape {lfo: 1〜8, shape: wobble・shark・pluck・ramp_up・ramp_down・triangle・sine・square など, か points: [[時間 0〜1, 高さ 0〜1, 曲がり?]…],\n\
+  か steps: [高さ…], rate?: \"1/8\"・\"1/8T\"・\"1/8.\" か hz?, trigger?}(配線が無いと鳴りは変わらない)/ list_wavetables(filter)→\n\
+  set_wavetable {osc: 1〜3, wavetable: 名前かファイルの場所, index?} / patch {set: {osc_2_on: 1, filter_1_cutoff: 80}}。\n\
+  Surge XT(surge_xt): set_modulation {scene?: \"A\"・\"B\", source: \"lfo_1\", destination: \"filter1_cutoff\", depth: 宛先の単位(カットオフなら半音)} /\n\
+  remove_modulation / patch {set: {filter1_type: 2, \"a_lfo0_rate@temposync\": 1}}(lfo0 が LFO 1)。\n\
+  ほか(json・xml): patch {set: {inspect の matches の path: 値}} だけ(xml は \"path@属性\")。opaque_binary(Serum など)は変えられないので、プリセット・つまみ・\n\
+  modulate を使う。変えた後は analyze_sound で動きを確かめる。\n\
 - CLAP のエフェクトも add_effect / add_master_effect に {type: \"clap\", plugin_id} で挿せる。つまみは list_params の effects\n\
   (path fx/<id>/clap:<番号>。最大 64 個なので filter で絞る)。プリセットの道具には fx_id を渡す。内蔵のエフェクトと混ぜてよく、チェーンの順に通る。\n\
 - VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値なので、\n\
-  scale で当たりを付けるか、表示の文字で指定する。\n\
-  プリセットは標準の保存場所の .vstpreset を list_plugin_presets で一覧・load_plugin_preset で読む(プラグインが独自の形式で\n\
-  持つものは出ない)。get_project ではプラグインの状態(state)は省略表示になる。\n\
+  scale で当たりを付けるか、表示の文字で指定する。get_project ではプラグインの状態(state)は省略表示になる。\n\
 - 動きはプラグインの中の配線が無くても付けられる: 初期化したパッチに LFO → Cutoff などのモジュレーションが組まれていなくても、\n\
   Glaux の modulate(テンポに合う LFO)で、プラグインのつまみ(target \"device/clap:<番号>\"。WT Pos・Cutoff・Warp・FM など)を外から直接\n\
   揺らせば、ワブル・グロウル・フューチャーベースのうねりになる。例 {target: \"device/clap:<Cutoff の番号>\", sync: \"1/8\", shape: \"sine\"}。\n\

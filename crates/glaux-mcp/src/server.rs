@@ -688,6 +688,24 @@ pub struct LoadPluginPresetParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct PluginStateParams {
+    /// プラグインを音源にしたトラック ID。エフェクトなら fx_id を使う。
+    #[serde(default)]
+    pub track_id: Option<String>,
+    /// プラグインのエフェクト ID(`fx_xxxxxx`)。
+    #[serde(default)]
+    pub fx_id: Option<String>,
+    /// inspect / set_modulation / remove_modulation / set_lfo_shape / set_wavetable / list_wavetables / patch
+    pub action: String,
+    /// inspect・list_wavetables を名前の一部で絞る(例 "filter_1"、"cutoff"、"growl")。
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// action ごとの引数(get_guide clap)。例 {source: "lfo_1", destination: "filter_1_cutoff", amount: 0.4}
+    #[serde(default)]
+    pub params: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ListPluginsParams {
     /// true でプラグインを探し直す(インストールした後など)。
     #[serde(default)]
@@ -7121,8 +7139,8 @@ impl GlauxServer {
     #[tool(
         description = "CLAP プラグイン(音源なら track_id、エフェクトなら fx_id)のプリセットを一覧する。filter・category(返り値の \
         categories から)で絞る。つまみに出ない設定(LFO のテンポ同期・モジュレーション)も入っているので、\
-        動きのある音はまずここから探して load_plugin_preset で読み込む。0 件(公開していないプラグイン)なら、\
-        人にプラグインの画面で選んでもらうか、つまみで作る。"
+        動きのある音はまずここから探して load_plugin_preset で読み込む。0 件なら、人にプリセットのフォルダを\
+        設定 → オーディオで足してもらうか、プラグインの画面で選んでもらうか、つまみで作る。"
     )]
     async fn list_plugin_presets(&self, params: Parameters<ListPluginPresetsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_plugin_presets");
@@ -7167,6 +7185,56 @@ impl GlauxServer {
         let mut v = mutated_json(&m);
         v["entry_id"] = json!(entry_id);
         v["preset"] = json!(name);
+        Ok(JsonText(v))
+    }
+
+    #[tool(
+        description = "プラグイン(音源なら track_id、エフェクトなら fx_id)の中の、つまみに出ない設定を見る・変える。\
+        まず action: \"inspect\" で形式と今の配線を見る。Vital は set_modulation・remove_modulation(LFO などの配線)・\
+        set_lfo_shape・set_wavetable・list_wavetables・patch、Surge XT は配線と patch、ほかは中身が JSON / XML なら patch だけ。\
+        opaque_binary(Serum など)は変えられない。変更は実際のプラグインに読ませて確かめ、受け付けられなければ\
+        エラーで曲は変わらない。履歴 1 件。params の書き方は get_guide clap。"
+    )]
+    async fn plugin_state(
+        &self,
+        params: Parameters<PluginStateParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        use crate::plugin_state::{edit_command, inspect, list_wavetables, Action};
+        let _activity = self.handle.begin_activity("plugin_state");
+        let p = params.0;
+        let filter = p.filter.filter(|f| !f.trim().is_empty());
+        let action = match Action::parse(&p.action)? {
+            Action::ListWavetables => {
+                let v = tokio::task::spawn_blocking(move || list_wavetables(filter.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(JsonText(v));
+            }
+            Action::Inspect => None,
+            Action::Edit(a) => Some(a),
+        };
+        let owner = plugin_owner(p.track_id.as_deref(), p.fx_id.as_deref())?;
+        let (project, _) = self.handle.get_project_shared().await?;
+        let Some(action) = action else {
+            let v =
+                tokio::task::spawn_blocking(move || inspect(&project, &owner, filter.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            return Ok(JsonText(v));
+        };
+        let args = p.params.unwrap_or_default();
+        let (command, label, info) =
+            tokio::task::spawn_blocking(move || edit_command(&project, &owner, action, &args))
+                .await
+                .map_err(|e| e.to_string())??;
+        let author = self.author(&ctx);
+        let (entry_id, m) = self.apply_checked(command, author, label).await?;
+        let mut v = mutated_json(&m);
+        v["entry_id"] = json!(entry_id);
+        if let (Some(v), Value::Object(info)) = (v.as_object_mut(), info) {
+            v.extend(info);
+        }
         Ok(JsonText(v))
     }
 

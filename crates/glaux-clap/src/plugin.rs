@@ -521,15 +521,6 @@ impl ClapImpl {
             .is_some()
     }
 
-    /// プリセットのファイルを読み込む(`load_key` はプリセット一覧が返した値。無ければ None)。
-    pub fn load_preset_file(
-        &mut self,
-        path: &std::path::Path,
-        load_key: Option<&str>,
-    ) -> Result<(), ClapError> {
-        self.load_preset(&crate::PresetLocation::File(path.to_owned()), load_key)
-    }
-
     /// プリセットを読み込む([`crate::list_presets`] が返した在りかと load_key)。
     pub fn load_preset(
         &mut self,

@@ -26,6 +26,8 @@ enum Inner {
 /// メインスレッド側のプラグイン(CLAP か VST3)。
 pub struct ClapPlugin {
     pub id: String,
+    /// 名前([`Self::from_info`] で作ったときだけ分かる。プリセットの持ち主を見分けるのに使う)
+    name: String,
     inner: Inner,
 }
 
@@ -73,11 +75,20 @@ impl ClapPlugin {
     /// `path`(`.clap` か `.vst3`)から `id` のプラグインを作る。呼んだスレッドをメインスレッドとして扱う。
     pub fn new(path: &std::path::Path, id: &str) -> Result<Self, ClapError> {
         #[cfg(any(test, feature = "test-support"))]
-        if id == crate::vst3host::ducker::DUCKER_ID {
-            return Ok(ClapPlugin {
-                id: id.to_owned(),
-                inner: Inner::Vst3(Box::new(crate::vst3host::ducker::plugin()?)),
-            });
+        {
+            use crate::vst3host::ducker;
+            let fake = match id {
+                ducker::DUCKER_ID => Some(ducker::plugin()?),
+                ducker::VITAL_ID => Some(ducker::vital()?),
+                _ => None,
+            };
+            if let Some(p) = fake {
+                return Ok(ClapPlugin {
+                    id: id.to_owned(),
+                    name: String::new(),
+                    inner: Inner::Vst3(Box::new(p)),
+                });
+            }
         }
         let inner = if is_vst3_id(id) {
             Inner::Vst3(Box::new(Vst3Plugin::new(path, id)?))
@@ -86,8 +97,20 @@ impl ClapPlugin {
         };
         Ok(ClapPlugin {
             id: id.to_owned(),
+            name: String::new(),
             inner,
         })
+    }
+
+    /// 一覧の情報から作る([`Self::new`] に、名前を添えたもの)
+    pub fn from_info(info: &crate::PluginInfo) -> Result<Self, ClapError> {
+        let mut p = Self::new(&info.path, &info.id)?;
+        p.name.clone_from(&info.name);
+        Ok(p)
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// テスト用: 組み立てた VST3 のプラグインを、公開の窓口で使う
@@ -95,6 +118,7 @@ impl ClapPlugin {
     pub(crate) fn of_vst3_for_test(p: Vst3Plugin) -> Self {
         ClapPlugin {
             id: format!("{VST3_PREFIX}test"),
+            name: String::new(),
             inner: Inner::Vst3(Box::new(p)),
         }
     }
@@ -182,10 +206,7 @@ impl ClapPlugin {
         path: &std::path::Path,
         load_key: Option<&str>,
     ) -> Result<(), ClapError> {
-        match &mut self.inner {
-            Inner::Clap(p) => p.load_preset_file(path, load_key),
-            Inner::Vst3(p) => p.load_preset_file(path),
-        }
+        self.load_preset(&crate::PresetLocation::File(path.to_owned()), load_key)
     }
 
     pub fn load_preset(
@@ -193,6 +214,22 @@ impl ClapPlugin {
         location: &crate::PresetLocation,
         load_key: Option<&str>,
     ) -> Result<(), ClapError> {
+        let own = match location {
+            crate::PresetLocation::File(p) => {
+                crate::ext_presets::Format::of(p).map(|format| (p, format))
+            }
+            crate::PresetLocation::Plugin => None,
+        };
+        if let Some((path, format)) = own {
+            crate::ext_presets::refuse_foreign(self, path, format)?;
+            // 自分で読めるプラグイン(Surge XT)には、まず自分で読ませる
+            if let Inner::Clap(p) = &mut self.inner {
+                if p.can_load_presets() && p.load_preset(location, load_key).is_ok() {
+                    return Ok(());
+                }
+            }
+            return crate::ext_presets::load(self, path, format);
+        }
         match &mut self.inner {
             Inner::Clap(p) => p.load_preset(location, load_key),
             Inner::Vst3(p) => p.load_preset(location),

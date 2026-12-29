@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tr } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
+  import PresetFolders from "./PresetFolders.svelte";
   import { APP_VERSION, appVersionDetail } from "./appVersion";
   import {
     accentLabel,
@@ -647,6 +648,7 @@
           </div>
         {/if}
         {#if deviceMsg}<div class="note warn">{deviceMsg}</div>{/if}
+        <PresetFolders />
       {:else if settingsUi.tab === "midi"}
         <h3>
           {tr("MIDI キーボード", "MIDI keyboard")}

@@ -20,6 +20,8 @@ serde_json.workspace = true
 vst3.workspace = true
 libloading.workspace = true
 tracing.workspace = true
+# プラグインの状態の中の XML(Surge XT など)を読む
+roxmltree.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

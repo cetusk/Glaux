@@ -307,15 +307,15 @@ pub fn find(id: &str) -> Option<PluginInfo> {
 
 /// プラグインのファイルごとの順番待ち
 #[derive(Default)]
-struct DllLocks {
+pub(crate) struct DllLocks {
     /// 調べる仕事(パラメータの一覧・プリセットの一覧・プリセットを読んだ状態作り)は、終わるまで 1 つずつ
-    inspect: Mutex<()>,
+    pub(crate) inspect: Mutex<()>,
     /// インスタンスを作る間(初めてなら DLL の読み込みと初期化も)は、再生用のものも含めて 1 つずつ。
     /// 短いので、プラグインのスレッドが長い調べもの(数千のプリセット)を待つことはない
     create: Mutex<()>,
 }
 
-fn dll_locks(path: &std::path::Path) -> Arc<DllLocks> {
+pub(crate) fn dll_locks(path: &std::path::Path) -> Arc<DllLocks> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<DllLocks>>>> = OnceLock::new();
     LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -327,10 +327,10 @@ fn dll_locks(path: &std::path::Path) -> Arc<DllLocks> {
 }
 
 /// 調べるために、呼んだスレッドで一時的にインスタンスを作る
-fn temporary_plugin(info: &PluginInfo, locks: &DllLocks) -> Result<ClapPlugin, String> {
+pub(crate) fn temporary_plugin(info: &PluginInfo, locks: &DllLocks) -> Result<ClapPlugin, String> {
     let _one = locks.create.lock().unwrap_or_else(|e| e.into_inner());
     glaux_clap::mark_main_thread();
-    ClapPlugin::new(&info.path, &info.id).map_err(|e| e.to_string())
+    ClapPlugin::from_info(info).map_err(|e| e.to_string())
 }
 
 /// 画面を持つスレッドで順番を待つ。待つ間もウィンドウのメッセージを処理する(先に作っているスレッドの
@@ -359,16 +359,22 @@ fn lock_pumping(
 
 type PresetList = Arc<Vec<glaux_clap::PresetEntry>>;
 
-fn preset_cache() -> &'static Mutex<HashMap<String, PresetList>> {
-    static C: OnceLock<Mutex<HashMap<String, PresetList>>> = OnceLock::new();
+/// プラグイン ID → (探したときの、ユーザーが足したフォルダ, 一覧)。フォルダが変わっていれば探し直す
+type PresetCache = HashMap<String, (Vec<PathBuf>, PresetList)>;
+
+fn preset_cache() -> &'static Mutex<PresetCache> {
+    static C: OnceLock<Mutex<PresetCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// プラグインのプリセット一覧(初回だけ探す。`rescan` で探し直す)。重いので UI スレッドで呼ばないこと。
 pub fn presets(plugin_id: &str, rescan: bool) -> Result<Arc<Vec<glaux_clap::PresetEntry>>, String> {
+    let added = crate::preset_paths::all();
     let known = || {
         let c = preset_cache().lock().unwrap_or_else(|e| e.into_inner());
-        c.get(plugin_id).cloned()
+        c.get(plugin_id)
+            .filter(|(dirs, _)| *dirs == added)
+            .map(|(_, list)| list.clone())
     };
     if let Some(v) = known().filter(|_| !rescan) {
         return Ok(v);
@@ -381,11 +387,15 @@ pub fn presets(plugin_id: &str, rescan: bool) -> Result<Arc<Vec<glaux_clap::Pres
     if let Some(v) = known().filter(|_| !rescan) {
         return Ok(v);
     }
-    let list = Arc::new(glaux_clap::list_presets(&info.path, &info.id).map_err(|e| e.to_string())?);
+    let mut list = glaux_clap::list_presets(&info.path, &info.id).map_err(|e| e.to_string())?;
+    // プラグイン独自の形式(.vital・.fxp など)と、ユーザーが足したフォルダのもの
+    let own = glaux_clap::list_ext_presets(&info, &added, &list);
+    list.extend(own);
+    let list = Arc::new(list);
     preset_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(plugin_id.to_owned(), list.clone());
+        .insert(plugin_id.to_owned(), (added, list.clone()));
     Ok(list)
 }
 
@@ -1001,7 +1011,7 @@ fn host_thread(
                         let locks = dll_locks(&info.path);
                         let limit = std::time::Duration::from_secs(10);
                         let _one = lock_pumping(&locks.create, limit);
-                        ClapPlugin::new(&info.path, &info.id)?
+                        ClapPlugin::from_info(&info)?
                     };
                     if let Some(bytes) = &state {
                         if let Err(e) = plugin.load_state(bytes) {
@@ -1435,8 +1445,8 @@ impl PluginRenderer {
             .ok_or_else(|| format!("CLAP プラグインが見つかりません: {plugin_id}"))?;
         glaux_clap::mark_main_thread();
         glaux_clap::mark_audio_thread();
-        let loader = ClapPlugin::new(&info.path, &info.id).map_err(|e| e.to_string())?;
-        let mut plugin = ClapPlugin::new(&info.path, &info.id).map_err(|e| e.to_string())?;
+        let loader = ClapPlugin::from_info(&info).map_err(|e| e.to_string())?;
+        let mut plugin = ClapPlugin::from_info(&info).map_err(|e| e.to_string())?;
         let proc = plugin.activate(sample_rate).map_err(|e| e.to_string())?;
         Ok(PluginRenderer {
             loader,
@@ -1613,7 +1623,7 @@ impl OfflinePlugins {
                 continue;
             };
             let made = (|| -> Result<(ClapPlugin, ClapProcessor), glaux_clap::ClapError> {
-                let mut p = ClapPlugin::new(&info.path, &info.id)?;
+                let mut p = ClapPlugin::from_info(&info)?;
                 if let Some(bytes) = state.and_then(decode_state) {
                     p.load_state(&bytes)?;
                 }
@@ -2348,7 +2358,7 @@ mod tests {
         let info = rescan().into_iter().find(|p| p.id == id).unwrap();
         let target = std::thread::spawn(move || {
             glaux_clap::mark_main_thread();
-            let mut p = glaux_clap::ClapPlugin::new(&info.path, &info.id).ok()?;
+            let mut p = glaux_clap::ClapPlugin::from_info(&info).ok()?;
             p.param_infos()
                 .into_iter()
                 .find(|i| i.per_note && i.modulatable && !i.stepped)

@@ -12,12 +12,16 @@
 //! [`ClapPlugin::deactivate`] に渡す。
 
 mod backend;
+mod ext_presets;
 mod host;
 mod paramtext;
 mod plugin;
 mod presets;
 mod scan;
 mod scan_cache;
+mod state_edit;
+#[cfg(any(test, feature = "test-support"))]
+mod testing_state;
 mod vst3host;
 mod vst3param;
 mod vstpreset;
@@ -27,17 +31,20 @@ mod window;
 mod window_x11;
 
 pub use backend::{is_vst3_id, ClapPlugin, ClapProcessor, VST3_PREFIX};
+pub use ext_presets::list_ext_presets;
 pub use host::{
     mark_audio_thread, mark_event_loop_thread, mark_main_thread, set_event_loop_support,
 };
 pub use plugin::{GuiEvent, HostTransport, NoteMsg, ParamInfo, MAX_EVENTS, MAX_FRAMES};
 pub use presets::{list_presets, PresetEntry, PresetLocation};
 pub use scan::{default_search_paths, describe, scan, vst3_search_paths, PluginInfo};
+pub use state_edit::{edit_state, inspect_state, list_wavetables, StateAction, StateEdit};
 
 /// ほかのクレートの試験で使う偽のプラグイン(feature `test-support`)
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
-    pub use crate::vst3host::ducker::{ducker_info, DUCKER_ID};
+    pub use crate::testing_state::{vital_json, vital_state, vital_table};
+    pub use crate::vst3host::ducker::{ducker_info, vital_info, DUCKER_ID, VITAL_ID};
 }
 
 /// プラグインの画面のためのウィンドウメッセージを処理する(プラグインのメインスレッドで

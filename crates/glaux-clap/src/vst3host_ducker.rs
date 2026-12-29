@@ -3,9 +3,14 @@
 //! (プラグインを入れなくても、エンジンや MCP の試験で外部サイドチェインを確かめられる)。
 
 use super::*;
+use std::sync::Mutex;
+use vst3::ComRef;
 
 /// 偽のプラグインの ID(本物のクラス ID とは重ならない)
 pub const DUCKER_ID: &str = "vst3:glaux-test-ducker";
+
+/// 状態の中身が Vital と同じ形の、偽のプラグインの ID(音はそのまま通す)
+pub const VITAL_ID: &str = "vst3:glaux-test-vital";
 
 const R: Ordering = Ordering::Relaxed;
 /// キーの大きさの覚えが 1 サンプルごとに減る割合(48kHz で約 20ms)
@@ -21,6 +26,25 @@ pub fn ducker_info() -> PluginInfo {
         path: PathBuf::from("glaux-test-ducker"),
         features: vec!["audio-effect".to_owned()],
     }
+}
+
+/// [`VITAL_ID`] の、一覧に出る形の情報
+pub fn vital_info() -> PluginInfo {
+    PluginInfo {
+        id: VITAL_ID.to_owned(),
+        name: "Vital".to_owned(),
+        path: PathBuf::from("glaux-test-vital"),
+        ..ducker_info()
+    }
+}
+
+/// 状態の中身が Vital と同じ形の偽のプラグインを作る
+pub fn vital() -> Result<Vst3Plugin, ClapError> {
+    let state = crate::testing_state::vital_state(&crate::testing_state::vital_json());
+    assemble(&ComWrapper::new(Ducker {
+        state: Some(Mutex::new(state)),
+        ..Ducker::new(SpeakerArr::kStereo)
+    }))
 }
 
 /// 補助のバスがステレオの偽のプラグインを作る
@@ -58,6 +82,8 @@ pub struct Ducker {
     pub side_flags: AtomicU64,
     /// キーの大きさ(f32 の bits)
     level: AtomicU32,
+    /// 保存・復元する状態(無ければ、状態を持たないプラグイン)
+    state: Option<Mutex<Vec<u8>>>,
 }
 
 impl Ducker {
@@ -72,6 +98,7 @@ impl Ducker {
             inputs: AtomicUsize::new(0),
             side_flags: AtomicU64::new(0),
             level: AtomicU32::new(0),
+            state: None,
         }
     }
 
@@ -168,10 +195,34 @@ impl IComponentTrait for Ducker {
     unsafe fn setActive(&self, _: TBool) -> tresult {
         kResultOk
     }
-    unsafe fn setState(&self, _: *mut IBStream) -> tresult {
+    unsafe fn setState(&self, s: *mut IBStream) -> tresult {
+        let (Some(own), Some(s)) = (&self.state, ComRef::from_raw(s)) else {
+            return kResultOk;
+        };
+        let (mut all, mut buf) = (Vec::new(), [0u8; 4096]);
+        loop {
+            let mut n = 0;
+            s.read(buf.as_mut_ptr().cast(), buf.len() as int32, &mut n);
+            if n <= 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n as usize]);
+        }
+        // 読めないものは、Vital と同じく黙って無視する
+        if let Some(b) = crate::testing_state::accept(&all) {
+            *own.lock().unwrap_or_else(|e| e.into_inner()) = b;
+        }
         kResultOk
     }
-    unsafe fn getState(&self, _: *mut IBStream) -> tresult {
+    unsafe fn getState(&self, s: *mut IBStream) -> tresult {
+        if let (Some(own), Some(s)) = (&self.state, ComRef::from_raw(s)) {
+            let mut b = own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            s.write(
+                b.as_mut_ptr().cast(),
+                b.len() as int32,
+                std::ptr::null_mut(),
+            );
+        }
         kResultOk
     }
 }
