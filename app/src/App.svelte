@@ -24,7 +24,7 @@
   import { clearSongCaches } from "./lib/songCaches";
   import StatusBar from "./lib/StatusBar.svelte";
   import ReconView from "./lib/ReconView.svelte";
-  import { analyzeReference, referenceClipId, referenceStore, referenceTrack, resetReference } from "./lib/reference.svelte";
+  import { analyzeReference, referenceStore, referenceTrack, resetReference } from "./lib/reference.svelte";
   import { applyTheme, settings, settingsUi, welcomeUi } from "./lib/settings.svelte";
   import { chatStatus } from "./lib/aiStatus.svelte";
   import { syncBackendLanguage, tr } from "./lib/i18n.svelte";
@@ -220,8 +220,7 @@
       if (referenceStore.mode !== "off") resetReference();
       return;
     }
-    const id = referenceClipId(project);
-    if (id) void analyzeReference(id);
+    if (project) void analyzeReference(project);
   });
 
   // 案の聴き比べの途中で曲が変わったら終える。聴き比べは用意した時点の曲を書き出した音を鳴らすので、

@@ -16,6 +16,16 @@ pub enum BeatMethod {
     Dbn,
 }
 
+/// 小節の数え方(3 拍子か 4 拍子か・何拍目が 1 拍目か)の決め方。拍の求め方が [`BeatMethod::Dbn`] のときだけ効く
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DownbeatMethod {
+    /// DBN のまま(拍ごとの小節頭の確率だけ)
+    Dbn,
+    /// DBN の後、和音とベースが変わる拍を見て、はっきり食い違うときだけ拍子と小節頭を数え直す([`harmonic_bars`])
+    #[default]
+    Harmony,
+}
+
 /// 和音の求め方
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ChordMethod {
@@ -30,6 +40,7 @@ pub enum ChordMethod {
 #[derive(Clone, Debug, Default)]
 pub struct SkeletonOptions {
     pub beat: BeatMethod,
+    pub downbeat: DownbeatMethod,
     pub chord: ChordMethod,
     pub chord_opts: glaux_engine::tonal::ChordOptions,
 }
@@ -86,12 +97,28 @@ pub fn analyze(
 ) -> Result<Skeleton, String> {
     let _job = glaux_engine::budget::heavy();
     let dur = frames.len() as f64 / sample_rate as f64;
-    let t = match opts.beat {
-        BeatMethod::Dbn => glaux_ml::beats::track_dbn(frames, sample_rate, &Default::default()),
-        BeatMethod::Minimal => glaux_ml::beats::track(frames, sample_rate),
-    }
-    .map_err(|e| e.to_string())?;
-    let bpb = t.beats_per_bar();
+    // 拍と、拍ごとの小節頭の確率(DBN のときだけ)
+    let (t, down_prob) = match opts.beat {
+        BeatMethod::Dbn => {
+            let dbn = glaux_ml::dbn::DbnOptions::default();
+            let (beat, down) =
+                glaux_ml::beats::activations(frames, sample_rate).map_err(|e| e.to_string())?;
+            let t = glaux_ml::beats::from_dbn(&glaux_ml::dbn::decode(&beat, &down, &dbn));
+            let at = |b: &f32| -> f32 {
+                let k = (*b as f64 * dbn.fps).round() as usize;
+                let from = k.saturating_sub(2).min(down.len());
+                let to = (k + 3).min(down.len());
+                down[from..to].iter().cloned().fold(0.0, f32::max)
+            };
+            let probs: Vec<f32> = t.beats.iter().map(at).collect();
+            (t, Some(probs))
+        }
+        BeatMethod::Minimal => (
+            glaux_ml::beats::track(frames, sample_rate).map_err(|e| e.to_string())?,
+            None,
+        ),
+    };
+    let mut bpb = t.beats_per_bar();
     let mut beats: Vec<f64> = t.beats.iter().map(|&b| b as f64).collect();
     let mut downbeats: Vec<f64> = t.downbeats.iter().map(|&b| b as f64).collect();
     let onsets = glaux_engine::feel::onsets(frames, sample_rate);
@@ -122,6 +149,32 @@ pub fn analyze(
         beats = shift(&beats);
         groove = glaux_engine::feel::analyze(&onsets, &beats);
     }
+    let tuning = glaux_engine::tonal::estimate_tuning(frames, sample_rate);
+    // 区間ごとの鍵の強さ(区間は拍だけで決まる。小節頭を数え直しても同じ)
+    let beat_notes = (opts.chord == ChordMethod::Nnls).then(|| {
+        let (bounds, _) = beat_segments(&beats, &downbeats, dur);
+        glaux_engine::tonal::note_activations(frames, sample_rate, tuning, &bounds)
+    });
+    if let (DownbeatMethod::Harmony, Some(notes), Some(probs), Some(n)) =
+        (opts.downbeat, &beat_notes, &down_prob, bpb)
+    {
+        // 最初の拍より前の区間を除いて、拍の番号とそろえる
+        let (bounds, _) = beat_segments(&beats, &downbeats, dur);
+        let first = beats
+            .first()
+            .and_then(|b| bounds.iter().position(|x| (x.0 - b).abs() < 1e-9));
+        let now = downbeats
+            .first()
+            .and_then(|d| beats.iter().position(|b| (b - d).abs() < 1e-6));
+        if let (Some(first), Some(now)) = (first, now) {
+            if let Some((n, p)) =
+                harmonic_bars(&notes[first..], probs, n as usize, now % n as usize)
+            {
+                downbeats = beats.iter().skip(p).step_by(n).copied().collect();
+                bpb = Some(n as u32);
+            }
+        }
+    }
     // 構成の解析と同じく、小節頭が取れなければビート n 個ごと
     let bars: Vec<f64> = if downbeats.len() >= 4 {
         downbeats.clone()
@@ -136,7 +189,6 @@ pub fn analyze(
     };
     let tempo_map = tempo_map(&beats);
     let bpm = median_bpm(&beats);
-    let tuning = glaux_engine::tonal::estimate_tuning(frames, sample_rate);
     let (key, chords) = match opts.chord {
         ChordMethod::PerBar => match glaux_engine::structure::analyze(frames, sample_rate, &bars) {
             Ok(st) => {
@@ -166,7 +218,7 @@ pub fn analyze(
         },
         ChordMethod::Nnls => {
             let (bounds, pos) = beat_segments(&beats, &downbeats, dur);
-            let notes = glaux_engine::tonal::note_activations(frames, sample_rate, tuning, &bounds);
+            let notes = beat_notes.unwrap_or_default();
             let chords = glaux_engine::tonal::recognize_chords(
                 &notes,
                 &bounds,
@@ -1094,12 +1146,19 @@ pub fn grid_commands(
             clip.length = Tick(end.0.saturating_sub(start.0).max(1));
             if let ClipContent::Audio {
                 offset_samples,
+                stretch,
+                reverse,
+                pitch_semitones,
                 warp_markers,
                 ..
             } = &mut clip.content
             {
                 *offset_samples = offset;
-                // 素材を頭からそのままの速さで置き直す(古い時刻のワープは残さない)
+                // 骨組みと音符は素材そのままの音から取っているので、素材を頭からそのままの速さ・向き・高さで置き直す
+                // (古い時刻のワープ、元のテンポへの追従などが残ると、格子や起こした音符とずれる)
+                *stretch = glaux_core::Stretch::None;
+                *reverse = false;
+                *pitch_semitones = 0.0;
                 warp_markers.clear();
             }
             cmds.push(Command::ReplaceClip {
@@ -1125,39 +1184,14 @@ pub struct PartSpec {
     pub role: Option<crate::roles::Role>,
 }
 
-/// パートの音色: 役割があれば役割の内蔵の音色、GM の SoundFont と音色の番号があればその音色、無ければ内蔵の音源
-fn part_device(part: &PartSpec, soundfont: Option<&str>) -> glaux_core::Device {
-    use glaux_core::{Device, PluginSource};
-    if let Some(r) = part.role {
-        return crate::roles::role_device(r);
-    }
-    match (soundfont, part.program) {
-        (Some(sf), Some(p)) => Device {
-            source: PluginSource::Sf2 {
-                soundfont: sf.to_owned(),
-                // ドラムは GM のドラムの音色(バンク 128)
-                bank: if part.kind == PartKind::Drums { 128 } else { 0 },
-                preset: p,
-            },
-            params: Default::default(),
-        },
-        _ => Device::builtin(match part.kind {
-            PartKind::Bass => "subtractive",
-            PartKind::Melody => "fm",
-            PartKind::Poly => "pluck",
-            PartKind::Drums => "drum",
-        }),
-    }
-}
-
 /// パートのトラックを作るコマンド。音符の時刻(音声の秒)を格子で tick にし、`quantize`(0〜1)の強さで 16 分の格子へ寄せる。
-/// `soundfont` があればその GM の音色、無ければ内蔵の音源で鳴らす
+/// 音色は `sound`([`crate::recon_timbre`] で決めたもの)
 pub fn part_track_commands(
     plan: &GridPlan,
     part: &PartSpec,
     notes: &[RawNote],
     quantize: f64,
-    soundfont: Option<&str>,
+    sound: &crate::recon_timbre::Sound,
 ) -> Vec<glaux_core::Command> {
     use glaux_core::{
         Clip, ClipContent, ClipId, Command, Note, NoteId, Tick, Track, TrackId, TrackKind,
@@ -1204,7 +1238,8 @@ pub fn part_track_commands(
     let length = ((last / bar).ceil().max(1.0) * bar) as u64;
     let tid = TrackId::new();
     let mut track = Track::new(tid.clone(), part.name.clone(), TrackKind::Midi);
-    track.device = Some(part_device(part, soundfont));
+    track.device = Some(sound.device.clone());
+    track.effects = sound.effects.clone();
     let mut clip = Clip::new_midi(ClipId::new(), part.name.clone(), Tick(0), Tick(length));
     if let ClipContent::Midi { notes: n, .. } = &mut clip.content {
         *n = out;
@@ -1384,13 +1419,12 @@ pub fn melody_from_other(vocals: &[f32], other: &[f32]) -> bool {
     rms(vocals) < rms(other) - NO_VOCALS_DB
 }
 
-/// 参考曲の素材(頭から最後まで)を Demucs で 4 つ(歌・ドラム・ベース・その他)に分け、曲のフォルダの
-/// `cache/recon/<素材>/` に置く。一度分けた素材は分け直さない。Demucs が無ければエラー(入れ方の案内つき)
-pub fn separate_reference(
+/// 参考曲のクリップの素材と、それを分けた音の置き場所
+fn stem_dir(
     project: &glaux_core::Project,
     dir: &std::path::Path,
     clip_id: &glaux_core::ClipId,
-) -> Result<SeparatedFiles, String> {
+) -> Result<(String, std::path::PathBuf), String> {
     let clip = project
         .tracks
         .iter()
@@ -1407,40 +1441,69 @@ pub fn separate_reference(
         .join("cache")
         .join("recon")
         .join(asset.to_string().replace(':', "_"));
-    let names = ["vocals", "drums", "bass", "other"];
+    Ok((meta.path.clone(), out))
+}
+
+/// 分けた音の名前(`run_demucs` の並び)
+const STEMS: [&str; 4] = ["vocals", "drums", "bass", "other"];
+
+/// 参考曲の素材を前に分けた音(4 つそろっていなければ None)。素材が替わる編集(ノーマライズ・エフェクトの焼き込みなど)を
+/// した後は、別の素材なので None になる
+pub fn separated_files(
+    project: &glaux_core::Project,
+    dir: &std::path::Path,
+    clip_id: &glaux_core::ClipId,
+) -> Option<SeparatedFiles> {
+    let (_, out) = stem_dir(project, dir, clip_id).ok()?;
     let path = |n: &str| out.join(format!("{n}.wav"));
-    let files = || -> SeparatedFiles {
-        let p = |n: &str| Some(path(n).to_string_lossy().into_owned());
-        let mono = |n: &str| {
-            glaux_engine::load_wav_mono(&path(n))
-                .map(|d| d.frames)
-                .unwrap_or_default()
-        };
-        let melody = if melody_from_other(&mono("vocals"), &mono("other")) {
-            p("other")
-        } else {
-            p("vocals")
-        };
-        SeparatedFiles {
-            vocals: p("vocals"),
-            drums: p("drums"),
-            bass: p("bass"),
-            other: p("other"),
-            melody,
-        }
-    };
-    if names.iter().all(|n| path(n).is_file()) {
-        return Ok(files());
+    if !STEMS.iter().all(|n| path(n).is_file()) {
+        return None;
     }
-    let data = glaux_engine::load_wav(&dir.join(&meta.path))?;
+    let p = |n: &str| Some(path(n).to_string_lossy().into_owned());
+    let mono = |n: &str| {
+        glaux_engine::load_wav_mono(&path(n))
+            .map(|d| d.frames)
+            .unwrap_or_default()
+    };
+    let melody = if melody_from_other(&mono("vocals"), &mono("other")) {
+        p("other")
+    } else {
+        p("vocals")
+    };
+    Some(SeparatedFiles {
+        vocals: p("vocals"),
+        drums: p("drums"),
+        bass: p("bass"),
+        other: p("other"),
+        melody,
+    })
+}
+
+/// 参考曲の素材(頭から最後まで)を Demucs で 4 つ(歌・ドラム・ベース・その他)に分け、曲のフォルダの
+/// `cache/recon/<素材>/` に置く。一度分けた素材は分け直さない。Demucs が無ければエラー(入れ方の案内つき)
+pub fn separate_reference(
+    project: &glaux_core::Project,
+    dir: &std::path::Path,
+    clip_id: &glaux_core::ClipId,
+) -> Result<SeparatedFiles, String> {
+    if let Some(files) = separated_files(project, dir, clip_id) {
+        return Ok(files);
+    }
+    let (source, out) = stem_dir(project, dir, clip_id)?;
+    let data = glaux_engine::load_wav(&dir.join(&source))?;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let stems =
         crate::stems::run_demucs(&data.frames, data.side.as_deref(), data.sample_rate, &out)?;
     // run_demucs は 歌・ドラム・ベース・その他 の順
-    for (n, (_, mid, side)) in names.iter().zip(&stems) {
-        crate::stems::write_wav_ms(&path(n), mid, side.as_deref(), data.sample_rate as u32)?;
+    for (n, (_, mid, side)) in STEMS.iter().zip(&stems) {
+        crate::stems::write_wav_ms(
+            &out.join(format!("{n}.wav")),
+            mid,
+            side.as_deref(),
+            data.sample_rate as u32,
+        )?;
     }
-    Ok(files())
+    separated_files(project, dir, clip_id).ok_or_else(|| "分けた音を読めません".to_owned())
 }
 
 /// 分離ツール(Demucs)がこの PC に入っているか
@@ -1448,8 +1511,98 @@ pub fn separator_available() -> bool {
     crate::stems::find_demucs().is_some()
 }
 
-/// 起こした結果: (コマンド, パートごとの (名前, 音符の数))
-pub type TranscribedParts = (Vec<glaux_core::Command>, Vec<(String, usize)>);
+/// 起こしたパート 1 つの結果(画面と AI に見せる)
+#[derive(Clone, Debug, Serialize)]
+pub struct PartReport {
+    pub name: String,
+    /// 音符の数(0 ならトラックを作っていない)
+    pub notes: usize,
+    /// 選んだ音色の名前(トラックを作ったときだけ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    /// 音色を参考曲の響きに合わせて選んだか(false なら決まった音色)
+    pub matched: bool,
+    /// 参考曲の中のこのパートの音の特徴(測れたときだけ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<crate::recon_timbre::Features>,
+}
+
+impl PartReport {
+    fn new(name: &str, notes: usize, sound: Option<&crate::recon_timbre::Sound>) -> Self {
+        PartReport {
+            name: name.to_owned(),
+            notes,
+            sound: sound.map(|s| s.label()),
+            matched: sound.is_some_and(|s| s.matched),
+            features: sound.and_then(|s| s.features.clone()),
+        }
+    }
+}
+
+/// 起こした結果: (コマンド, パートごとの結果)
+pub type TranscribedParts = (Vec<glaux_core::Command>, Vec<PartReport>);
+
+/// パートごとの音色を決める。音色を測る音は、パートの音の素(分けた音)があればそれ、無ければ、参考曲を分けた音が
+/// 前に作ってあればその中の対応する音(`stems`)、無ければ参考曲そのもの
+pub fn part_sounds(
+    sk: &Skeleton,
+    mix: &[f32],
+    sr: f32,
+    parts: &[PartRequest],
+    notes: &[Vec<RawNote>],
+    stems: Option<&SeparatedFiles>,
+    opts: &crate::recon_timbre::TimbreOptions,
+) -> Vec<Option<crate::recon_timbre::Sound>> {
+    let soundfont = crate::recon_timbre::gm_soundfont();
+    let choices = parts
+        .iter()
+        .zip(notes)
+        .enumerate()
+        .map(|(i, (p, n))| {
+            if n.is_empty() {
+                return None;
+            }
+            let path = p.source.clone().or_else(|| {
+                let s = stems?;
+                match p.spec.kind {
+                    PartKind::Melody => s.melody.clone(),
+                    PartKind::Bass => s.bass.clone(),
+                    PartKind::Drums => s.drums.clone(),
+                    PartKind::Poly => s.other.clone(),
+                }
+            });
+            // 読めなければ参考曲そのものから(音符はもう起こせているので、音色のために失敗にはしない)
+            let stem = path
+                .filter(|_| opts.auto)
+                .and_then(|f| crate::sound::load_file(std::path::Path::new(&f)).ok());
+            let (audio, rate) = match &stem {
+                Some(s) => (s.frames.as_slice(), s.sample_rate),
+                None => (mix, sr),
+            };
+            // 曲全体から測るときは、ほかのパートの音符と重なる所を除く
+            let others: Vec<RawNote> = if stem.is_none() {
+                let pitched = |j: usize| j != i && parts[j].spec.kind != PartKind::Drums;
+                (0..parts.len())
+                    .filter(|&j| pitched(j))
+                    .flat_map(|j| notes[j].iter().copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(crate::recon_timbre::candidates(
+                &p.spec,
+                n,
+                &others,
+                audio,
+                rate,
+                sk.tuning_cents,
+                soundfont.as_deref(),
+                opts,
+            ))
+        })
+        .collect();
+    crate::recon_timbre::settle(choices, parts, notes, mix, sr)
+}
 
 /// 参考曲からパートを起こし、格子とトラックを置くコマンドにする。(コマンド, パートごとの音符の数)
 pub fn transcribe_commands(
@@ -1459,24 +1612,23 @@ pub fn transcribe_commands(
     opts: &GridOptions,
     parts: &[PartRequest],
     quantize: f64,
+    timbre: &crate::recon_timbre::TimbreOptions,
 ) -> Result<TranscribedParts, String> {
     let _job = glaux_engine::budget::heavy();
     let (sk, mix, sr) = clip_skeleton(project, dir, clip_id)?;
     let (plan, _) = resolve_grid(&sk, &mix, sr, opts).ok_or("拍が少なすぎて格子を作れません")?;
     let mut cmds = grid_commands(project, &plan)?;
-    let sf = glaux_engine::sf2::default_dir().join(crate::models::SOUNDFONT_FILE);
-    let soundfont = sf.is_file().then_some(crate::models::SOUNDFONT_FILE);
     let notes = transcribe_requests(&sk, &mix, sr, parts)?;
+    let stems = separated_files(project, dir, clip_id);
+    let sounds = part_sounds(&sk, &mix, sr, parts, &notes, stems.as_ref(), timbre);
     let mut counts = Vec::new();
-    for (p, notes) in parts.iter().zip(&notes) {
-        counts.push((p.spec.name.clone(), notes.len()));
+    for ((p, notes), sound) in parts.iter().zip(&notes).zip(&sounds) {
+        counts.push(PartReport::new(&p.spec.name, notes.len(), sound.as_ref()));
         // 見つからなかったパート(曲に無い役割など)はトラックを作らない
-        if notes.is_empty() {
+        let Some(sound) = sound else {
             continue;
-        }
-        cmds.extend(part_track_commands(
-            &plan, &p.spec, notes, quantize, soundfont,
-        ));
+        };
+        cmds.extend(part_track_commands(&plan, &p.spec, notes, quantize, sound));
     }
     Ok((cmds, counts))
 }
@@ -1595,11 +1747,12 @@ pub fn auto_transpose(sk: &Skeleton, project: &glaux_core::Project) -> i32 {
     }
 }
 
-/// 取り込んだ結果: (コマンド, パートごとの (名前, 音符の数), 移調した半音)
-pub type ImportedParts = (Vec<glaux_core::Command>, Vec<(String, usize)>, i32);
+/// 取り込んだ結果: (コマンド, パートごとの結果, 移調した半音)
+pub type ImportedParts = (Vec<glaux_core::Command>, Vec<PartReport>, i32);
 
 /// 参考曲の一部のパートを今の曲に取り込むコマンド(今の曲のテンポ・拍子は変えない。拍の位置で写す)。
-/// (コマンド, パートごとの (名前, 音符の数), 移調した半音)
+/// (コマンド, パートごとの結果, 移調した半音)
+#[allow(clippy::too_many_arguments)]
 pub fn import_commands(
     project: &glaux_core::Project,
     dir: &std::path::Path,
@@ -1607,6 +1760,7 @@ pub fn import_commands(
     grid: &GridOptions,
     parts: &[PartRequest],
     quantize: f64,
+    timbre: &crate::recon_timbre::TimbreOptions,
     import: &ImportOptions,
 ) -> Result<ImportedParts, String> {
     use glaux_core::{Clip, ClipContent, ClipId, Command, Tick, Track, TrackId, TrackKind};
@@ -1645,12 +1799,23 @@ pub fn import_commands(
         let g = (t / step).round() * step;
         t + (g - t) * q
     };
-    let sf = glaux_engine::sf2::default_dir().join(crate::models::SOUNDFONT_FILE);
-    let soundfont = sf.is_file().then_some(crate::models::SOUNDFONT_FILE);
     let notes = transcribe_requests(&sk, &mix, sr, parts)?;
+    // 音色は取り込む範囲で鳴っている音から(今あるトラックに置くときは、そのトラックの音色のまま)
+    let heard: Vec<Vec<RawNote>> = notes
+        .iter()
+        .map(|v| {
+            let inside = |n: &&RawNote| {
+                let a = song_beat(&plan, n.start);
+                import.track_id.is_none() && a >= b0 - 0.05 && a < b1
+            };
+            v.iter().filter(inside).copied().collect()
+        })
+        .collect();
+    let stems = separated_files(project, dir, clip_id);
+    let sounds = part_sounds(&sk, &mix, sr, parts, &heard, stems.as_ref(), timbre);
     let mut cmds = Vec::new();
     let mut counts = Vec::new();
-    for (p, raw) in parts.iter().zip(&notes) {
+    for ((p, raw), sound) in parts.iter().zip(&notes).zip(&sounds) {
         // ドラムの音の番号は打楽器の種類なので移調しない
         let shift = if p.spec.kind == PartKind::Drums {
             0
@@ -1687,7 +1852,7 @@ pub fn import_commands(
             .collect();
         out.sort_by_key(|n| (n.pos, n.pitch));
         out.dedup_by(|b, a| a.pos == b.pos && a.pitch == b.pitch);
-        counts.push((p.spec.name.clone(), out.len()));
+        counts.push(PartReport::new(&p.spec.name, out.len(), sound.as_ref()));
         // 見つからなかったパート(曲に無い役割、範囲に音が無いなど)は置かない
         if out.is_empty() {
             continue;
@@ -1713,7 +1878,10 @@ pub fn import_commands(
             None => {
                 let tid = TrackId::new();
                 let mut track = Track::new(tid.clone(), p.spec.name.clone(), TrackKind::Midi);
-                track.device = Some(part_device(&p.spec, soundfont));
+                if let Some(s) = sound {
+                    track.device = Some(s.device.clone());
+                    track.effects = s.effects.clone();
+                }
                 cmds.push(Command::AddTrack { track, index: None });
                 tid
             }
@@ -1934,6 +2102,93 @@ pub fn reference_loudness(
         v.is_finite().then_some((v * 10.0).round() / 10.0)
     };
     Ok((song.as_deref().and_then(lufs), lufs(reference)))
+}
+
+/// 替わり目が、いまの拍子よりもう一方の拍子にそろう度合いがこの倍を超えたら、拍子も改める
+const METER_MARGIN: f64 = 1.25;
+/// 小節頭の数え直しに要る、いまの数え方との差(対数。0.6 で約 1.8 倍)
+const PHASE_MARGIN: f64 = 0.6;
+
+/// 小節の数え方を、和音とベースが替わる拍から確かめる。`notes` は拍ごとの 88 鍵の強さ、`probs` は拍ごとの小節頭の確率、
+/// `n` はいまの拍子、`now` はいまの小節頭の位置(拍の番号を `n` で割った余り)。数え直すべきときだけ (拍子, 位置) を返す。
+///
+/// 小節頭の確率は、SoundFont の音のように学習に無い響きでは 1〜2 拍ずれたり 3 拍子を 4 拍子に数えたりすることがあり、
+/// 和音は小節頭で替わることが多い。拍子は、替わり目が何拍ごとにそろうか(同じ位置の平均 ÷ 全体の平均)で比べる。
+/// 位置は「小節頭の確率の平均」と「前の拍からの響き・ベースの変わり方の平均の 2 乗」を掛けて比べる
+fn harmonic_bars(
+    notes: &[Vec<f32>],
+    probs: &[f32],
+    n: usize,
+    now: usize,
+) -> Option<(usize, usize)> {
+    let len = notes.len().min(probs.len());
+    if !(n == 3 || n == 4) || len < 16 {
+        return None;
+    }
+    // (響き E2〜F#6, ベース C1〜E3) の音名ごとの強さ
+    let chroma = |v: &[f32], lo: usize, hi: usize| -> [f64; 12] {
+        let mut c = [0.0; 12];
+        for (i, a) in v.iter().enumerate() {
+            let m = i + 21;
+            if (lo..=hi).contains(&m) {
+                c[m % 12] += *a as f64;
+            }
+        }
+        c
+    };
+    let change = |a: &[f64; 12], b: &[f64; 12]| -> f64 {
+        let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let norm = |v: &[f64; 12]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let m = norm(a) * norm(b);
+        if m > 1e-9 {
+            1.0 - dot / m
+        } else {
+            0.0
+        }
+    };
+    let both: Vec<_> = notes[..len]
+        .iter()
+        .map(|v| (chroma(v, 40, 90), chroma(v, 24, 52)))
+        .collect();
+    let harmony: Vec<f64> = (0..len)
+        .map(|k| match k {
+            0 => 0.0,
+            _ => change(&both[k - 1].0, &both[k].0) + change(&both[k - 1].1, &both[k].1),
+        })
+        .collect();
+    // `n` 拍ごとの、`p` 番目の位置の平均
+    let mean = |v: &dyn Fn(usize) -> f64, n: usize, p: usize| -> f64 {
+        let ks = (p..len).step_by(n);
+        let count = ks.len().max(1) as f64;
+        ks.map(v).sum::<f64>() / count
+    };
+    let change_at = |n: usize, p: usize| mean(&|k| harmony[k], n, p);
+    let all = harmony.iter().sum::<f64>() / len as f64;
+    if all < 1e-6 {
+        return None;
+    }
+    let aligned = |n: usize| -> f64 { (0..n).map(|p| change_at(n, p)).fold(0.0, f64::max) / all };
+    let other = 7 - n;
+    let (here, there) = (aligned(n), aligned(other));
+    let to = if there > here * METER_MARGIN {
+        other
+    } else {
+        n
+    };
+    // 0 に近い値で差が開きすぎないように、少し足してから比べる
+    let score = |p: usize| -> f64 {
+        (mean(&|k| probs[k] as f64, to, p) + 0.02).ln() + 2.0 * (change_at(to, p) + 0.05).ln()
+    };
+    let best = (0..to).max_by(|&a, &b| score(a).total_cmp(&score(b)))?;
+    if to != n {
+        return Some((to, best));
+    }
+    // 半小節のずれは決めない: 和音が半小節ごとに替わる曲では、1 拍目と 3 拍目を和音の替わり目で見分けられない
+    if n == 4 && (best + n - now) % n == 2 {
+        return None;
+    }
+    // 替わり目がこの拍子にそろっていなければ、位置の手がかりにならない
+    (best != now && here > there && score(best) > score(now) + PHASE_MARGIN).then_some((n, best))
 }
 
 /// 拍ごとの区間(秒)と、区間の頭が小節の何拍目か(0 始まり)。最初の拍の前・最後の拍の後も区間にする
@@ -2311,7 +2566,16 @@ mod tests {
             program: Some(0),
             role: None,
         };
-        let cmds = part_track_commands(&plan, &part, &notes, 1.0, Some("GeneralUser-GS.sf2"));
+        let cmds = part_track_commands(
+            &plan,
+            &part,
+            &notes,
+            1.0,
+            &crate::recon_timbre::Sound::fixed(crate::recon_timbre::fixed_device(
+                &part,
+                Some("GeneralUser-GS.sf2"),
+            )),
+        );
         let glaux_core::Command::AddClip { clip, .. } = &cmds[1] else {
             panic!("{cmds:?}");
         };
@@ -2395,6 +2659,113 @@ mod tests {
         assert_eq!(auto_transpose(&sk, &p), -5);
         // 今の曲に音が無ければそのまま
         assert_eq!(auto_transpose(&sk, &glaux_core::Project::new("e")), 0);
+    }
+
+    /// 32 拍の、`every` 拍ごと(`at` 拍目から)に和音とベースが替わる曲の、拍ごとの鍵の強さ
+    fn chords_changing(every: usize, at: usize) -> Vec<Vec<f32>> {
+        let roots = [0usize, 9, 5, 7];
+        (0..32)
+            .map(|k| {
+                let r = roots[((k + every - at) / every) % 4];
+                let mut v = vec![0.0f32; 88];
+                for m in [36 + r, 60 + r, 64 + r, 67 + r] {
+                    v[m - 21] = 1.0;
+                }
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bars_are_recounted_only_when_the_chords_clearly_disagree() {
+        // 小節頭の確率は 2 拍目(番号 1)に付いているが、和音は 1 拍目(番号 0)で替わる
+        let probs: Vec<f32> = (0..32).map(|k| [0.5, 0.8, 0.1, 0.1][k % 4]).collect();
+        assert_eq!(
+            harmonic_bars(&chords_changing(4, 0), &probs, 4, 1),
+            Some((4, 0))
+        );
+        // 合っていれば変えない
+        assert_eq!(harmonic_bars(&chords_changing(4, 1), &probs, 4, 1), None);
+        // 半小節のずれは、和音からは決めない
+        assert_eq!(harmonic_bars(&chords_changing(4, 3), &probs, 4, 1), None);
+        // 3 拍ごとに替わる曲を 4 拍子に数えていたら、3 拍子に改める
+        let flat = vec![0.4f32; 32];
+        assert_eq!(
+            harmonic_bars(&chords_changing(3, 2), &flat, 4, 0),
+            Some((3, 2))
+        );
+        // 和音が替わらない・短すぎるときは変えない
+        assert_eq!(harmonic_bars(&chords_changing(64, 0), &probs, 4, 1), None);
+        assert_eq!(
+            harmonic_bars(&chords_changing(4, 0)[..8], &probs, 4, 1),
+            None
+        );
+    }
+
+    /// 格子を使うと、参考曲のクリップはワープ・テンポ追従・逆再生・音程の変更の無い、素材そのままの鳴り方になる
+    #[test]
+    fn the_grid_plays_the_reference_as_its_source() {
+        use glaux_core::{Clip, ClipContent, ClipId, Command, Tick, Track, TrackId, TrackKind};
+        let mut p = glaux_core::Project::new("t");
+        let asset = glaux_core::AssetId::from_sha256_hex(&"a".repeat(64)).unwrap();
+        p.assets.insert(
+            asset.clone(),
+            serde_json::from_value(serde_json::json!({
+                "path": "audio/a.wav", "sample_rate": 48_000, "channels": 1, "frames": 48_000 * 20,
+            }))
+            .unwrap(),
+        );
+        let mut t = Track::new(TrackId::new(), "ref", TrackKind::Audio);
+        t.reference = true;
+        let mut clip = Clip::new_audio(ClipId::new(), "ref", Tick(0), Tick(3840), asset);
+        if let ClipContent::Audio {
+            stretch,
+            reverse,
+            pitch_semitones,
+            gain_db,
+            warp_markers,
+            ..
+        } = &mut clip.content
+        {
+            *stretch = glaux_core::Stretch::Follow { original_bpm: 90.0 };
+            *reverse = true;
+            *pitch_semitones = 2.0;
+            *gain_db = -3.0;
+            *warp_markers = serde_json::from_value(
+                serde_json::json!([{ "source_sample": 0, "clip_tick": 0 }, { "source_sample": 48_000, "clip_tick": 960 }]),
+            )
+            .unwrap();
+        }
+        t.clips.push(clip);
+        p.tracks.push(t);
+        let beats: Vec<f64> = (0..40).map(|i| i as f64 * 0.5).collect();
+        let sk = skeleton(beats, vec![0.0, 2.0]);
+        let plan = grid_plan(&sk, &GridOptions::default()).unwrap();
+        let cmds = grid_commands(&p, &plan).unwrap();
+        let clip = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::ReplaceClip { clip, .. } => Some(clip),
+                _ => None,
+            })
+            .unwrap();
+        // 20 秒の素材が 120 BPM の曲で 40 拍
+        assert_eq!(clip.length, Tick(40 * 960));
+        let ClipContent::Audio {
+            stretch,
+            reverse,
+            pitch_semitones,
+            gain_db,
+            warp_markers,
+            ..
+        } = &clip.content
+        else {
+            panic!("音声クリップ")
+        };
+        assert_eq!(*stretch, glaux_core::Stretch::None);
+        assert!(!reverse && *pitch_semitones == 0.0 && warp_markers.is_empty());
+        // 音量(ノーマライズ)は残す
+        assert_eq!(*gain_db, -3.0);
     }
 
     #[test]

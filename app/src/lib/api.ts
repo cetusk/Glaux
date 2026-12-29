@@ -379,9 +379,10 @@ export function reconImport(
   opts: GridOptions,
   parts: ReconPart[],
   quantize: number,
+  timbre: ReconTimbre,
   imp: ReconImport,
-): Promise<{ project_version: number; transpose: number; parts: { name: string; notes: number }[] }> {
-  return invoke("recon_import", { clipId, opts, parts, quantize, import: imp });
+): Promise<{ project_version: number; transpose: number; parts: ReconPartResult[] }> {
+  return invoke("recon_import", { clipId, opts, parts, quantize, timbre, import: imp });
 }
 
 /** 分離ツール(利用者が入れた Demucs)がこの PC にあるか */
@@ -389,10 +390,49 @@ export function reconSeparatorAvailable(): Promise<boolean> {
   return invoke("recon_separator_available");
 }
 
-/** 参考曲を分離ツールで 4 つ(歌・ドラム・ベース・その他)に分ける(数分かかる)。分けた音のファイルのパス */
-/** melody: 旋律を起こす音(歌があれば歌、楽器だけの曲なら「その他」) */
-export function reconSeparate(clipId: string): Promise<{ vocals?: string; drums?: string; bass?: string; other?: string; melody?: string }> {
+/** 参考曲を分けた音のファイルのパス。melody: 旋律を起こす音(歌があれば歌、楽器だけの曲なら「その他」) */
+export interface ReconStems {
+  vocals?: string | null;
+  drums?: string | null;
+  bass?: string | null;
+  other?: string | null;
+  melody?: string | null;
+}
+
+/** 参考曲を分離ツールで 4 つ(歌・ドラム・ベース・その他)に分ける(数分かかる) */
+export function reconSeparate(clipId: string): Promise<ReconStems> {
   return invoke("recon_separate", { clipId });
+}
+
+/** 参考曲の今の素材を前に分けた音(曲のフォルダに残っていれば)。無ければ null */
+export function reconSeparated(clipId: string): Promise<ReconStems | null> {
+  return invoke("recon_separated", { clipId });
+}
+
+/** 音色の決め方: auto = 参考曲の響きに合わせて選ぶ、electronic = 内蔵の音源から(false なら GM の SoundFont があればそこから) */
+export interface ReconTimbre {
+  auto: boolean;
+  electronic: boolean;
+}
+
+/** 起こしたパートの結果 */
+export interface ReconPartResult {
+  name: string;
+  /** 音符の数(0 ならトラックを作っていない) */
+  notes: number;
+  /** 選んだ音色の名前(音源か GM の音色と、足したエフェクト)。今あるトラックに置いたときは無し */
+  sound?: string;
+  /** 参考曲の響きに合わせて選んだか(false なら決まった音色) */
+  matched: boolean;
+  /** 参考曲の中のこのパートの音の特徴(測れたときだけ) */
+  features?: {
+    centroid_hz: number;
+    flatness: number;
+    attack_ms: number;
+    low_ratio: number;
+    clarity: number;
+    pitch: number | null;
+  };
 }
 
 /** 電子音楽の役割: sustain = 伸ばす(パッド・ストリングス・ドローン)、stab = 刻む和音、line = 線(アルペジオ・旋律・ベル) */
@@ -416,8 +456,9 @@ export function reconTranscribe(
   opts: GridOptions,
   parts: ReconPart[],
   quantize: number,
-): Promise<{ project_version: number; parts: { name: string; notes: number }[] }> {
-  return invoke("recon_transcribe", { clipId, opts, parts, quantize });
+  timbre: ReconTimbre,
+): Promise<{ project_version: number; parts: ReconPartResult[] }> {
+  return invoke("recon_transcribe", { clipId, opts, parts, quantize, timbre });
 }
 
 /** 再生の速さ(1 = ふつう、0.75・0.5。音程は変えない。書き出しには効かない) */
@@ -428,6 +469,11 @@ export function transportSetSpeed(speed: number): Promise<void> {
 /** 音声クリップの波形ピーク(表示用)。 */
 export function clipPeaks(clipId: string, buckets: number): Promise<{ peaks: [number, number][] }> {
   return invoke("clip_peaks", { clipId, buckets });
+}
+
+/** 音声クリップの素材の頭から終わりまでの波形(素材の時刻で並ぶ拍・小節線に重ねる用) */
+export function sourcePeaks(clipId: string, buckets: number): Promise<{ peaks: [number, number][] }> {
+  return invoke("clip_peaks", { clipId, buckets, source: true });
 }
 
 /** 音声クリップの今鳴る範囲のピークを `targetDb`(dBFS)にそろえるクリップの音量(dB、小数 2 桁)を求める。曲は変えない */

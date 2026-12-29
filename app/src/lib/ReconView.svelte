@@ -3,16 +3,16 @@
   // 1. 格子: 参考曲の波形に推定した拍・小節線・和音を重ね、ずれていれば小節頭・拍の取り方・拍子を直して曲に使う
   // 2. パート: 起こすパート(歌・ベース・ピアノ・ギター・その他)と音の素(参考曲そのまま / 分けた音のファイル)を選んで起こす
   // 3. 確かめる: 重ねて聴く・遅く聴く・タイムラインで直す。小節ごとの和音(コード譜)も見られる
-  import { onMount, untrack } from "svelte";
+  import { untrack } from "svelte";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import Icon from "./Icon.svelte";
   import * as api from "./api";
   import { color } from "./palette";
   import { plural, tr } from "./i18n.svelte";
   import { showError, showToast } from "./toast.svelte";
-  import { importReferenceFile, referenceClipId, referenceStore, referenceTrack, setReferenceMode, setSpeed } from "./reference.svelte";
+  import { importReferenceFile, referenceClip, referenceKey, referenceStore, referenceTrack, setReferenceMode, setSpeed } from "./reference.svelte";
   import { viewStore } from "./selection.svelte";
-  import { secondsToTick, tickToSeconds } from "./barMap";
+  import { followBpm, soundAt, tickOfSound } from "./timelineOps";
   import type { Project } from "./types";
 
   let {
@@ -23,7 +23,10 @@
   }: { project: Project; projectVersion: number; playheadTick: number; playing: boolean } = $props();
 
   const refTrack = $derived(referenceTrack(project));
-  const clipId = $derived(referenceClipId(project));
+  const refClip = $derived(referenceClip(project));
+  const clipId = $derived(refClip?.id);
+  /** 参考曲のクリップと素材の組。波形の編集で素材だけが差し替わったときも変わる */
+  const refKey = $derived(referenceKey(project));
 
   // ---- 手順と起こし方 ----
   let step = $state<1 | 2 | 3>(1);
@@ -42,30 +45,52 @@
   let applying = $state(false);
   let peaks = $state<[number, number][]>([]);
 
+  /** 解析の頼みの番号(途中で素材や設定が替わったら、前の結果は使わない) */
+  let loadSeq = 0;
   async function load() {
     if (!clipId) return;
+    const seq = ++loadSeq;
     loading = true;
     loadErr = "";
     try {
-      ws = await api.reconWorkspace(clipId, $state.snapshot(opts));
+      const r = await api.reconWorkspace(clipId, $state.snapshot(opts));
+      if (seq === loadSeq) ws = r;
     } catch (e) {
+      if (seq !== loadSeq) return;
       loadErr = String(e);
       ws = null;
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
-  // 参考曲が替わったら読み直す(格子の直しも戻す)
-  let loadedClip = "";
+  // 参考曲か、その素材(波形の編集で差し替わる)が替わったら読み直す。格子の直し・前の素材を分けた音・前の結果も戻す
+  let loadedKey = "";
   $effect(() => {
+    const key = refKey;
     const id = clipId;
-    if (!id || id === loadedClip) return;
-    loadedClip = id;
-    opts = { downbeat_shift: 0, tempo_factor: 1, beats_per_bar: null, no_pickup: null };
-    void load();
-    api.clipPeaks(id, 2400)
-      .then((r) => (peaks = r.peaks))
+    if (!id || key === loadedKey) return;
+    loadedKey = key;
+    untrack(() => {
+      opts = { downbeat_shift: 0, tempo_factor: 1, beats_per_bar: null, no_pickup: null };
+      ws = null;
+      results = [];
+      dropStems();
+      void load();
+      void findStems(id, key);
+    });
+  });
+  // 波形は、素材かクリップの音量(ノーマライズなど)が変わったら描き直す
+  const refGain = $derived(refClip?.gain_db ?? 0);
+  $effect(() => {
+    const key = refKey;
+    void refGain;
+    const id = untrack(() => clipId);
+    if (!id) return;
+    api.sourcePeaks(id, 2400)
+      .then((r) => {
+        if (key === refKey) peaks = r.peaks;
+      })
       .catch(() => (peaks = []));
   });
 
@@ -170,21 +195,23 @@
   });
 
   // ---- 再生位置(曲の tick → 参考曲の素材の秒)と、波形を押して移動 ----
-  const refClip = $derived.by(() => {
-    const c = refTrack?.clips.find((c) => c.kind === "audio");
-    return c && c.kind === "audio" ? c : undefined;
-  });
   const assetRate = $derived(
     refClip ? ((project.assets?.[refClip.asset] as { sample_rate?: number } | undefined)?.sample_rate ?? 48000) : 48000,
   );
-  const ppq = $derived(project.ppq ?? 960);
-  /** 曲の tick → 素材の秒(クリップの外も素材の時間の延長として) */
+  /** 曲の tick → 素材の秒(テンポ追従・逆再生・ワープも見る。クリップの外は前後の延長として) */
   function audioSecAt(tick: number): number {
-    if (!refClip) return 0;
-    const songSec = tickToSeconds(project.tempo_map, tick, ppq);
-    const clipSec = tickToSeconds(project.tempo_map, refClip.start, ppq);
-    return songSec - clipSec + (refClip.offset_samples ?? 0) / assetRate;
+    return refClip ? soundAt(project, refClip, tick - refClip.start) / assetRate : 0;
   }
+  /** 解析に入らない、クリップの鳴らし方の変更(解析は素材そのままの音で行う) */
+  const clipEdits = $derived.by(() => {
+    if (!refClip) return "";
+    const v: string[] = [];
+    if (refClip.warp_markers?.length) v.push(tr("ワープ", "warp"));
+    if (followBpm(refClip) !== null) v.push(tr("テンポ追従", "tempo follow"));
+    if (refClip.reverse) v.push(tr("逆再生", "reverse"));
+    if (refClip.pitch_semitones) v.push(tr("音程の変更", "pitch shift"));
+    return v.join(tr("・", ", "));
+  });
   const playX = $derived(audioSecAt(playheadTick) * PX_PER_SEC);
   let scroller = $state<HTMLDivElement | null>(null);
   // 再生中は再生位置が見えるように横に送る
@@ -200,9 +227,7 @@
     if (!refClip || !canvas) return;
     const r = canvas.getBoundingClientRect();
     const sec = (e.clientX - r.left) / PX_PER_SEC;
-    const clipSec = tickToSeconds(project.tempo_map, refClip.start, ppq);
-    const songSec = sec - (refClip.offset_samples ?? 0) / assetRate + clipSec;
-    void api.transportSeek(Math.max(0, Math.round(secondsToTick(project.tempo_map, songSec, ppq))));
+    void api.transportSeek(Math.max(0, tickOfSound(project, refClip, sec * assetRate)));
   }
 
   const tempoText = $derived.by(() => {
@@ -227,6 +252,8 @@
     role: api.ReconRole | null;
     label: string;
     hint: string;
+    /** source が、作業場で参考曲を分けた音か(素材が替わったら外す。自分で選んだファイルはそのまま) */
+    stem?: boolean;
   };
   /** パートの組み方: 電子音楽(役割ごと)/ 楽器ごと */
   let layout = $state<"electronic" | "instruments">("electronic");
@@ -249,6 +276,11 @@
   const rows = $derived(layout === "electronic" ? electronicRows : instrumentRows);
   let quantize = $state(0.5);
   let transcribing = $state(false);
+  /** 音色を参考曲の響きに合わせて選ぶ(false ならパートの種類ごとの決まった音色) */
+  let autoTimbre = $state(true);
+  const timbre = $derived<api.ReconTimbre>({ auto: autoTimbre, electronic: layout === "electronic" });
+  /** 起こした・取り込んだ結果(選んだ音色の表示用) */
+  let results = $state<api.ReconPartResult[]>([]);
 
   // ---- 今の曲に取り込む ----
   let imp = $state<api.ReconImport>({ from_bar: 1, to_bar: 8, at_bar: 1, transpose: null, track_id: null });
@@ -263,7 +295,8 @@
     if (!parts.length) return;
     transcribing = true;
     try {
-      const res = await api.reconImport(clipId, $state.snapshot(opts), parts, quantize, $state.snapshot(imp));
+      const res = await api.reconImport(clipId, $state.snapshot(opts), parts, quantize, timbre, $state.snapshot(imp));
+      results = res.parts;
       const t = res.transpose === 0 ? tr("移調なし", "no transposition") : tr(`${res.transpose > 0 ? "+" : ""}${res.transpose} 半音移調`, `transposed ${res.transpose > 0 ? "+" : ""}${res.transpose} semitones`);
       showToast("ok", resultText(res.parts, tr(`取り込みました(${t})`, `Imported (${t})`)));
       step = 3;
@@ -277,6 +310,31 @@
   // ---- 分離ツール(利用者が入れた Demucs) ----
   let sepAvailable = $state<boolean | null>(null);
   let separating = $state(false);
+  /** 参考曲の今の素材を分けた音(曲のフォルダに残っているもの)。null = まだ分けていない */
+  let stems = $state<api.ReconStems | null>(null);
+
+  /** 分けた音を各パートの音の素にする(和音から組み立てるパート・自分で選んだファイルはそのまま) */
+  function assignStems(f: api.ReconStems) {
+    stems = f;
+    for (const r of [...electronicRows, ...instrumentRows]) {
+      if (r.chords || (r.source && !r.stem)) continue;
+      r.source = (r.kind === "melody" ? (f.melody ?? f.vocals) : r.kind === "bass" ? f.bass : r.kind === "drums" ? f.drums : f.other) ?? null;
+      r.stem = !!r.source;
+    }
+  }
+  function dropStems() {
+    stems = null;
+    for (const r of [...electronicRows, ...instrumentRows]) {
+      if (!r.stem) continue;
+      r.source = null;
+      r.stem = false;
+    }
+  }
+  /** 今の素材を前に分けた音があれば使う */
+  async function findStems(id: string, key: string) {
+    const f = await api.reconSeparated(id).catch(() => null);
+    if (f && key === refKey) assignStems(f);
+  }
   $effect(() => {
     if (step !== 2 || sepAvailable !== null) return;
     api.reconSeparatorAvailable()
@@ -286,13 +344,13 @@
 
   async function separate() {
     if (!clipId) return;
+    const key = refKey;
     separating = true;
     try {
       const f = await api.reconSeparate(clipId);
-      for (const r of [...electronicRows, ...instrumentRows]) {
-        if (r.chords) continue;
-        r.source = (r.kind === "melody" ? (f.melody ?? f.vocals) : r.kind === "bass" ? f.bass : r.kind === "drums" ? f.drums : f.other) ?? null;
-      }
+      // 分けている間に参考曲の素材が替わっていたら使わない
+      if (key !== refKey) return;
+      assignStems(f);
       showToast("ok", tr("参考曲を歌・ドラム・ベース・その他に分けました。それぞれの分けた音から起こします", "Separated the reference into vocals, drums, bass and other; parts will be transcribed from them"));
     } catch (e) {
       showError(tr("分けられませんでした", "Couldn't separate"), e);
@@ -308,6 +366,7 @@
     });
     if (typeof file === "string") {
       r.source = file;
+      r.stem = false;
       r.chords = false;
     }
   }
@@ -334,7 +393,8 @@
     if (!parts.length) return;
     transcribing = true;
     try {
-      const res = await api.reconTranscribe(clipId, $state.snapshot(opts), parts, quantize);
+      const res = await api.reconTranscribe(clipId, $state.snapshot(opts), parts, quantize, timbre);
+      results = res.parts;
       showToast("ok", resultText(res.parts, tr("起こしました", "Transcribed")));
       step = 3;
     } catch (e) {
@@ -344,9 +404,16 @@
     }
   }
 
-  onMount(() => {
-    if (clipId) void load();
-  });
+  /** 選んだ理由の説明(測った特徴) */
+  function featureText(p: api.ReconPartResult): string {
+    const f = p.features;
+    if (!f) return tr("手がかりになる音が足りず、測れませんでした", "Not enough clear notes to measure");
+    const bright = f.centroid_hz;
+    return tr(
+      `参考曲の中のこのパートの音: 明るさの中心 ${bright} Hz・立ち上がり ${f.attack_ms} ms・200 Hz より下 ${Math.round(f.low_ratio * 100)}%・はっきり聞こえる割合 ${Math.round(f.clarity * 100)}%`,
+      `This part in the reference: brightness center ${bright} Hz, attack ${f.attack_ms} ms, below 200 Hz ${Math.round(f.low_ratio * 100)}%, clarity ${Math.round(f.clarity * 100)}%`,
+    );
+  }
 </script>
 
 <div class="recon">
@@ -426,6 +493,14 @@
           <div class="playhead" style="left:{playX}px;height:{H}px"></div>
         {/if}
       </div>
+      {#if clipEdits}
+        <p class="dim">
+          {tr(
+            `参考曲のクリップの${clipEdits}は解析に入らず、素材そのままの音で読み取ります(波形の編集は反映されます)。「曲を合わせて起こす」で格子を使うと、クリップも素材そのままの鳴り方に戻します。`,
+            `The reference clip's ${clipEdits} isn't used in the analysis; the source audio is read as is (waveform edits are included). Using the grid in “Fit the song” also returns the clip to its source playback.`,
+          )}
+        </p>
+      {/if}
       {#if loadErr}<p class="err">{loadErr}</p>{/if}
       {#if ws}
         <dl class="facts">
@@ -508,22 +583,31 @@
         )}
       </p>
       <div class="sep-box">
-        {#if sepAvailable === null}
+        {#if stems}
+          <span class="sep-state ok"><Icon name="check" size={14} />{tr("分離済み", "Separated")}</span>
+          <span class="dim">{tr("この参考曲を分けた音が曲のフォルダに残っているので、分け直さずに使います。使わないパートは「参考曲そのまま」を選びます", "Separated audio for this reference is kept in the song folder and is reused. Choose “Full reference” for parts that shouldn't use it")}</span>
+        {:else if sepAvailable === null}
           <span class="dim">{tr("分離ツールを確かめています…", "Checking for a separation tool…")}</span>
         {:else if sepAvailable}
+          <span class="sep-state">{tr("未分離", "Not separated")}</span>
           <button class="btn" onclick={separate} disabled={separating}
             >{#if separating}<Icon name="loader-circle" />{tr("分けています…(曲の長さによって数分かかります)", "Separating… (may take a few minutes)")}{:else}<Icon
                 name="split"
               />{tr("分離ツール(Demucs)で分ける", "Separate with Demucs")}{/if}</button
           >
-          <span class="dim">{tr("歌・ドラム・ベース・その他に分けて、それぞれから起こします(精度が大きく上がります)", "Splits into vocals, drums, bass and other and transcribes each (much more accurate)")}</span>
+          <span class="dim">{tr("歌・ドラム・ベース・その他に分けて、それぞれから起こします(精度が大きく上がります)。分けた音は曲のフォルダに残り、次からはすぐ使えます", "Splits into vocals, drums, bass and other and transcribes each (much more accurate). The result is kept in the song folder and reused next time")}</span>
         {:else}
-          <p class="dim">
-            {tr(
-              "分けた音から起こすと、精度が大きく上がります。分離ツールの Demucs をこの PC に入れると、ここから分けられます(Python で pip install demucs)。Demucs の学習済みの重みは、作者が研究目的での利用としています。条件を確かめてから使ってください。ほかの分離ツール(UVR など)で作ったファイルを「分けた音…」で選ぶこともできます。",
-              "Transcribing from separated audio is much more accurate. Install the Demucs separation tool on this PC (pip install demucs in Python) to separate from here. Its trained weights are released by the authors for research use; check the terms before using them. You can also choose files made with other tools (e.g. UVR) under “Separated audio…”.",
-            )}
-          </p>
+          <span class="sep-state">{tr("分離ツールなし", "No separation tool")}</span>
+          <span class="dim">{tr("参考曲そのままから起こせます。分けた音から起こすと精度が大きく上がります", "You can transcribe from the full reference. Separated audio is much more accurate")}</span>
+          <details class="dim">
+            <summary>{tr("分けた音を使うには", "How to use separated audio")}</summary>
+            <p class="dim">
+              {tr(
+                "分離ツールの Demucs をこの PC に入れると、ここから分けられます(Python で pip install demucs)。Demucs の学習済みの重みは、作者が研究目的での利用としています。条件を確かめてから使ってください。ほかの分離ツール(UVR など)で作ったファイルを「分けた音…」で選ぶこともできます。",
+                "Install the Demucs separation tool on this PC (pip install demucs in Python) to separate from here. Its trained weights are released by the authors for research use; check the terms before using them. You can also choose files made with other tools (e.g. UVR) under “Separated audio…”.",
+              )}
+            </p>
+          </details>
         {/if}
       </div>
       <div class="modes layout" role="group" aria-label={tr("パートの組み方", "How to split the parts")}>
@@ -562,6 +646,7 @@
                     class:on={!r.source && !r.chords}
                     onclick={() => {
                       r.source = null;
+                      r.stem = false;
                       r.chords = false;
                     }}
                     disabled={!r.on}
@@ -648,6 +733,13 @@
           <button class="btn sm" class:on={quantize === 0.5} onclick={() => (quantize = 0.5)} title={tr("半分だけ寄せる(揺れを少し残す)", "Halfway (keeps some feel)")}>{tr("半分", "Half")}</button>
           <button class="btn sm" class:on={quantize === 1} onclick={() => (quantize = 1)} title={tr("格子にそろえる", "Fully on the grid")}>{tr("そろえる", "Full")}</button>
         </div>
+        <label
+          class="check"
+          title={layout === "electronic"
+            ? tr("参考曲の中の各パートの音を測り、内蔵の音源・ドラムキットから近い音色を選びます。オフにすると、パートの種類ごとの決まった音色にします", "Measures each part's sound in the reference and picks a close built-in instrument or drum kit. Off: a fixed sound per part type")
+            : tr("参考曲の中の各パートの音を測り、GM の SoundFont(無ければ内蔵の音源)から近い音色を選びます。オフにすると、パートの種類ごとの決まった音色にします", "Measures each part's sound in the reference and picks a close sound from the GM SoundFont (built-in instruments if there is none). Off: a fixed sound per part type")}
+          ><input type="checkbox" bind:checked={autoTimbre} />{tr("音色を曲に合わせる(自動割り当て)", "Match sounds to the song (auto-assign)")}</label
+        >
         {#if mode === "new"}
           <button class="btn primary go" onclick={transcribe} disabled={transcribing || !rows.some((r) => r.on)}
             >{#if transcribing}<Icon name="loader-circle" />{tr("起こしています…", "Transcribing…")}{:else}<Icon name="wand-sparkles" />{tr("起こす", "Transcribe")}{/if}</button
@@ -688,6 +780,30 @@
           "Select a range on the ruler and turn on Loop (L) to repeat it.",
         )}
       </p>
+      {#if results.some((p) => p.sound)}
+        <h3>{tr("選んだ音色", "Assigned sounds")}</h3>
+        <table class="parts">
+          <thead>
+            <tr><th>{tr("パート", "Part")}</th><th>{tr("音符", "Notes")}</th><th>{tr("音色", "Sound")}</th><th>{tr("決め方", "How")}</th></tr>
+          </thead>
+          <tbody>
+            {#each results.filter((p) => p.sound) as p, i (i)}
+              <tr>
+                <td>{p.name}</td>
+                <td class="n">{p.notes}</td>
+                <td>{p.sound}</td>
+                <td class="how" title={featureText(p)}>{p.matched ? tr("曲の響きに合わせた", "Matched to the song") : tr("決まった音色", "Fixed sound")}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        <p class="dim">
+          {tr(
+            "近い音色を選んだ出発点です。トラックの音源・エフェクトの画面でいつでも替えられます。",
+            "These are starting points chosen for closeness. Change them any time in the track's instrument and effects views.",
+          )}
+        </p>
+      {/if}
       {#if ws}
         <h3>{tr("小節ごとの和音(推定)", "Chords per bar (estimated)")}</h3>
         <div class="chart">
@@ -944,6 +1060,40 @@
     border: 1px solid var(--border);
     border-radius: var(--r-sm);
     background: var(--bg-panel);
+  }
+
+  /* 分けた音があるか・分離ツールがあるかの状態 */
+  .sep-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+
+  .sep-state.ok {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .sep-box details {
+    flex-basis: 100%;
+  }
+
+  .sep-box summary {
+    cursor: pointer;
+  }
+
+  .n {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .how {
+    color: var(--text-dim);
   }
 
   .parts {

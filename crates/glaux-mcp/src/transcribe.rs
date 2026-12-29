@@ -356,6 +356,38 @@ pub fn clip_normalize_gain(
     Ok(((target_db - 20.0 * peak.log10()) * 100.0).floor() / 100.0)
 }
 
+/// 音声クリップの素材の頭から終わりまでの波形ピーク(作業場で、素材の時刻で並ぶ拍・小節線に重ねる。
+/// クリップの始まり・伸縮・ワープによらない)。大きさはクリップの音量を掛けた後
+pub fn source_peaks(
+    project: &Project,
+    project_dir: &Path,
+    clip_id: &ClipId,
+    buckets: usize,
+) -> Result<Vec<(f32, f32)>, String> {
+    let clip = project
+        .tracks
+        .iter()
+        .find_map(|t| t.clips.iter().find(|c| &c.id == clip_id))
+        .ok_or_else(|| format!("クリップが見つかりません: {clip_id}"))?;
+    let glaux_core::ClipContent::Audio { asset, gain_db, .. } = &clip.content else {
+        return Err(format!("{clip_id} は音声クリップではありません"));
+    };
+    let meta = project
+        .assets
+        .get(asset)
+        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+    let span = crate::peaks::Span::From {
+        offset: 0,
+        secs: meta.frames as f64 / meta.sample_rate.max(1) as f64,
+    };
+    let shape = crate::peaks::Shape {
+        gain_db: *gain_db,
+        ..Default::default()
+    };
+    let found = crate::peaks::peaks(project, project_dir, asset, span, shape, buckets)?;
+    Ok(found.peaks.clone())
+}
+
 /// 音声クリップの波形ピーク(表示用)。クリップが参照している範囲を `buckets` 個に分ける。
 /// クリップの音量を掛けた後の大きさ・逆再生なら裏返した並びで返す(1.0 を超えた所は画面が警告の色で見せる)。
 pub fn clip_peaks(
@@ -757,6 +789,35 @@ mod tests {
         });
         let v = melody_of(&project, tmp.path(), &id).unwrap();
         assert!(v[0].1 < v[1].1, "フェードインの頭の音は弱く書く: {v:?}");
+    }
+
+    #[test]
+    fn source_peaks_ignore_where_the_clip_starts_but_follow_its_gain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, id) = melody_project(tmp.path(), 0.3);
+        // 素材は 2 秒で、1.2 秒までが音
+        let top = |v: &[(f32, f32)]| v.iter().fold(0.0f32, |m, p| m.max(p.1));
+        let whole = source_peaks(&project, tmp.path(), &id, 20).unwrap();
+        assert!(
+            top(&whole[..12]) > 0.3 && top(&whole[13..]) < 1e-3,
+            "{whole:?}"
+        );
+        // 1.2 秒から先だけを使うクリップでも、素材の頭から描く(大きさはクリップの音量で変わる)
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio {
+                offset_samples,
+                gain_db,
+                ..
+            } = &mut c.content
+            {
+                *offset_samples = 52_920;
+                *gain_db = -6.0;
+            }
+        });
+        let cut = source_peaks(&project, tmp.path(), &id, 20).unwrap();
+        let ratio = top(&cut[..12]) / top(&whole[..12]);
+        assert!((ratio - 0.501).abs() < 0.01, "{ratio}");
+        assert!(top(&clip_peaks(&project, tmp.path(), &id, 20).unwrap()) < 1e-3);
     }
 
     #[test]

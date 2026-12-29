@@ -210,8 +210,12 @@ pub fn track_dbn(
     opts: &crate::dbn::DbnOptions,
 ) -> Result<BeatTrack, crate::MlError> {
     let (beat, down) = activations(frames, sample_rate)?;
-    let r = crate::dbn::decode(&beat, &down, opts);
-    Ok(BeatTrack {
+    Ok(from_dbn(&crate::dbn::decode(&beat, &down, opts)))
+}
+
+/// 動的ベイジアンネットワークの結果を、拍と小節頭の並びにする
+pub fn from_dbn(r: &crate::dbn::DbnResult) -> BeatTrack {
+    BeatTrack {
         beats: r.beats.iter().map(|b| b.0 as f32).collect(),
         downbeats: r
             .beats
@@ -219,7 +223,7 @@ pub fn track_dbn(
             .filter(|b| b.1 == 1)
             .map(|b| b.0 as f32)
             .collect(),
-    })
+    }
 }
 
 /// 対数メルスペクトログラム(torchaudio の MelSpectrogram と同じ設定: 中心合わせ・反射パディング、

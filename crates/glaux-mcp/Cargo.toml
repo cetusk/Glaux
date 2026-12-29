@@ -10,6 +10,7 @@ description = "MCP server exposing the Glaux Session (project model + git-like h
 [dependencies]
 glaux-core = { path = "../glaux-core" }
 glaux-dsp = { path = "../glaux-dsp" }
+rustfft.workspace = true
 glaux-engine = { path = "../glaux-engine" }
 glaux-ml = { path = "../glaux-ml" }
 glaux-clap = { path = "../glaux-clap" }

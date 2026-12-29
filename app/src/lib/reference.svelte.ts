@@ -7,7 +7,7 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
 import { tr } from "./i18n.svelte";
 import { showError, showToast } from "./toast.svelte";
-import type { Project, Track } from "./types";
+import type { AudioClip, Project, Track } from "./types";
 
 export const referenceStore = $state<{
   mode: api.ReferenceMode;
@@ -17,15 +17,15 @@ export const referenceStore = $state<{
   match: Awaited<ReturnType<typeof api.referenceMatchLoudness>> | null;
   /** 音量を測っている途中 */
   matching: boolean;
-  /** 参考曲の骨組みの要約(クリップ ID → 文) */
+  /** 参考曲の骨組みの要約(`referenceKey` → 文) */
   summaries: Record<string, string>;
 }>({ mode: "off", speed: 1, match: null, matching: false, summaries: {} });
 
 /** 音量を測ったときの曲の版(変わっていれば測り直す) */
 let matchedVersion = -1;
-/** 骨組みを解析中のクリップ */
+/** 骨組みを解析中の参考曲(`referenceKey`) */
 const analyzing = new Set<string>();
-/** 解析に失敗したクリップ(短すぎる・拍の無い音など)。編集のたびに解析し直さないように覚える */
+/** 解析に失敗した参考曲(短すぎる・拍の無い音など)。編集のたびに解析し直さないように覚える */
 const failed = new Set<string>();
 
 /** 曲を切り替えたとき: 失敗の記録を忘れる(開き直せばもう一度だけ試す) */
@@ -40,9 +40,20 @@ export function referenceTrack(project: Project | null | undefined): Track | und
 
 /** 参考曲のトラックの最初の音声クリップ */
 export function referenceClipId(project: Project | null | undefined): string | undefined {
-  const t = referenceTrack(project);
-  const c = t?.clips.find((c) => c.kind === "audio");
-  return c?.id;
+  return referenceClip(project)?.id;
+}
+
+/** 参考曲のトラックの最初の音声クリップの中身 */
+export function referenceClip(project: Project | null | undefined): AudioClip | undefined {
+  const c = referenceTrack(project)?.clips.find((c) => c.kind === "audio");
+  return c?.kind === "audio" ? c : undefined;
+}
+
+/** 解析の対象の目印: クリップと素材の組。波形の編集(スペクトル編集など)は同じクリップの素材だけを差し替えるので、
+ *  クリップの ID だけでは編集に気付けない */
+export function referenceKey(project: Project | null | undefined): string {
+  const c = referenceClip(project);
+  return c ? `${c.id}:${c.asset}` : "";
 }
 
 /** 参考曲を読み込む(ファイルを選んで、いちばん上に参考曲のトラックを作る) */
@@ -53,7 +64,7 @@ export async function importReferenceFile() {
   });
   if (typeof file !== "string") return;
   try {
-    const r = await api.importReference(file);
+    await api.importReference(file);
     matchedVersion = -1;
     showToast(
       "ok",
@@ -62,26 +73,25 @@ export async function importReferenceFile() {
         "Reference loaded. Compare with “Reference” on the top bar (it isn't mixed into the song or exports)",
       ),
     );
-    void analyzeReference(r.clip_id, true);
   } catch (e) {
     showError(tr("参考曲を読み込めませんでした", "Couldn't load the reference"), e);
   }
 }
 
-/** 参考曲の骨組み(テンポ・拍子・調)を解析して要約を覚える(1 クリップ 1 回)。一度失敗したクリップは `retry` のときだけやり直す */
-export async function analyzeReference(clipId: string, retry = false) {
-  if (referenceStore.summaries[clipId] || analyzing.has(clipId)) return;
-  if (failed.has(clipId) && !retry) return;
-  analyzing.add(clipId);
+/** 参考曲の骨組み(テンポ・拍子・調)を解析して要約を覚える(同じ素材は 1 回)。失敗した素材はやり直さない */
+export async function analyzeReference(project: Project) {
+  const clipId = referenceClipId(project);
+  const key = referenceKey(project);
+  if (!clipId || referenceStore.summaries[key] || analyzing.has(key) || failed.has(key)) return;
+  analyzing.add(key);
   try {
     const sk = await api.referenceSkeleton(clipId);
-    referenceStore.summaries[clipId] = sk.summary;
-    failed.delete(clipId);
+    referenceStore.summaries[key] = sk.summary;
   } catch {
     // 短すぎる・拍の無い音などは要約なし
-    failed.add(clipId);
+    failed.add(key);
   } finally {
-    analyzing.delete(clipId);
+    analyzing.delete(key);
   }
 }
 

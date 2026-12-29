@@ -14,6 +14,7 @@
 //!                    調・和音の正解は曲の音符から求めた小節ごとの和音。パートの正解はトラックごと(ドラムはまとめて 1 つ)。
 //!                    --cases 0 と組み合わせるとその曲だけ
 //!   --beat M         拍の求め方(dbn〈既定〉/ minimal)
+//!   --downbeat M     小節頭の位相の決め方(harmony〈既定。和音・ベースの替わり目で確かめる〉/ dbn)
 //!   --chord M        和音の求め方(nnls〈既定〉/ perbar)
 //!   --chord-sharp X / --chord-bass X / --chord-change 小節頭,中ほど,ほか / --triads / --no-inversions
 //!                    和音の認識の設定(`glaux_engine::tonal::ChordOptions`)を変えて比べる
@@ -32,6 +33,8 @@
 //!   --fit DIR        (Glaux の曲で、--separate と)曲の中で学ぶ音色の型で候補の音符を決め直し、トラックに振り分ける経路
 //!                    (`glaux_engine::notefit`、調査文書 13.23 節)を測る。分解の結果は DIR に置き、次からは使い回す。
 //!                    型を増やす重み・音符を残す重みの組を総当たりし、1 曲を抜いた交差検証で選んだ重みの結果も出す
+//!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
+//!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
 //!   --json FILE      曲ごとの結果を JSON で書き出す
 //! ```
@@ -128,6 +131,8 @@ struct Case {
     tracks: Vec<(String, Vec<NoteSpan>)>,
     /// 音程のあるトラック(ドラムのキットを除き、音符が 16 以上)の名前。トラック単位の採点の正解(`--tracks`)
     pitched: Vec<String>,
+    /// 曲そのものと素材のフォルダ(`--timbre` の答え合わせで、正解のトラックの音源を 1 音だけ鳴らす。解析の入力には使わない)
+    song: Option<(Project, PathBuf)>,
 }
 
 /// パート 1 つ(正解の音符)。
@@ -796,6 +801,7 @@ fn synth_case(i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case
         side: Some(side),
         tracks: Vec::new(),
         pitched: Vec::new(),
+        song: Some((song.project.clone(), PathBuf::from("."))),
         sample_rate: sr as f32,
         truth: Truth {
             beats,
@@ -1006,6 +1012,7 @@ fn project_case(dir: &Path, with_parts: bool) -> Result<Case, String> {
     Ok(Case {
         tracks,
         pitched,
+        song: Some((project.clone(), dir.to_path_buf())),
         tags: vec!["sound:project".into(), format!("song:{name}")],
         name,
         frames,
@@ -1192,6 +1199,7 @@ fn dataset_cases(dir: &Path) -> Vec<Case> {
             side: None,
             tracks: Vec::new(),
             pitched: Vec::new(),
+            song: None,
             sample_rate: sound.sample_rate,
             truth: Truth {
                 beats,
@@ -1404,6 +1412,382 @@ fn print_table(rows: &[(String, Vec<&Scores>)]) {
     }
 }
 
+// ---- 音色の割り当て(--timbre) ----------------------------------------------
+
+/// 長い時間の平均のスペクトルの差(1/3 オクターブごとの dB の差の平均。音量の差は中央値で除く)と、
+/// 0.1 秒ごとの対数メルの差の平均(時刻をそろえて。それぞれの音量は全体でそろえる)
+fn mix_distance(a: &[f32], b: &[f32], sr: f32) -> (f64, f64) {
+    let n = 4096usize;
+    let hop = (sr * 0.1) as usize;
+    let fft = rustfft::FftPlanner::<f32>::new().plan_fft_forward(n);
+    let bins: Vec<(usize, usize)> = (0..24)
+        .map(|i| {
+            let lo = 50.0 * 2f32.powf(i as f32 / 3.0);
+            let hi = lo * 2f32.powf(1.0 / 3.0);
+            let k = |f: f32| (f / sr * n as f32).round() as usize;
+            (k(lo), k(hi).max(k(lo) + 1))
+        })
+        .collect();
+    let rows = |x: &[f32]| -> Vec<[f32; 24]> {
+        let e = x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32;
+        let g = 1.0 / e.max(1e-12).sqrt();
+        (0..x.len().saturating_sub(n) / hop)
+            .map(|t| {
+                let mut buf: Vec<rustfft::num_complex::Complex<f32>> = (0..n)
+                    .map(|i| {
+                        let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
+                        rustfft::num_complex::Complex::new(x[t * hop + i] * w * g, 0.0)
+                    })
+                    .collect();
+                fft.process(&mut buf);
+                std::array::from_fn(|b| {
+                    let (lo, hi) = bins[b];
+                    buf[lo..hi].iter().map(|c| c.norm_sqr()).sum::<f32>() / (n * n) as f32
+                })
+            })
+            .collect()
+    };
+    let len = a.len().min(b.len());
+    let (ra, rb) = (rows(&a[..len]), rows(&b[..len]));
+    let db = |v: f32| 10.0 * v.max(1e-9).log10();
+    let frames = ra
+        .iter()
+        .zip(&rb)
+        .map(|(x, y)| (0..24).map(|k| (db(x[k]) - db(y[k])).abs()).sum::<f32>() / 24.0)
+        .sum::<f32>()
+        / ra.len().max(1) as f32;
+    let avg = |r: &[[f32; 24]]| -> [f32; 24] {
+        std::array::from_fn(|k| db(r.iter().map(|x| x[k]).sum::<f32>() / r.len().max(1) as f32))
+    };
+    let (la, lb) = (avg(&ra), avg(&rb));
+    let d: Vec<f32> = (0..24).map(|k| la[k] - lb[k]).collect();
+    let mut s = d.clone();
+    s.sort_by(f32::total_cmp);
+    let ltas = d.iter().map(|v| (v - s[12]).abs()).sum::<f32>() / 24.0;
+    (ltas as f64, frames as f64)
+}
+
+/// パートの音色の割り当て。起こすのも音色を測るのも曲全体からだけ。答え合わせは、正解のトラックの音源で 1 音を鳴らしたものと、
+/// 選んだ音色で同じ 1 音を鳴らしたものの距離(`sound_match::compare`)・明るさの差(オクターブ)と、起こした曲全体の響きの差
+fn eval_timbre(cases: &[Case], labels: Option<&Path>) {
+    use glaux_mcp::recon::{PartKind, PartRequest, PartSpec};
+    use glaux_mcp::recon_timbre::{self as rt, TimbreOptions};
+    use glaux_mcp::roles::Role;
+    let labels: serde_json::Value = labels
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let sf_dir = glaux_engine::sf2::default_dir();
+    let req = |name: &str, kind, program, role, from_chords| PartRequest {
+        spec: PartSpec {
+            name: name.into(),
+            kind,
+            program: Some(program),
+            role,
+        },
+        source: None,
+        from_chords,
+    };
+    // パートの種類 → (固定の距離, 合わせた距離, 固定の明るさの差, 合わせた明るさの差)
+    let mut rows: BTreeMap<String, Vec<[f64; 4]>> = BTreeMap::new();
+    let mut mixes: BTreeMap<String, Vec<[f64; 4]>> = BTreeMap::new();
+    println!("\n== 音色の割り当て(正解の音源の 1 音との距離: 固定 → 曲に合わせる) ==");
+    for c in cases {
+        let Some((song, dir)) = &c.song else { continue };
+        let Ok(sk) = recon::analyze(&c.frames, c.sample_rate, Default::default()) else {
+            continue;
+        };
+        let Some((plan, _)) =
+            recon::resolve_grid(&sk, &c.frames, c.sample_rate, &Default::default())
+        else {
+            continue;
+        };
+        let electronic = c
+            .tags
+            .iter()
+            .any(|t| t == "style:electro" || t == "sound:project");
+        let parts = if electronic {
+            vec![
+                req("Drums", PartKind::Drums, 0, None, false),
+                req("Bass", PartKind::Bass, 38, None, false),
+                req("Pad", PartKind::Poly, 89, Some(Role::Sustain), false),
+                req("Stab", PartKind::Poly, 81, Some(Role::Stab), false),
+                req("Line", PartKind::Poly, 80, Some(Role::Line), false),
+            ]
+        } else {
+            vec![
+                req("Drums", PartKind::Drums, 0, None, false),
+                req("Bass", PartKind::Bass, 33, None, false),
+                req("Melody", PartKind::Melody, 53, None, false),
+                req("Piano", PartKind::Poly, 0, None, true),
+            ]
+        };
+        let Ok(notes) = recon::transcribe_requests(&sk, &c.frames, c.sample_rate, &parts) else {
+            continue;
+        };
+        let mut bank = glaux_engine::data::SampleBank::default().with_sf2_dir(&sf_dir);
+        bank.sync(song, dir);
+        let beat = 60.0 / sk.bpm.unwrap_or(120.0);
+        // 正解のトラック: (トラック, 高さ, 長さ)
+        let answers = |p: &PartSpec| -> Vec<(TrackId, u8, f64)> {
+            let mut out = Vec::new();
+            for t in song
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Midi && !t.mute && !t.reference)
+            {
+                let mut ns: Vec<NoteSpan> = t
+                    .clips
+                    .iter()
+                    .flat_map(|c| c.playback_notes().into_iter().map(move |n| (c.start.0, n)))
+                    .map(|(s, n)| NoteSpan {
+                        onset: song.tempo_map.tick_to_seconds(Tick(s + n.pos.0)),
+                        offset: song.tempo_map.tick_to_seconds(Tick(s + n.pos.0 + n.dur.0)),
+                        pitch: n.pitch,
+                    })
+                    .collect();
+                if ns.len() < 8 {
+                    continue;
+                }
+                let class = labels
+                    .get(&c.name)
+                    .and_then(|l| l.get(&t.name))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(match t.name.as_str() {
+                        "Drums" => "drums",
+                        "Bass" => "bass",
+                        "Lead" => "lead",
+                        "Chords" => "chords",
+                        _ => "",
+                    });
+                let mut d: Vec<f64> = ns.iter().map(|n| n.offset - n.onset).collect();
+                d.sort_by(f64::total_cmp);
+                let secs = d[d.len() / 2].clamp(0.15, 1.0);
+                if p.kind == PartKind::Drums {
+                    if class == "drums" && t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
+                    {
+                        for k in [36u8, 38, 42] {
+                            if ns.iter().filter(|n| n.pitch == k).count() >= 8 {
+                                out.push((t.id.clone(), k, 0.2));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let hit = match (p.kind, p.role) {
+                    (PartKind::Bass, _) => class == "bass",
+                    (PartKind::Melody, _) => class == "lead",
+                    (_, None) => class == "chords",
+                    (_, Some(r)) => track_role(class, &ns, beat) == Some(r),
+                };
+                if hit {
+                    ns.sort_by_key(|n| n.pitch);
+                    out.push((t.id.clone(), ns[ns.len() / 2].pitch, secs));
+                }
+            }
+            out
+        };
+        let mut per_mode: Vec<Vec<Option<rt::Sound>>> = Vec::new();
+        for auto in [false, true] {
+            let opts = TimbreOptions { auto, electronic };
+            let t0 = std::time::Instant::now();
+            per_mode.push(recon::part_sounds(
+                &sk,
+                &c.frames,
+                c.sample_rate,
+                &parts,
+                &notes,
+                None,
+                &opts,
+            ));
+            if auto {
+                println!(
+                    "{} [{}] 音色を選ぶのに {:.1} 秒",
+                    c.name,
+                    c.tags.join(","),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+        for (i, p) in parts.iter().enumerate() {
+            let (Some(fixed), Some(auto)) = (&per_mode[0][i], &per_mode[1][i]) else {
+                continue;
+            };
+            let mut probe = Project::new("probe");
+            for s in [fixed, auto] {
+                let mut t = Track::new(TrackId::new(), "p", TrackKind::Midi);
+                t.device = Some(s.device.clone());
+                t.effects = s.effects.clone();
+                probe.tracks.push(t);
+            }
+            let mut pb = glaux_engine::data::SampleBank::default().with_sf2_dir(&sf_dir);
+            pb.sync(&probe, Path::new("."));
+            let sr = 48_000.0;
+            let mut got: Vec<[f64; 4]> = Vec::new();
+            let mut names = Vec::new();
+            for (tid, pitch, secs) in answers(&p.spec) {
+                let Ok(want) =
+                    glaux_engine::render_track_note(song, &tid, pitch, 100, secs, sr, &bank)
+                else {
+                    continue;
+                };
+                if want.iter().all(|v| v.abs() < 1e-5) {
+                    continue;
+                }
+                let centroid = |x: &[f32]| {
+                    glaux_mcp::sound::describe(&glaux_mcp::sound::LoadedSound {
+                        frames: x.to_vec(),
+                        sample_rate: sr as f32,
+                        label: String::new(),
+                    })
+                    .spectrum
+                    .centroid_hz
+                    .max(20.0) as f64
+                };
+                let cw = centroid(&want);
+                let mut v = [0.0; 4];
+                for (k, t) in probe.tracks.iter().enumerate() {
+                    let x =
+                        glaux_engine::render_track_note(&probe, &t.id, pitch, 100, secs, sr, &pb)
+                            .unwrap_or_default();
+                    v[k] = glaux_engine::sound_match::compare(&want, sr as f32, &x, sr as f32).total
+                        as f64;
+                    v[k + 2] = (centroid(&x) / cw).log2().abs();
+                }
+                names.push(
+                    song.track(&tid)
+                        .map(|t| match t.device.as_ref().map(|d| &d.source) {
+                            Some(PluginSource::Builtin { name }) => format!("{}:{name}", t.name),
+                            Some(PluginSource::Sf2 { preset, bank, .. }) => {
+                                format!("{}:GM {bank}/{preset}", t.name)
+                            }
+                            _ => t.name.clone(),
+                        })
+                        .unwrap_or_default(),
+                );
+                got.push(v);
+            }
+            names.dedup();
+            // ドラムは打楽器の平均、ほかは、いちばん近い正解のトラックと(役割には正解のトラックが複数ありうる)
+            let score = if got.is_empty() {
+                None
+            } else if p.spec.kind == PartKind::Drums {
+                Some(std::array::from_fn::<f64, 4, _>(|k| {
+                    got.iter().map(|g| g[k]).sum::<f64>() / got.len() as f64
+                }))
+            } else {
+                Some(std::array::from_fn::<f64, 4, _>(|k| {
+                    got.iter().map(|g| g[k]).fold(f64::MAX, f64::min)
+                }))
+            };
+            println!(
+                "  {:<7}{}  {} → {}  (中の差 {})  正解 {}  {}",
+                p.spec.name,
+                score.map_or("(正解なし)".into(), |s| format!(
+                    "{:.3} → {:.3}  明るさの差 {:.2} → {:.2} oct",
+                    s[0], s[1], s[2], s[3]
+                )),
+                fixed.label(),
+                auto.label(),
+                auto.distance
+                    .map_or("-".into(), |d| format!("{:.1} → {:.1}", d.0, d.1)),
+                names.join("・"),
+                auto.features
+                    .as_ref()
+                    .map_or(String::new(), |f| serde_json::to_string(f)
+                        .unwrap_or_default()),
+            );
+            if let Some(s) = score {
+                let sound = c
+                    .tags
+                    .iter()
+                    .find(|t| t.starts_with("sound:"))
+                    .cloned()
+                    .unwrap_or_default();
+                for k in [
+                    "all".to_owned(),
+                    format!("part:{}", p.spec.name),
+                    format!("{sound} {}", if electronic { "electro" } else { "inst" }),
+                ] {
+                    rows.entry(k).or_default().push(s);
+                }
+            }
+        }
+        // 起こした曲全体を鳴らして、元の曲と比べる
+        let mut v = [0.0; 4];
+        for (k, sounds) in per_mode.iter().enumerate() {
+            let mut out = Project::new("out");
+            out.tempo_map = plan.tempo_map();
+            for ((p, n), s) in parts.iter().zip(&notes).zip(sounds) {
+                let Some(s) = s else { continue };
+                for cmd in recon::part_track_commands(&plan, &p.spec, n, 0.0, s) {
+                    match cmd {
+                        glaux_core::Command::AddTrack { track, .. } => out.tracks.push(track),
+                        glaux_core::Command::AddClip { clip, .. } => {
+                            if let Some(t) = out.tracks.last_mut() {
+                                t.clips.push(clip);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut b = glaux_engine::data::SampleBank::default().with_sf2_dir(&sf_dir);
+            b.sync(&out, Path::new("."));
+            let Ok(st) = glaux_engine::export::render_project(&out, c.sample_rate as f64, &b)
+            else {
+                continue;
+            };
+            let mono: Vec<f32> = st.chunks(2).map(|x| (x[0] + x[1]) * 0.5).collect();
+            let off = (plan.audio_start_sec * c.sample_rate as f64) as i64;
+            let a = &c.frames[((-off).max(0) as usize).min(c.frames.len())..];
+            let m = &mono[(off.max(0) as usize).min(mono.len())..];
+            let (l, f) = mix_distance(a, m, c.sample_rate);
+            v[k] = l;
+            v[k + 2] = f;
+        }
+        println!(
+            "  曲全体: 平均のスペクトルの差 {:.2} → {:.2} dB  時刻ごとの差 {:.2} → {:.2} dB",
+            v[0], v[1], v[2], v[3]
+        );
+        for k in [
+            "all".to_owned(),
+            if electronic { "electro" } else { "inst" }.to_owned(),
+        ] {
+            mixes.entry(k).or_default().push(v);
+        }
+    }
+    let mean4 = |v: &[[f64; 4]]| -> [f64; 4] {
+        std::array::from_fn(|k| v.iter().map(|x| x[k]).sum::<f64>() / v.len().max(1) as f64)
+    };
+    println!("\n-- まとめ: 1 音の距離・明るさの差(固定 → 合わせる)、近くなった数 --");
+    for (k, v) in &rows {
+        let m = mean4(v);
+        println!(
+            "{k:<22}{:>4}  {:.3} → {:.3}   {:.2} → {:.2} oct   近く {} / 遠く {}",
+            v.len(),
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            v.iter().filter(|x| x[1] < x[0] - 1e-6).count(),
+            v.iter().filter(|x| x[1] > x[0] + 1e-6).count(),
+        );
+    }
+    println!("-- まとめ: 曲全体(平均のスペクトルの差・時刻ごとの差、dB) --");
+    for (k, v) in &mixes {
+        let m = mean4(v);
+        println!(
+            "{k:<22}{:>4}  {:.2} → {:.2}   {:.2} → {:.2}",
+            v.len(),
+            m[0],
+            m[1],
+            m[2],
+            m[3]
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |name: &str| -> Option<String> {
@@ -1419,6 +1803,10 @@ fn main() {
             Some("minimal") => BeatMethod::Minimal,
             None | Some("dbn") => BeatMethod::Dbn,
             Some(m) => panic!("拍の求め方が分かりません: {m}"),
+        },
+        downbeat: match arg("--downbeat").as_deref() {
+            Some("dbn") => recon::DownbeatMethod::Dbn,
+            _ => recon::DownbeatMethod::Harmony,
         },
         chord: match arg("--chord").as_deref() {
             Some("perbar") => ChordMethod::PerBar,
@@ -1604,6 +1992,9 @@ fn main() {
             Path::new(&labels),
             arg("--protos").as_deref().map(Path::new),
         );
+    }
+    if args.iter().any(|a| a == "--timbre") {
+        eval_timbre(&cases, arg("--labels").as_deref().map(Path::new));
     }
     if with_parts {
         eval_parts(

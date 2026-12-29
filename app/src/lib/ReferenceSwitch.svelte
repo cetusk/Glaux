@@ -3,7 +3,7 @@
   // 切り替えは再生位置のまま約 10ms でなめらかに。聴き比べ・重ねるときは音量を自動でそろえる
   import Icon from "./Icon.svelte";
   import { tr } from "./i18n.svelte";
-  import { referenceClipId, referenceStore, setReferenceMode } from "./reference.svelte";
+  import { referenceKey, referenceStore, setReferenceMode } from "./reference.svelte";
   import type { ReferenceMode } from "./api";
   import type { Project } from "./types";
 
@@ -18,10 +18,7 @@
     range: [number, number] | null;
   } = $props();
 
-  const summary = $derived.by(() => {
-    const id = referenceClipId(project);
-    return id ? (referenceStore.summaries[id] ?? "") : "";
-  });
+  const summary = $derived(referenceStore.summaries[referenceKey(project)] ?? "");
 
   /** 音量をそろえた量の説明 */
   const gainText = $derived.by(() => {

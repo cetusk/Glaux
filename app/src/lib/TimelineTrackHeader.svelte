@@ -47,6 +47,8 @@
   const hasVolumeLane = $derived(track.automation.some((l) => l.target === "track/volume_db" && l.points.length > 0));
 
   function commitRename(value: string) {
+    // Enter・Escape の後、入力欄が消えるときの blur でもう一度呼ばれるので、確定は 1 回だけ(取り消した後は確定しない)
+    if (!renaming) return;
     renaming = false;
     renameTrack(track, value);
   }

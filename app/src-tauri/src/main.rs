@@ -828,6 +828,23 @@ async fn recon_apply_grid(
     .await
 }
 
+/// 作業場の「音色を曲に合わせる」(auto)と、パートの組み方(electronic = 電子音楽)
+#[derive(serde::Deserialize)]
+struct ReconTimbre {
+    auto: Option<bool>,
+    electronic: Option<bool>,
+}
+
+impl ReconTimbre {
+    fn resolve(
+        t: Option<ReconTimbre>,
+        parts: &[glaux_mcp::recon::PartRequest],
+    ) -> glaux_mcp::recon_timbre::TimbreOptions {
+        let (auto, electronic) = t.map_or((None, None), |t| (t.auto, t.electronic));
+        glaux_mcp::recon_timbre::TimbreOptions::resolve(auto, electronic, parts)
+    }
+}
+
 /// 作業場: 参考曲の一部のパートを今の曲に取り込む(今の曲のテンポ・拍子は変えず、拍の位置で写す。履歴 1 件)
 #[tauri::command]
 async fn recon_import(
@@ -836,16 +853,22 @@ async fn recon_import(
     opts: Option<glaux_mcp::recon::GridOptions>,
     parts: Vec<glaux_mcp::recon::PartRequest>,
     quantize: Option<f64>,
+    timbre: Option<ReconTimbre>,
     import: glaux_mcp::recon::ImportOptions,
 ) -> Result<Value, String> {
     guard::catching("recon_import", async move {
         if parts.is_empty() {
-            return Err(t("取り込むパートを選んでください", "Choose the parts to import").into());
+            return Err(t(
+                "取り込むパートを選んでください",
+                "Choose the parts to import",
+            )
+            .into());
         }
         let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
         let (project, _) = state.handle.get_project_shared().await?;
         let dir = state.project_dir();
         let n = parts.len();
+        let timbre = ReconTimbre::resolve(timbre, &parts);
         let (cmds, counts, transpose) = tokio::task::spawn_blocking(move || {
             glaux_mcp::recon::import_commands(
                 &project,
@@ -854,12 +877,16 @@ async fn recon_import(
                 &opts.unwrap_or_default(),
                 &parts,
                 quantize.unwrap_or(0.5),
+                &timbre,
                 &import,
             )
         })
         .await
         .map_err(|e| e.to_string())??;
-        let label = glaux_core::tr!("参考曲から {n} パートを取り込む", "Import {n} parts from the reference");
+        let label = glaux_core::tr!(
+            "参考曲から {n} パートを取り込む",
+            "Import {n} parts from the reference"
+        );
         let (_, m) = state
             .handle
             .apply(Command::batch(label.clone(), cmds), Author::Human, label)
@@ -868,7 +895,7 @@ async fn recon_import(
         Ok(json!({
             "project_version": m.project_version,
             "transpose": transpose,
-            "parts": counts.iter().map(|(name, notes)| json!({"name": name, "notes": notes})).collect::<Vec<_>>(),
+            "parts": counts,
         }))
     })
     .await
@@ -881,6 +908,23 @@ async fn recon_separator_available() -> Result<bool, String> {
         tokio::task::spawn_blocking(glaux_mcp::recon::separator_available)
             .await
             .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// 作業場: 参考曲(今の素材)を前に分けた音が曲のフォルダにあれば、そのファイル。無ければ null
+#[tauri::command]
+async fn recon_separated(state: State<'_, AppState>, clip_id: String) -> Result<Value, String> {
+    guard::catching("recon_separated", async move {
+        let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
+        let (project, _) = state.handle.get_project_shared().await?;
+        let dir = state.project_dir();
+        let files = tokio::task::spawn_blocking(move || {
+            glaux_mcp::recon::separated_files(&project, std::path::Path::new(&dir), &cid)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        serde_json::to_value(files).map_err(|e| e.to_string())
     })
     .await
 }
@@ -910,15 +954,21 @@ async fn recon_transcribe(
     opts: Option<glaux_mcp::recon::GridOptions>,
     parts: Vec<glaux_mcp::recon::PartRequest>,
     quantize: Option<f64>,
+    timbre: Option<ReconTimbre>,
 ) -> Result<Value, String> {
     guard::catching("recon_transcribe", async move {
         if parts.is_empty() {
-            return Err(t("起こすパートを選んでください", "Choose the parts to transcribe").into());
+            return Err(t(
+                "起こすパートを選んでください",
+                "Choose the parts to transcribe",
+            )
+            .into());
         }
         let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
         let (project, _) = state.handle.get_project_shared().await?;
         let dir = state.project_dir();
         let n = parts.len();
+        let timbre = ReconTimbre::resolve(timbre, &parts);
         let (cmds, counts) = tokio::task::spawn_blocking(move || {
             glaux_mcp::recon::transcribe_commands(
                 &project,
@@ -927,11 +977,15 @@ async fn recon_transcribe(
                 &opts.unwrap_or_default(),
                 &parts,
                 quantize.unwrap_or(0.5),
+                &timbre,
             )
         })
         .await
         .map_err(|e| e.to_string())??;
-        let label = glaux_core::tr!("参考曲から {n} パートを起こす", "Transcribe {n} parts from the reference");
+        let label = glaux_core::tr!(
+            "参考曲から {n} パートを起こす",
+            "Transcribe {n} parts from the reference"
+        );
         let (_, m) = state
             .handle
             .apply(Command::batch(label.clone(), cmds), Author::Human, label)
@@ -939,7 +993,7 @@ async fn recon_transcribe(
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "project_version": m.project_version,
-            "parts": counts.iter().map(|(name, notes)| json!({"name": name, "notes": notes})).collect::<Vec<_>>(),
+            "parts": counts,
         }))
     })
     .await
@@ -951,6 +1005,7 @@ async fn clip_peaks(
     state: State<'_, AppState>,
     clip_id: String,
     buckets: u32,
+    source: Option<bool>,
 ) -> Result<Value, String> {
     guard::catching("clip_peaks", async move {
         let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
@@ -958,7 +1013,13 @@ async fn clip_peaks(
         let dir = state.project_dir();
         let buckets = buckets.clamp(1, 4096) as usize;
         let peaks = tokio::task::spawn_blocking(move || {
-            glaux_mcp::transcribe::clip_peaks(&project, std::path::Path::new(&dir), &cid, buckets)
+            let dir = std::path::Path::new(&dir);
+            // source: クリップの鳴る範囲ではなく、素材の頭から終わりまで
+            if source.unwrap_or(false) {
+                glaux_mcp::transcribe::source_peaks(&project, dir, &cid, buckets)
+            } else {
+                glaux_mcp::transcribe::clip_peaks(&project, dir, &cid, buckets)
+            }
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -5228,6 +5289,7 @@ fn main() -> Result<()> {
             recon_separator_available,
             recon_import,
             recon_separate,
+            recon_separated,
             ab_prepare,
             ab_set_side,
             ab_clear,

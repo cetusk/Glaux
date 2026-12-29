@@ -610,6 +610,9 @@ pub struct TranscribeReferenceParams {
     /// 16 分の格子へ寄せる強さ(0〜1。既定 0.5)
     #[serde(default)]
     pub quantize: Option<f64>,
+    /// 音色を参考曲の響きに合わせて選ぶ(既定 true。false なら program・役割の決まった音色)
+    #[serde(default)]
+    pub auto_timbre: Option<bool>,
     /// 区間の印(イントロ・サビなど)も置く(既定 true)
     #[serde(default)]
     pub sections: Option<bool>,
@@ -6787,6 +6790,7 @@ impl GlauxServer {
         let (project, _) = self.handle.get_project_shared().await?;
         let dir = self.handle.project_dir().await?;
         let quantize = p.quantize.unwrap_or(0.5);
+        let timbre = crate::recon_timbre::TimbreOptions::resolve(p.auto_timbre, None, &parts);
         let sections = p.sections.unwrap_or(true);
         let n = parts.len();
         let into = p.into_song;
@@ -6796,11 +6800,11 @@ impl GlauxServer {
                 let dir = std::path::Path::new(&dir);
                 if let Some(imp) = &into {
                     return crate::recon::import_commands(
-                        &project, dir, &cid, &opts, &parts, quantize, imp,
+                        &project, dir, &cid, &opts, &parts, quantize, &timbre, imp,
                     );
                 }
                 let (mut cmds, counts) = crate::recon::transcribe_commands(
-                    &project, dir, &cid, &opts, &parts, quantize,
+                    &project, dir, &cid, &opts, &parts, quantize, &timbre,
                 )?;
                 if sections {
                     let (sk, frames, sr) = crate::recon::clip_skeleton(&project, dir, &cid)?;
@@ -6833,10 +6837,7 @@ impl GlauxServer {
             .await?;
         let mut out = mutated_json(&m);
         out["entry_id"] = json!(entry_id);
-        out["parts"] = json!(counts
-            .iter()
-            .map(|(name, notes)| json!({"name": name, "notes": notes}))
-            .collect::<Vec<_>>());
+        out["parts"] = json!(counts);
         if importing {
             out["transpose"] = json!(transpose);
         }

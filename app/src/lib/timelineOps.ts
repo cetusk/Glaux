@@ -176,6 +176,16 @@ export function soundAt(project: Project, clip: AudioClip, at: number): number {
   return forwardSource(project, clip, clip.reverse ? clip.length - at : at);
 }
 
+/// 素材の位置 `sample` が聞こえる曲の位置(tick)。[`soundAt`] の逆で、クリップの外は前後の延長として求める
+export function tickOfSound(project: Project, clip: AudioClip, sample: number): number {
+  // 素材の位置は tick とともに増える(逆再生では減る)
+  const passed = (t: number) => (clip.reverse ? soundAt(project, clip, t) <= sample : soundAt(project, clip, t) >= sample);
+  const lo = -clip.start;
+  let hi = Math.max(1, clip.length);
+  for (let i = 0; i < 16 && !passed(hi); i++) hi *= 2;
+  return clip.start + firstOk(lo, hi, passed);
+}
+
 /// 前から鳴らす向きの頭を `c` tick 切った(負なら伸ばした)ときの、使い始めとマーカー。残る所の鳴り方は変わらない
 function cutHead(project: Project, clip: AudioClip, c: number): Pick<ClipEdge, "offset_samples" | "warp_markers"> {
   const at = Math.max(0, Math.round(forwardSource(project, clip, c)));

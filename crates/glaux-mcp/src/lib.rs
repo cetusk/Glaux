@@ -37,6 +37,7 @@ pub mod presets;
 mod project_view;
 pub mod recipes;
 pub mod recon;
+pub mod recon_timbre;
 pub mod roles;
 pub mod server;
 pub mod sfz_packs;

@@ -45,6 +45,8 @@
   }
 
   async function commitBpm() {
+    // Enter・Escape の後の blur でもう一度呼ばれても、確定は 1 回だけ
+    if (!editingBpm) return;
     editingBpm = false;
     if (!project) return;
     const v = Number(bpmInput);
@@ -88,6 +90,8 @@
   }
 
   async function commitSig() {
+    // Enter・Escape の後の blur でもう一度呼ばれても、確定は 1 回だけ
+    if (!editingSig) return;
     editingSig = false;
     if (!project) return;
     const num = Math.min(32, Math.max(1, Math.round(Number(sigNumInput)) || 0));

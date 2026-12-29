@@ -7322,6 +7322,9 @@ async fn transcribe_reference_fits_the_grid_and_adds_part_tracks() {
     );
     assert_eq!(v["parts"][0]["name"], "Bass", "{v}");
     assert!(v["parts"][0]["notes"].as_u64().unwrap() >= 20, "{v}");
+    // 選んだ音色の名前と、参考曲に合わせたかを返す
+    assert!(v["parts"][0]["sound"].is_string(), "{v}");
+    assert!(v["parts"][0]["matched"].is_boolean(), "{v}");
     let (project, _) = fx.handle.get_project().await.unwrap();
     let bpm = project.tempo_map.events()[0].bpm;
     assert!((bpm - 100.0).abs() < 2.0, "{bpm}");
@@ -7375,6 +7378,8 @@ async fn transcribe_reference_fits_the_grid_and_adds_part_tracks() {
         .await,
     );
     assert_eq!(v["transpose"], 2, "{v}");
+    // 今あるトラックに置くときは、音色を選ばない
+    assert!(v["parts"][0]["sound"].is_null(), "{v}");
     let (project, _) = fx.handle.get_project().await.unwrap();
     assert_eq!(project.tempo_map.events()[0].bpm, 140.0);
     let t = project
@@ -7410,12 +7415,16 @@ async fn transcribe_reference_fits_the_grid_and_adds_part_tracks() {
                 "clip_id": clip_id,
                 "parts": [{"name": "Drums", "kind": "drums"}],
                 "quantize": 1.0,
+                "auto_timbre": false,
                 "into_song": { "from_bar": 2, "to_bar": 5, "at_bar": 9, "transpose": 2 },
             }),
         )
         .await,
     );
     assert_eq!(v["parts"][0]["name"], "Drums", "{v}");
+    // 自動割り当てを切ると、パートの種類ごとの決まった音色
+    assert_eq!(v["parts"][0]["matched"], false, "{v}");
+    assert_eq!(v["parts"][0]["sound"], "drum(modern)", "{v}");
     let (project, _) = fx.handle.get_project().await.unwrap();
     let drums = project
         .tracks
