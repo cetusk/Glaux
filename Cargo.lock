@@ -1762,6 +1762,7 @@ name = "glaux-mcp"
 version = "0.3.3"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "cmaes",

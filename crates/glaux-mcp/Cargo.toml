@@ -37,6 +37,14 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# インプロセス(duplex)でクライアント⇔サーバーを繋ぐエンドツーエンドテスト用
-rmcp = { workspace = true, features = ["client"] }
-tokio = { workspace = true, features = ["io-util", "time"] }
+# client: インプロセス(duplex)でクライアント⇔サーバーを繋ぐエンドツーエンドテスト用。
+# transport-streamable-http-server と axum・tokio の process / net: AI の CLI を比べる examples/ai_bench 用
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-server"] }
+axum.workspace = true
+tokio = { workspace = true, features = ["io-util", "time", "process", "net"] }
+
+# AI プロバイダの比較(採点・レポートのテストも `cargo test` で動かす)
+[[example]]
+name = "ai_bench"
+path = "examples/ai_bench.rs"
+test = true
