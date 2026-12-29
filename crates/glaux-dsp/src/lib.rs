@@ -45,6 +45,7 @@ mod sampler;
 mod sine;
 mod special_filter;
 pub mod stretch;
+pub mod stretch_hq;
 pub mod string_pool;
 mod studio;
 mod subtractive;

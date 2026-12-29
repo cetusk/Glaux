@@ -1,10 +1,12 @@
 <script lang="ts">
-  // クリップの右クリックメニュー: ループ・音声の音量・逆再生・音程・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
+  // クリップの右クリックメニュー: ループ・音声の音量・逆再生・フェードの曲線・波形の編集・音程・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
   import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import TimelineMenu from "./TimelineMenu.svelte";
   import { PITCH_LIMIT, bpmAt, followBpm, semitoneText, type ClipMenuAction } from "./timelineOps";
-  import type { Clip, Project } from "./types";
+  import { FADE_CURVES, fadeGain, type Clip, type FadeCurve, type Project } from "./types";
+  import type { AudioClipEdit } from "./api";
+  import type { BarRange } from "./selection.svelte";
   import { tr } from "./i18n.svelte";
 
   let {
@@ -17,7 +19,12 @@
     detectingTempo,
     separating,
     matching,
+    editing,
+    range,
+    canBake,
     onAction,
+    onEdit,
+    onFadeCurve,
     onPitch,
     onClose,
   }: {
@@ -33,7 +40,16 @@
     detectingTempo: boolean;
     separating: boolean;
     matching: boolean;
+    editing: boolean;
+    /// 選んでいる小節の範囲(区間の無音・音量の対象)
+    range: BarRange | null;
+    /// トラックに効いているエフェクトがあるか(焼き込めるか)
+    canBake: boolean;
     onAction: (action: ClipMenuAction) => void;
+    /// 波形の編集
+    onEdit: (edit: AudioClipEdit) => void;
+    /// フェードの曲線を選んだ
+    onFadeCurve: (which: "in" | "out", curve: FadeCurve) => void;
     /// 音程(半音)を決めた
     onPitch: (clipId: string, semitones: number) => void;
     onClose: () => void;
@@ -72,7 +88,63 @@
     flushPitch();
     onAction(action);
   }
+
+  // ---- 波形の編集 ----
+
+  function edit(e: AudioClipEdit) {
+    flushPitch();
+    onEdit(e);
+  }
+
+  /// 区間の編集の対象。範囲を選んでいなければクリップ全体、選んだ範囲がクリップに掛かっていなければ null
+  const span = $derived.by((): { startTick?: number; endTick?: number } | null => {
+    if (!range) return {};
+    if (range.endTick <= clip.start || range.startTick >= clip.start + clip.length) return null;
+    return { startTick: range.startTick, endTick: range.endTick };
+  });
+  const spanText = $derived(
+    !range
+      ? tr("クリップ全体が対象(ルーラーをドラッグして範囲を選ぶと、その小節だけ)", "Applies to the whole clip (drag on the ruler to limit it to those bars)")
+      : span
+        ? tr(`選択範囲(${range.startBar + 1}〜${range.endBar + 1} 小節)が対象`, `Applies to the selection (bars ${range.startBar + 1}–${range.endBar + 1})`)
+        : tr("選択範囲がこのクリップに掛かっていません", "The selection does not overlap this clip"),
+  );
+  const GAINS = [-12, -6, -3, 3, 6];
+  const signed = (d: number) => (d > 0 ? `+${d}` : `−${-d}`);
+
+  const curveName = (c: FadeCurve) =>
+    ({
+      linear: tr("直線", "Linear"),
+      equal_power: tr("等パワー(つなぎ目で音量が凹まない)", "Equal power (no dip at crossfades)"),
+      exponential: tr("指数(無音の近くでゆっくり)", "Exponential (slow near silence)"),
+      s_curve: tr("S 字(始まりと終わりがなめらか)", "S-curve (smooth at both ends)"),
+    })[c];
+
+  /// 曲線の小さな絵(16×12)。イン = 左下から右上、アウト = 左上から右下
+  function curveIcon(curve: FadeCurve, which: "in" | "out"): string {
+    return Array.from({ length: 13 }, (_, i) => {
+      const t = i / 12;
+      const x = which === "in" ? t : 1 - t;
+      return `${(1 + x * 14).toFixed(1)},${(11 - fadeGain(curve, t) * 10).toFixed(1)}`;
+    }).join(" ");
+  }
 </script>
+
+{#snippet curves(which: "in" | "out", now: FadeCurve | undefined, ms: number | undefined)}
+  {@const name = which === "in" ? tr("フェードインの曲線", "Fade-in curve") : tr("フェードアウトの曲線", "Fade-out curve")}
+  <div class="pitch-row" role="group" aria-label={name}>
+    <Icon name="spline" size={15} />
+    <span class="pitch-label"
+      >{name}{#if !ms}<small>{tr("(フェードはまだ無し)", " (no fade yet)")}</small>{/if}</span
+    >
+    {#each FADE_CURVES as c (c)}
+      {@const label = `${name}: ${curveName(c)}`}
+      <button class="step" class:on={(now ?? "linear") === c} aria-pressed={(now ?? "linear") === c} title={label} aria-label={label} onclick={() => onFadeCurve(which, c)}
+        ><svg width="16" height="12" viewBox="0 0 16 12" aria-hidden="true"><polyline points={curveIcon(c, which)} /></svg></button
+      >
+    {/each}
+  </div>
+{/snippet}
 
 {#snippet step(d: number)}
   <button
@@ -119,6 +191,50 @@
       )}
       ><Icon name="rewind" />{tr("逆再生(リバース)", "Reverse")}{#if clip.reverse}<span class="key"><Icon name="check" size={13} /></span>{/if}</button
     >
+    {@render curves("in", clip.fade_in_curve, clip.fade_in_ms)}
+    {@render curves("out", clip.fade_out_curve, clip.fade_out_ms)}
+    <div class="menu-sep"></div>
+    <button class="rich" disabled={editing} onclick={() => edit({ action: "trim_silence", keepTiming: false })}
+      ><Icon name="scissors" /><span
+        >{tr("頭の無音を切る", "Trim leading silence")}<small>{tr("音の頭をクリップの頭に揃える", "Moves the first sound to the clip start")}</small></span
+      ></button
+    >
+    <button class="rich" disabled={editing} onclick={() => edit({ action: "trim_silence", keepTiming: true })}
+      ><Icon name="scissors" /><span
+        >{tr("頭の無音を切る(鳴る位置はそのまま)", "Trim leading silence (keep timing)")}<small
+          >{tr("クリップの頭だけを詰める", "Only shortens the clip start")}</small
+        ></span
+      ></button
+    >
+    <button disabled={editing || !span} title={spanText} onclick={() => span && edit({ action: "silence_range", ...span })}
+      ><Icon name="volume-x" />{range ? tr("選択範囲を無音にする", "Silence the selection") : tr("クリップ全体を無音にする", "Silence the whole clip")}</button
+    >
+    <div class="pitch-row" role="group" aria-label={tr("区間の音量を変更(dB)", "Change the level of the range (dB)")}>
+      <Icon name="audio-lines" size={15} />
+      <span class="pitch-label">{range ? tr("選択範囲の音量を変更(dB)", "Change selection level (dB)") : tr("クリップ全体の音量を変更(dB)", "Change clip level (dB)")}</span>
+      {#each GAINS as d (d)}
+        {@const label = range ? tr(`選択範囲の音量を ${signed(d)} dB`, `Selection level ${signed(d)} dB`) : tr(`クリップ全体の音量を ${signed(d)} dB`, `Clip level ${signed(d)} dB`)}
+        <button class="step" disabled={editing || !span} title={label} aria-label={label} onclick={() => span && edit({ action: "gain_range", ...span, gainDb: d })}>{signed(d)}</button>
+      {/each}
+    </div>
+    <div class="menu-note">{spanText}</div>
+    <button
+      class="rich"
+      disabled={editing || !canBake}
+      title={canBake
+        ? tr(
+            "二重に掛からないよう、トラックの全部のクリップを焼き込んだらエフェクトを切り、ほかのクリップが残るならエフェクト無しの新しいトラックへ移す",
+            "To avoid applying effects twice, they are bypassed when every clip on the track is baked; otherwise the clip moves to a new track without effects",
+          )
+        : tr("このトラックには、効いているエフェクトがありません", "This track has no active effects")}
+      onclick={() => edit({ action: "bake_effects" })}
+      ><Icon name="layers" /><span
+        >{tr("エフェクトをクリップに焼き込む", "Bake effects into the clip")}<small
+          >{canBake ? tr("今のエフェクトの音を波形にする", "Renders the current effects into the waveform") : tr("効いているエフェクトがありません", "No active effects")}</small
+        ></span
+      ></button
+    >
+    <div class="menu-sep"></div>
     <div class="pitch-row" role="group" aria-label={tr("ピッチシフト(半音)", "Pitch shift (semitones)")}>
       <Icon name="music" size={15} />
       <span class="pitch-label">{tr("ピッチシフト(±24 半音)", "Pitch shift (±24 st)")}</span>
@@ -133,6 +249,20 @@
         aria-label={tr("音程を元に戻す", "Reset the pitch")}>0</button
       >
     </div>
+    <button
+      class="rich"
+      onclick={() => act("quality")}
+      aria-pressed={clip.stretch_quality === "hq"}
+      title={tr(
+        "テンポ追従・ピッチシフトの処理を切り替える。高品質は、打楽器の立ち上がりを鈍らせず、伸ばした音も揺れにくい",
+        "Switches the tempo-follow / pitch-shift algorithm. High quality keeps drum attacks sharp and sustained notes steady",
+      )}
+      ><Icon name="sparkles" /><span
+        >{tr("高品質な伸縮・ピッチシフト", "High-quality stretch / pitch")}<small
+          >{tr("テンポ追従・ピッチシフトをしたときの音質", "Sound quality used for tempo follow and pitch shift")}</small
+        ></span
+      >{#if clip.stretch_quality === "hq"}<span class="key"><Icon name="check" size={13} /></span>{/if}</button
+    >
     <div class="menu-sep"></div>
     {#if followBpm(clip) !== null}
       <button onclick={() => act("follow-off")} title={tr(`今は ${followBpm(clip)} BPM の素材として伸縮中`, `Currently stretched as ${followBpm(clip)} BPM material`)}
@@ -248,6 +378,23 @@
   :global(.track-menu) .pitch-row button.step:hover:not(:disabled) {
     border-color: var(--accent-dim);
     background: color-mix(in srgb, var(--accent) 15%, var(--bg-raised));
+  }
+
+  /* 選んでいるフェードの曲線 */
+  :global(.track-menu) .pitch-row button.step.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .pitch-label small {
+    font-size: var(--fs-xs);
+    color: var(--text-faint);
+  }
+
+  .pitch-row svg polyline {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
   }
 
   .pitch-now {

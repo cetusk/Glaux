@@ -67,6 +67,40 @@ pub fn render_stem(
     render_inner(project, sample_rate, bank, None, false)
 }
 
+/// トラックの音を、エフェクトの後・音量とパンの前で取り出す(音声クリップへの焼き込み用)。
+/// 曲の頭からの位置(`sample_rate` のサンプル)`[from, to)` の分をステレオ(インターリーブ)で返す。
+/// エフェクトの遅れは差し引く。マスターは通さない。
+/// `project` には、取り出すトラック(ソロにしておく)と、そのサイドチェインの元だけを残して渡す
+pub fn render_prefader(
+    project: &Project,
+    track: &glaux_core::TrackId,
+    sample_rate: f64,
+    bank: &crate::data::SampleBank,
+    from: u64,
+    to: u64,
+) -> Result<Vec<f32>, ExportError> {
+    let _job = crate::budget::heavy();
+    let index = project
+        .tracks
+        .iter()
+        .position(|t| &t.id == track)
+        .ok_or(ExportError::Empty)?;
+    let to = to.max(from);
+    // 遅れの分だけ長めに描いて、頭を捨てる
+    let more = to.saturating_add(crate::render::MAX_PDC as u64);
+    let (mut out, latency) = render_one(
+        project,
+        sample_rate,
+        bank,
+        Some((from, more)),
+        false,
+        Some(index),
+    )?;
+    out.drain(..(latency as usize * 2).min(out.len()));
+    out.resize((to - from) as usize * 2, 0.0);
+    Ok(out)
+}
+
 /// 範囲の手前から描き出す長さ(残響・リリース・コンプの立ち上がりの分)
 const PREROLL_SECS: f64 = 3.0;
 /// 範囲の頭で鳴っている長い音のために遡る上限
@@ -155,6 +189,19 @@ fn render_serial(
     range: Option<(u64, u64)>,
     master_clip: bool,
 ) -> Result<Vec<f32>, ExportError> {
+    render_one(project, sample_rate, bank, range, master_clip, None).map(|(out, _)| out)
+}
+
+/// 1 つのレンダラで描き、波形と出口までの遅れ(サンプル)を返す。
+/// `prefader` のトラックは、音量・パン・送りを通さずにそのままマスターへ出す
+fn render_one(
+    project: &Project,
+    sample_rate: f64,
+    bank: &crate::data::SampleBank,
+    range: Option<(u64, u64)>,
+    master_clip: bool,
+    prefader: Option<usize>,
+) -> Result<(Vec<f32>, u32), ExportError> {
     // CLAP の音源・エフェクトがあれば、このスレッドで書き出し専用のインスタンスを作る
     let has_plugins = !crate::plugins::project_plugins(project).is_empty();
     let slots = if has_plugins {
@@ -162,7 +209,7 @@ fn render_serial(
     } else {
         crate::plugins::no_slots().clone()
     };
-    let (offline, data) = if has_plugins {
+    let (offline, mut data) = if has_plugins {
         let (offline, map) = crate::plugins::OfflinePlugins::create(project, sample_rate, &slots);
         let mut bank = bank.clone();
         bank.plugin_slots = map;
@@ -178,6 +225,15 @@ fn render_serial(
             o.finish(slots.iter().filter_map(|s| s.take_incoming()).collect());
         }
         return Err(ExportError::Empty);
+    }
+    if let Some(t) = prefader.and_then(|i| data.tracks.get_mut(i)) {
+        // ステレオの釣り合いのパン(中央 0dB)で、音量 0dB = 掛け算なし
+        t.stereo = true;
+        (t.base_amp, t.base_pan, t.gain_l, t.gain_r) = (1.0, 0.0, 1.0, 1.0);
+        t.vol_db_auto.clear();
+        t.pan_auto.clear();
+        t.sends.clear();
+        t.output = None;
     }
     // 範囲は曲の終わり + 10 秒まで(終わりを省いた解析は終わりが u64::MAX になり、長さの計算が桁あふれ・
     // 巨大な確保で落ちていた)
@@ -240,16 +296,17 @@ fn render_serial(
     if let Some(o) = offline {
         o.finish(renderer.take_plugins());
     }
+    let latency = shared.out_latency.load(Ordering::Acquire);
 
     if let (Some((from, to)), Some(start)) = (range, start) {
         // 手前に描き出した分を捨て、範囲の分だけにする(自動停止で足りなければ無音で埋める)
         let skip = ((from - start) as usize * 2).min(out.len());
         out.drain(..skip);
         out.resize((to - from) as usize * 2, 0.0);
-        return Ok(out);
+        return Ok((out, latency));
     }
 
-    Ok(trim_tail(out, sample_rate))
+    Ok((trim_tail(out, sample_rate), latency))
 }
 
 /// 末尾の無音を切り詰める(+0.5 秒の余白を残す)

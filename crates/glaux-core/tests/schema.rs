@@ -98,7 +98,11 @@ const FIXTURE: &str = r##"{
           "kind": "audio",
           "asset": "sha256:ab12cd34",
           "reverse": true,
-          "pitch_semitones": -3.5
+          "pitch_semitones": -3.5,
+          "fade_in_ms": 20.0,
+          "fade_in_curve": "equal_power",
+          "fade_out_curve": "s_curve",
+          "stretch_quality": "hq"
         }
       ]
     },
@@ -183,6 +187,29 @@ fn fixture_parses_and_roundtrips() {
     assert_eq!(audio("clp_rev001"), (true, -3.5));
     let plain = serde_json::to_string(vocal_clip).unwrap();
     assert!(!plain.contains("reverse") && !plain.contains("pitch_semitones"));
+    // フェードの曲線と伸縮の方法(省略で直線・標準。既定の値は書き出さない)
+    assert!(!plain.contains("_curve") && !plain.contains("stretch_quality"));
+    let shape = |id: &str| match &p.clip(&id.parse().unwrap()).unwrap().1.content {
+        ClipContent::Audio {
+            fade_in_curve,
+            fade_out_curve,
+            stretch_quality,
+            ..
+        } => (*fade_in_curve, *fade_out_curve, *stretch_quality),
+        _ => panic!("音声クリップのはず"),
+    };
+    assert_eq!(
+        shape("clp_7w6v5u"),
+        (
+            FadeCurve::Linear,
+            FadeCurve::Linear,
+            StretchQuality::Standard
+        )
+    );
+    assert_eq!(
+        shape("clp_rev001"),
+        (FadeCurve::EqualPower, FadeCurve::SCurve, StretchQuality::Hq)
+    );
 
     // 曲の計画書の項目(無い区間は今までどおり tick と name だけ)
     assert_eq!(p.sections[0].energy, Some(3.0));

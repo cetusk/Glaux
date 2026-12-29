@@ -827,7 +827,7 @@ const CC_UNSENT: u8 = u8::MAX;
 const CC_RESEND: u8 = u8::MAX - 1;
 
 /// プラグインの遅延補正で遅らせられる上限(サンプル)。48kHz で約 0.17 秒
-const MAX_PDC: usize = 8192;
+pub(crate) const MAX_PDC: usize = 8192;
 
 /// 送り先ごとの「先に書いておく」輪状バッファの長さ。遅延補正の上限 + 1 ブロック
 const RING: usize = MAX_PDC + MAX_FRAMES;
@@ -1133,11 +1133,15 @@ impl Segment<'_> {
             let mut amp = ev.gain;
             let since_start = pos - ev.start;
             if ev.fade_in > 0 && since_start < ev.fade_in {
-                amp *= since_start as f32 / ev.fade_in as f32;
+                amp *= ev
+                    .fade_in_curve
+                    .gain(since_start as f32 / ev.fade_in as f32);
             }
             let until_end = ev.end - pos;
             if ev.fade_out > 0 && until_end < ev.fade_out {
-                amp *= until_end as f32 / ev.fade_out as f32;
+                amp *= ev
+                    .fade_out_curve
+                    .gain(until_end as f32 / ev.fade_out as f32);
             }
             *m = glaux_dsp::hermite(frames, i0, frac) * amp;
             *s = match sides {

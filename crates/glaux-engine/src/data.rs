@@ -282,6 +282,9 @@ pub struct AudioEvent {
     /// フェードイン / アウト(出力サンプル数)
     pub fade_in: u64,
     pub fade_out: u64,
+    /// フェードの曲線
+    pub fade_in_curve: glaux_core::FadeCurve,
+    pub fade_out_curve: glaux_core::FadeCurve,
 }
 
 impl PartialEq for AudioEvent {
@@ -1342,6 +1345,7 @@ fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
         offset_samples,
         reverse,
         pitch_semitones,
+        stretch_quality,
         ..
     } = &clip.content
     else {
@@ -1358,6 +1362,7 @@ fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
     offset_samples.hash(&mut h);
     reverse.hash(&mut h);
     pitch_semitones.to_bits().hash(&mut h);
+    stretch_quality.hash(&mut h);
     let Some(original_bpm) = follow else {
         // 伸縮しないクリップの波形は、鳴る秒数だけで決まる(動かしただけでは作り直さない)
         (tm.tick_to_seconds(end) - tm.tick_to_seconds(clip.start))
@@ -1411,11 +1416,13 @@ pub fn render_clip_wave(
         stretch,
         reverse,
         pitch_semitones,
+        stretch_quality,
         ..
     } = &clip.content
     else {
         return None;
     };
+    let quality = *stretch_quality;
     let tm = &project.tempo_map;
     let sr = src.sample_rate as f64;
     let start_sec = tm.tick_to_seconds(clip.start);
@@ -1486,10 +1493,10 @@ pub fn render_clip_wave(
     let first = first_reached(0..out_len, |i| src_pos(i as f64) >= 0.0);
     let last = first_reached(first..out_len, |i| src_pos(i as f64) >= src_len as f64);
     let out_len = (last + 1).min(out_len) - first;
-    // 素材に合わせて方法を選ぶ(和音・持続音はフェーズボコーダ、打楽器は WSOLA)
+    // 標準は素材に合わせて方法を選ぶ(和音・持続音はフェーズボコーダ、打楽器は WSOLA)
     let out = if !*reverse && shift == 0.0 {
         let channels: Vec<&[f32]> = sources().map(|x| x.as_slice()).collect();
-        glaux_dsp::stretch::stretch_channels(&channels, src.sample_rate, out_len, |i| {
+        glaux_dsp::stretch::stretch_with(quality, &channels, src.sample_rate, out_len, |i| {
             src_pos((first + i) as f64)
         })
     } else {
@@ -1503,12 +1510,13 @@ pub fn render_clip_wave(
             .collect();
         let channels: Vec<&[f32]> = padded.iter().map(|x| x.as_slice()).collect();
         if shift == 0.0 {
-            glaux_dsp::stretch::stretch_channels(&channels, src.sample_rate, out_len, |i| {
+            glaux_dsp::stretch::stretch_with(quality, &channels, src.sample_rate, out_len, |i| {
                 src_pos((first + i) as f64)
             })
         } else {
             let ratio = 2f64.powf(shift as f64 / 12.0);
             glaux_dsp::stretch::pitch_shift_channels(
+                quality,
                 &channels,
                 src.sample_rate,
                 ratio,
@@ -1527,6 +1535,7 @@ pub fn reverse_and_shift(
     sample_rate: f32,
     reverse: bool,
     semitones: f32,
+    quality: glaux_core::StretchQuality,
 ) -> Vec<Vec<f32>> {
     let mut channels = channels;
     if reverse {
@@ -1542,7 +1551,7 @@ pub fn reverse_and_shift(
     }
     let refs: Vec<&[f32]> = channels.iter().map(|x| x.as_slice()).collect();
     let ratio = 2f64.powf(semitones as f64 / 12.0);
-    glaux_dsp::stretch::pitch_shift_channels(&refs, sample_rate, ratio, len, |t| t)
+    glaux_dsp::stretch::pitch_shift_channels(quality, &refs, sample_rate, ratio, len, |t| t)
 }
 
 /// 素材を、元のテンポ `orig` から曲のテンポ `song` の速さに伸縮する(音程は保つ)
@@ -2978,6 +2987,8 @@ fn build_inner(
                 gain_db,
                 fade_in_ms,
                 fade_out_ms,
+                fade_in_curve,
+                fade_out_curve,
                 ..
             } = &clip.content
             {
@@ -3002,6 +3013,8 @@ fn build_inner(
                     gain: db_to_amp(*gain_db),
                     fade_in: (*fade_in_ms as f64 * 0.001 * sample_rate) as u64,
                     fade_out: (*fade_out_ms as f64 * 0.001 * sample_rate) as u64,
+                    fade_in_curve: *fade_in_curve,
+                    fade_out_curve: *fade_out_curve,
                 });
             }
         }
@@ -5615,6 +5628,113 @@ mod tests {
         let faded = left_of(&project, tmp.path());
         assert!(rms_of(&faded[..480]) < rms_of(&backward[..480]) * 0.2);
         assert!((faded[10_000] - backward[10_000]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fades_follow_the_chosen_curve() {
+        use glaux_core::FadeCurve;
+        let tmp = tempfile::tempdir().unwrap();
+        // 1 秒ちょうどのクリップ。入り 200ms・終わり 400ms
+        let mut project = audio_clip_project(tmp.path(), 0, 1920);
+        let plain = left_of(&project, tmp.path());
+        let mut set = |curve: FadeCurve| {
+            if let ClipContent::Audio {
+                fade_in_ms,
+                fade_out_ms,
+                fade_in_curve,
+                fade_out_curve,
+                ..
+            } = &mut project.tracks[0].clips[0].content
+            {
+                (*fade_in_ms, *fade_out_ms) = (200.0, 400.0);
+                (*fade_in_curve, *fade_out_curve) = (curve, curve);
+            }
+            left_of(&project, tmp.path())
+        };
+        // 直線は、曲線を選べるようになる前の式と 1 ビットも違わない
+        let old_gain = |i: usize| {
+            let mut amp = 1.0f32;
+            if i < 9_600 {
+                amp *= i as f32 / 9_600.0;
+            }
+            if 48_000 - i < 19_200 {
+                amp *= (48_000 - i) as f32 / 19_200.0;
+            }
+            amp
+        };
+        let linear = set(FadeCurve::Linear);
+        for i in 0..linear.len().min(47_990) {
+            assert!((linear[i] - plain[i] * old_gain(i)).abs() < 1e-6, "{i}");
+        }
+        // 音量の比(元の波形に対する倍率)が、選んだ曲線になる
+        let at =
+            |y: &[f32], i: usize| rms_of(&y[i - 240..i + 240]) / rms_of(&plain[i - 240..i + 240]);
+        for curve in [
+            FadeCurve::Linear,
+            FadeCurve::EqualPower,
+            FadeCurve::Exponential,
+            FadeCurve::SCurve,
+        ] {
+            let y = set(curve);
+            for x in [0.25f32, 0.5, 0.75] {
+                let head = at(&y, (x * 9_600.0) as usize);
+                let tail = at(&y, 48_000 - (x * 19_200.0) as usize);
+                assert!((head - curve.gain(x)).abs() < 0.01, "{curve:?} {x}: {head}");
+                assert!((tail - curve.gain(x)).abs() < 0.01, "{curve:?} {x}: {tail}");
+            }
+            assert!((at(&y, 19_200) - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn stretch_quality_switches_the_wave_and_keeps_the_stereo_image() {
+        use glaux_core::StretchQuality;
+        let tmp = tempfile::tempdir().unwrap();
+        // 左右で違う音(左 440Hz、右 660Hz)を 2 倍に伸ばす
+        let mut project = audio_clip_project(tmp.path(), 0, 3840);
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(tmp.path().join("audio/tone.wav"), spec).unwrap();
+        for i in 0..48_000 {
+            for f in [440.0, 660.0] {
+                let s = (i as f32 / 48_000.0 * f * std::f32::consts::TAU).sin();
+                w.write_sample((s * 12_000.0) as i16).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+        set_audio(&mut project.tracks[0].clips[0], false, 0.0, Some(240.0), 0);
+        let mut bank = SampleBank::load(&project, tmp.path());
+        let wave = |bank: &SampleBank, project: &Project| {
+            build_playback_data(project, 48_000.0, bank).audio_events[0]
+                .data
+                .clone()
+        };
+        let standard = wave(&bank, &project);
+        if let ClipContent::Audio {
+            stretch_quality, ..
+        } = &mut project.tracks[0].clips[0].content
+        {
+            *stretch_quality = StretchQuality::Hq;
+        }
+        bank.sync(&project, tmp.path());
+        let hq = wave(&bank, &project);
+        assert!(!Arc::ptr_eq(&standard, &hq), "作り直す");
+        assert_eq!(standard.frames.len(), hq.frames.len());
+        let side = hq.side.as_ref().expect("ステレオのまま");
+        let pick = |sign: f32| -> Vec<f32> {
+            (9_600..86_400)
+                .map(|i| hq.frames[i] + sign * side[i])
+                .collect()
+        };
+        // 左右それぞれの音程と大きさが保たれ、混ざらない
+        for (x, f) in [(pick(1.0), 440.0), (pick(-1.0), 660.0)] {
+            assert!((pitch_of(&x) - f).abs() < 2.0, "{} Hz", pitch_of(&x));
+            assert!((rms_of(&x) - 12_000.0 / 32_768.0 * 0.5f32.sqrt()).abs() < 0.01);
+        }
     }
 
     #[test]

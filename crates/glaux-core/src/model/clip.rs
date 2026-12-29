@@ -383,6 +383,59 @@ impl Stretch {
     }
 }
 
+/// 音声クリップのフェードの曲線。フェードの進み 0(無音の側)〜1(元の音量の側)に対する音量の上がり方
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeCurve {
+    /// 直線
+    #[default]
+    Linear,
+    /// 等パワー(sin)。違う音どうしを重ねてつなぐとき、途中で音量が落ち込まない
+    EqualPower,
+    /// 指数。静かなところが長く、終わりぎわで立ち上がる(余韻のように自然に消える)
+    Exponential,
+    /// S 字。両端がなめらか
+    SCurve,
+}
+
+impl FadeCurve {
+    /// 指数の曲がり具合(半分の所で約 −22 dB)
+    const EXP_K: f32 = 5.0;
+
+    pub fn is_default(&self) -> bool {
+        *self == FadeCurve::Linear
+    }
+
+    /// フェードの進み `x`(0〜1)での音量(リニア)。直線は `x` をそのまま返す。
+    /// 確保もロックもしないので、オーディオスレッドで呼べる
+    #[inline]
+    pub fn gain(self, x: f32) -> f32 {
+        match self {
+            FadeCurve::Linear => x,
+            FadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+            FadeCurve::Exponential => (Self::EXP_K * x).exp_m1() / Self::EXP_K.exp_m1(),
+            FadeCurve::SCurve => x * x * (3.0 - 2.0 * x),
+        }
+    }
+}
+
+/// 音声クリップの伸縮・音程のずらしの方法
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StretchQuality {
+    /// 標準(素材に合わせて WSOLA か位相ボコーダを選ぶ)
+    #[default]
+    Standard,
+    /// 高品質(打点はそのまま写し、持続音は位相をそろえて伸縮する)。処理は標準より重い
+    Hq,
+}
+
+impl StretchQuality {
+    pub fn is_default(&self) -> bool {
+        *self == StretchQuality::Standard
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipContent {
@@ -408,8 +461,17 @@ pub enum ClipContent {
         fade_in_ms: f32,
         #[serde(default)]
         fade_out_ms: f32,
+        /// フェードインの曲線。省略で直線
+        #[serde(default, skip_serializing_if = "FadeCurve::is_default")]
+        fade_in_curve: FadeCurve,
+        /// フェードアウトの曲線。省略で直線
+        #[serde(default, skip_serializing_if = "FadeCurve::is_default")]
+        fade_out_curve: FadeCurve,
         #[serde(default)]
         stretch: Stretch,
+        /// 伸縮・音程のずらしの方法。省略で標準
+        #[serde(default, skip_serializing_if = "StretchQuality::is_default")]
+        stretch_quality: StretchQuality,
         /// 逆再生。クリップの区間が指す素材の範囲(`offset_samples` から再生長ぶん)を、終わりから頭へ読む。
         /// 範囲が素材の終わりを越えるときは、越えたぶんが先頭の無音になる(前から鳴らしたときの後ろの無音が
         /// 裏返る)。フェードは再生の時間に掛かる。省略で前から
@@ -471,7 +533,10 @@ impl Clip {
                 gain_db: 0.0,
                 fade_in_ms: 0.0,
                 fade_out_ms: 0.0,
+                fade_in_curve: FadeCurve::Linear,
+                fade_out_curve: FadeCurve::Linear,
                 stretch: Stretch::None,
+                stretch_quality: StretchQuality::Standard,
                 reverse: false,
                 pitch_semitones: 0.0,
             },

@@ -3110,6 +3110,96 @@ async fn match_sound_fits_subtractive_and_can_be_undone() {
     assert!(proj["project"]["tracks"][0]["device"]["params"]["cutoff"].is_null());
 }
 
+/// 波形の編集(頭の無音・区間・焼き込み)がまとまって 1 回の undo で戻る。クリップの曲線・伸縮の品質は replace_clip で
+#[tokio::test]
+async fn edit_audio_clip_rewrites_the_wave_and_undoes() {
+    let fx = setup().await;
+    ok_json(
+        &call(
+            &fx,
+            "apply_commands",
+            json!({ "label": "音声トラック", "commands": [
+                { "op": "add_track", "track": { "id": "trk_aud001", "name": "Voice", "kind": "audio" } },
+                { "op": "add_effect", "track": "trk_aud001", "effect": { "id": "fx_eq0001", "type": "builtin", "name": "eq", "params": { "low_gain_db": 6.0 } } }
+            ] }),
+        )
+        .await,
+    );
+    // 頭 0.2 秒が無音の 1.2 秒
+    let y: Vec<f32> = (0..52_920)
+        .map(|i| {
+            if i < 8_820 {
+                0.0
+            } else {
+                0.4 * (i as f32 * 0.06 + 1.0).sin()
+            }
+        })
+        .collect();
+    let path = fx.dir.join("voice.wav");
+    write_mono_wav(&path, &y, 44_100);
+    let r = call(
+        &fx,
+        "import_audio_clip",
+        json!({ "track_id": "trk_aud001", "path": path.to_string_lossy(), "start_tick": 0 }),
+    )
+    .await;
+    let clip_id = ok_json(&r)["clip_id"].as_str().unwrap().to_owned();
+    let before = fx.handle.get_project().await.unwrap().0;
+
+    let edit = |action: &str, more: serde_json::Value| {
+        let mut args = json!({ "clip_ids": [clip_id], "action": action });
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let v = ok_json(&call(&fx, "edit_audio_clip", edit("trim_silence", json!({}))).await);
+    assert_eq!(v["clip_ids"][0], clip_id.as_str());
+    let (p, _) = fx.handle.get_project().await.unwrap();
+    let id = glaux_core::ClipId::parse(&clip_id).unwrap();
+    let glaux_core::ClipContent::Audio { offset_samples, .. } = &p.clip(&id).unwrap().1.content
+    else {
+        panic!()
+    };
+    assert_eq!(*offset_samples, 8_820 - 220);
+
+    let range = json!({ "start_tick": 480, "end_tick": 960 });
+    ok_json(&call(&fx, "edit_audio_clip", edit("silence_range", range)).await);
+    let gain = json!({ "start_tick": 960, "end_tick": 1200, "gain_db": -6.0 });
+    ok_json(&call(&fx, "edit_audio_clip", edit("gain_range", gain)).await);
+    let v = ok_json(&call(&fx, "edit_audio_clip", edit("bake_effects", json!({}))).await);
+    assert_eq!(v["effects_bypassed_track_ids"][0], "trk_aud001");
+    let (p, _) = fx.handle.get_project().await.unwrap();
+    assert!(p.tracks[0].effects[0].bypass);
+    assert_eq!(p.assets.len(), 4, "元の素材 + 書き換え 3 回");
+    for _ in 0..4 {
+        ok_json(&call(&fx, "undo", json!({})).await);
+    }
+    assert_eq!(fx.handle.get_project().await.unwrap().0, before);
+
+    // 足りない引数は理由つきで断る
+    let r = call(&fx, "edit_audio_clip", edit("gain_range", json!({}))).await;
+    assert_eq!(r.is_error, Some(true));
+
+    // フェードの曲線と伸縮の品質は replace_clip で
+    let mut clip = serde_json::to_value(before.clip(&id).unwrap().1).unwrap();
+    clip["fade_in_ms"] = json!(50.0);
+    clip["fade_in_curve"] = json!("equal_power");
+    clip["stretch_quality"] = json!("hq");
+    ok_json(
+        &call(
+            &fx,
+            "apply_commands",
+            json!({ "label": "フェード", "commands": [{ "op": "replace_clip", "id": clip_id, "clip": clip }] }),
+        )
+        .await,
+    );
+    let (p, _) = fx.handle.get_project().await.unwrap();
+    let now = serde_json::to_value(p.clip(&id).unwrap().1).unwrap();
+    assert_eq!(now["fade_in_curve"], "equal_power");
+    assert_eq!(now["stretch_quality"], "hq");
+}
+
 #[tokio::test]
 async fn match_clip_commands_create_a_resembling_track() {
     let fx = setup().await;

@@ -1,11 +1,11 @@
 <script lang="ts">
-  // 音声クリップの上のつまみ: フェード(下の角。暗い三角で長さを見せる)・クリップの音量(下の中央)と、
+  // 音声クリップの上のつまみ: フェード(下の角。音が下がる分を暗くして、長さと曲線を見せる)・クリップの音量(下の中央)と、
   // 譜起こしのボタン。ドラッグ中は試聴だけ(previewEdit)して、離したときに 1 回の編集にする
   import * as api from "./api";
   import Icon from "./Icon.svelte";
   import { tr } from "./i18n.svelte";
   import { bpmAt } from "./timelineOps";
-  import type { Clip, Project } from "./types";
+  import { fadeGain, type Clip, type FadeCurve, type Project } from "./types";
 
   let {
     project,
@@ -136,6 +136,19 @@
     api.applyEdit([{ op: "replace_clip", id: clip.id, clip: { ...clip, [key]: 0 } }], tr(`${clip.name} の${what}`, whatEn)).catch(() => {});
   }
 
+  /// フェードで音が下がる分(曲線より上)の形。`x0` = 無音の端、`x1` = 元の音量に届く所(px)
+  function fadePath(curve: FadeCurve | undefined, x0: number, x1: number): string {
+    const n = curve && curve !== "linear" ? 24 : 1;
+    let d = `M${x0},0`;
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      d += `L${(x0 + (x1 - x0) * t).toFixed(2)},${(100 * (1 - fadeGain(curve, t))).toFixed(2)}`;
+    }
+    return d + "Z";
+  }
+
+  const inCurve = $derived(clip.kind === "audio" ? clip.fade_in_curve : undefined);
+  const outCurve = $derived(clip.kind === "audio" ? clip.fade_out_curve : undefined);
   const fiPx = $derived(Math.min(fadePx(clip, "in"), clip.length * pxPerTick));
   const foPx = $derived(Math.min(fadePx(clip, "out"), clip.length * pxPerTick));
   const w = $derived(Math.max(clip.length * pxPerTick, 8));
@@ -144,8 +157,8 @@
 
 {#if fiPx > 0 || foPx > 0}
   <svg class="fade-shade" width={w} height="100%" viewBox="0 0 {w} 100" preserveAspectRatio="none" aria-hidden="true">
-    {#if fiPx > 0}<polygon points="0,0 {fiPx},0 0,100" />{/if}
-    {#if foPx > 0}<polygon points="{w - foPx},0 {w},0 {w},100" />{/if}
+    {#if fiPx > 0}<path d={fadePath(inCurve, 0, fiPx)} />{/if}
+    {#if foPx > 0}<path d={fadePath(outCurve, w, w - foPx)} />{/if}
   </svg>
 {/if}
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -154,8 +167,8 @@
   class:active={clipHandle?.clip.id === clip.id && clipHandle.which === "in"}
   style="left:{fiPx}px"
   title={tr(
-    `フェードイン ${Math.round(fadeMs(clip, "in"))}ms(横にドラッグ。ダブルクリックでなくす)`,
-    `Fade in ${Math.round(fadeMs(clip, "in"))}ms (drag sideways; double-click to remove)`,
+    `フェードイン ${Math.round(fadeMs(clip, "in"))}ms(横にドラッグ。右クリックで曲線を選ぶ、ダブルクリックでなくす)`,
+    `Fade in ${Math.round(fadeMs(clip, "in"))}ms (drag sideways; right-click to choose the curve; double-click to remove)`,
   )}
   onpointerdown={(e) => onHandleDown(e, "in")}
   onpointermove={onHandleMove}
@@ -172,8 +185,8 @@
   class:active={clipHandle?.clip.id === clip.id && clipHandle.which === "out"}
   style="right:{foPx}px"
   title={tr(
-    `フェードアウト ${Math.round(fadeMs(clip, "out"))}ms(横にドラッグ。ダブルクリックでなくす)`,
-    `Fade out ${Math.round(fadeMs(clip, "out"))}ms (drag sideways; double-click to remove)`,
+    `フェードアウト ${Math.round(fadeMs(clip, "out"))}ms(横にドラッグ。右クリックで曲線を選ぶ、ダブルクリックでなくす)`,
+    `Fade out ${Math.round(fadeMs(clip, "out"))}ms (drag sideways; right-click to choose the curve; double-click to remove)`,
   )}
   onpointerdown={(e) => onHandleDown(e, "out")}
   onpointermove={onHandleMove}
@@ -230,7 +243,7 @@
 </button>
 
 <style>
-  /* 音声クリップのフェード(暗い三角)と、そのつまみ・音量のつまみ */
+  /* 音声クリップのフェード(下がる分の影)と、そのつまみ・音量のつまみ */
   .fade-shade {
     position: absolute;
     left: 0;
@@ -240,7 +253,7 @@
     z-index: 1;
   }
 
-  .fade-shade polygon {
+  .fade-shade path {
     fill: var(--shade-40);
   }
 

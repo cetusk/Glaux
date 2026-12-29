@@ -9,8 +9,8 @@ use crate::error::{CoreError, Result};
 use crate::id::{ClipId, NoteId, TrackId};
 use crate::model::routing::{insert_before_output, unlink_bridging, validate_links};
 use crate::model::{
-    sort_notes, AutomationLane, Clip, ClipContent, Note, ParamMap, ParamPath, ParamValue,
-    PitchPoint, Project, Stretch, TrackKind,
+    sort_notes, AutomationLane, Clip, ClipContent, FadeCurve, Note, ParamMap, ParamPath,
+    ParamValue, PitchPoint, Project, Stretch, TrackKind,
 };
 use crate::time::{TempoMap, Tick, MAX_TICK};
 use serde::{Deserialize, Serialize};
@@ -420,6 +420,7 @@ impl Project {
                     (
                         ClipContent::Audio {
                             fade_out_ms: lfo,
+                            fade_out_curve: lfoc,
                             offset_samples: left_offset,
                             ..
                         },
@@ -427,6 +428,7 @@ impl Project {
                             asset,
                             offset_samples,
                             fade_in_ms: rfi,
+                            fade_in_curve: rfic,
                             stretch,
                             reverse,
                             ..
@@ -457,6 +459,8 @@ impl Project {
                         }
                         *lfo = 0.0;
                         *rfi = 0.0;
+                        *lfoc = FadeCurve::Linear;
+                        *rfic = FadeCurve::Linear;
                     }
                     _ => unreachable!("clone keeps content kind"),
                 }

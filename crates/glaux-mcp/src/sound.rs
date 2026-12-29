@@ -98,6 +98,7 @@ pub fn load_stereo_source(
                 stretch,
                 reverse,
                 pitch_semitones,
+                stretch_quality,
                 ..
             } = &clip.content
             else {
@@ -133,6 +134,7 @@ pub fn load_stereo_source(
                 RENDER_RATE as f32,
                 *reverse,
                 *pitch_semitones,
+                *stretch_quality,
             );
             Ok(done[0]
                 .iter()
@@ -162,6 +164,7 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
         stretch,
         reverse,
         pitch_semitones,
+        stretch_quality,
         ..
     } = &clip.content
     else {
@@ -185,6 +188,7 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
         data.sample_rate,
         *reverse,
         *pitch_semitones,
+        *stretch_quality,
     )
     .remove(0);
     Ok(LoadedSound {

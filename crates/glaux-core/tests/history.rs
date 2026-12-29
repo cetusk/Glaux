@@ -675,15 +675,33 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                 let Some(c) = audio.choose(rng) else {
                     continue;
                 };
-                // 逆再生・音程のずらしは replace_clip で変える
+                // 逆再生・音程のずらし・フェードの曲線・伸縮の方法は replace_clip で変える
                 if rng.gen_bool(0.5) {
                     let mut clip = (*c).clone();
                     if let ClipContent::Audio {
                         reverse,
                         pitch_semitones,
+                        fade_in_ms,
+                        fade_out_ms,
+                        fade_in_curve,
+                        fade_out_curve,
+                        stretch_quality,
                         ..
                     } = &mut clip.content
                     {
+                        let curves = [
+                            FadeCurve::Linear,
+                            FadeCurve::EqualPower,
+                            FadeCurve::Exponential,
+                            FadeCurve::SCurve,
+                        ];
+                        *fade_in_ms = *[0.0, 12.5, 300.0].choose(rng).unwrap();
+                        *fade_out_ms = *[0.0, 12.5, 300.0].choose(rng).unwrap();
+                        *fade_in_curve = *curves.choose(rng).unwrap();
+                        *fade_out_curve = *curves.choose(rng).unwrap();
+                        *stretch_quality = *[StretchQuality::Standard, StretchQuality::Hq]
+                            .choose(rng)
+                            .unwrap();
                         *reverse = rng.gen();
                         *pitch_semitones = *[0.0, -24.0, -3.0, 0.5, 7.0, 24.0].choose(rng).unwrap();
                     }

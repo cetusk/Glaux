@@ -76,6 +76,26 @@ export interface MidiClip {
   loop_len?: number;
 }
 
+/** 音声クリップのフェードの曲線(glaux-core の FadeCurve と同じ) */
+export type FadeCurve = "linear" | "equal_power" | "exponential" | "s_curve";
+
+export const FADE_CURVES: FadeCurve[] = ["linear", "equal_power", "exponential", "s_curve"];
+
+/** フェードの音量(0〜1)。x は無音の端からの割合(glaux-core の FadeCurve::gain と同じ) */
+export function fadeGain(curve: FadeCurve | undefined, x: number): number {
+  const t = Math.min(1, Math.max(0, x));
+  switch (curve) {
+    case "equal_power":
+      return Math.sin((t * Math.PI) / 2);
+    case "exponential":
+      return Math.expm1(5 * t) / Math.expm1(5);
+    case "s_curve":
+      return t * t * (3 - 2 * t);
+    default:
+      return t;
+  }
+}
+
 export interface AudioClip {
   id: string;
   name: string;
@@ -92,6 +112,11 @@ export interface AudioClip {
   /** フェードイン / アウトの長さ(ミリ秒) */
   fade_in_ms?: number;
   fade_out_ms?: number;
+  /** フェードの曲線。省略 = 直線 */
+  fade_in_curve?: FadeCurve;
+  fade_out_curve?: FadeCurve;
+  /** 伸縮・音程変更の品質。省略 = standard */
+  stretch_quality?: "standard" | "hq";
   /** テンポ追従(音程を保ったまま伸縮)。original_bpm = 素材を演奏したテンポ */
   stretch?: { mode: "none" } | { mode: "follow"; original_bpm: number };
 }

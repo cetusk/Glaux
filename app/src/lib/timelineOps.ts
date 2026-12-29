@@ -203,6 +203,7 @@ export type ClipMenuAction =
   | "follow-off"
   | "normalize"
   | "reverse"
+  | "quality"
   | "sep-builtin"
   | "sep-demucs"
   | "match"

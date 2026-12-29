@@ -11,6 +11,8 @@
 //!
 //! オフライン処理(再生データの構築時に UI スレッドで呼ぶ)。オーディオスレッドでは使わない。
 
+use glaux_core::StretchQuality;
+
 /// フレーム長(秒)と探索幅(秒)
 const FRAME_SECS: f32 = 0.040;
 const TOLERANCE_SECS: f32 = 0.010;
@@ -329,7 +331,7 @@ pub fn phase_vocoder_channels(
 }
 
 /// 雑音っぽさ(スペクトルの平坦さの平均、0〜1)。打楽器・雑音の多い素材ほど大きい
-fn noisiness(x: &[f32]) -> f32 {
+pub(crate) fn noisiness(x: &[f32]) -> f32 {
     use rustfft::{num_complex::Complex, FftPlanner};
     let n = 2048;
     if x.len() < n {
@@ -367,7 +369,7 @@ fn noisiness(x: &[f32]) -> f32 {
 }
 
 /// 雑音っぽい(打楽器が中心の)素材とみなす平坦さ
-const NOISY: f32 = 0.2;
+pub(crate) const NOISY: f32 = 0.2;
 
 /// 素材に合わせて伸縮の方法を選ぶ: 和音・持続音はフェーズボコーダ、打楽器・雑音の多い素材は WSOLA
 pub fn stretch_channels(
@@ -381,6 +383,23 @@ pub fn stretch_channels(
         wsola_channels(channels, sample_rate, out_len, src_pos)
     } else {
         phase_vocoder_channels(channels, out_len, src_pos)
+    }
+}
+
+/// 伸縮の方法を指定して伸縮する。標準は [`stretch_channels`](素材に合わせて選ぶ)、
+/// 高品質は [`crate::stretch_hq::hq_channels`](打点をそのまま写し、間を位相ボコーダで伸縮)
+pub fn stretch_with(
+    quality: StretchQuality,
+    channels: &[&[f32]],
+    sample_rate: f32,
+    out_len: usize,
+    src_pos: impl Fn(usize) -> f64,
+) -> Vec<Vec<f32>> {
+    match quality {
+        StretchQuality::Standard => stretch_channels(channels, sample_rate, out_len, src_pos),
+        StretchQuality::Hq => {
+            crate::stretch_hq::hq_channels(channels, sample_rate, out_len, src_pos)
+        }
     }
 }
 
@@ -432,8 +451,9 @@ pub fn resample_step(x: &[f32], step: f64, out_len: usize) -> Vec<f32> {
 
 /// 音程を `ratio` 倍にして `out_len` サンプルの波形を作る(長さは `src_pos` の写像のまま)。
 /// `src_pos(t)` は出力の位置 `t`(サンプル、小数可)に対応する入力上の位置。
-/// `ratio` 倍の長さに伸縮([`stretch_channels`])してから、`ratio` 倍の速さで読む
+/// `ratio` 倍の長さに伸縮([`stretch_with`])してから、`ratio` 倍の速さで読む
 pub fn pitch_shift_channels(
+    quality: StretchQuality,
     channels: &[&[f32]],
     sample_rate: f32,
     ratio: f64,
@@ -442,10 +462,12 @@ pub fn pitch_shift_channels(
 ) -> Vec<Vec<f32>> {
     // 読み替えの窓が終わりの先も読むので、その分だけ長めに作る
     let len = (out_len as f64 * ratio).ceil() as usize + 2 * SINC_ZEROS * ratio.ceil() as usize;
-    stretch_channels(channels, sample_rate, len, |i| src_pos(i as f64 / ratio))
-        .iter()
-        .map(|x| resample_step(x, ratio, out_len))
-        .collect()
+    stretch_with(quality, channels, sample_rate, len, |i| {
+        src_pos(i as f64 / ratio)
+    })
+    .iter()
+    .map(|x| resample_step(x, ratio, out_len))
+    .collect()
 }
 
 #[cfg(test)]
@@ -596,19 +618,21 @@ mod tests {
         let x = sine(440.0, 1.0);
         for semitones in [-24.0f64, -7.0, 3.0, 12.0, 24.0] {
             let ratio = 2f64.powf(semitones / 12.0);
-            let y = pitch_shift_channels(&[&x], SR, ratio, x.len(), |t| t).remove(0);
-            assert_eq!(y.len(), x.len());
-            let body = &y[6_000..40_000];
-            let (f, want) = (freq_of(body), 440.0 * ratio as f32);
-            assert!(
-                (f - want).abs() < want * 0.01,
-                "{semitones} 半音: {f} Hz(期待 {want} Hz)"
-            );
-            assert!(
-                (rms(body) - rms(&x)).abs() < 0.06,
-                "音量も保つ({semitones} 半音): {}",
-                rms(body)
-            );
+            for q in [StretchQuality::Standard, StretchQuality::Hq] {
+                let y = pitch_shift_channels(q, &[&x], SR, ratio, x.len(), |t| t).remove(0);
+                assert_eq!(y.len(), x.len());
+                let body = &y[6_000..40_000];
+                let (f, want) = (freq_of(body), 440.0 * ratio as f32);
+                assert!(
+                    (f - want).abs() < want * 0.01,
+                    "{q:?} {semitones} 半音: {f} Hz(期待 {want} Hz)"
+                );
+                assert!(
+                    (rms(body) - rms(&x)).abs() < 0.06,
+                    "音量も保つ({q:?} {semitones} 半音): {}",
+                    rms(body)
+                );
+            }
         }
     }
 

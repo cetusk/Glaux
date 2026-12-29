@@ -11,9 +11,9 @@ pub use asset::Asset;
 pub use automation::{AutomationLane, AutomationPoint, Curve};
 pub use clip::{
     check_condition, check_expr_curve, check_pitch_curve, check_vibrato, Articulation, Clip,
-    ClipContent, CurvePoint, CurveShape, Note, NoteCondition, PitchPoint, Stretch, Vibrato,
-    BRIGHTNESS_RANGE, GLIDE_MS_RANGE, LEGATO_MS_RANGE, MAX_EXPR_POINTS, MAX_PITCH_CENTS,
-    MAX_PITCH_POINTS, PITCH_SEMITONES_RANGE, VOLUME_CURVE_DB,
+    ClipContent, CurvePoint, CurveShape, FadeCurve, Note, NoteCondition, PitchPoint, Stretch,
+    StretchQuality, Vibrato, BRIGHTNESS_RANGE, GLIDE_MS_RANGE, LEGATO_MS_RANGE, MAX_EXPR_POINTS,
+    MAX_PITCH_CENTS, MAX_PITCH_POINTS, PITCH_SEMITONES_RANGE, VOLUME_CURVE_DB,
 };
 pub use param::{ParamMap, ParamPath, ParamRange, ParamSpec, ParamValue};
 pub use routing::{FxIoPos, FxLink, FxNode};

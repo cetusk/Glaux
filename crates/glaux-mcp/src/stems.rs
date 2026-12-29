@@ -84,7 +84,10 @@ pub fn separate_clip_commands(
         gain_db,
         fade_in_ms,
         fade_out_ms,
+        fade_in_curve,
+        fade_out_curve,
         stretch,
+        stretch_quality,
         reverse,
         pitch_semitones,
     } = &clip.content
@@ -176,7 +179,10 @@ pub fn separate_clip_commands(
                     gain_db: g,
                     fade_in_ms: fi,
                     fade_out_ms: fo,
+                    fade_in_curve: fic,
+                    fade_out_curve: foc,
                     stretch: st,
+                    stretch_quality: sq,
                     reverse: rev,
                     pitch_semitones: pitch,
                     ..
@@ -185,7 +191,10 @@ pub fn separate_clip_commands(
                     *g = *gain_db;
                     *fi = *fade_in_ms;
                     *fo = *fade_out_ms;
+                    *fic = *fade_in_curve;
+                    *foc = *fade_out_curve;
                     *st = stretch.clone();
+                    *sq = *stretch_quality;
                     *rev = *reverse;
                     *pitch = *pitch_semitones;
                 }

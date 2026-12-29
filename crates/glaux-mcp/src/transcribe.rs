@@ -98,6 +98,9 @@ pub fn transcribe_clip_commands(
         }
     }
 
+    // 聞こえている大きさで解析する(小さく録れた素材を持ち上げたときに、音の検出のしきい値に効くように)
+    shape_level(&mut data, project, src_clip, secs);
+
     let mut clip_notes = match mode {
         TranscribeMode::Melody => {
             let notes = transcribe_mono(&data, opts);
@@ -194,6 +197,59 @@ pub fn transcribe_clip_commands(
         note_count,
         created_track,
     })
+}
+
+/// クリップの音量とフェードを、解析する波形に掛ける。`data` は聞こえる向きに並べたクリップの範囲で、
+/// `secs` はクリップの長さ(素材の秒数。素材が先に終わるときは波形より長い)。
+/// 音量 0 dB・フェード無しなら何も変えない
+fn shape_level(data: &mut glaux_dsp::SampleData, project: &Project, clip: &Clip, secs: f64) {
+    let glaux_core::ClipContent::Audio {
+        gain_db,
+        fade_in_ms,
+        fade_out_ms,
+        fade_in_curve,
+        fade_out_curve,
+        stretch,
+        reverse,
+        ..
+    } = &clip.content
+    else {
+        return;
+    };
+    if *gain_db != 0.0 {
+        let gain = glaux_engine::data::db_to_amp(*gain_db);
+        data.frames.iter_mut().for_each(|v| *v *= gain);
+    }
+    if *fade_in_ms <= 0.0 && *fade_out_ms <= 0.0 {
+        return;
+    }
+    let sr = data.sample_rate as f64;
+    let total = if *reverse {
+        data.frames.len()
+    } else {
+        (secs * sr) as usize
+    };
+    // フェードは曲の時間(ms)で決まる。テンポ追従中は、その間に読み進む素材の長さに直す
+    let tm = &project.tempo_map;
+    let (start, end) = (
+        tm.tick_to_seconds(clip.start),
+        tm.tick_to_seconds(clip.end()),
+    );
+    let material = |from: f64, to: f64| -> f64 {
+        let ticks = tm.seconds_to_tick_f64(to) - tm.seconds_to_tick_f64(from);
+        stretch.follow_seconds(ticks).unwrap_or(to - from) * sr
+    };
+    let fade_in = material(start, start + *fade_in_ms as f64 * 0.001) as usize;
+    let fade_out = material((end - *fade_out_ms as f64 * 0.001).max(0.0), end) as usize;
+    for (i, v) in data.frames.iter_mut().enumerate() {
+        if i < fade_in {
+            *v *= fade_in_curve.gain(i as f32 / fade_in as f32);
+        }
+        let left = total.saturating_sub(i);
+        if left < fade_out {
+            *v *= fade_out_curve.gain(left as f32 / fade_out as f32);
+        }
+    }
 }
 
 /// 音声クリップのピークを `target_db`(dBFS)にそろえるクリップの音量(dB)。
@@ -489,6 +545,155 @@ mod tests {
         for p in [65, 69, 72] {
             assert!(notes.iter().any(|n| n.pitch == p), "{p} が無い: {notes:?}");
         }
+    }
+
+    /// 単音(A4 → C5、0.6 秒ずつ)を `amp` の大きさで置いた音声クリップ
+    fn melody_project(dir: &Path, amp: f32) -> (Project, ClipId) {
+        let sr = 44_100u32;
+        let wave: Vec<f32> = (0..sr * 2)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let (f, on) = match t {
+                    t if t < 0.6 => (440.0, t),
+                    t if t < 1.2 => (523.25, t - 0.6),
+                    _ => return 0.0,
+                };
+                let env = (on * 100.0).min(1.0) * ((0.6 - on) * 50.0).min(1.0);
+                (1..=4)
+                    .map(|h| (std::f32::consts::TAU * f * h as f32 * t).sin() / h as f32)
+                    .sum::<f32>()
+                    * env
+                    * amp
+            })
+            .collect();
+        let wav = dir.join("melody.wav");
+        crate::stems::write_wav_ms(&wav, &wave, None, sr).unwrap();
+        let imported = crate::assets::import_wav(dir, &wav).unwrap();
+        let mut project = Project::new("t");
+        let track = Track::new(TrackId::new(), "Voice", TrackKind::Audio);
+        let (tid, id) = (track.id.clone(), ClipId::new());
+        project.tracks.push(track);
+        for c in crate::assets::audio_clip_commands(
+            &project,
+            &tid,
+            &imported,
+            id.clone(),
+            Tick(0),
+            "voice",
+        )
+        .unwrap()
+        {
+            project.apply(&c).unwrap();
+        }
+        (project, id)
+    }
+
+    fn melody_of(project: &Project, dir: &Path, id: &ClipId) -> Result<Vec<(u8, u8)>, String> {
+        let opts = TranscribeOptions::default();
+        let mode = TranscribeMode::Melody;
+        let t = transcribe_clip_commands(project, dir, id, None, 240, &opts, mode)?;
+        let mut p = project.clone();
+        for c in &t.commands {
+            p.apply(c).unwrap();
+        }
+        let notes = p.clip(&t.clip_id).unwrap().1.notes().unwrap();
+        Ok(notes.iter().map(|n| (n.pitch, n.vel)).collect())
+    }
+
+    #[test]
+    fn normalizing_a_quiet_clip_makes_it_detectable() {
+        let tmp = tempfile::tempdir().unwrap();
+        // ピーク約 −66 dBFS: そのままでは小さすぎて音とみなされない
+        let (mut project, id) = melody_project(tmp.path(), 0.0003);
+        assert!(melody_of(&project, tmp.path(), &id).is_err());
+        let gain = clip_normalize_gain(&project, tmp.path(), &id, -1.0).unwrap();
+        assert!(gain > 50.0);
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio { gain_db, .. } = &mut c.content {
+                *gain_db = gain;
+            }
+        });
+        let pitches: Vec<u8> = melody_of(&project, tmp.path(), &id)
+            .unwrap()
+            .iter()
+            .map(|n| n.0)
+            .collect();
+        assert_eq!(pitches, [69, 72]);
+    }
+
+    #[test]
+    fn fades_and_gain_shape_the_analyzed_wave() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, id) = melody_project(tmp.path(), 0.3);
+        let shaped = |project: &Project| {
+            let clip = project.clip(&id).unwrap().1.clone();
+            let mut d = glaux_dsp::SampleData::mono(vec![0.5; 88_200], 44_100.0);
+            shape_level(&mut d, project, &clip, 2.0);
+            d.frames
+        };
+        // 0 dB・フェード無しは 1 ビットも変わらない
+        assert!(shaped(&project)
+            .iter()
+            .all(|v| v.to_bits() == 0.5f32.to_bits()));
+        for curve in [
+            glaux_core::FadeCurve::Linear,
+            glaux_core::FadeCurve::EqualPower,
+            glaux_core::FadeCurve::Exponential,
+            glaux_core::FadeCurve::SCurve,
+        ] {
+            edit_audio(&mut project, &id, |c| {
+                if let ClipContent::Audio {
+                    gain_db,
+                    fade_in_ms,
+                    fade_out_ms,
+                    fade_in_curve,
+                    fade_out_curve,
+                    ..
+                } = &mut c.content
+                {
+                    *gain_db = 6.0;
+                    (*fade_in_ms, *fade_out_ms) = (500.0, 1_000.0);
+                    (*fade_in_curve, *fade_out_curve) = (curve, curve);
+                }
+            });
+            let y = shaped(&project);
+            let g = 0.5 * 10f32.powf(6.0 / 20.0);
+            assert_eq!(y[0], 0.0);
+            assert!((y[11_025] - g * curve.gain(0.5)).abs() < 1e-3, "{curve:?}");
+            assert!((y[30_000] - g).abs() < 1e-5);
+            assert!((y[66_150] - g * curve.gain(0.5)).abs() < 1e-3, "{curve:?}");
+        }
+        // テンポ追従(素材は 60 BPM、曲は 120 BPM = 2 倍速)なら、フェードの間に読む素材も 2 倍
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio {
+                stretch,
+                fade_in_curve,
+                fade_out_ms,
+                ..
+            } = &mut c.content
+            {
+                *fade_out_ms = 0.0;
+                *stretch = glaux_core::Stretch::Follow { original_bpm: 60.0 };
+                *fade_in_curve = glaux_core::FadeCurve::Linear;
+            }
+        });
+        let g = 0.5 * 10f32.powf(6.0 / 20.0);
+        assert!((shaped(&project)[22_050] - g * 0.5).abs() < 1e-3);
+        // フェードインで小さくなった音は、弱いノートとして書く
+        let (mut project, id) = melody_project(tmp.path(), 0.3);
+        edit_audio(&mut project, &id, |c| {
+            if let ClipContent::Audio {
+                fade_in_ms,
+                fade_in_curve,
+                ..
+            } = &mut c.content
+            {
+                *fade_in_ms = 2_000.0;
+                *fade_in_curve = glaux_core::FadeCurve::Exponential;
+            }
+        });
+        let v = melody_of(&project, tmp.path(), &id).unwrap();
+        assert!(v[0].1 < v[1].1, "フェードインの頭の音は弱く書く: {v:?}");
     }
 
     #[test]

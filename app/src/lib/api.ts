@@ -572,6 +572,22 @@ export function separateClip(
   return invoke("separate_clip", { clipId, method });
 }
 
+/** 音声クリップの編集。範囲(曲の頭からの tick)を省くとクリップ全体 */
+export type AudioClipEdit =
+  | { action: "trim_silence"; keepTiming: boolean }
+  | { action: "silence_range"; startTick?: number; endTick?: number }
+  | { action: "gain_range"; startTick?: number; endTick?: number; gainDb: number }
+  | { action: "bake_effects" };
+
+/** 音声クリップの波形を編集する(素材は書き換えず、新しい素材に差し替える。1 回の undo で戻る)。
+ *  new_tracks = 焼き込みでクリップを移した新しいトラック、bypassed = エフェクトを切ったトラック */
+export function editAudioClip(
+  clipIds: string[],
+  edit: AudioClipEdit,
+): Promise<{ clips: string[]; new_tracks: string[]; bypassed: string[]; project_version: number }> {
+  return invoke("edit_audio_clip", { clipIds, ...edit });
+}
+
 // ---- CLAP プラグイン ----
 
 export interface ClapPluginInfo {

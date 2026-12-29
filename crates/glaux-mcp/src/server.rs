@@ -693,6 +693,31 @@ pub struct SeparateAudioParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct EditAudioClipParams {
+    /// 対象の音声クリップ ID。
+    pub clip_ids: Vec<String>,
+    /// "trim_silence" / "silence_range" / "gain_range" / "bake_effects"
+    pub action: String,
+    /// silence_range・gain_range の範囲(曲の頭からの tick。start と end は組。省略でクリップ全体)。
+    #[serde(default)]
+    pub start_tick: Option<u64>,
+    #[serde(default)]
+    pub end_tick: Option<u64>,
+    /// gain_range の増減(dB、-60〜24)。
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    /// trim_silence で無音とみなす大きさ(dBFS。既定 -48。息や雑音が残るなら上げる)。
+    #[serde(default)]
+    pub threshold_db: Option<f32>,
+    /// trim_silence で音の鳴る位置を変えない(クリップの頭だけ詰める)。既定 false = 音の頭をクリップの頭へ寄せる。
+    #[serde(default)]
+    pub keep_timing: Option<bool>,
+    /// bake_effects の後の元のエフェクト: "auto"(既定)/ "bypass" / "keep"(もう一度掛かる)。
+    #[serde(default)]
+    pub track_fx: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SavePresetParams {
     /// 保存元のトラック ID(`trk_xxxxxx`)。そのトラックの音源 + エフェクトチェーンを保存する。
     pub track_id: String,
@@ -7731,6 +7756,54 @@ impl GlauxServer {
             .iter()
             .map(|(name, id)| json!({ "part": name, "track_id": id }))
             .collect::<Vec<_>>());
+        Ok(JsonText(v))
+    }
+
+    #[tool(
+        description = "音声クリップの波形を編集する(元の素材は残り、1 回の undo で戻る)。action: trim_silence(頭の無音を切って音の頭を揃える)/ \
+        silence_range(区間を無音に。息・雑音・要らない音)/ gain_range(区間だけ gain_db 増減)/ \
+        bake_effects(トラックのエフェクトを波形に焼き込む。二重に掛からないよう、トラックの全クリップを焼いたらエフェクトを切り、\
+        ほかのクリップが残るならエフェクト無しの新しいトラックへ移す)。クリップ全体の音量・フェードと曲線・伸縮の品質は replace_clip で。"
+    )]
+    async fn edit_audio_clip(
+        &self,
+        params: Parameters<EditAudioClipParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        let _activity = self.handle.begin_activity("edit_audio_clip");
+        let p = params.0;
+        let ids = p
+            .clip_ids
+            .iter()
+            .map(|id| glaux_core::ClipId::parse(id).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let edit = crate::clip_edit::ClipEdit::parse(
+            &p.action,
+            (p.start_tick, p.end_tick),
+            p.gain_db,
+            p.threshold_db,
+            p.keep_timing.unwrap_or(false),
+            p.track_fx.as_deref(),
+        )?;
+        let (project, _) = self.handle.get_project_shared().await?;
+        let dir = self.handle.project_dir().await?;
+        let r = tokio::task::spawn_blocking(move || {
+            crate::clip_edit::edit_clips(&project, std::path::Path::new(&dir), &ids, &edit)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let command = Command::batch(r.label.clone(), r.commands);
+        let author = self.author(&ctx);
+        let (entry_id, m) = self.apply_checked(command, author, r.label).await?;
+        let mut v = mutated_json(&m);
+        v["entry_id"] = json!(entry_id);
+        v["clip_ids"] = json!(r.clips);
+        if !r.new_tracks.is_empty() {
+            v["new_track_ids"] = json!(r.new_tracks);
+        }
+        if !r.bypassed.is_empty() {
+            v["effects_bypassed_track_ids"] = json!(r.bypassed);
+        }
         Ok(JsonText(v))
     }
 

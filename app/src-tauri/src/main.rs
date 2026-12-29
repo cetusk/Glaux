@@ -1429,6 +1429,57 @@ async fn separate_clip(
     .await
 }
 
+/// 音声クリップの編集(頭の無音を切る・区間を無音に / 区間の音量・エフェクトの焼き込み)。1 件の履歴になる
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // 引数の名前がそのまま画面からの呼び出しの形になる
+async fn edit_audio_clip(
+    state: State<'_, AppState>,
+    clip_ids: Vec<String>,
+    action: String,
+    start_tick: Option<u64>,
+    end_tick: Option<u64>,
+    gain_db: Option<f32>,
+    keep_timing: Option<bool>,
+) -> Result<Value, String> {
+    guard::catching("edit_audio_clip", async move {
+        let ids = clip_ids
+            .iter()
+            .map(|id| glaux_core::ClipId::parse(id).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let edit = glaux_mcp::clip_edit::ClipEdit::parse(
+            &action,
+            (start_tick, end_tick),
+            gain_db,
+            None,
+            keep_timing.unwrap_or(false),
+            None,
+        )?;
+        let (project, _) = state.handle.get_project_shared().await?;
+        let dir = state.project_dir();
+        let r = tokio::task::spawn_blocking(move || {
+            glaux_mcp::clip_edit::edit_clips(&project, std::path::Path::new(&dir), &ids, &edit)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let (_, m) = state
+            .handle
+            .apply(
+                Command::batch(r.label.clone(), r.commands),
+                Author::Human,
+                r.label,
+            )
+            .await?
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "clips": r.clips,
+            "new_tracks": r.new_tracks,
+            "bypassed": r.bypassed,
+            "project_version": m.project_version,
+        }))
+    })
+    .await
+}
+
 // ---- CLAP プラグイン ----
 
 /// 無料のプラグインの入手の一覧(取得して入れられるもの・配布ページを開くもの)
@@ -5055,6 +5106,7 @@ fn main() -> Result<()> {
             record_stop,
             midi_inputs,
             separate_clip,
+            edit_audio_clip,
             clap_plugins,
             plugin_store,
             install_plugin,

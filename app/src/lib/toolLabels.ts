@@ -143,6 +143,7 @@ const LABELS: Record<string, ToolLabel> = {
   import_audio_clip: { short: "音声を配置", doing: "音声を取り込んでいます" },
   transcribe_audio: { short: "譜起こし", doing: "譜起こししています" },
   separate_audio: { short: "パート分離", doing: "パートに分けています" },
+  edit_audio_clip: { short: "音声クリップの編集", doing: "音声クリップを編集しています" },
   // GPT(Codex)の組み込みの動作
   command_execution: { short: "コマンドを実行", doing: "コマンドを実行しています" },
   web_search: { short: "Web を検索", doing: "Web を検索しています" },
@@ -281,6 +282,7 @@ const LABELS_EN: Record<string, ToolLabel> = {
   import_audio_clip: { short: "Place audio", doing: "importing audio" },
   transcribe_audio: { short: "Transcribe", doing: "transcribing" },
   separate_audio: { short: "Separate stems", doing: "separating into stems" },
+  edit_audio_clip: { short: "Edit audio clip", doing: "editing the audio clip" },
   // GPT(Codex)の組み込みの動作
   command_execution: { short: "Run command", doing: "running a command" },
   web_search: { short: "Search the web", doing: "searching the web" },

@@ -15,6 +15,7 @@ pub mod bounce;
 pub mod changes;
 pub mod character;
 pub mod clap_presets;
+pub mod clip_edit;
 pub mod compact;
 pub mod design;
 pub mod export;

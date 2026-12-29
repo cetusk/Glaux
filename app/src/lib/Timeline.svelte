@@ -39,6 +39,7 @@
     toggleTrackFlag,
   } from "./trackActions";
   import { commitSections, markersOf, removeMarker } from "./sectionOps";
+  import { effectiveLinks, soundingSet } from "./fx";
   import {
     bpmAt,
     cloneClip,
@@ -76,7 +77,8 @@
   import { importReferenceFile } from "./reference.svelte";
   import { flip } from "svelte/animate";
   import { deviceIcon, deviceName } from "./instruments";
-  import type { AudioClip, Clip, Project, Track } from "./types";
+  import type { AudioClip, Clip, FadeCurve, Project, Track } from "./types";
+  import type { AudioClipEdit } from "./api";
   import { color } from "./palette";
 
   let {
@@ -149,7 +151,7 @@
   /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・逆再生・音程・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
   const tempoSig = $derived(JSON.stringify(project.tempo_map));
   function peakVariant(c: AudioClip): string {
-    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${c.reverse ? 1 : 0}:${c.pitch_semitones ?? 0}:${followBpm(c) ?? tempoSig}`;
+    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${c.reverse ? 1 : 0}:${c.pitch_semitones ?? 0}:${c.stretch_quality ?? ""}:${followBpm(c) ?? tempoSig}`;
   }
 
   /** 見出しの音量(dB は title で。幅を取らないよう数字だけ) */
@@ -838,16 +840,24 @@
   /// 音声クリップの設定を 1 回の編集で変え、変わった曲が画面に届くまで待つ
   async function patchAudio(patches: { clip: AudioClip; patch: Partial<AudioClip> }[], label: string) {
     if (patches.length === 0) return;
-    const before = project;
-    await api.applyEdit(
-      patches.map(({ clip, patch }) => ({ op: "replace_clip", id: clip.id, clip: { ...clip, ...patch } })),
-      label,
+    await andRefresh(() =>
+      api.applyEdit(
+        patches.map(({ clip, patch }) => ({ op: "replace_clip", id: clip.id, clip: { ...clip, ...patch } })),
+        label,
+      ),
     );
-    if (project !== before) return;
+  }
+
+  /// `job`(曲を変える処理)の結果が画面に届くまで待つ
+  async function andRefresh<T>(job: () => Promise<T>): Promise<T> {
+    const before = project;
+    const r = await job();
+    if (project !== before) return r;
     await new Promise<void>((done) => {
       projectWaiters.push(done);
       setTimeout(done, 1500); // 通知を取りこぼしても止まらないように
     });
+    return r;
   }
 
   const clipsText = (list: AudioClip[]) =>
@@ -876,6 +886,67 @@
         reverse ? tr(`${clipsText(list)} を逆再生にする`, `Reverse ${clipsText(list)}`) : tr(`${clipsText(list)} の逆再生を解除`, `Stop reversing ${clipsText(list)}`),
       );
     });
+  }
+
+  /// 伸縮・音程変更の品質(標準 ⇔ 高品質)
+  function toggleQuality(id: string) {
+    queueAudio(async () => {
+      const clip = clipNow(id);
+      if (clip?.kind !== "audio") return;
+      const stretch_quality = clip.stretch_quality === "hq" ? "standard" : "hq";
+      const list = audioTargets(id).filter((c) => (c.stretch_quality ?? "standard") !== stretch_quality);
+      await patchAudio(
+        list.map((c) => ({ clip: c, patch: { stretch_quality } })),
+        stretch_quality === "hq"
+          ? tr(`${clipsText(list)} の伸縮を高品質にする`, `Use high-quality stretch for ${clipsText(list)}`)
+          : tr(`${clipsText(list)} の伸縮を標準に戻す`, `Use standard stretch for ${clipsText(list)}`),
+      );
+    });
+  }
+
+  function setFadeCurve(id: string, which: "in" | "out", curve: FadeCurve) {
+    queueAudio(async () => {
+      const key = which === "in" ? "fade_in_curve" : "fade_out_curve";
+      const list = audioTargets(id).filter((c) => (c[key] ?? "linear") !== curve);
+      await patchAudio(
+        list.map((c) => ({ clip: c, patch: { [key]: curve } })),
+        which === "in"
+          ? tr(`${clipsText(list)} のフェードインの曲線を変える`, `Change the fade-in curve of ${clipsText(list)}`)
+          : tr(`${clipsText(list)} のフェードアウトの曲線を変える`, `Change the fade-out curve of ${clipsText(list)}`),
+      );
+    });
+  }
+
+  /// 波形を編集しているクリップ(頭の無音・区間・焼き込み)
+  let editingAudio = $state<{ ids: string[]; bake: boolean } | null>(null);
+
+  function editAudio(id: string, edit: AudioClipEdit) {
+    if (editingAudio) return;
+    const ids = audioTargets(id).map((c) => c.id);
+    if (ids.length === 0) return;
+    editingAudio = { ids, bake: edit.action === "bake_effects" };
+    queueAudio(async () => {
+      try {
+        const r = await andRefresh(() => api.editAudioClip(ids, edit));
+        if (r.new_tracks.length > 0) {
+          showToast("ok", tr("焼き込んだクリップを、エフェクトの無い新しいトラックへ移しました(元のトラックのほかのクリップはそのまま)", "Moved the baked clip to a new track without effects (other clips stay as they were)"));
+        } else if (r.bypassed.length > 0) {
+          showToast("ok", tr("焼き込んだので、トラックのエフェクトは切りました(二重に掛からないように)", "Baked. The track's effects are now off so they aren't applied twice"));
+        }
+      } catch (e) {
+        showError(tr("音声クリップを編集できませんでした", "Couldn't edit the audio clip"), e);
+      } finally {
+        editingAudio = null;
+      }
+    });
+  }
+
+  /// そのクリップのトラックに、効いているエフェクトがあるか
+  function hasActiveFx(clipId: string): boolean {
+    const t = project.tracks.find((t) => t.clips.some((c) => c.id === clipId));
+    if (!t) return false;
+    const on = soundingSet(effectiveLinks(t.effects, t.fx_links));
+    return t.effects.some((e) => !e.bypass && !e.parked && on.has(e.id));
   }
 
   /// ノーマライズの目標(dBFS)
@@ -1230,6 +1301,9 @@
         break;
       case "reverse":
         toggleReverse(clip.id);
+        break;
+      case "quality":
+        toggleQuality(clip.id);
         break;
       case "sep-builtin":
         separate(m.clip, "builtin");
@@ -1956,6 +2030,8 @@
               <div class="clip-busy">{tr("音色を合わせています…", "Matching the sound…")}</div>
             {:else if normalizing === clip.id}
               <div class="clip-busy">{tr("音量を測っています…", "Measuring the level…")}</div>
+            {:else if editingAudio?.ids.includes(clip.id)}
+              <div class="clip-busy">{editingAudio.bake ? tr("エフェクトを焼き込み中…", "Baking effects…") : tr("波形を編集中…", "Editing audio…")}</div>
             {/if}
             <div class="clip-resize"></div>
           </div>
@@ -1993,7 +2069,16 @@
       detectingTempo={detectingTempo !== null}
       separating={separating !== null}
       matching={matching !== null}
+      editing={editingAudio !== null}
+      range={selectionStore.range}
+      canBake={hasActiveFx(clipMenu.clip.id)}
       onAction={menuAction}
+      onEdit={(edit) => {
+        const id = clipMenu!.clip.id;
+        clipMenu = null;
+        editAudio(id, edit);
+      }}
+      onFadeCurve={(which, curve) => setFadeCurve(clipMenu!.clip.id, which, curve)}
       onPitch={setPitch}
       onClose={() => (clipMenu = null)}
     />
