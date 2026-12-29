@@ -1337,7 +1337,7 @@ fn follow_tempo(project: &Project, clip: &glaux_core::Clip) -> Option<f64> {
     (!same_tempo).then_some(*original_bpm)
 }
 
-/// 波形を作り直す条件のハッシュ。素材をそのまま鳴らせる(伸縮・逆再生・音程のずらしが無い)なら None。
+/// 波形を作り直す条件のハッシュ。素材をそのまま鳴らせる(伸縮・ワープ・逆再生・音程のずらしが無い)なら None。
 fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let ClipContent::Audio {
@@ -1354,12 +1354,25 @@ fn stretch_key(project: &Project, clip: &glaux_core::Clip) -> Option<u64> {
     let tm = &project.tempo_map;
     let end = clip.start + clip.length;
     let follow = follow_tempo(project, clip);
-    if follow.is_none() && !reverse && *pitch_semitones == 0.0 {
+    let sample_rate = project.assets.get(asset).map_or(0, |a| a.sample_rate);
+    let warp = clip
+        .source_curve(tm, sample_rate as f64)
+        .filter(|c| c.is_warped());
+    if follow.is_none() && !reverse && *pitch_semitones == 0.0 && warp.is_none() {
         return None;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     asset.as_str().hash(&mut h);
-    offset_samples.hash(&mut h);
+    match &warp {
+        // ワープ中の鳴る位置はマーカーだけで決まる(読み始めを変えても作り直さない)
+        Some(curve) => {
+            for (at, source) in curve.points() {
+                at.to_bits().hash(&mut h);
+                source.to_bits().hash(&mut h);
+            }
+        }
+        None => offset_samples.hash(&mut h),
+    }
     reverse.hash(&mut h);
     pitch_semitones.to_bits().hash(&mut h);
     stretch_quality.hash(&mut h);
@@ -1400,7 +1413,7 @@ fn first_reached(range: std::ops::Range<usize>, reached: impl Fn(usize) -> bool)
     lo
 }
 
-/// 音声クリップを、鳴らす形の波形にする: テンポ追従の伸縮(音程は保つ)・逆再生・音程のずらし(長さは保つ)。
+/// 音声クリップを、鳴らす形の波形にする: テンポ追従とワープの伸縮(音程は保つ)・逆再生・音程のずらし(長さは保つ)。
 /// 波形は素材のサンプルレートで、音量とフェードは掛けない。素材をそのまま鳴らせるクリップは写しを返す。
 /// 音声クリップでなければ None。
 ///
@@ -1450,6 +1463,8 @@ pub fn render_clip_wave(
     } else {
         *offset_samples as f64
     };
+    // ワープ中は、素の速さで読み進む位置をマーカーの対応で素材の位置に直す
+    let warp = clip.source_curve(tm, sr).filter(|c| c.is_warped());
     let flip = |x: &[f32]| -> Vec<f32> { x.iter().rev().copied().collect() };
     let make = |mut out: Vec<Vec<f32>>, offset: f64| {
         let side = (out.len() > 1).then(|| out.remove(1));
@@ -1470,7 +1485,7 @@ pub fn render_clip_wave(
         *glaux_core::PITCH_SEMITONES_RANGE.end(),
     );
 
-    if !follow && shift == 0.0 {
+    if !follow && shift == 0.0 && warp.is_none() {
         // 速さも音程も変えない: 読む範囲を切り出すだけ(補間のために前後 1 サンプル余分に持つ)
         let from = (base.max(0.0) as usize).saturating_sub(1).min(src_len);
         let to = ((base + secs * sr).max(0.0).ceil() as usize)
@@ -1486,7 +1501,17 @@ pub fn render_clip_wave(
         return Some(make(sources().map(cut).collect(), base - from as f64));
     }
 
-    let src_pos = |t: f64| base + material(t);
+    let src_pos = |t: f64| match &warp {
+        None => base + material(t),
+        Some(curve) if *reverse => src_len as f64 - curve.at(material(t)),
+        Some(curve) => curve.at(material(t)),
+    };
+    // マーカーの所は、決めた時刻からずらさない
+    let mut anchors: Vec<f64> = warp.iter().flat_map(|c| c.points()).map(|p| p.1).collect();
+    if *reverse {
+        anchors.reverse();
+        anchors.iter_mut().for_each(|s| *s = src_len as f64 - *s);
+    }
     // 素材の外は無音なので作らない(クリップだけ長くすると、その長さの確保で落ちていた。編集のたびに通るので、
     // 開き直しても落ち続ける)。素材の位置は時間とともに増えるので、頭と尽きる所を二分探索で探す
     let out_len = (secs * sr).max(0.0) as usize;
@@ -1494,11 +1519,10 @@ pub fn render_clip_wave(
     let last = first_reached(first..out_len, |i| src_pos(i as f64) >= src_len as f64);
     let out_len = (last + 1).min(out_len) - first;
     // 標準は素材に合わせて方法を選ぶ(和音・持続音はフェーズボコーダ、打楽器は WSOLA)
-    let out = if !*reverse && shift == 0.0 {
+    let at = |i: usize| src_pos((first + i) as f64);
+    let out = if !*reverse && shift == 0.0 && warp.is_none() {
         let channels: Vec<&[f32]> = sources().map(|x| x.as_slice()).collect();
-        glaux_dsp::stretch::stretch_with(quality, &channels, src.sample_rate, out_len, |i| {
-            src_pos((first + i) as f64)
-        })
+        glaux_dsp::stretch::stretch_with(quality, &channels, src.sample_rate, out_len, at, &[])
     } else {
         // 伸縮は 1 フレーム(4096 点)より短い素材を扱えず、終わりぎわも読み残すので、後ろに無音を足す
         let padded: Vec<Vec<f32>> = sources()
@@ -1510,9 +1534,14 @@ pub fn render_clip_wave(
             .collect();
         let channels: Vec<&[f32]> = padded.iter().map(|x| x.as_slice()).collect();
         if shift == 0.0 {
-            glaux_dsp::stretch::stretch_with(quality, &channels, src.sample_rate, out_len, |i| {
-                src_pos((first + i) as f64)
-            })
+            glaux_dsp::stretch::stretch_with(
+                quality,
+                &channels,
+                src.sample_rate,
+                out_len,
+                at,
+                &anchors,
+            )
         } else {
             let ratio = 2f64.powf(shift as f64 / 12.0);
             glaux_dsp::stretch::pitch_shift_channels(
@@ -1522,10 +1551,40 @@ pub fn render_clip_wave(
                 ratio,
                 out_len,
                 |t| src_pos(first as f64 + t),
+                &anchors,
             )
         }
     };
     Some(make(out, -(first as f64)))
+}
+
+/// ワープしたクリップの、クリップの頭から鳴り終わりまでの波形(素材のサンプルレート。音量とフェードは掛けない)。
+/// 解析(譜起こし・音色の測定)に、聞こえるとおりの時刻で渡すためのもの。ワープしていなければ None
+/// (そのときは素材の範囲をそのまま読めば足りる)
+pub fn warped_clip_sound(
+    project: &Project,
+    clip: &glaux_core::Clip,
+    src: &SampleData,
+) -> Option<SampleData> {
+    let sr = src.sample_rate as f64;
+    let curve = clip.source_curve(&project.tempo_map, sr)?;
+    if !curve.is_warped() {
+        return None;
+    }
+    let wave = render_clip_wave(project, clip, src)?;
+    // 先頭の無音(素材の頭より前から始まるとき)。クリップだけがとても長いときに確保しすぎないよう 10 分まで
+    let lead = (-wave.offset).clamp(0.0, sr * 600.0) as usize;
+    let pad = |x: &Vec<f32>| -> Vec<f32> {
+        let mut y = vec![0.0; lead];
+        y.extend_from_slice(x);
+        y
+    };
+    Some(SampleData {
+        frames: pad(&wave.data.frames),
+        side: wave.data.side.as_ref().map(pad),
+        sample_rate: src.sample_rate,
+        mips: Default::default(),
+    })
 }
 
 /// 音声クリップの逆再生と音程のずらしを、切り出した素材に掛ける(テンポ追従の伸縮はしない。解析用)。
@@ -1551,7 +1610,7 @@ pub fn reverse_and_shift(
     }
     let refs: Vec<&[f32]> = channels.iter().map(|x| x.as_slice()).collect();
     let ratio = 2f64.powf(semitones as f64 / 12.0);
-    glaux_dsp::stretch::pitch_shift_channels(quality, &refs, sample_rate, ratio, len, |t| t)
+    glaux_dsp::stretch::pitch_shift_channels(quality, &refs, sample_rate, ratio, len, |t| t, &[])
 }
 
 /// 素材を、元のテンポ `orig` から曲のテンポ `song` の速さに伸縮する(音程は保つ)
@@ -2961,8 +3020,11 @@ fn build_inner(
                     let Some(data) = bank.get(asset) else {
                         continue;
                     };
-                    // 逆再生・音程のずらしは作り直した波形で(テンポ追従だけなら、参考曲は元の速さのまま)
-                    let plain = !reverse && *pitch_semitones == 0.0;
+                    // 逆再生・音程のずらし・ワープは作り直した波形で(テンポ追従だけなら、参考曲は元の速さのまま)
+                    let warped = clip
+                        .source_curve(&project.tempo_map, data.sample_rate as f64)
+                        .is_some_and(|c| c.is_warped());
+                    let plain = !reverse && *pitch_semitones == 0.0 && !warped;
                     let (data, offset) = match bank.get_stretched(project, clip) {
                         Some(w) if !plain => (&w.data, w.offset),
                         _ => (data, *offset_samples as f64),
@@ -5684,6 +5746,151 @@ mod tests {
             }
             assert!((at(&y, 19_200) - 1.0).abs() < 1e-3);
         }
+    }
+
+    /// ワープマーカーを置く((素材のサンプル, クリップの tick))
+    fn set_warp(clip: &mut Clip, markers: &[(u64, u64)]) {
+        if let ClipContent::Audio { warp_markers, .. } = &mut clip.content {
+            *warp_markers = markers
+                .iter()
+                .map(|&(source_sample, t)| glaux_core::WarpMarker {
+                    source_sample,
+                    clip_tick: Tick(t),
+                })
+                .collect();
+        }
+    }
+
+    /// `at` に 1 サンプルの打点(左だけ大きい)を並べた 2 秒の素材
+    fn clicks_project(dir: &std::path::Path, at: &[usize]) -> Project {
+        let project = audio_clip_project(dir, 0, 3_840);
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(dir.join("audio/tone.wav"), spec).unwrap();
+        for i in 0..96_000 {
+            let v = if at.contains(&i) { 24_000 } else { 0 };
+            w.write_sample(v).unwrap();
+            w.write_sample(v / 4).unwrap();
+        }
+        w.finalize().unwrap();
+        project
+    }
+
+    /// 大きい所の位置(サンプル)
+    fn hits(x: &[f32]) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for (i, v) in x.iter().enumerate() {
+            if v.abs() > 0.2 && out.last().is_none_or(|l| i - l > 500) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn warp_markers_move_the_hits_to_the_given_time() {
+        use glaux_core::StretchQuality;
+        let tmp = tempfile::tempdir().unwrap();
+        // 打点 0.5・1.0・1.5 秒。真ん中だけ 0.1 秒遅らせる(120BPM: 1 秒 = 1920 tick)
+        let mut project = clicks_project(tmp.path(), &[24_000, 48_000, 72_000]);
+        let plain = left_of(&project, tmp.path());
+        assert_eq!(hits(&plain), [24_000, 48_000, 72_000]);
+        for (rev, semitones, quality) in [
+            (false, 0.0, StretchQuality::Standard),
+            (false, 0.0, StretchQuality::Hq),
+            (true, 0.0, StretchQuality::Standard),
+            (true, 0.0, StretchQuality::Hq),
+            (false, -5.0, StretchQuality::Standard),
+        ] {
+            let clip = &mut project.tracks[0].clips[0];
+            set_audio(clip, rev, semitones, None, 0);
+            if let ClipContent::Audio {
+                stretch_quality, ..
+            } = &mut clip.content
+            {
+                *stretch_quality = quality;
+            }
+            set_warp(clip, &[(24_000, 960), (48_000, 2_112), (72_000, 2_880)]);
+            let bank = SampleBank::load(&project, tmp.path());
+            let out = crate::export::render_project(&project, 48_000.0, &bank).unwrap();
+            let side = |c: usize| -> Vec<f32> { out.iter().skip(c).step_by(2).copied().collect() };
+            let (l, r) = (side(0), side(1));
+            let mut want = vec![24_000, 52_800, 72_000];
+            if rev {
+                want = want.iter().rev().map(|t| 96_000 - t).collect();
+            }
+            let got = hits(&l);
+            assert_eq!(got.len(), 3, "{rev} {semitones} {quality:?}: {got:?}");
+            for (g, w) in got.iter().zip(&want) {
+                // 音程をずらすと打点の前後に響きが付くので、少し広く見る
+                let near = if semitones == 0.0 { 2 } else { 40 };
+                assert!(
+                    g.abs_diff(*w) <= near,
+                    "{rev} {semitones} {quality:?}: {got:?} / {want:?}"
+                );
+                // 左右の大きさの比(定位)はそのまま
+                let around = |x: &[f32]| rms_of(&x[g - 200..g + 200]);
+                assert!((around(&r) / around(&l) - 0.25).abs() < 0.01);
+            }
+        }
+        // マーカーを消す・置いただけで動かさないと、元の音に 1 ビットも違わず戻る
+        for markers in [&[][..], &[(24_000, 960), (48_000, 1_920)]] {
+            let clip = &mut project.tracks[0].clips[0];
+            set_audio(clip, false, 0.0, None, 0);
+            set_warp(clip, markers);
+            assert_eq!(left_of(&project, tmp.path()), plain);
+        }
+    }
+
+    #[test]
+    fn warping_a_tone_keeps_its_pitch_and_follows_the_tempo() {
+        use glaux_core::{TempoEvent, TempoMap};
+        let tmp = tempfile::tempdir().unwrap();
+        // 1 秒の 440Hz を、頭と終わりのマーカーで 1.5 秒に伸ばす
+        let mut project = audio_clip_project(tmp.path(), 0, 2_880);
+        set_warp(&mut project.tracks[0].clips[0], &[(0, 0), (48_000, 2_880)]);
+        let mut bank = SampleBank::load(&project, tmp.path());
+        let wave = |p: &Project, bank: &SampleBank| {
+            build_playback_data(p, 48_000.0, bank).audio_events[0]
+                .data
+                .clone()
+        };
+        let out = left_of(&project, tmp.path());
+        assert!(rms_of(&out[60_000..68_000]) > 0.2, "伸ばした所も鳴る");
+        assert!((pitch_of(&out[4_800..66_000]) - 440.0).abs() < 2.0);
+        // 同じ条件なら作り直さず、マーカーを動かすと作り直す
+        let first = wave(&project, &bank);
+        bank.sync(&project, tmp.path());
+        assert!(Arc::ptr_eq(&first, &wave(&project, &bank)));
+        set_warp(&mut project.tracks[0].clips[0], &[(0, 0), (48_000, 2_400)]);
+        bank.sync(&project, tmp.path());
+        assert!(!Arc::ptr_eq(&first, &wave(&project, &bank)));
+        // 追従していなくても、マーカーの間は拍に付いていく(60BPM なら倍の長さ)
+        project.tempo_map = TempoMap::new(vec![TempoEvent {
+            tick: Tick(0),
+            bpm: 60.0,
+        }])
+        .unwrap();
+        let slow = left_of(&project, tmp.path());
+        assert!(rms_of(&slow[100_000..115_000]) > 0.2);
+        // 解析に渡す波形は、クリップの頭から聞こえる長さぶん
+        let src = load_wav(&tmp.path().join("audio/tone.wav")).unwrap();
+        let clip = &mut project.tracks[0].clips[0];
+        set_warp(clip, &[(0, 480), (24_000, 960)]);
+        let clip = project.tracks[0].clips[0].clone();
+        let heard = warped_clip_sound(&project, &clip, &src).unwrap();
+        assert!(
+            rms_of(&heard.frames[..23_900]) < 1e-6,
+            "素材の頭より前は無音"
+        );
+        assert!(rms_of(&heard.frames[26_000..40_000]) > 0.2);
+        let mut plain = clip;
+        set_warp(&mut plain, &[]);
+        assert!(warped_clip_sound(&project, &plain, &src).is_none());
     }
 
     #[test]

@@ -696,14 +696,14 @@ pub struct SeparateAudioParams {
 pub struct EditAudioClipParams {
     /// 対象の音声クリップ ID。
     pub clip_ids: Vec<String>,
-    /// "trim_silence" / "silence_range" / "gain_range" / "bake_effects"
+    /// "trim_silence" / "silence_range" / "gain_range" / "spectral_edit" / "bake_effects" / "set_warp_markers" / "clear_warp_markers"
     pub action: String,
-    /// silence_range・gain_range の範囲(曲の頭からの tick。start と end は組。省略でクリップ全体)。
+    /// silence_range・gain_range・spectral_edit の範囲(曲の頭からの tick。start と end は組。省略でクリップ全体)。
     #[serde(default)]
     pub start_tick: Option<u64>,
     #[serde(default)]
     pub end_tick: Option<u64>,
-    /// gain_range の増減(dB、-60〜24)。
+    /// gain_range の増減(dB、-60〜24)。spectral_edit では変える量(既定: attenuate・isolate は 60、boost は 6)。
     #[serde(default)]
     pub gain_db: Option<f32>,
     /// trim_silence で無音とみなす大きさ(dBFS。既定 -48。息や雑音が残るなら上げる)。
@@ -715,6 +715,17 @@ pub struct EditAudioClipParams {
     /// bake_effects の後の元のエフェクト: "auto"(既定)/ "bypass" / "keep"(もう一度掛かる)。
     #[serde(default)]
     pub track_fx: Option<String>,
+    /// spectral_edit の帯域(聞こえる高さの Hz。20 以下・20000 以上は端まで含む)。
+    #[serde(default)]
+    pub low_hz: Option<f32>,
+    #[serde(default)]
+    pub high_hz: Option<f32>,
+    /// spectral_edit: "attenuate"(既定。帯域を下げる)/ "boost" / "isolate"(帯域だけ残す)。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// set_warp_markers の対応(今のマーカーは置き換わる。最大 256 個)。
+    #[serde(default)]
+    pub warp: Option<Vec<crate::clip_edit::WarpMove>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -7762,6 +7773,9 @@ impl GlauxServer {
     #[tool(
         description = "音声クリップの波形を編集する(元の素材は残り、1 回の undo で戻る)。action: trim_silence(頭の無音を切って音の頭を揃える)/ \
         silence_range(区間を無音に。息・雑音・要らない音)/ gain_range(区間だけ gain_db 増減)/ \
+        spectral_edit(区間 × low_hz〜high_hz だけを下げる・上げる・そこだけ残す)/ \
+        set_warp_markers(タイミング補正。今 from_tick で鳴る音を to_tick へ。間は音程を保って伸縮し、最初より前・最後より後ろも一緒にずれるので、\
+        動かさない所は from = to で留める)/ clear_warp_markers / \
         bake_effects(トラックのエフェクトを波形に焼き込む。二重に掛からないよう、トラックの全クリップを焼いたらエフェクトを切り、\
         ほかのクリップが残るならエフェクト無しの新しいトラックへ移す)。クリップ全体の音量・フェードと曲線・伸縮の品質は replace_clip で。"
     )]
@@ -7777,14 +7791,19 @@ impl GlauxServer {
             .iter()
             .map(|id| glaux_core::ClipId::parse(id).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        let edit = crate::clip_edit::ClipEdit::parse(
-            &p.action,
-            (p.start_tick, p.end_tick),
-            p.gain_db,
-            p.threshold_db,
-            p.keep_timing.unwrap_or(false),
-            p.track_fx.as_deref(),
-        )?;
+        let edit = crate::clip_edit::ClipEdit::parse(&crate::clip_edit::EditRequest {
+            action: p.action,
+            start_tick: p.start_tick,
+            end_tick: p.end_tick,
+            gain_db: p.gain_db,
+            threshold_db: p.threshold_db,
+            keep_timing: p.keep_timing.unwrap_or(false),
+            track_fx: p.track_fx,
+            low_hz: p.low_hz,
+            high_hz: p.high_hz,
+            mode: p.mode,
+            warp: p.warp.unwrap_or_default(),
+        })?;
         let (project, _) = self.handle.get_project_shared().await?;
         let dir = self.handle.project_dir().await?;
         let r = tokio::task::spawn_blocking(move || {

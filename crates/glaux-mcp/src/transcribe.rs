@@ -54,8 +54,22 @@ pub fn transcribe_clip_commands(
         .enumerate()
         .find_map(|(i, t)| t.clips.iter().find(|c| &c.id == clip_id).map(|c| (i, c)))
         .ok_or_else(|| format!("クリップが見つかりません: {clip_id}"))?;
+    let glaux_core::ClipContent::Audio { asset, .. } = &src_clip.content else {
+        return Err(format!("{clip_id} は音声クリップではありません"));
+    };
+    let asset_meta = project
+        .assets
+        .get(asset)
+        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+    let _job = glaux_engine::budget::heavy();
+    let mut data = glaux_engine::load_wav_mono(&project_dir.join(&asset_meta.path))?;
+    // ワープしたクリップは、聞こえるとおりの時刻にした波形を解析する(音程のずらしは最後に音符へ掛ける)
+    let flat = flatten_warp(project, src_clip, &data, false).map(|(clip, heard)| {
+        data = heard;
+        clip
+    });
+    let src_clip = flat.as_ref().unwrap_or(src_clip);
     let glaux_core::ClipContent::Audio {
-        asset,
         offset_samples,
         stretch,
         reverse,
@@ -65,12 +79,6 @@ pub fn transcribe_clip_commands(
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
-    let asset_meta = project
-        .assets
-        .get(asset)
-        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let _job = glaux_engine::budget::heavy();
-    let mut data = glaux_engine::load_wav_mono(&project_dir.join(&asset_meta.path))?;
     // テンポ追従中の素材は元テンポ一定で tick に対応する(素材の秒 ⇔ tick が比例)
     let tempo = match stretch {
         glaux_core::Stretch::Follow { original_bpm } => {
@@ -197,6 +205,42 @@ pub fn transcribe_clip_commands(
         note_count,
         created_track,
     })
+}
+
+/// ワープしたクリップを、聞こえるとおりの時刻にした波形と、それを頭からそのまま鳴らすクリップに直す
+/// (ワープしていなければ None)。逆再生・テンポ追従は波形に済ませてある。音程のずらしは `pitched` のときだけ済ませ、
+/// そうでなければクリップに残す
+pub(crate) fn flatten_warp(
+    project: &Project,
+    clip: &Clip,
+    src: &glaux_dsp::SampleData,
+    pitched: bool,
+) -> Option<(Clip, glaux_dsp::SampleData)> {
+    let mut flat = clip.clone();
+    let mut render = clip.clone();
+    if let (
+        glaux_core::ClipContent::Audio {
+            offset_samples,
+            stretch,
+            reverse,
+            warp_markers,
+            pitch_semitones: left,
+            ..
+        },
+        glaux_core::ClipContent::Audio {
+            pitch_semitones: done,
+            ..
+        },
+    ) = (&mut flat.content, &mut render.content)
+    {
+        *offset_samples = 0;
+        *stretch = glaux_core::Stretch::None;
+        *reverse = false;
+        warp_markers.clear();
+        *(if pitched { left } else { done }) = 0.0;
+    }
+    let heard = glaux_engine::warped_clip_sound(project, &render, src)?;
+    Some((flat, heard))
 }
 
 /// クリップの音量とフェードを、解析する波形に掛ける。`data` は聞こえる向きに並べたクリップの範囲で、
@@ -337,6 +381,25 @@ pub fn clip_peaks(
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
+    // ワープ中は、区切りの境目(tick で等間隔)がそれぞれ素材のどこに当たるかで描く。伸縮はしないので速い
+    let sample_rate = project.assets.get(asset).map_or(0, |a| a.sample_rate) as f64;
+    let tempo = &project.tempo_map;
+    if let Some(curve) = clip
+        .source_curve(tempo, sample_rate)
+        .filter(|c| c.is_warped())
+    {
+        let step = clip.length.0 as f64 / buckets.max(1) as f64;
+        let edges: Vec<f64> = (0..=buckets)
+            .map(|b| curve.at(clip.natural_samples(tempo, sample_rate, b as f64 * step)))
+            .collect();
+        let shape = crate::peaks::Shape {
+            gain_db: *gain_db,
+            ..Default::default()
+        };
+        let span = crate::peaks::Span::Edges(&edges);
+        let found = crate::peaks::peaks(project, project_dir, asset, span, shape, buckets)?;
+        return Ok(found.peaks.clone());
+    }
     // テンポ追従中は素材の秒数が tick に比例する(タイムライン上の見た目と一致)
     let secs = stretch
         .follow_seconds(clip.length.0 as f64)

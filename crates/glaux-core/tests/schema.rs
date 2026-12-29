@@ -102,7 +102,8 @@ const FIXTURE: &str = r##"{
           "fade_in_ms": 20.0,
           "fade_in_curve": "equal_power",
           "fade_out_curve": "s_curve",
-          "stretch_quality": "hq"
+          "stretch_quality": "hq",
+          "warp_markers": [ { "source_sample": 1200, "clip_tick": 0 }, { "source_sample": 26000, "clip_tick": 960 } ]
         }
       ]
     },
@@ -209,6 +210,18 @@ fn fixture_parses_and_roundtrips() {
     assert_eq!(
         shape("clp_rev001"),
         (FadeCurve::EqualPower, FadeCurve::SCurve, StretchQuality::Hq)
+    );
+
+    // ワープマーカー(省略で無し。無ければ書き出さない)
+    assert!(!plain.contains("warp_markers"));
+    let warp = |id: &str| p.clip(&id.parse().unwrap()).unwrap().1.warp_markers();
+    assert!(warp("clp_7w6v5u").is_empty());
+    assert_eq!(
+        warp("clp_rev001")[1],
+        WarpMarker {
+            source_sample: 26_000,
+            clip_tick: Tick(960),
+        }
     );
 
     // 曲の計画書の項目(無い区間は今までどおり tick と name だけ)

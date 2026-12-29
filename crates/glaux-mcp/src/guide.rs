@@ -627,6 +627,10 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   クリップの音量・フェードは譜起こしにも効く。小さい録音は先に gain_db で持ち上げ(ピーク −1 dBFS くらい)、要らない区間は\n\
   edit_audio_clip の silence_range で無音に、低い雑音やこもりは EQ を挿して bake_effects で焼き込んでから起こす(挿しただけでは効かない)。\n\
 - 波形の編集: edit_audio_clip(trim_silence で頭の無音を切る・silence_range・gain_range・bake_effects)。\n\
+- 決まった高さだけ直す: spectral_edit(start_tick・end_tick × low_hz・high_hz)。笛・ハム・歯擦音は attenuate で帯域を狭く取り、\n\
+  ひとつの楽器だけ起こしたいときは isolate(ベースなら 40〜250 Hz、声なら 200〜4000 Hz)→ transcribe_audio。元に戻すなら undo。\n\
+- 演奏のタイミングのずれ: set_warp_markers。ずれた打点を from_tick、合わせたい拍を to_tick にし、合っている拍は from = to で留める。\n\
+  細かくは replace_clip の warp_markers([{source_sample, clip_tick}]、どちらも前から順に増える)。打楽器・ミックスは stretch_quality: \"hq\"。\n\
 - テンポを変えるときは、音声クリップに set_clip_stretch(follow、original_bpm = 録音時のテンポ)を付けると拍がずれない。\n\
   元のテンポが分からなければ analyze_beats(bpm・拍子・最初の小節頭)。\n\
 - 音声クリップの中身は replace_clip で非破壊に変える(クリップ全体を渡す): offset_samples(読み始め)・gain_db・fade_in_ms・fade_out_ms・\n\

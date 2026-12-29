@@ -1429,31 +1429,24 @@ async fn separate_clip(
     .await
 }
 
-/// 音声クリップの編集(頭の無音を切る・区間を無音に / 区間の音量・エフェクトの焼き込み)。1 件の履歴になる
+/// 画面からの ID の並びを確かめる
+fn parse_clip_ids(ids: &[String]) -> Result<Vec<glaux_core::ClipId>, String> {
+    ids.iter()
+        .map(|id| glaux_core::ClipId::parse(id).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// 音声クリップの編集(頭の無音を切る・区間を無音に / 区間の音量・時間 × 周波数の範囲・エフェクトの焼き込み)。
+/// 1 件の履歴になる
 #[tauri::command]
-#[allow(clippy::too_many_arguments)] // 引数の名前がそのまま画面からの呼び出しの形になる
 async fn edit_audio_clip(
     state: State<'_, AppState>,
     clip_ids: Vec<String>,
-    action: String,
-    start_tick: Option<u64>,
-    end_tick: Option<u64>,
-    gain_db: Option<f32>,
-    keep_timing: Option<bool>,
+    request: glaux_mcp::clip_edit::EditRequest,
 ) -> Result<Value, String> {
     guard::catching("edit_audio_clip", async move {
-        let ids = clip_ids
-            .iter()
-            .map(|id| glaux_core::ClipId::parse(id).map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let edit = glaux_mcp::clip_edit::ClipEdit::parse(
-            &action,
-            (start_tick, end_tick),
-            gain_db,
-            None,
-            keep_timing.unwrap_or(false),
-            None,
-        )?;
+        let ids = parse_clip_ids(&clip_ids)?;
+        let edit = glaux_mcp::clip_edit::ClipEdit::parse(&request)?;
         let (project, _) = state.handle.get_project_shared().await?;
         let dir = state.project_dir();
         let r = tokio::task::spawn_blocking(move || {
@@ -1476,6 +1469,73 @@ async fn edit_audio_clip(
             "bypassed": r.bypassed,
             "project_version": m.project_version,
         }))
+    })
+    .await
+}
+
+/// 音声クリップの編集の試聴: 編集した曲をエンジンにだけ渡す(曲も履歴も `audio/` も変えない)。
+/// 元の音に戻すには、空の `preview_edit` を呼ぶ
+#[tauri::command]
+async fn preview_audio_edit(
+    state: State<'_, AppState>,
+    clip_ids: Vec<String>,
+    request: glaux_mcp::clip_edit::EditRequest,
+) -> Result<(), String> {
+    guard::catching("preview_audio_edit", async move {
+        let ids = parse_clip_ids(&clip_ids)?;
+        let edit = glaux_mcp::clip_edit::ClipEdit::parse(&request)?;
+        let engine = state.engine()?.clone();
+        let s = state.handle.get_snapshot().await?;
+        tokio::task::spawn_blocking(move || {
+            let dir = std::path::Path::new(&s.dir);
+            let r = glaux_mcp::clip_edit::preview_clips(&s.project, dir, &ids, &edit)?;
+            let mut project = Arc::unwrap_or_clone(s.project);
+            let applied = r
+                .commands
+                .iter()
+                .try_for_each(|c| project.apply(c).map(|_| ()).map_err(|e| e.to_string()));
+            if applied.is_ok() {
+                engine.set_preview_project(&project, dir, s.stamp);
+            }
+            r.discard_preview();
+            applied
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    })
+    .await
+}
+
+/// 音声クリップのスペクトルの絵(横は tick で等間隔、縦は聞こえる高さの対数。範囲を省くとクリップ全体)
+#[tauri::command]
+async fn clip_spectrogram(
+    state: State<'_, AppState>,
+    clip_id: String,
+    start_tick: Option<u64>,
+    end_tick: Option<u64>,
+    cols: u32,
+    rows: u32,
+) -> Result<Value, String> {
+    guard::catching("clip_spectrogram", async move {
+        let cid = glaux_core::ClipId::parse(&clip_id).map_err(|e| e.to_string())?;
+        let range = start_tick
+            .zip(end_tick)
+            .map(|(a, b)| (glaux_core::Tick(a), glaux_core::Tick(b)));
+        let (project, _) = state.handle.get_project_shared().await?;
+        let dir = state.project_dir();
+        let g = tokio::task::spawn_blocking(move || {
+            glaux_mcp::clip_edit::clip_spectrogram(
+                &project,
+                std::path::Path::new(&dir),
+                &cid,
+                range,
+                cols.min(512) as usize,
+                rows.clamp(16, 192) as usize,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(g.to_json())
     })
     .await
 }
@@ -5107,6 +5167,8 @@ fn main() -> Result<()> {
             midi_inputs,
             separate_clip,
             edit_audio_clip,
+            preview_audio_edit,
+            clip_spectrogram,
             clap_plugins,
             plugin_store,
             install_plugin,

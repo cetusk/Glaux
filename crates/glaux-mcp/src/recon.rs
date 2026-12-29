@@ -1092,8 +1092,15 @@ pub fn grid_commands(
             let mut clip = c.clone();
             clip.start = start;
             clip.length = Tick(end.0.saturating_sub(start.0).max(1));
-            if let ClipContent::Audio { offset_samples, .. } = &mut clip.content {
+            if let ClipContent::Audio {
+                offset_samples,
+                warp_markers,
+                ..
+            } = &mut clip.content
+            {
                 *offset_samples = offset;
+                // 素材を頭からそのままの速さで置き直す(古い時刻のワープは残さない)
+                warp_markers.clear();
             }
             cmds.push(Command::ReplaceClip {
                 id: c.id.clone(),

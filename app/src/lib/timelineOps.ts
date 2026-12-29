@@ -2,7 +2,7 @@
 // 画面の状態に触れないので、Timeline と子のメニューから共通に使う
 import { tr } from "./i18n.svelte";
 import { newClipId, newNoteId } from "./ids";
-import type { AudioClip, Clip, Project } from "./types";
+import type { AudioClip, Clip, Project, WarpMarker } from "./types";
 
 /// `tick` の位置のテンポ(BPM)
 export function bpmAt(project: Project, tick: number): number {
@@ -150,6 +150,43 @@ export interface ClipEdge {
   start: number;
   length: number;
   offset_samples: number;
+  /// ワープマーカーのあるクリップだけ
+  warp_markers?: WarpMarker[];
+}
+
+// ---- ワープ(glaux-core の model/warp.rs と同じ対応) ----
+
+/// 前から鳴らす向きの位置 `c`(クリップの頭からの tick。逆再生では終わりから)で読む素材の位置(サンプル、小数)
+function forwardSource(project: Project, clip: AudioClip, c: number): number {
+  const natural = (t: number) => sourceSamples(project, clip, clip.start, clip.start + t);
+  const time = (t: number) => (clip.reverse ? natural(clip.length) - natural(clip.length - t) : natural(t));
+  const points = (clip.warp_markers ?? []).map((m) => [time(m.clip_tick), m.source_sample]);
+  const u = time(c);
+  if (points.length === 0) return (clip.offset_samples ?? 0) + u;
+  const next = points.findIndex((p) => p[0] > u);
+  if (next === 0) return points[0][1] + (u - points[0][0]);
+  const [u0, s0] = points[next < 0 ? points.length - 1 : next - 1];
+  if (next < 0) return s0 + (u - u0);
+  const [u1, s1] = points[next];
+  return s0 + ((u - u0) / (u1 - u0)) * (s1 - s0);
+}
+
+/// クリップの頭から `at`(tick)で聞こえる素材の位置(サンプル、小数)
+export function soundAt(project: Project, clip: AudioClip, at: number): number {
+  return forwardSource(project, clip, clip.reverse ? clip.length - at : at);
+}
+
+/// 前から鳴らす向きの頭を `c` tick 切った(負なら伸ばした)ときの、使い始めとマーカー。残る所の鳴り方は変わらない
+function cutHead(project: Project, clip: AudioClip, c: number): Pick<ClipEdge, "offset_samples" | "warp_markers"> {
+  const at = Math.max(0, Math.round(forwardSource(project, clip, c)));
+  const markers = clip.warp_markers ?? [];
+  if (markers.length === 0) return { offset_samples: at };
+  const rest = markers.filter((m) => m.clip_tick > c).map((m) => ({ ...m, clip_tick: m.clip_tick - c }));
+  // 2 つのマーカーの間で切ったら、切り口にマーカーを置いて間の速さを保つ
+  if (rest.length > 0 && rest.length < markers.length) {
+    rest.unshift({ source_sample: Math.max(0, Math.min(at, rest[0].source_sample - 1)), clip_tick: 0 });
+  }
+  return { offset_samples: at, warp_markers: rest };
 }
 
 /// 左端のトリム: 終わりの位置と、残る部分の音の位置を変えずに、始まりを `wantStart` に近づける。
@@ -159,10 +196,11 @@ export function trimLeft(project: Project, clip: AudioClip, wantStart: number): 
   const offset = clip.offset_samples ?? 0;
   const maxStart = end - Math.min(MIN_CLIP_TICKS, clip.length);
   let start = Math.min(maxStart, Math.max(0, Math.round(wantStart)));
-  if (clip.reverse) return { start, length: end - start, offset_samples: offset };
-  const at = (s: number) => Math.round(offset + sourceSamples(project, clip, clip.start, s));
+  if (clip.reverse) return { start, length: end - start, offset_samples: offset, warp_markers: clip.warp_markers };
+  const at = (s: number) => Math.round(forwardSource(project, clip, s - clip.start));
   if (start < clip.start) start = firstOk(start, clip.start, (s) => at(s) >= 0);
-  return { start, length: end - start, offset_samples: start === clip.start ? offset : Math.max(0, at(start)) };
+  const head = start === clip.start ? { offset_samples: offset, warp_markers: clip.warp_markers } : cutHead(project, clip, start - clip.start);
+  return { start, length: end - start, ...head };
 }
 
 /// 右端の長さ変更。逆再生のクリップは右端が素材の頭の側なので、鳴っている音の位置が動かないように使い始めも動かす
@@ -170,12 +208,12 @@ export function trimLeft(project: Project, clip: AudioClip, wantStart: number): 
 export function resizeRight(project: Project, clip: AudioClip, wantLength: number): ClipEdge {
   const offset = clip.offset_samples ?? 0;
   let length = Math.max(MIN_CLIP_TICKS, Math.round(wantLength));
-  if (!clip.reverse || length === clip.length) return { start: clip.start, length, offset_samples: offset };
-  const end = clip.start + clip.length;
-  const at = (l: number) => Math.round(offset - sourceSamples(project, clip, end, clip.start + l));
+  const same = { offset_samples: offset, warp_markers: clip.warp_markers };
+  if (!clip.reverse || length === clip.length) return { start: clip.start, length, ...same };
+  const at = (l: number) => Math.round(forwardSource(project, clip, clip.length - l));
   // 伸ばせる最大の長さ(使い始めが 0 に届く所)
   if (length > clip.length) length = Math.max(clip.length, firstOk(clip.length, length + 1, (l) => l > length || at(l) < 0) - 1);
-  return { start: clip.start, length, offset_samples: length === clip.length ? offset : Math.max(0, at(length)) };
+  return { start: clip.start, length, ...(length === clip.length ? same : cutHead(project, clip, clip.length - length)) };
 }
 
 /// 音程のずれの表示(+2 / -3 / 0)
@@ -204,6 +242,9 @@ export type ClipMenuAction =
   | "normalize"
   | "reverse"
   | "quality"
+  | "warp"
+  | "warp-clear"
+  | "spectral"
   | "sep-builtin"
   | "sep-demucs"
   | "match"

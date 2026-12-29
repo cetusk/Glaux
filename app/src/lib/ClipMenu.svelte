@@ -1,5 +1,5 @@
 <script lang="ts">
-  // クリップの右クリックメニュー: ループ・音声の音量・逆再生・フェードの曲線・波形の編集・音程・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
+  // クリップの右クリックメニュー: ループ・音声の音量・逆再生・フェードの曲線・波形の編集・スペクトル編集・ワープ・音程・テンポ追従・パートの分離・似た音・分割・複製・コピー・削除
   import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import TimelineMenu from "./TimelineMenu.svelte";
@@ -218,6 +218,13 @@
       {/each}
     </div>
     <div class="menu-note">{spanText}</div>
+    <button class="rich" disabled={editing} onclick={() => act("spectral")}
+      ><Icon name="audio-waveform" /><span
+        >{tr("スペクトル編集…", "Spectral edit…")}<small
+          >{tr("時間と高さで囲んだ音だけを消す・下げる・残す", "Remove, lower or keep only the sound in a time × pitch box")}</small
+        ></span
+      ></button
+    >
     <button
       class="rich"
       disabled={editing || !canBake}
@@ -249,17 +256,27 @@
         aria-label={tr("音程を元に戻す", "Reset the pitch")}>0</button
       >
     </div>
+    <button class="rich" onclick={() => act("warp")}
+      ><Icon name="move-horizontal" /><span
+        >{tr("ワープ編集(タイミング補正)", "Warp (fix timing)")}<small
+          >{tr("音にマーカーを置いて、拍に合う位置へ動かす", "Pin sounds with markers and drag them onto the beat")}</small
+        ></span
+      ></button
+    >
+    {#if clip.warp_markers?.length}
+      <button disabled={editing} onclick={() => act("warp-clear")}><Icon name="rotate-ccw" />{tr("ワープをすべて解除", "Clear all warp markers")}</button>
+    {/if}
     <button
       class="rich"
       onclick={() => act("quality")}
       aria-pressed={clip.stretch_quality === "hq"}
       title={tr(
-        "テンポ追従・ピッチシフトの処理を切り替える。高品質は、打楽器の立ち上がりを鈍らせず、伸ばした音も揺れにくい",
-        "Switches the tempo-follow / pitch-shift algorithm. High quality keeps drum attacks sharp and sustained notes steady",
+        "テンポ追従・ワープ・ピッチシフトの処理を切り替える。高品質は、打楽器の立ち上がりを鈍らせず、伸ばした音も揺れにくい",
+        "Switches the tempo-follow / warp / pitch-shift algorithm. High quality keeps drum attacks sharp and sustained notes steady",
       )}
       ><Icon name="sparkles" /><span
         >{tr("高品質な伸縮・ピッチシフト", "High-quality stretch / pitch")}<small
-          >{tr("テンポ追従・ピッチシフトをしたときの音質", "Sound quality used for tempo follow and pitch shift")}</small
+          >{tr("テンポ追従・ワープ・ピッチシフトをしたときの音質", "Sound quality used for tempo follow, warp and pitch shift")}</small
         ></span
       >{#if clip.stretch_quality === "hq"}<span class="key"><Icon name="check" size={13} /></span>{/if}</button
     >

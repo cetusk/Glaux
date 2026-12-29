@@ -3177,6 +3177,27 @@ async fn edit_audio_clip_rewrites_the_wave_and_undoes() {
     }
     assert_eq!(fx.handle.get_project().await.unwrap().0, before);
 
+    // 時間 × 周波数の範囲と、ワープ。それぞれ 1 回の undo で戻る
+    let band = json!({ "start_tick": 480, "end_tick": 960, "low_hz": 200.0, "high_hz": 800.0, "mode": "attenuate", "gain_db": -40.0 });
+    ok_json(&call(&fx, "edit_audio_clip", edit("spectral_edit", band)).await);
+    let warp = json!({ "warp": [{ "from_tick": 0, "to_tick": 0 }, { "from_tick": 960, "to_tick": 1000 }] });
+    ok_json(&call(&fx, "edit_audio_clip", edit("set_warp_markers", warp)).await);
+    let (p, _) = fx.handle.get_project().await.unwrap();
+    let markers = p.clip(&id).unwrap().1.warp_markers();
+    assert_eq!(markers[1].clip_tick, glaux_core::Tick(1000));
+    ok_json(
+        &call(
+            &fx,
+            "edit_audio_clip",
+            edit("clear_warp_markers", json!({})),
+        )
+        .await,
+    );
+    for _ in 0..3 {
+        ok_json(&call(&fx, "undo", json!({})).await);
+    }
+    assert_eq!(fx.handle.get_project().await.unwrap().0, before);
+
     // 足りない引数は理由つきで断る
     let r = call(&fx, "edit_audio_clip", edit("gain_range", json!({}))).await;
     assert_eq!(r.is_error, Some(true));

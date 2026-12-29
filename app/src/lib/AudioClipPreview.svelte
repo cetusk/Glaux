@@ -1,6 +1,15 @@
+<script module lang="ts">
+  /** ワープマーカー 1 つ: 素材の位置と、聞こえる位置(クリップの長さを 1 とする) */
+  export interface WarpPoint {
+    source: number;
+    at: number;
+  }
+</script>
+
 <script lang="ts">
   // 音声クリップの波形プレビュー(Canvas)。ピークはバックエンドで計算し、peakCache.ts に控える
   // (スクロール・拡大・画面の切り替えで取り直さない)。
+  import { untrack } from "svelte";
   import * as api from "./api";
   import { color } from "./palette";
   import { peakBuckets, peakCache, type Peaks } from "./peakCache";
@@ -12,6 +21,8 @@
     variant = "",
     gainDb = 0,
     liveGainDb = null,
+    warp = [],
+    liveWarp = null,
     frame = null,
   }: {
     clipId: string;
@@ -23,9 +34,29 @@
     gainDb?: number;
     /** 音量のつまみをドラッグしている間の音量(取り直さずに高さだけ変えて見せる) */
     liveGainDb?: number | null;
+    /** ワープマーカー(前から順) */
+    warp?: WarpPoint[];
+    /** マーカーをドラッグしている間の位置(取り直さずに、波形を伸び縮みさせて見せる) */
+    liveWarp?: WarpPoint[] | null;
     /** 端をドラッグしている間の、元のクリップの波形の置き場所(クリップの左端からの px と幅)。音の位置を動かさずに枠だけ動かす */
     frame?: { left: number; width: number } | null;
   } = $props();
+
+  /// 波形の横の位置(0〜1)を、`from` のマーカーの並びから `to` の並びへ移す(同じ素材の位置どうしを合わせ、
+  /// 間は一定の割合、外側はそのままずらす)。動いていなければ null
+  function remap(from: WarpPoint[], to: WarpPoint[]): ((x: number) => number) | null {
+    const now = new Map(to.map((p) => [p.source, p.at]));
+    const pairs = from.flatMap((p) => (now.has(p.source) ? [[p.at, now.get(p.source)!]] : [])).sort((a, b) => a[0] - b[0]);
+    if (pairs.every(([a, b]) => Math.abs(a - b) < 1e-6)) return null;
+    return (x) => {
+      const next = pairs.findIndex((p) => p[0] > x);
+      if (next === 0) return x + pairs[0][1] - pairs[0][0];
+      const [a0, b0] = pairs[next < 0 ? pairs.length - 1 : next - 1];
+      if (next < 0) return x + b0 - a0;
+      const [a1, b1] = pairs[next];
+      return b0 + ((x - a0) / (a1 - a0)) * (b1 - b0);
+    };
+  }
 
   /// これを超えたら「1.0 を超えた」とみなす(0 dB ちょうどに揃えた波形の丸めの誤差では塗らない)
   const OVER = 1.0005;
@@ -35,8 +66,8 @@
   /// 置かれるまでは 0(幅が決まる前に、違う幅で取りに行かない)
   let cssW = $state(0);
   let cssH = $state(0);
-  /// 届いた波形と、それに掛かっている音量(取り直すまでの間は、今の音量との差を高さに掛ける)
-  let got = $state.raw<{ peaks: Peaks; gainDb: number } | null>(null);
+  /// 届いた波形と、それに掛かっている音量・ワープ(取り直すまでの間は、今の音量との差を高さに掛ける)
+  let got = $state.raw<{ peaks: Peaks; gainDb: number; warp: WarpPoint[] } | null>(null);
 
   const buckets = $derived(peakBuckets(cssW));
   const base = $derived(`${clipId}:${start}:${length}:${variant}`);
@@ -51,6 +82,7 @@
     const k = base;
     const id = clipId;
     const db = gainDb;
+    const wp = untrack(() => warp);
     if (n === 0) return;
     const key = `${k}:${n}`;
     const load = () => {
@@ -61,7 +93,7 @@
           // 中身が変わった・もっと新しい結果を出したあとなら捨てる(幅が違うだけなら、伸び縮みさせて使える)
           if (k !== base || my < shown) return;
           shown = my;
-          got = { peaks: p, gainDb: db };
+          got = { peaks: p, gainDb: db, warp: wp };
         })
         .catch(() => {});
     };
@@ -78,6 +110,7 @@
     const c = canvas;
     const pk = got?.peaks;
     const scale = got ? 10 ** (((liveGainDb ?? gainDb) - got.gainDb) / 20) : 1;
+    const move = got ? remap(got.warp, liveWarp ?? warp) : null;
     const w = cssW;
     const H = cssH;
     if (!c || !pk || w <= 0 || H <= 0) return;
@@ -97,22 +130,24 @@
     const over = color("--warn");
     const mid = H / 2;
     const sx = w / pk.length;
-    const bw = Math.max(sx, 1);
+    const left = (i: number) => (move ? move(i / pk.length) * w : i * sx);
     g.fillStyle = wave;
     // 1.0(0 dBFS)を超えた所は高さを端で止め、超えた割合だけ端の側を警告の色で塗る(最低 3px)
-    const clipped: [number, number, number][] = [];
+    const clipped: [number, number, number, number][] = [];
     const overH = (v: number) => Math.min(mid, Math.max(3, mid * (1 - 1 / v)));
     for (let i = 0; i < pk.length; i++) {
       const lo = pk[i][0] * scale;
       const hi = pk[i][1] * scale;
       const y0 = mid - Math.min(1, Math.max(-1, hi)) * mid;
       const y1 = mid - Math.min(1, Math.max(-1, lo)) * mid;
-      g.fillRect(i * sx, Math.min(y0, y1), bw, Math.max(1, Math.abs(y1 - y0)));
-      if (hi > OVER) clipped.push([i * sx, 0, overH(hi)]);
-      if (lo < -OVER) clipped.push([i * sx, H - overH(-lo), overH(-lo)]);
+      const x = left(i);
+      const bw = Math.max(move ? left(i + 1) - x : sx, 1);
+      g.fillRect(x, Math.min(y0, y1), bw, Math.max(1, Math.abs(y1 - y0)));
+      if (hi > OVER) clipped.push([x, 0, bw, overH(hi)]);
+      if (lo < -OVER) clipped.push([x, H - overH(-lo), bw, overH(-lo)]);
     }
     g.fillStyle = over;
-    for (const [x, y, h] of clipped) g.fillRect(x, y, bw, h);
+    for (const [x, y, bw, h] of clipped) g.fillRect(x, y, bw, h);
   });
 </script>
 

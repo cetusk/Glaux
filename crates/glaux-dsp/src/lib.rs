@@ -44,6 +44,7 @@ mod reverb;
 mod sampler;
 mod sine;
 mod special_filter;
+pub mod spectral;
 pub mod stretch;
 pub mod stretch_hq;
 pub mod string_pool;

@@ -675,7 +675,7 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                 let Some(c) = audio.choose(rng) else {
                     continue;
                 };
-                // 逆再生・音程のずらし・フェードの曲線・伸縮の方法は replace_clip で変える
+                // 逆再生・音程のずらし・フェードの曲線・伸縮の方法・ワープマーカーは replace_clip で変える
                 if rng.gen_bool(0.5) {
                     let mut clip = (*c).clone();
                     if let ClipContent::Audio {
@@ -686,6 +686,7 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                         fade_in_curve,
                         fade_out_curve,
                         stretch_quality,
+                        warp_markers,
                         ..
                     } = &mut clip.content
                     {
@@ -703,6 +704,17 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                             .choose(rng)
                             .unwrap();
                         *reverse = rng.gen();
+                        let (mut s, mut t) = (0, 0);
+                        *warp_markers = (0..rng.gen_range(0..5))
+                            .map(|_| {
+                                s += rng.gen_range(1..50_000);
+                                t += rng.gen_range(1..3_000);
+                                WarpMarker {
+                                    source_sample: s,
+                                    clip_tick: Tick(t),
+                                }
+                            })
+                            .collect();
                         *pitch_semitones = *[0.0, -24.0, -3.0, 0.5, 7.0, 24.0].choose(rng).unwrap();
                     }
                     return Command::ReplaceClip {
@@ -1389,6 +1401,67 @@ fn splitting_a_reversed_audio_clip_keeps_the_same_material() {
         let end = |a: (u64, f64, bool, f32)| a.0 as f64 + a.1 * sr;
         assert!((left.0 as f64 - end(right)).abs() <= 1.0);
         assert!((end(left) - end(whole)).abs() <= 1.0);
+        p.apply(&split.inverse).unwrap();
+        assert_eq!(p, before);
+    }
+}
+
+/// ワープしたクリップを分けても、どの時刻でも同じ所を読む。取り消すと完全に戻る
+#[test]
+fn splitting_a_warped_audio_clip_keeps_the_timing() {
+    for reverse in [false, true] {
+        let mut p = seed_project();
+        let track = p
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap();
+        let mut clip = track.clips[0].clone();
+        let (cid, new_id) = (clip.id.clone(), ClipId::new());
+        if let ClipContent::Audio {
+            warp_markers,
+            reverse: rev,
+            ..
+        } = &mut clip.content
+        {
+            *rev = reverse;
+            *warp_markers = [(20_000, 960), (60_000, 1_920), (90_000, 4_800)]
+                .map(|(source_sample, t)| WarpMarker {
+                    source_sample,
+                    clip_tick: Tick(t),
+                })
+                .to_vec();
+        }
+        let replace = Command::ReplaceClip {
+            id: cid.clone(),
+            clip,
+        };
+        p.apply(&replace).unwrap();
+        let before = p.clone();
+        let sr = 48_000.0;
+        let heard = |p: &Project, id: &ClipId, song: u64| {
+            let c = p.clip(id).unwrap().1;
+            let u = c.natural_samples(&p.tempo_map, sr, (song - c.start.0) as f64);
+            c.source_curve(&p.tempo_map, sr).unwrap().at(u)
+        };
+        let whole = p.clip(&cid).unwrap().1.clone();
+        let at = whole.start + Tick(2_400);
+        let split = p
+            .apply(&Command::SplitClip {
+                id: cid.clone(),
+                at,
+                new_id: new_id.clone(),
+            })
+            .unwrap();
+        assert!(p.is_valid());
+        for t in (whole.start.0..whole.end().0).step_by(111) {
+            let id = if t < at.0 { &cid } else { &new_id };
+            let (was, now) = (heard(&before, &cid, t), heard(&p, id, t));
+            assert!(
+                (was - now).abs() <= 1.0 || was < 0.0,
+                "{reverse} {t}: {was} {now}"
+            );
+        }
         p.apply(&split.inverse).unwrap();
         assert_eq!(p, before);
     }

@@ -577,15 +577,55 @@ export type AudioClipEdit =
   | { action: "trim_silence"; keepTiming: boolean }
   | { action: "silence_range"; startTick?: number; endTick?: number }
   | { action: "gain_range"; startTick?: number; endTick?: number; gainDb: number }
+  | {
+      action: "spectral_edit";
+      startTick?: number;
+      endTick?: number;
+      /** 帯域(聞こえる高さ) */
+      lowHz: number;
+      highHz: number;
+      mode: "attenuate" | "boost" | "isolate";
+      gainDb: number;
+    }
+  | { action: "clear_warp_markers" }
   | { action: "bake_effects" };
 
 /** 音声クリップの波形を編集する(素材は書き換えず、新しい素材に差し替える。1 回の undo で戻る)。
  *  new_tracks = 焼き込みでクリップを移した新しいトラック、bypassed = エフェクトを切ったトラック */
-export function editAudioClip(
+export async function editAudioClip(
   clipIds: string[],
   edit: AudioClipEdit,
 ): Promise<{ clips: string[]; new_tracks: string[]; bypassed: string[]; project_version: number }> {
-  return invoke("edit_audio_clip", { clipIds, ...edit });
+  await settlePreview();
+  return invoke("edit_audio_clip", { clipIds, request: edit });
+}
+
+/** 波形の編集を、曲を変えずに音だけで試す(元の音に戻すには previewEdit([])) */
+export async function previewAudioEdit(clipIds: string[], edit: AudioClipEdit): Promise<void> {
+  await settlePreview();
+  const sent = invoke<void>("preview_audio_edit", { clipIds, request: edit });
+  previewBusy = sent.catch(() => undefined).then(pumpPreview);
+  return sent;
+}
+
+/** 音声クリップのスペクトルの絵。data は列(時間順)ごとに低い方から並べた濃さ(base64、0 = −100 dBFS、255 = 0 dBFS) */
+export interface ClipSpectrogram {
+  cols: number;
+  rows: number;
+  low_hz: number;
+  high_hz: number;
+  start_tick: number;
+  end_tick: number;
+  data: string;
+}
+
+export function clipSpectrogram(
+  clipId: string,
+  range: { startTick: number; endTick: number },
+  cols: number,
+  rows: number,
+): Promise<ClipSpectrogram> {
+  return invoke("clip_spectrogram", { clipId, ...range, cols, rows });
 }
 
 // ---- CLAP プラグイン ----

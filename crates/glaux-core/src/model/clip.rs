@@ -480,6 +480,9 @@ pub enum ClipContent {
         /// 音程のずらし(半音、[`PITCH_SEMITONES_RANGE`])。長さ(テンポ)は変えない。省略で 0
         #[serde(default, skip_serializing_if = "is_zero_f32")]
         pitch_semitones: f32,
+        /// ワープマーカー(素材の位置と鳴る時刻の対応。前から順に増える)。省略でワープしない
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warp_markers: Vec<super::WarpMarker>,
     },
 }
 
@@ -539,11 +542,12 @@ impl Clip {
                 stretch_quality: StretchQuality::Standard,
                 reverse: false,
                 pitch_semitones: 0.0,
+                warp_markers: vec![],
             },
         }
     }
 
-    /// 音声クリップの値の範囲を確かめる(今は音程のずらし。NaN もはじく)
+    /// 音声クリップの値の範囲を確かめる(音程のずらし〈NaN もはじく〉とワープマーカー)
     pub fn check_audio(&self) -> Result<(), String> {
         match &self.content {
             ClipContent::Audio {
@@ -551,6 +555,7 @@ impl Clip {
             } if !PITCH_SEMITONES_RANGE.contains(p) => {
                 Err(format!("pitch_semitones は -24〜24(半音): {p}"))
             }
+            ClipContent::Audio { warp_markers, .. } => super::warp::check_markers(warp_markers),
             _ => Ok(()),
         }
     }

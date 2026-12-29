@@ -64,7 +64,12 @@ pub fn load_stereo_48k(path: &Path) -> Result<Vec<f32>, String> {
     if l.is_empty() {
         return Err(format!("音が入っていません: {}", path.display()));
     }
-    let step = sr as f64 / RENDER_RATE;
+    Ok(to_stereo_48k(&l, &r, sr as f64))
+}
+
+/// 左右の波形を 48kHz のインターリーブにする
+fn to_stereo_48k(l: &[f32], r: &[f32], sample_rate: f64) -> Vec<f32> {
+    let step = sample_rate / RENDER_RATE;
     // 補間は次のサンプルまで読むので、最後の 1 つの手前まで
     let n = ((l.len().saturating_sub(1)) as f64 / step) as usize;
     let mut out = Vec::with_capacity(n * 2);
@@ -72,10 +77,10 @@ pub fn load_stereo_48k(path: &Path) -> Result<Vec<f32>, String> {
         let pos = k as f64 * step;
         let i = pos as usize;
         let t = (pos - i as f64) as f32;
-        out.push(glaux_dsp::hermite(&l, i, t));
-        out.push(glaux_dsp::hermite(&r, i, t));
+        out.push(glaux_dsp::hermite(l, i, t));
+        out.push(glaux_dsp::hermite(r, i, t));
     }
-    Ok(out)
+    out
 }
 
 /// 参考曲を 48kHz ステレオ(インターリーブ)で読む。音声クリップならクリップが参照している範囲
@@ -108,6 +113,15 @@ pub fn load_stereo_source(
                 .assets
                 .get(asset)
                 .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+            if !clip.warp_markers().is_empty() {
+                // ワープしたクリップは、聞こえるとおりの時刻にした音
+                let src = glaux_engine::load_wav(&dir.join(&meta.path))?;
+                if let Some((_, heard)) = crate::transcribe::flatten_warp(project, clip, &src, true)
+                {
+                    let (l, r) = heard.left_right();
+                    return Ok(to_stereo_48k(&l, &r, heard.sample_rate as f64));
+                }
+            }
             let all = load_stereo_48k(&dir.join(&meta.path))?;
             let secs = stretch
                 .follow_seconds(clip.length.0 as f64)
@@ -158,8 +172,21 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
         .iter()
         .find_map(|t| t.clips.iter().find(|c| &c.id == clip_id))
         .ok_or_else(|| format!("クリップが見つかりません: {clip_id}"))?;
+    let ClipContent::Audio { asset, .. } = &clip.content else {
+        return Err(format!("{clip_id} は音声クリップではありません"));
+    };
+    let meta = project
+        .assets
+        .get(asset)
+        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
+    let mut data = glaux_engine::load_wav_mono(&dir.join(&meta.path))?;
+    // ワープしたクリップは、聞こえるとおりの時刻にした音
+    let flat = crate::transcribe::flatten_warp(project, clip, &data, true).map(|(clip, heard)| {
+        data = heard;
+        clip
+    });
+    let clip = flat.as_ref().unwrap_or(clip);
     let ClipContent::Audio {
-        asset,
         offset_samples,
         stretch,
         reverse,
@@ -170,11 +197,6 @@ pub fn load_clip(project: &Project, dir: &Path, clip_id: &ClipId) -> Result<Load
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
-    let meta = project
-        .assets
-        .get(asset)
-        .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let data = glaux_engine::load_wav_mono(&dir.join(&meta.path))?;
     let secs = stretch
         .follow_seconds(clip.length.0 as f64)
         .unwrap_or_else(|| {

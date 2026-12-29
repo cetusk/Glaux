@@ -60,7 +60,7 @@ pub use analyze::{
 };
 pub use data::{
     build_playback_data, build_playback_data_cached, load_wav, load_wav_mono, render_clip_wave,
-    reverse_and_shift, wave_peaks, ClipWave, PlaybackData, SampleBank,
+    reverse_and_shift, warped_clip_sound, wave_peaks, ClipWave, PlaybackData, SampleBank,
 };
 pub use export::{
     export_audio, export_wav, limit_peaks, note_harmonics, render, render_prefader, render_project,

@@ -90,6 +90,7 @@ pub fn separate_clip_commands(
         stretch_quality,
         reverse,
         pitch_semitones,
+        warp_markers,
     } = &clip.content
     else {
         return Err(format!("{clip_id} は音声クリップではありません"));
@@ -109,6 +110,16 @@ pub fn separate_clip_commands(
         });
     let from = (*offset_samples as usize).min(data.frames.len());
     let to = (from + (secs * data.sample_rate as f64) as usize).min(data.frames.len());
+    // ワープ中に鳴る範囲は、マーカーの対応で決まる(素材を分けてから、同じマーカーで鳴らす)
+    let curve = clip
+        .source_curve(&project.tempo_map, data.sample_rate as f64)
+        .filter(|c| c.is_warped());
+    let (from, to) = curve.map_or((from, to), |c| {
+        let (a, b) = (c.at(0.0), c.at(c.span()));
+        let from = (a.min(b).max(0.0) as usize).min(data.frames.len());
+        let to = (a.max(b).max(0.0).ceil() as usize + 2).clamp(from, data.frames.len());
+        (from, to)
+    });
     let range = &data.frames[from..to];
     if range.is_empty() {
         return Err("クリップの範囲に音声がありません".to_owned());
@@ -172,7 +183,7 @@ pub fn separate_clip_commands(
             &format!("{} ({label})", clip.name),
         )?;
         for mut c in cmds {
-            // 元クリップと同じ長さ・音量・フェード・テンポ追従・逆再生・音程で置く
+            // 元クリップと同じ長さ・音量・フェード・テンポ追従・逆再生・音程・ワープで置く
             if let Command::AddClip { clip: new, .. } = &mut c {
                 new.length = clip.length;
                 if let ClipContent::Audio {
@@ -185,6 +196,7 @@ pub fn separate_clip_commands(
                     stretch_quality: sq,
                     reverse: rev,
                     pitch_semitones: pitch,
+                    warp_markers: warp,
                     ..
                 } = &mut new.content
                 {
@@ -197,6 +209,11 @@ pub fn separate_clip_commands(
                     *sq = *stretch_quality;
                     *rev = *reverse;
                     *pitch = *pitch_semitones;
+                    // 分けた素材は、使う範囲の頭から始まる
+                    warp.clone_from(warp_markers);
+                    for m in warp.iter_mut() {
+                        m.source_sample = m.source_sample.saturating_sub(from as u64);
+                    }
                 }
             }
             view.apply(&c).map_err(|e| e.to_string())?;

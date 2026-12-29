@@ -21,7 +21,7 @@ const CAPACITY: usize = 256;
 
 /// 素材のどこを絵にするか
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Span {
+pub(crate) enum Span<'a> {
     All,
     /// 秒の範囲
     Secs(f64, f64),
@@ -30,15 +30,24 @@ pub(crate) enum Span {
         offset: u64,
         secs: f64,
     },
+    /// 区切りの境目の素材の位置(サンプル。区切りの数 + 1 個)。ワープしたクリップ用で、間隔は揃っていない。
+    /// 逆再生なら減っていく
+    Edges(&'a [f64]),
 }
 
-impl Span {
+impl Span<'_> {
     /// 値が同じかどうかだけを見る形(浮動小数はビット列で)
     fn key(self) -> (u8, u64, u64) {
         match self {
             Span::All => (0, 0, 0),
             Span::Secs(a, b) => (1, a.to_bits(), b.to_bits()),
             Span::From { offset, secs } => (2, offset, secs.to_bits()),
+            Span::Edges(edges) => {
+                use std::hash::Hasher;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                edges.iter().for_each(|e| e.to_bits().hash(&mut h));
+                (3, h.finish(), edges.len() as u64)
+            }
         }
     }
 
@@ -51,6 +60,8 @@ impl Span {
                 let from = (offset as usize).min(n);
                 (from, from.saturating_add((secs * sr) as usize))
             }
+            // 範囲ではなく境目ごとに見る([`edge_peaks`])
+            Span::Edges(_) => (0, 0),
         };
         let from = from.min(n);
         from..to.min(n).max(from)
@@ -69,6 +80,25 @@ impl Span {
         }
         ((len as f64 / want * buckets as f64).round() as usize).clamp(1, buckets)
     }
+}
+
+/// 境目ごとの最小・最大(素材の外は 0)
+fn edge_peaks(frames: &[f32], edges: &[f64]) -> Vec<(f32, f32)> {
+    let n = frames.len();
+    edges
+        .windows(2)
+        .map(|e| {
+            let (lo, hi) = (e[0].min(e[1]), e[0].max(e[1]));
+            if hi <= 0.0 || lo >= n as f64 {
+                return (0.0, 0.0);
+            }
+            let from = (lo.max(0.0) as usize).min(n - 1);
+            let to = (hi.ceil() as usize).clamp(from + 1, n);
+            frames[from..to]
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)))
+        })
+        .collect()
 }
 
 /// 波形の見せ方(クリップの設定)
@@ -225,12 +255,17 @@ fn peaks_with(
     let out = if shape == Shape::default() {
         let data = load(path, loaded)?;
         let sr = data.sample_rate.max(1.0) as f64;
-        let range = span.frames(data.frames.len(), sr);
-        let filled = span.filled(range.len(), sr, buckets);
-        let mut peaks = glaux_engine::wave_peaks(&data.frames[range], filled);
-        if !peaks.is_empty() {
-            peaks.resize(buckets, (0.0, 0.0));
-        }
+        let peaks = if let Span::Edges(edges) = span {
+            edge_peaks(&data.frames, edges)
+        } else {
+            let range = span.frames(data.frames.len(), sr);
+            let filled = span.filled(range.len(), sr, buckets);
+            let mut peaks = glaux_engine::wave_peaks(&data.frames[range], filled);
+            if !peaks.is_empty() {
+                peaks.resize(buckets, (0.0, 0.0));
+            }
+            peaks
+        };
         Arc::new(Peaks {
             peaks,
             secs: data.frames.len() as f64 / sr,
@@ -357,6 +392,33 @@ mod tests {
         let (on, off) = ([true; 4], [false; 4]);
         assert_eq!(get(false), [on, off].concat());
         assert_eq!(get(true), [off, on].concat());
+    }
+
+    #[test]
+    fn warped_edges_are_drawn_where_they_sound() {
+        // 100 点の素材の 50〜60 だけが大きい。境目は前半を詰め、後ろは素材の外まで
+        let mut x = vec![0.1; 100];
+        x[50..60].fill(0.9);
+        let data = Arc::new(SampleData::mono(x, 100.0));
+        let get = |edges: &[f64]| {
+            peaks_with(
+                Path::new("無い.wav"),
+                Span::Edges(edges),
+                Shape::default(),
+                edges.len() - 1,
+                || Some(data.clone()),
+            )
+            .unwrap()
+            .peaks
+            .iter()
+            .map(|p| p.1)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            get(&[-20.0, -10.0, 50.0, 60.0, 90.0, 150.0]),
+            [0.0, 0.1, 0.9, 0.1, 0.1]
+        );
+        assert_eq!(get(&[120.0, 110.0, 60.0, 50.0]), [0.0, 0.1, 0.9]);
     }
 
     #[test]

@@ -41,6 +41,35 @@ pub fn wsola_channels(
     out_len: usize,
     src_pos: impl Fn(usize) -> f64,
 ) -> Vec<Vec<f32>> {
+    wsola_anchored(channels, sample_rate, out_len, src_pos, &[])
+}
+
+/// [`wsola_channels`] に、時刻をずらさない所(`anchors`、入力の位置)を足したもの。似た所を探す分の
+/// ずれ(最大 10ms)を、その所に掛かるフレームでは無くす。空なら同じ
+fn wsola_anchored(
+    channels: &[&[f32]],
+    sample_rate: f32,
+    out_len: usize,
+    src_pos: impl Fn(usize) -> f64,
+    anchors: &[f64],
+) -> Vec<Vec<f32>> {
+    // (出力の位置, 入力の位置)。`src_pos` は単調に増えるので二分探索
+    let pins: Vec<(usize, f64)> = anchors
+        .iter()
+        .map(|&s| {
+            let (mut lo, mut hi) = (0usize, out_len);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if src_pos(mid) >= s {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            (lo, s)
+        })
+        .filter(|&(t, s)| t < out_len && (t > 0 || src_pos(0) <= s))
+        .collect();
     let Some(input) = channels.first().copied() else {
         return Vec::new();
     };
@@ -77,14 +106,39 @@ pub fn wsola_channels(
             continue;
         }
         let target = target as usize;
-        let start = match prev {
-            None => target,
-            Some(p) => {
+        // このフレームに掛かる、時刻をずらさない所(いくつもあれば、フレームの真ん中に近いもの)
+        let first = pins.partition_point(|p| p.0 < out_start);
+        let pinned = pins[first..]
+            .iter()
+            .take_while(|p| p.0 < out_start + n)
+            .min_by_key(|p| p.0.abs_diff(out_start + hop))
+            .map(|&(t, s)| (s - (t - out_start) as f64).round())
+            .filter(|&s| s >= 0.0 && s as usize <= last_start);
+        // 掛からないフレームは、時刻を決めた所をまたいで読まない(打点が早くも遅くも二重に鳴らないように)
+        let floor = first
+            .checked_sub(1)
+            .map_or(0, |i| pins[i].1.round() as usize);
+        let ceil = pins
+            .get(first)
+            .map_or(last_start, |p| (p.1.round() as usize).saturating_sub(n))
+            .min(last_start);
+        let target = target.max(floor).min(ceil);
+        let start = match (pinned, prev) {
+            (Some(s), _) => s as usize,
+            (None, None) => target,
+            (None, Some(p)) => {
                 let natural = p + hop;
+                // 時刻を決めた所があるときは、探さなくてよい所でずらさない: 速さ 1 倍の所はそのまま続け、
+                // 無音からの続き(どこでも同じだけ似ている)は本来の位置から読む
+                let still = |x: &[f32]| x.iter().all(|v| v.abs() < 1e-4);
                 if natural > last_start {
                     target
+                } else if !pins.is_empty() && natural.abs_diff(target) <= 1 {
+                    natural
+                } else if !pins.is_empty() && still(&input[natural..natural + hop]) {
+                    target
                 } else {
-                    best_match(input, natural, target, tol, hop, last_start)
+                    best_match(input, natural, target, tol, hop, (floor, ceil))
                 }
             }
         };
@@ -120,9 +174,9 @@ fn best_match(
     target: usize,
     tol: usize,
     len: usize,
-    last: usize,
+    (first, last): (usize, usize),
 ) -> usize {
-    let lo = target.saturating_sub(tol);
+    let lo = target.saturating_sub(tol).max(first);
     let hi = (target + tol).min(last);
     if lo >= hi {
         return target.min(last);
@@ -378,27 +432,42 @@ pub fn stretch_channels(
     out_len: usize,
     src_pos: impl Fn(usize) -> f64,
 ) -> Vec<Vec<f32>> {
+    stretch_anchored(channels, sample_rate, out_len, src_pos, &[])
+}
+
+fn stretch_anchored(
+    channels: &[&[f32]],
+    sample_rate: f32,
+    out_len: usize,
+    src_pos: impl Fn(usize) -> f64,
+    anchors: &[f64],
+) -> Vec<Vec<f32>> {
     let percussive = channels.first().map_or(true, |c| noisiness(c) > NOISY);
     if percussive {
-        wsola_channels(channels, sample_rate, out_len, src_pos)
+        wsola_anchored(channels, sample_rate, out_len, src_pos, anchors)
     } else {
         phase_vocoder_channels(channels, out_len, src_pos)
     }
 }
 
 /// 伸縮の方法を指定して伸縮する。標準は [`stretch_channels`](素材に合わせて選ぶ)、
-/// 高品質は [`crate::stretch_hq::hq_channels`](打点をそのまま写し、間を位相ボコーダで伸縮)
+/// 高品質は [`crate::stretch_hq::hq_anchored`](打点をそのまま写し、間を位相ボコーダで伸縮)。
+/// `anchors` は決まった時刻で鳴らしたい入力の位置(ワープマーカー。無ければ空)。前から順に渡す。
+/// 位相ボコーダはもともと時刻がずれないので使わない
 pub fn stretch_with(
     quality: StretchQuality,
     channels: &[&[f32]],
     sample_rate: f32,
     out_len: usize,
     src_pos: impl Fn(usize) -> f64,
+    anchors: &[f64],
 ) -> Vec<Vec<f32>> {
     match quality {
-        StretchQuality::Standard => stretch_channels(channels, sample_rate, out_len, src_pos),
+        StretchQuality::Standard => {
+            stretch_anchored(channels, sample_rate, out_len, src_pos, anchors)
+        }
         StretchQuality::Hq => {
-            crate::stretch_hq::hq_channels(channels, sample_rate, out_len, src_pos)
+            crate::stretch_hq::hq_anchored(channels, sample_rate, out_len, src_pos, anchors)
         }
     }
 }
@@ -451,7 +520,7 @@ pub fn resample_step(x: &[f32], step: f64, out_len: usize) -> Vec<f32> {
 
 /// 音程を `ratio` 倍にして `out_len` サンプルの波形を作る(長さは `src_pos` の写像のまま)。
 /// `src_pos(t)` は出力の位置 `t`(サンプル、小数可)に対応する入力上の位置。
-/// `ratio` 倍の長さに伸縮([`stretch_with`])してから、`ratio` 倍の速さで読む
+/// `ratio` 倍の長さに伸縮([`stretch_with`]。`anchors` も同じ)してから、`ratio` 倍の速さで読む
 pub fn pitch_shift_channels(
     quality: StretchQuality,
     channels: &[&[f32]],
@@ -459,12 +528,18 @@ pub fn pitch_shift_channels(
     ratio: f64,
     out_len: usize,
     src_pos: impl Fn(f64) -> f64,
+    anchors: &[f64],
 ) -> Vec<Vec<f32>> {
     // 読み替えの窓が終わりの先も読むので、その分だけ長めに作る
     let len = (out_len as f64 * ratio).ceil() as usize + 2 * SINC_ZEROS * ratio.ceil() as usize;
-    stretch_with(quality, channels, sample_rate, len, |i| {
-        src_pos(i as f64 / ratio)
-    })
+    stretch_with(
+        quality,
+        channels,
+        sample_rate,
+        len,
+        |i| src_pos(i as f64 / ratio),
+        anchors,
+    )
     .iter()
     .map(|x| resample_step(x, ratio, out_len))
     .collect()
@@ -619,7 +694,7 @@ mod tests {
         for semitones in [-24.0f64, -7.0, 3.0, 12.0, 24.0] {
             let ratio = 2f64.powf(semitones / 12.0);
             for q in [StretchQuality::Standard, StretchQuality::Hq] {
-                let y = pitch_shift_channels(q, &[&x], SR, ratio, x.len(), |t| t).remove(0);
+                let y = pitch_shift_channels(q, &[&x], SR, ratio, x.len(), |t| t, &[]).remove(0);
                 assert_eq!(y.len(), x.len());
                 let body = &y[6_000..40_000];
                 let (f, want) = (freq_of(body), 440.0 * ratio as f32);

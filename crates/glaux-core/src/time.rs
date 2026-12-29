@@ -184,6 +184,16 @@ impl TempoMap {
         self.starts[idx - 1] + (tick.0 - ev.tick.0) as f64 * Self::seconds_per_tick(ev.bpm)
     }
 
+    /// [`tick_to_seconds`](Self::tick_to_seconds) の小数版。曲の頭より前(負)は、最初のテンポのまま延ばす
+    pub fn tick_to_seconds_f64(&self, tick: f64) -> f64 {
+        let idx = self
+            .events
+            .partition_point(|e| (e.tick.0 as f64) < tick)
+            .max(1);
+        let ev = &self.events[idx - 1];
+        self.starts[idx - 1] + (tick - ev.tick.0 as f64) * Self::seconds_per_tick(ev.bpm)
+    }
+
     /// 秒が入るイベント(その時刻 <= 秒 の最後のもの)
     fn segment_at(&self, seconds: f64) -> usize {
         self.starts
@@ -309,9 +319,11 @@ mod tests {
         for t in [0u64, 1, 3839, 3840, 3841, 9600, 9601, 9602, 20000] {
             let s = tm.tick_to_seconds(Tick(t));
             assert_eq!(s, linear(t), "tick {t}");
+            assert_eq!(tm.tick_to_seconds_f64(t as f64), s, "小数版 {t}");
             assert_eq!(tm.seconds_to_tick(s), Tick(t), "往復 {t}");
             assert!((tm.seconds_to_tick_f64(s) - t as f64).abs() < 1e-6);
         }
         assert_eq!(tm.seconds_to_tick(-1.0), Tick(0));
+        assert_eq!(tm.tick_to_seconds_f64(-960.0), -0.5);
     }
 }

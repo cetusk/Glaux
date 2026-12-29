@@ -6,6 +6,7 @@ mod clip;
 mod param;
 pub mod routing;
 mod track;
+mod warp;
 
 pub use asset::Asset;
 pub use automation::{AutomationLane, AutomationPoint, Curve};
@@ -22,8 +23,10 @@ pub use track::{
     LfoShape, Macro, MacroTarget, MasterBus, Modulator, PluginSource, Send, Track, TrackKind,
     MAX_LAYERS, MAX_MACROS, MAX_MODULATORS,
 };
+pub use warp::{SourceCurve, WarpMarker, MAX_WARP_MARKERS};
 
 pub(crate) use clip::sort_notes;
+pub(crate) use warp::keep_until;
 
 use crate::id::{AssetId, ClipId, FxId, SectionId, TrackId};
 use crate::time::{TempoMap, Tick, TimeSigEvent, PPQ};

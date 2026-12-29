@@ -23,6 +23,8 @@ const GUARD_SECS: f32 = 0.015;
 const JOIN_SECS: f32 = 0.003;
 /// 打点どうしの最短の間隔(秒)
 const MIN_GAP_SECS: f32 = 0.040;
+/// 打点が、決まった時刻で鳴らしたい所(ワープマーカー)のものとみなす近さ(秒)
+const ANCHOR_SECS: f32 = 0.010;
 /// 1 フレームの窓に対するずらし幅(1/8 = 87.5% 重なり)
 const OVERLAP: usize = 8;
 
@@ -43,6 +45,18 @@ pub fn hq_channels(
     out_len: usize,
     src_pos: impl Fn(usize) -> f64,
 ) -> Vec<Vec<f32>> {
+    hq_anchored(channels, sample_rate, out_len, src_pos, &[])
+}
+
+/// [`hq_channels`] に、決まった時刻で鳴らしたい入力の位置(`anchors`。前から順)を足したもの。すぐそばの打点は、
+/// 見つけた頭と `anchors` の間を速さ 1 倍で写し、`anchors` の所がちょうどその時刻になるように置く。空なら同じ
+pub fn hq_anchored(
+    channels: &[&[f32]],
+    sample_rate: f32,
+    out_len: usize,
+    src_pos: impl Fn(usize) -> f64,
+    anchors: &[f64],
+) -> Vec<Vec<f32>> {
     let mut outs = vec![vec![0.0f32; out_len]; channels.len()];
     let len = channels.iter().map(|c| c.len()).max().unwrap_or(0);
     if len == 0 || out_len == 0 {
@@ -55,6 +69,7 @@ pub fn hq_channels(
         out_len,
         secs(MIN_GAP_SECS),
         &src_pos,
+        (anchors, secs(ANCHOR_SECS) as f64),
     );
     // 窓は約 85ms(44.1 / 48kHz で 4096 点)。雑音っぽい区間は短い窓で(長い窓は粒がにじむ)
     let long = ((0.085 * sample_rate) as usize)
@@ -92,25 +107,34 @@ pub fn hq_channels(
     outs
 }
 
-/// 打点の入力の位置を出力の位置に直して、区間に切る
+/// 打点の入力の位置を出力の位置に直して、区間に切る。`anchors` は (時刻を決めた入力の位置, 近さ)
 fn segments(
     onsets: &[usize],
     out_len: usize,
     min_gap: usize,
     src_pos: &impl Fn(usize) -> f64,
+    (anchors, near): (&[f64], f64),
 ) -> Vec<Segment> {
-    let mut cuts: Vec<(usize, f64, bool)> = vec![(0, src_pos(0), false)];
-    for &s in onsets {
-        // `src_pos` は単調に増えるので二分探索
+    // `src_pos` は単調に増えるので二分探索
+    let time_of = |s: f64| {
         let (mut lo, mut hi) = (0usize, out_len);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if src_pos(mid) >= s as f64 {
+            if src_pos(mid) >= s {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
+        lo
+    };
+    let mut cuts: Vec<(usize, f64, bool)> = vec![(0, src_pos(0), false)];
+    for &s in onsets {
+        let i = anchors.partition_point(|&a| a < s as f64 - near);
+        let lo = match anchors.get(i).filter(|&&a| a <= s as f64 + near) {
+            Some(&a) => (time_of(a) as f64 + s as f64 - a).round().max(0.0) as usize,
+            None => time_of(s as f64),
+        };
         let (pt, ps, p_onset) = cuts[cuts.len() - 1];
         // 頭のすぐ後ろの打点は、頭そのものを打点とみなす(頭から写し始めれば足りる)
         if !p_onset && lo < min_gap && s as f64 - ps < min_gap as f64 {

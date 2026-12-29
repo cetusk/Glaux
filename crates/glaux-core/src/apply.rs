@@ -9,8 +9,8 @@ use crate::error::{CoreError, Result};
 use crate::id::{ClipId, NoteId, TrackId};
 use crate::model::routing::{insert_before_output, unlink_bridging, validate_links};
 use crate::model::{
-    sort_notes, AutomationLane, Clip, ClipContent, FadeCurve, Note, ParamMap, ParamPath,
-    ParamValue, PitchPoint, Project, Stretch, TrackKind,
+    keep_until, sort_notes, AutomationLane, Clip, ClipContent, FadeCurve, Note, ParamMap,
+    ParamPath, ParamValue, PitchPoint, Project, Stretch, TrackKind,
 };
 use crate::time::{TempoMap, Tick, MAX_TICK};
 use serde::{Deserialize, Serialize};
@@ -391,6 +391,26 @@ impl Project {
                 let left_len = *at - original.start;
                 let right_len = original.end() - *at;
 
+                // ワープしている音声クリップは、素材の前側を持つほう(逆再生なら後半でなく前半)を切り口で切る。
+                // もう一方は読み始めもマーカーの時刻も変わらない
+                let reversed = matches!(original.content, ClipContent::Audio { reverse: true, .. });
+                let warped_cut = match &original.content {
+                    ClipContent::Audio {
+                        asset,
+                        warp_markers,
+                        ..
+                    } if !warp_markers.is_empty() => {
+                        let sr = self
+                            .assets
+                            .get(asset)
+                            .ok_or_else(|| CoreError::AssetNotFound(asset.clone()))?
+                            .sample_rate;
+                        let cut = if reversed { right_len } else { left_len };
+                        original.cut_source(&self.tempo_map, sr as f64, cut)
+                    }
+                    _ => None,
+                };
+
                 let mut left = original.clone();
                 left.length = left_len;
                 let mut right = original.clone();
@@ -422,6 +442,7 @@ impl Project {
                             fade_out_ms: lfo,
                             fade_out_curve: lfoc,
                             offset_samples: left_offset,
+                            warp_markers: left_warp,
                             ..
                         },
                         ClipContent::Audio {
@@ -431,6 +452,7 @@ impl Project {
                             fade_in_curve: rfic,
                             stretch,
                             reverse,
+                            warp_markers: right_warp,
                             ..
                         },
                     ) => {
@@ -450,7 +472,15 @@ impl Project {
                                     });
                             (secs * sr as f64).round() as u64
                         };
-                        if *reverse {
+                        if let Some((offset, markers)) = warped_cut {
+                            if *reverse {
+                                (*left_offset, *left_warp) = (offset, markers);
+                                keep_until(right_warp, right_len);
+                            } else {
+                                (*offset_samples, *right_warp) = (offset, markers);
+                                keep_until(left_warp, left_len);
+                            }
+                        } else if *reverse {
                             // 逆再生は素材の後ろから読む: 前半が素材の後ろ側、後半が前側(offset のまま)
                             *left_offset = left_offset.saturating_add(frames(*at, original.end()));
                         } else {

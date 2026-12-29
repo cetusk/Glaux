@@ -20,6 +20,8 @@
   import AddTrackMenu from "./AddTrackMenu.svelte";
   import AllTracksBar from "./AllTracksBar.svelte";
   import AudioClipHandles from "./AudioClipHandles.svelte";
+  import SpectralEditorModal from "./SpectralEditorModal.svelte";
+  import WarpMarkers from "./WarpMarkers.svelte";
   import TimelineZoom from "./TimelineZoom.svelte";
   import TimelineSections from "./TimelineSections.svelte";
   import {
@@ -77,7 +79,7 @@
   import { importReferenceFile } from "./reference.svelte";
   import { flip } from "svelte/animate";
   import { deviceIcon, deviceName } from "./instruments";
-  import type { AudioClip, Clip, FadeCurve, Project, Track } from "./types";
+  import type { AudioClip, Clip, FadeCurve, Project, Track, WarpMarker } from "./types";
   import type { AudioClipEdit } from "./api";
   import { color } from "./palette";
 
@@ -148,11 +150,16 @@
     return { left: (d.clip.start - d.previewStart) * pxPerTick, width: Math.max(d.clip.length * pxPerTick, 8) };
   }
 
-  /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・逆再生・音程・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
+  /// 音声クリップの波形の見え方を決める設定(素材・使い始め・音量・逆再生・音程・ワープ・速さ。テンポに追従しないクリップは曲のテンポで秒数が決まる)
   const tempoSig = $derived(JSON.stringify(project.tempo_map));
   function peakVariant(c: AudioClip): string {
-    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${c.reverse ? 1 : 0}:${c.pitch_semitones ?? 0}:${c.stretch_quality ?? ""}:${followBpm(c) ?? tempoSig}`;
+    return `${c.asset}:${c.offset_samples ?? 0}:${c.gain_db ?? 0}:${c.reverse ? 1 : 0}:${c.pitch_semitones ?? 0}:${c.stretch_quality ?? ""}:${warpSig(c)}:${followBpm(c) ?? tempoSig}`;
   }
+  const warpSig = (c: AudioClip) => (c.warp_markers ?? []).map((m) => `${m.source_sample}@${m.clip_tick}`).join();
+
+  /// 波形に渡すワープマーカー(聞こえる位置。クリップの長さを 1 とする)
+  const warpPoints = (c: AudioClip, markers: WarpMarker[]) =>
+    markers.map((m) => ({ source: m.source_sample, at: (c.reverse ? c.length - m.clip_tick : m.clip_tick) / c.length }));
 
   /** 見出しの音量(dB は title で。幅を取らないよう数字だけ) */
   function volumeText(t: Track): string {
@@ -586,6 +593,8 @@
     previewLength: number;
     /// 音声クリップの端を動かした後の使い始め(offset_samples)
     previewOffset: number;
+    /// 同じく、ワープマーカー(無いクリップは undefined のまま)
+    previewWarp: WarpMarker[] | undefined;
     /// 端を動かした後の音を試聴に送ったか(取り消し・元の位置に戻したときに、音も元へ戻す)
     previewed: boolean;
     previewTrackId: string;
@@ -618,6 +627,7 @@
       previewStart: clip.start,
       previewLength: clip.length,
       previewOffset: clip.kind === "audio" ? (clip.offset_samples ?? 0) : 0,
+      previewWarp: clip.kind === "audio" ? clip.warp_markers : undefined,
       previewed: false,
       previewTrackId: track.id,
       group: new Set(selectedClips),
@@ -645,6 +655,7 @@
       d.previewStart = edge.start;
       d.previewLength = edge.length;
       d.previewOffset = edge.offset_samples;
+      d.previewWarp = edge.warp_markers;
       d.previewed = true;
       api.previewEdit([{ op: "replace_clip", id: d.clip.id, clip: { ...d.clip, ...edge } }]);
     } else if (d.mode === "resize") {
@@ -709,7 +720,7 @@
         api.previewEdit([{ op: "replace_clip", id: d.clip.id, clip: d.clip }]);
         return;
       }
-      const edge = { start: d.previewStart, length: d.previewLength, offset_samples: d.previewOffset };
+      const edge = { start: d.previewStart, length: d.previewLength, offset_samples: d.previewOffset, warp_markers: d.previewWarp };
       const bars = (d.previewLength / (project.ppq * 4)).toFixed(2);
       api
         .applyEdit(
@@ -821,10 +832,44 @@
     void project;
     untrack(() => {
       gainLive = null;
+      warpLive = null;
       const waiting = projectWaiters;
       projectWaiters = [];
       for (const done of waiting) done();
     });
+  });
+
+  // ---- ワープ編集(タイミング補正) ----
+
+  /// ワープ編集中のクリップ
+  let warpEdit = $state<string | null>(null);
+  /// マーカーをドラッグしている間の位置(波形に映す。編集が曲に入ったら消す)
+  let warpLive = $state<{ id: string; markers: WarpMarker[] } | null>(null);
+  const warpClip = $derived.by(() => {
+    const c = warpEdit ? clipNow(warpEdit) : undefined;
+    return c?.kind === "audio" ? c : null;
+  });
+  // クリップが消えた・ほかを選んだら編集をやめる
+  $effect(() => {
+    if (warpEdit && (!warpClip || !selectedClips.has(warpEdit))) warpEdit = null;
+  });
+
+  function commitWarp(id: string, warp_markers: WarpMarker[], label: string) {
+    queueAudio(async () => {
+      try {
+        const clip = clipNow(id);
+        if (clip?.kind === "audio") await patchAudio([{ clip, patch: { warp_markers } }], label);
+      } finally {
+        if (warpLive?.id === id) warpLive = null;
+      }
+    });
+  }
+
+  /// スペクトル編集を開いているクリップ
+  let spectralFor = $state<string | null>(null);
+  const spectralClip = $derived.by(() => {
+    const c = spectralFor ? clipNow(spectralFor) : undefined;
+    return c?.kind === "audio" ? c : null;
   });
 
   function queueAudio(job: () => Promise<void>) {
@@ -1304,6 +1349,16 @@
         break;
       case "quality":
         toggleQuality(clip.id);
+        break;
+      case "warp":
+        selectedClips = new Set([clip.id]);
+        warpEdit = clip.id;
+        break;
+      case "warp-clear":
+        editAudio(clip.id, { action: "clear_warp_markers" });
+        break;
+      case "spectral":
+        spectralFor = clip.id;
         break;
       case "sep-builtin":
         separate(m.clip, "builtin");
@@ -1980,6 +2035,9 @@
                   class="clip-tag"
                   title={tr(`音程を ${semitoneText(clip.pitch_semitones)} 半音ずらしている(長さは同じ)`, `Pitch shifted by ${semitoneText(clip.pitch_semitones)} semitones (same length)`)}
                   >{semitoneText(clip.pitch_semitones)} st</span
+                >{/if}{#if clip.kind === "audio" && clip.warp_markers?.length}<span
+                  class="clip-tag"
+                  title={tr(`ワープマーカー ${clip.warp_markers.length} 個でタイミングを直している`, `Timing adjusted with ${plural(clip.warp_markers.length, "warp marker")}`)}>Warp</span
                 >{/if}
               {#if designStore.clips[clip.id]}
                 {@const st = designStore.clips[clip.id]}
@@ -2010,6 +2068,8 @@
                 variant={peakVariant(clip)}
                 gainDb={clip.gain_db ?? 0}
                 liveGainDb={gainLive?.id === clip.id ? gainLive.db : null}
+                warp={warpPoints(clip, clip.warp_markers ?? [])}
+                liveWarp={warpLive?.id === clip.id ? warpPoints(clip, warpLive.markers) : null}
                 frame={waveFrame(clip)}
               />
               <AudioClipHandles
@@ -2021,6 +2081,17 @@
                 onGainDrag={(db) => (gainLive = db === null ? null : { id: clip.id, db })}
               />
               <div class="clip-trim-left"></div>
+              {#if warpEdit === clip.id || (clip.warp_markers?.length && !waveFrame(clip))}
+                <WarpMarkers
+                  {project}
+                  {clip}
+                  {pxPerTick}
+                  editing={warpEdit === clip.id}
+                  onLive={(markers) => (warpLive = markers ? { id: clip.id, markers } : null)}
+                  onCommit={(markers, label) => commitWarp(clip.id, markers, label)}
+                  onExit={() => (warpEdit = null)}
+                />
+              {/if}
             {/if}
             {#if separating === clip.id}
               <div class="clip-busy">{tr("パートに分離中…", "Separating parts…")}</div>
@@ -2056,6 +2127,29 @@
 
   {#if similarFor}
     <SimilarPresetDialog {project} clip={similarFor} onClose={() => (similarFor = null)} />
+  {/if}
+
+  {#if spectralClip}
+    <SpectralEditorModal {project} clip={spectralClip} {playheadTick} {playing} onClose={() => (spectralFor = null)} />
+  {/if}
+
+  {#if warpClip}
+    <div class="warp-bar" role="toolbar" aria-label={tr("ワープ編集", "Warp editing")}>
+      <Icon name="move-horizontal" size={15} />
+      <span
+        ><b>{tr("ワープ編集", "Warp editing")}</b>
+        {tr(
+          "ダブルクリックで音にマーカーを置き、ドラッグで拍に合わせる(Alt でスナップ解除)。動かしたくない音にも置いて留める",
+          "Double-click to pin a sound, then drag it onto the beat (Alt disables snap). Also pin the sounds that should stay put",
+        )}</span
+      >
+      <button
+        class="btn sm"
+        disabled={!warpClip.warp_markers?.length || editingAudio !== null}
+        onclick={() => warpEdit && editAudio(warpEdit, { action: "clear_warp_markers" })}><Icon name="rotate-ccw" />{tr("ワープをすべて解除", "Clear all")}</button
+      >
+      <button class="btn sm" onclick={() => (warpEdit = null)} title={tr("ワープ編集を終える(Esc)", "Finish warp editing (Esc)")}><Icon name="check" />{tr("終了", "Done")}</button>
+    </div>
   {/if}
 
   {#if clipMenu}
@@ -2628,6 +2722,36 @@
     background: var(--shade-45);
     z-index: 4;
     pointer-events: none;
+  }
+
+  /* ワープ編集中の案内(画面の下) */
+  .warp-bar {
+    position: fixed;
+    bottom: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: max-content;
+    max-width: calc(100vw - 32px);
+    padding: 6px 10px;
+    border: 1px solid var(--warp-marker);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    box-shadow: var(--shadow-pop);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+
+  .warp-bar b {
+    margin-right: 6px;
+    color: var(--text);
+  }
+
+  .warp-bar .btn {
+    flex: none;
   }
 
   .lane.drop-target {

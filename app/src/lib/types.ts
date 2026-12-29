@@ -96,6 +96,12 @@ export function fadeGain(curve: FadeCurve | undefined, x: number): number {
   }
 }
 
+/** ワープマーカー: 素材の `source_sample` を、クリップの頭から `clip_tick` で鳴らす(逆再生のクリップでは終わりから) */
+export interface WarpMarker {
+  source_sample: number;
+  clip_tick: number;
+}
+
 export interface AudioClip {
   id: string;
   name: string;
@@ -119,6 +125,8 @@ export interface AudioClip {
   stretch_quality?: "standard" | "hq";
   /** テンポ追従(音程を保ったまま伸縮)。original_bpm = 素材を演奏したテンポ */
   stretch?: { mode: "none" } | { mode: "follow"; original_bpm: number };
+  /** タイミング補正。前から順に、どちらの値も増える。省略 = 無し */
+  warp_markers?: WarpMarker[];
 }
 
 export type Clip = MidiClip | AudioClip;
