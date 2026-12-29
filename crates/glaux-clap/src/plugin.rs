@@ -139,13 +139,16 @@ impl NoteMsg {
 pub struct ParamInfo {
     pub id: u32,
     pub name: String,
-    /// 所属(例 `A/Filter 1`)。無ければ空
+    /// 所属(CLAP は例 `A/Filter 1`、VST3 はユニットの階層で例 `Osc 1 / Filter`)。無ければ空
     pub module: String,
     pub min: f64,
     pub max: f64,
     pub default: f64,
-    /// 整数値だけを取る(選択肢・スイッチ)
+    /// 決まった段の値だけを取る(選択肢・スイッチ)
     pub stepped: bool,
+    /// 段の数。0 は連続、N なら `min + (max - min) × k / N` の N + 1 個の値を取る
+    /// (CLAP は整数の値、VST3 は 0〜1 を N 等分した値)
+    pub step_count: u32,
     pub automatable: bool,
     /// 非破壊の変調(ParamMod)を受ける / 1 音ごと(ノートの ID)の変調も受ける
     pub modulatable: bool,
@@ -153,6 +156,16 @@ pub struct ParamInfo {
     /// 画面にも出ない内部用 / 読み取り専用
     pub hidden: bool,
     pub readonly: bool,
+}
+
+/// 整数の値を取るつまみの段の数(幅が整数でなければ 0)
+fn whole_steps(min: f64, max: f64) -> u32 {
+    let span = max - min;
+    if span > 0.0 && span <= f64::from(u32::MAX) && span.fract() == 0.0 {
+        span as u32
+    } else {
+        0
+    }
 }
 
 const HOST_NAME: &str = "Glaux";
@@ -380,6 +393,7 @@ impl ClapImpl {
         (0..ext.count(&handle))
             .filter_map(|i| {
                 let info = ext.get_info(&handle, i, &mut buf)?;
+                let stepped = info.flags.contains(ParamInfoFlags::IS_STEPPED);
                 Some(ParamInfo {
                     id: info.id.get(),
                     name: text(info.name),
@@ -387,7 +401,12 @@ impl ClapImpl {
                     min: info.min_value,
                     max: info.max_value,
                     default: info.default_value,
-                    stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
+                    stepped,
+                    step_count: if stepped {
+                        whole_steps(info.min_value, info.max_value)
+                    } else {
+                        0
+                    },
                     automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
                     modulatable: info.flags.contains(ParamInfoFlags::IS_MODULATABLE),
                     per_note: info
@@ -398,6 +417,24 @@ impl ClapImpl {
                 })
             })
             .collect()
+    }
+
+    /// 値の表示(例 `1200 Hz`)。値そのものは変えない
+    pub fn param_value_text(&mut self, id: u32, value: f64) -> Option<String> {
+        let ext = self.params_ext()?;
+        let mut buf = [0u8; 256];
+        let handle = self.instance.plugin_handle();
+        let text = ext
+            .value_to_text(&handle, ClapId::from_raw(id)?, value, &mut buf)
+            .ok()?;
+        Some(String::from_utf8_lossy(text).trim().to_owned())
+    }
+
+    /// 表示を値に直す、プラグイン自身の答え(確かめていない。[`crate::paramtext`])
+    pub fn param_native_value(&mut self, id: u32, text: &str) -> Option<f64> {
+        let ext = self.params_ext()?;
+        let text = std::ffi::CString::new(text).ok()?;
+        ext.text_to_value(&self.instance.plugin_handle(), ClapId::from_raw(id)?, &text)
     }
 
     /// パラメータの今の値と表示用の文字列(例 `1200 Hz`)。読めないものは飛ばす。

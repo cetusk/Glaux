@@ -2633,6 +2633,236 @@ async fn list_params_on_clap_track_returns_effects_without_error() {
     assert_eq!(v["effects"].as_array().unwrap().len(), 1, "{v}");
 }
 
+const FAKE_FILTERS: [&str; 5] = ["Analog 12dB", "Analog 24dB", "Comb+", "Comb-", "Formant"];
+
+/// 入っていない VST3 の音源のつまみを置き、そのプラグイン ID を返す。
+/// 1 = フィルターの種類(5 種)、2 = カットオフ(20 Hz〜20 kHz)、3 = オン・オフ、10〜49 = そのほか
+fn fake_vst3(id: &'static str) -> &'static str {
+    let param = |id: u32, module: &str, name: &str, step_count: u32| glaux_clap::ParamInfo {
+        id,
+        name: name.into(),
+        module: module.into(),
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        stepped: step_count > 0,
+        step_count,
+        automatable: true,
+        modulatable: true,
+        per_note: false,
+        hidden: false,
+        readonly: false,
+    };
+    let mut infos = vec![
+        param(1, "Osc 1 / Filter", "Type", 4),
+        param(2, "Osc 1 / Filter", "Cutoff", 0),
+        param(3, "Osc 1", "On", 1),
+    ];
+    infos.extend((10..50).map(|i| param(i, "Mod Matrix", &format!("Amount {i}"), 0)));
+    glaux_engine::plugins::set_params_for_test(id, infos, |id, v| {
+        Some(match id {
+            1 => FAKE_FILTERS[(v * 4.0).round() as usize].to_owned(),
+            2 => format!("{:.1} Hz", 20.0 * 1000f64.powf(v)),
+            3 => if v < 0.5 { "Off" } else { "On" }.to_owned(),
+            _ => format!("{:.1} %", v * 100.0),
+        })
+    });
+    id
+}
+
+/// 偽の VST3 の音源を載せたトラックを作る
+async fn add_fake_vst3_track(fx: &Fixture, track: &str, plugin: &str) {
+    ok_json(&call(fx, "apply_commands", add_track_args(track, "Synth")).await);
+    let device = json!({ "type": "clap", "plugin_id": plugin });
+    let set = json!({ "op": "set_device", "track": track, "device": device });
+    let r = call(
+        fx,
+        "apply_commands",
+        json!({ "label": "音源", "commands": [set] }),
+    )
+    .await;
+    ok_json(&r);
+}
+
+fn error_text(r: &CallToolResult) -> String {
+    assert_eq!(r.is_error, Some(true), "失敗するはず: {:?}", r.content);
+    r.content[0].as_text().expect("text").text.clone()
+}
+
+#[tokio::test]
+async fn list_params_explains_plugin_params() {
+    let fx = setup().await;
+    let plugin = fake_vst3("vst3:00000000000000000000000000000001");
+    add_fake_vst3_track(&fx, "trk_vst301", plugin).await;
+    let modules = json!([
+        { "name": "Osc 1 / Filter", "count": 2 },
+        { "name": "Osc 1", "count": 1 },
+        { "name": "Mod Matrix", "count": 40 },
+    ]);
+
+    // 絞り込まないとき: 所属の全体像だけ(選択肢・目盛りは省く)
+    let r = call(&fx, "list_params", json!({ "track_id": "trk_vst301" })).await;
+    let v = ok_json(&r);
+    assert_eq!(v["modules"], modules);
+    assert_eq!(v["params_total"], 43);
+    let params = v["params"].as_array().unwrap();
+    assert!(params
+        .iter()
+        .all(|p| p.get("choices").is_none() && p.get("scale").is_none()));
+    // 0〜1 を 4 等分したつまみは整数ではない(int だと 0 と 1 しか選べない)
+    assert_eq!(params[0]["range"]["kind"], "float");
+    assert_eq!(params[0]["range"]["step_count"], 4);
+    assert!(params[1]["range"].get("step_count").is_none());
+    // オン・オフは 0 と 1 の整数のまま
+    assert_eq!(params[2]["range"]["kind"], "int");
+    assert_eq!(params[2]["range"]["step_count"], 1);
+
+    // 絞り込むと、選択肢と目盛りが付く(所属の一覧は絞る前の全体のまま)
+    let args = json!({ "track_id": "trk_vst301", "filter": "osc 1 / filter" });
+    let r = call(&fx, "list_params", args).await;
+    let v = ok_json(&r);
+    assert_eq!(v["modules"], modules);
+    let params = v["params"].as_array().unwrap();
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0]["display_name"], "Osc 1 / Filter / Type");
+    assert_eq!(
+        params[0]["choices"],
+        json!([
+            [0.0, "Analog 12dB"],
+            [0.25, "Analog 24dB"],
+            [0.5, "Comb+"],
+            [0.75, "Comb-"],
+            [1.0, "Formant"]
+        ])
+    );
+    let scale = params[1]["scale"].as_array().unwrap();
+    assert_eq!(scale.len(), 5);
+    assert_eq!(scale[0], json!([0.0, "20.0 Hz"]));
+    assert_eq!(scale[4], json!([1.0, "20000.0 Hz"]));
+
+    // 明示すれば、いつでも付ける・付けない
+    let args = json!({ "track_id": "trk_vst301", "include_scale": true });
+    let v = ok_json(&call(&fx, "list_params", args).await);
+    assert!(v["params"][0].get("choices").is_some() && v["params"][42].get("scale").is_some());
+    let args = json!({ "track_id": "trk_vst301", "filter": "type", "include_scale": false });
+    let v = ok_json(&call(&fx, "list_params", args).await);
+    assert!(v["params"][0].get("choices").is_none());
+
+    // エフェクトのつまみも同じ
+    let effect = json!({ "id": "fx_vst301", "type": "clap", "plugin_id": plugin });
+    let add = json!({ "op": "add_effect", "track": "trk_vst301", "effect": effect });
+    let args = json!({ "label": "fx", "commands": [add] });
+    ok_json(&call(&fx, "apply_commands", args).await);
+    let args = json!({ "track_id": "trk_vst301", "filter": "cutoff" });
+    let v = ok_json(&call(&fx, "list_params", args).await);
+    let e = &v["effects"][0];
+    assert_eq!(
+        (&e["modules"], &e["param_total"]),
+        (&v["modules"], &json!(1))
+    );
+    assert_eq!(e["params"][0]["path"], "fx/fx_vst301/clap:2");
+    assert_eq!(e["params"][0]["scale"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn plugin_params_take_the_displayed_text() {
+    let fx = setup().await;
+    let plugin = fake_vst3("vst3:00000000000000000000000000000002");
+    add_fake_vst3_track(&fx, "trk_vst302", plugin).await;
+    let set = |id: u32, value: Value| json!({ "op": "set_param", "track": "trk_vst302", "path": format!("device/clap:{id}"), "value": value });
+    let edit = |commands: Value| json!({ "label": "つまみ", "commands": commands });
+    let value = |p: &glaux_core::Project, id: u32| {
+        let d = p.tracks[0].device.as_ref().unwrap();
+        d.params.get(&format!("clap:{id}")).cloned()
+    };
+    use glaux_core::ParamValue::Float;
+
+    ok_json(&call(&fx, "apply_commands", edit(json!([set(1, json!(0.25))]))).await);
+    let r = call(
+        &fx,
+        "apply_commands",
+        edit(json!([set(1, json!("comb+")), set(2, json!("440 Hz"))])),
+    )
+    .await;
+    let v = ok_json(&r);
+    // 直した値と表示が返る
+    let set_params = v["plugin_params"].as_array().unwrap();
+    assert_eq!(set_params.len(), 2);
+    assert_eq!(set_params[0]["path"], "device/clap:1");
+    assert_eq!(set_params[0]["value"], 0.5);
+    assert_eq!(set_params[0]["text"], "Comb+");
+    assert_eq!(set_params[1]["text"], "440.0 Hz");
+
+    // 曲と履歴に残るのは絶対値の数だけ(保存して読み直しても、プラグイン無しで同じになる)
+    let (project, _) = fx.handle.get_project().await.unwrap();
+    assert_eq!(value(&project, 1), Some(Float(0.5)));
+    let Some(Float(cutoff)) = value(&project, 2) else {
+        panic!("数で入る: {:?}", value(&project, 2));
+    };
+    assert!((20.0 * 1000f64.powf(cutoff) - 440.0).abs() < 0.1);
+    let saved = std::fs::read_to_string(fx.dir.join("history.jsonl")).unwrap();
+    assert!(!saved.contains("440 Hz") && !saved.contains("comb+"));
+
+    // 取り消すと元の値、やり直すと同じ値
+    ok_json(&call(&fx, "undo", json!({})).await);
+    let (undone, _) = fx.handle.get_project().await.unwrap();
+    assert_eq!(value(&undone, 1), Some(Float(0.25)));
+    assert_eq!(value(&undone, 2), None);
+    ok_json(&call(&fx, "redo", json!({})).await);
+    let (redone, _) = fx.handle.get_project().await.unwrap();
+    assert_eq!(redone, project);
+
+    // 決められない文字は、選べる値・目盛りを添えて断る(曲は変わらない)
+    let bad = edit(json!([set(2, json!(0.1)), set(1, json!("Notch"))]));
+    let e = error_text(&call(&fx, "apply_commands", bad).await);
+    assert!(
+        e.contains("commands[1]") && e.contains("0.5 = \"Comb+\""),
+        "{e}"
+    );
+    let e = error_text(
+        &call(
+            &fx,
+            "apply_commands",
+            edit(json!([set(2, json!("96000 Hz"))])),
+        )
+        .await,
+    );
+    assert!(e.contains("目盛り") && e.contains("20000.0 Hz"), "{e}");
+    let e = error_text(&call(&fx, "apply_commands", edit(json!([set(99, json!("On"))]))).await);
+    assert!(e.contains("clap:99"), "{e}");
+    let (after, _) = fx.handle.get_project().await.unwrap();
+    assert_eq!(after, project);
+
+    // 同じ呼び出しで先に載せたプラグイン(マスターのエフェクト)・入れ子の batch にも効く
+    let effect = json!({ "id": "fx_mst001", "type": "clap", "plugin_id": plugin });
+    let master = json!({ "op": "set_master_param", "path": "fx/fx_mst001/clap:3", "value": "On" });
+    let r = call(
+        &fx,
+        "apply_commands",
+        edit(json!([
+            { "op": "add_master_effect", "effect": effect },
+            { "op": "batch", "label": "中", "commands": [master] },
+        ])),
+    )
+    .await;
+    assert_eq!(ok_json(&r)["plugin_params"][0]["value"], 1.0);
+    let (p, _) = fx.handle.get_project().await.unwrap();
+    assert_eq!(p.master.effects[0].params.get("clap:3"), Some(&Float(1.0)));
+    // プラグインの載っていない所への文字は断り、内蔵のつまみの文字(選択肢)はこれまでどおり
+    let e = error_text(
+        &call(
+            &fx,
+            "apply_commands",
+            edit(json!([
+                { "op": "set_device", "track": "trk_vst302", "device": { "type": "builtin", "name": "subtractive" } },
+                set(1, json!("Comb+")),
+            ])),
+        )
+        .await,
+    );
+    assert!(e.contains("プラグインが載っていません"), "{e}");
+}
+
 /// 実プラグインを使う(`GLAUX_TEST_CLAP` 未設定なら何もしない)。
 #[tokio::test]
 async fn list_params_filters_real_clap_params() {

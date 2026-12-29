@@ -255,6 +255,30 @@ struct Editor {
     state: RefCell<Vec<u8>>,
     /// 受けられる音ごとの表現
     expressions: RefCell<Vec<NoteExpressionTypeInfo>>,
+    /// ユニット(ID, 親の ID, 名前)と、つまみの所属(つまみの並び)
+    units: RefCell<Vec<(UnitID, UnitID, &'static str)>>,
+    unit_of: RefCell<[UnitID; 3]>,
+    /// つまみの表示。つまみ 10 は 5 種類のフィルター、20 は 20 Hz〜20 kHz。false なら表示を答えない
+    texts: AtomicBool,
+    /// 表示 → 値の答え方
+    native: Cell<Native>,
+}
+
+/// 表示 → 値の答え方
+#[derive(Clone, Copy, PartialEq)]
+enum Native {
+    /// 対応していない
+    No,
+    /// 正しく答える
+    Right,
+    /// 読めない文字も、範囲の外の数も、成功として 0 や 1 を答える
+    Careless,
+}
+
+const FILTERS: [&str; 5] = ["Analog 12dB", "Analog 24dB", "Comb+", "Comb-", "Formant"];
+
+fn hz(v: f64) -> f64 {
+    20.0 * 1000f64.powf(v)
 }
 
 impl Editor {
@@ -278,7 +302,72 @@ impl Editor {
 }
 
 impl Class for Editor {
-    type Interfaces = (IEditController, INoteExpressionController);
+    type Interfaces = (IEditController, INoteExpressionController, IUnitInfo);
+}
+
+impl IUnitInfoTrait for Editor {
+    unsafe fn getUnitCount(&self) -> int32 {
+        self.units.borrow().len() as int32
+    }
+    unsafe fn getUnitInfo(&self, i: int32, info: *mut UnitInfo) -> tresult {
+        let (id, parent, name) = self.units.borrow()[i as usize];
+        let info = &mut *info;
+        info.id = id;
+        info.parentUnitId = parent;
+        for (o, c) in info.name.iter_mut().zip(name.encode_utf16()) {
+            *o = c;
+        }
+        kResultOk
+    }
+    unsafe fn getProgramListCount(&self) -> int32 {
+        0
+    }
+    unsafe fn getProgramListInfo(&self, _: int32, _: *mut ProgramListInfo) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getProgramName(&self, _: ProgramListID, _: int32, _: *mut String128) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getProgramInfo(
+        &self,
+        _: ProgramListID,
+        _: int32,
+        _: vst3::Steinberg::Vst::CString,
+        _: *mut String128,
+    ) -> tresult {
+        kResultFalse
+    }
+    unsafe fn hasProgramPitchNames(&self, _: ProgramListID, _: int32) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getProgramPitchName(
+        &self,
+        _: ProgramListID,
+        _: int32,
+        _: int16,
+        _: *mut String128,
+    ) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getSelectedUnit(&self) -> UnitID {
+        0
+    }
+    unsafe fn selectUnit(&self, _: UnitID) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getUnitByBus(
+        &self,
+        _: MediaType,
+        _: BusDirection,
+        _: int32,
+        _: int32,
+        _: *mut UnitID,
+    ) -> tresult {
+        kResultFalse
+    }
+    unsafe fn setUnitProgramData(&self, _: int32, _: int32, _: *mut IBStream) -> tresult {
+        kResultFalse
+    }
 }
 
 impl INoteExpressionControllerTrait for Editor {
@@ -363,23 +452,53 @@ impl IEditControllerTrait for Editor {
         } else {
             F::kCanAutomate as int32
         };
+        info.unitId = self.unit_of.borrow()[i as usize];
+        info.stepCount = if info.id == 10 { 4 } else { 0 };
         kResultOk
     }
     unsafe fn getParamStringByValue(
         &self,
-        _: ParamID,
-        _: ParamValue,
-        _: *mut String128,
+        id: ParamID,
+        v: ParamValue,
+        out: *mut String128,
     ) -> tresult {
-        kResultFalse
+        if !self.texts.load(R) {
+            return kResultFalse;
+        }
+        let text = match id {
+            10 => FILTERS[(v * 4.0).round() as usize].to_owned(),
+            _ if hz(v) >= 1000.0 => format!("{:.3} kHz", hz(v) / 1000.0),
+            _ => format!("{:.2} Hz", hz(v)),
+        };
+        let out = &mut *out;
+        out.fill(0);
+        for (o, c) in out.iter_mut().zip(text.encode_utf16()) {
+            *o = c;
+        }
+        kResultOk
     }
     unsafe fn getParamValueByString(
         &self,
-        _: ParamID,
-        _: *mut TChar,
-        _: *mut ParamValue,
+        id: ParamID,
+        s: *mut TChar,
+        out: *mut ParamValue,
     ) -> tresult {
-        kResultFalse
+        let text = wstr(std::slice::from_raw_parts(s, 128));
+        let number: Option<f64> = text.split(' ').next().and_then(|n| n.parse().ok());
+        let v = match (self.native.get(), id) {
+            (Native::No, _) => return kResultFalse,
+            (Native::Right, 10) => FILTERS
+                .iter()
+                .position(|f| *f == text)
+                .map(|i| i as f64 / 4.0),
+            (Native::Right, _) => number.map(|n| (n / 20.0).ln() / 1000f64.ln()),
+            (Native::Careless, _) => Some(number.unwrap_or(0.0).clamp(0.0, 1.0)),
+        };
+        let Some(v) = v else {
+            return kResultFalse;
+        };
+        *out = v;
+        kResultOk
     }
     unsafe fn normalizedParamToPlain(&self, _: ParamID, v: ParamValue) -> ParamValue {
         v
@@ -449,6 +568,10 @@ impl Rig {
             sets: AtomicUsize::new(0),
             state: RefCell::new(b"ui".to_vec()),
             expressions: Default::default(),
+            units: Default::default(),
+            unit_of: Default::default(),
+            texts: AtomicBool::new(true),
+            native: Cell::new(Native::No),
         });
         let plugin = Vst3Plugin::assemble(
             None,
@@ -1077,4 +1200,117 @@ fn a_latency_change_while_running_reaches_the_processor() {
     r.sound.latency.store(256, R);
     r.activate();
     assert_eq!(latency(&r), 256);
+}
+
+/// ユニットの親子の階層が、つまみの所属になる
+#[test]
+fn units_become_the_module_of_params() {
+    let mut r = Rig::new(true);
+    *r.editor.units.borrow_mut() = vec![
+        (0, -1, "Root"),
+        (7, 0, "Osc 1"),
+        (9, 7, "Filter"),
+        (12, 9, "Filter"),
+    ];
+    let modules = |r: &mut Rig, of: [UnitID; 3]| -> Vec<String> {
+        *r.editor.unit_of.borrow_mut() = of;
+        r.plugin
+            .param_infos()
+            .into_iter()
+            .map(|p| p.module)
+            .collect()
+    };
+    assert_eq!(
+        modules(&mut r, [9, 7, 0]),
+        ["Osc 1 / Filter", "Osc 1", ""],
+        "根は省く"
+    );
+    // 親と同じ名前は繰り返さない。表に無い所属は空
+    assert_eq!(modules(&mut r, [12, 99, -1]), ["Osc 1 / Filter", "", ""]);
+    // 親が輪になっていても終わる。根を ID 0 にしていないもの
+    *r.editor.units.borrow_mut() = vec![
+        (1, 2, "A"),
+        (2, 1, "B"),
+        (3, -1, "root"),
+        (4, 3, "Amp"),
+        (5, 5, "Self"),
+    ];
+    let m = modules(&mut r, [1, 4, 5]);
+    assert!(m[0].ends_with("B / A"), "{m:?}");
+    assert_eq!(m[1..], ["Amp", "Self"]);
+    // ID 0 の下に、もう 1 つ根を置くもの(Surge XT)
+    *r.editor.units.borrow_mut() = vec![(0, -1, "Root Unit"), (8, 0, "Root"), (9, 8, "A Filters")];
+    assert_eq!(modules(&mut r, [9, 8, 0]), ["A Filters", "", ""]);
+    // ユニットを答えないプラグイン
+    r.editor.units.borrow_mut().clear();
+    assert_eq!(modules(&mut r, [9, 7, 0]), ["", "", ""]);
+}
+
+/// 段のあるつまみ(stepCount 4)は 5 個の値を取り、名前から値が決まる
+#[test]
+fn stepped_params_list_their_choices_and_take_names() {
+    let Rig { editor, plugin, .. } = Rig::new(true);
+    let mut plugin = crate::ClapPlugin::of_vst3_for_test(plugin);
+    let info = plugin.param_infos().remove(0);
+    assert_eq!((info.stepped, info.step_count), (true, 4));
+    assert_eq!((info.min, info.max), (0.0, 1.0));
+    let choices = plugin.param_choices(info.id, &info);
+    assert_eq!(
+        choices,
+        [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .zip(FILTERS.map(str::to_owned))
+            .collect::<Vec<_>>()
+    );
+    for native in [Native::No, Native::Right, Native::Careless] {
+        editor.native.set(native);
+        assert_eq!(
+            plugin.param_text_to_value(info.id, &info, "Comb+"),
+            Some(0.5)
+        );
+        assert_eq!(
+            plugin.param_text_to_value(info.id, &info, "formant"),
+            Some(1.0)
+        );
+        assert_eq!(plugin.param_text_to_value(info.id, &info, "Notch"), None);
+    }
+    // つまみは動いていない
+    assert_eq!(editor.values.get(10), 0.5);
+    assert_eq!(editor.sets.load(R), 0);
+}
+
+/// 連続のつまみは、プラグイン自身の答えでも、表示の二分探索でも、同じ値に決まる
+#[test]
+fn continuous_params_take_a_displayed_value() {
+    let Rig { editor, plugin, .. } = Rig::new(true);
+    let mut plugin = crate::ClapPlugin::of_vst3_for_test(plugin);
+    let info = plugin.param_infos().remove(1);
+    assert_eq!((info.stepped, info.step_count), (false, 0));
+    assert!(plugin.param_choices(info.id, &info).is_empty());
+    let scale = plugin.param_scale_samples(info.id, &info);
+    assert_eq!(scale.len(), 5);
+    assert_eq!(scale[0], (0.0, "20.00 Hz".to_owned()));
+    assert_eq!(scale[4], (1.0, "20.000 kHz".to_owned()));
+    for native in [Native::Right, Native::No, Native::Careless] {
+        editor.native.set(native);
+        let v = plugin
+            .param_text_to_value(info.id, &info, "440 Hz")
+            .expect("決まる");
+        assert!((hz(v) / 440.0 - 1.0).abs() < 1e-4, "{}", hz(v));
+    }
+    let v = plugin
+        .param_text_to_value(info.id, &info, "12.5 kHz")
+        .expect("決まる");
+    assert!((hz(v) / 12_500.0 - 1.0).abs() < 1e-4, "{}", hz(v));
+    // 範囲の外・違う単位は決めない
+    assert_eq!(plugin.param_text_to_value(info.id, &info, "96 kHz"), None);
+    assert_eq!(plugin.param_text_to_value(info.id, &info, "-6 dB"), None);
+    // 表示を答えないプラグインは、プラグイン自身の答えだけが頼り
+    editor.texts.store(false, R);
+    editor.native.set(Native::No);
+    assert_eq!(plugin.param_text_to_value(info.id, &info, "440 Hz"), None);
+    editor.native.set(Native::Right);
+    assert!(plugin
+        .param_text_to_value(info.id, &info, "440 Hz")
+        .is_some());
 }

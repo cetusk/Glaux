@@ -79,6 +79,65 @@ fn err(what: &str) -> ClapError {
     ClapError::Load(format!("VST3: {what}"))
 }
 
+// ---- ユニット(つまみの所属) ----
+
+/// ユニットの数の上限(おかしな数を答えるプラグインのため)
+const MAX_UNITS: i32 = 4096;
+/// 階層の深さの上限(親が輪になっているプラグインのため)
+const MAX_UNIT_DEPTH: usize = 16;
+
+/// ユニットの表: ID → (親の ID, 名前)
+#[derive(Default)]
+struct Units(HashMap<UnitID, (UnitID, String)>);
+
+impl Units {
+    /// 画面の側から読む(対応していなければ空)
+    fn read(c: &ComPtr<IEditController>) -> Units {
+        let Some(u) = c.cast::<IUnitInfo>() else {
+            return Units::default();
+        };
+        let mut out = HashMap::new();
+        // SAFETY: 読み取りだけ
+        unsafe {
+            for i in 0..u.getUnitCount().min(MAX_UNITS) {
+                let mut info: UnitInfo = std::mem::zeroed();
+                if u.getUnitInfo(i, &mut info) == kResultOk {
+                    out.insert(info.id, (info.parentUnitId, wstr(&info.name)));
+                }
+            }
+        }
+        Units(out)
+    }
+
+    /// 根から `id` までの名前を ` / ` でつないだもの。根(全体を表すだけ)と、親と同じ名前の繰り返しは省く
+    fn path(&self, id: UnitID) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        let mut at = id;
+        for _ in 0..MAX_UNIT_DEPTH {
+            if at == kRootUnitId {
+                break;
+            }
+            let Some((parent, name)) = self.0.get(&at) else {
+                break;
+            };
+            if !name.is_empty() && names.last() != Some(&name.as_str()) {
+                names.push(name);
+            }
+            if *parent == at || *parent == kNoParentUnitId {
+                break;
+            }
+            at = *parent;
+        }
+        // ID 0 の下に、もう 1 つ根の名前のユニットを置くプラグインがある(Surge XT)
+        let is_root = |n: &&str| ["root", "root unit"].contains(&n.to_lowercase().as_str());
+        if names.last().is_some_and(is_root) {
+            names.pop();
+        }
+        names.reverse();
+        names.join(" / ")
+    }
+}
+
 // ---- モジュール(.vst3 の読み込み) ----
 
 struct Module {
@@ -1593,6 +1652,7 @@ impl Vst3Plugin {
             return vec![];
         };
         let note_mods = self.note_mods();
+        let units = Units::read(c);
         // SAFETY: 読み取りだけ
         unsafe {
             (0..c.getParameterCount())
@@ -1609,11 +1669,12 @@ impl Vst3Plugin {
                     Some(ParamInfo {
                         id: p.id,
                         name: wstr(&p.title),
-                        module: String::new(),
+                        module: units.path(p.unitId),
                         min: 0.0,
                         max: 1.0,
                         default: p.defaultNormalizedValue,
                         stepped: p.stepCount > 0,
+                        step_count: p.stepCount.max(0) as u32,
                         automatable,
                         modulatable,
                         per_note: modulatable && note_mods.iter().any(|m| m.param == p.id),
@@ -1623,6 +1684,27 @@ impl Vst3Plugin {
                 })
                 .collect()
         }
+    }
+
+    /// 値の表示(例 `1200 Hz`)。値そのものは変えない
+    pub fn param_value_text(&mut self, id: u32, value: f64) -> Option<String> {
+        let c = self.controller.as_ref()?;
+        let mut s: String128 = [0; 128];
+        // SAFETY: 文字列を書いてもらうだけ
+        let r = unsafe { c.getParamStringByValue(id, value, &mut s) };
+        (r == kResultOk).then(|| wstr(&s))
+    }
+
+    /// 表示を値に直す、プラグイン自身の答え(確かめていない。[`crate::paramtext`])
+    pub fn param_native_value(&mut self, id: u32, text: &str) -> Option<f64> {
+        let c = self.controller.as_ref()?;
+        // 128 文字の配列として読むプラグインがあるので、その長さは必ず取る
+        let mut s: Vec<TChar> = text.encode_utf16().collect();
+        s.resize(s.len().max(127) + 1, 0);
+        let mut v = f64::NAN;
+        // SAFETY: 0 で終わる文字列を読んでもらい、値を書いてもらうだけ
+        let r = unsafe { c.getParamValueByString(id, s.as_mut_ptr(), &mut v) };
+        (r == kResultOk).then_some(v)
     }
 
     /// 今の値(変調で揺れているものは、揺れる前の基準値)

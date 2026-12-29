@@ -83,6 +83,15 @@ impl ClapPlugin {
         })
     }
 
+    /// テスト用: 組み立てた VST3 のプラグインを、公開の窓口で使う
+    #[cfg(test)]
+    pub(crate) fn of_vst3_for_test(p: Vst3Plugin) -> Self {
+        ClapPlugin {
+            id: format!("{VST3_PREFIX}test"),
+            inner: Inner::Vst3(Box::new(p)),
+        }
+    }
+
     /// VST3 のプラグインか
     pub fn is_vst3(&self) -> bool {
         matches!(self.inner, Inner::Vst3(_))
@@ -116,6 +125,29 @@ impl ClapPlugin {
 
     pub fn param_values(&mut self, ids: &[u32]) -> Vec<(u32, f64, String)> {
         each!(mut self, p => p.param_values(ids))
+    }
+
+    /// つまみ `id` を `value` にしたときの、プラグインの画面での表示(例 `200 Hz`)。値そのものは変えない。
+    /// 答えないプラグインなら None
+    pub fn param_value_text(&mut self, id: u32, value: f64) -> Option<String> {
+        each!(mut self, p => p.param_value_text(id, value))
+    }
+
+    /// 離散のつまみ(32 段まで)の選択肢: (値, 表示)。連続・段の多いつまみは空([`Self::param_scale_samples`] を使う)
+    pub fn param_choices(&mut self, id: u32, info: &ParamInfo) -> Vec<(f64, String)> {
+        info.choices_with(|v| self.param_value_text(id, v))
+    }
+
+    /// 連続・段の多いつまみの目盛り: 範囲の 0・25・50・75・100% の (値, 表示)
+    pub fn param_scale_samples(&mut self, id: u32, info: &ParamInfo) -> Vec<(f64, String)> {
+        info.scale_with(|v| self.param_value_text(id, v))
+    }
+
+    /// 表示(`Comb+`・`200 Hz`・`-6 dB` など)から値を求める。プラグイン自身に聞き、答えを表示に戻して確かめる。
+    /// 答えない・合わないときは、離散なら選択肢から、連続なら表示の数の二分探索で探す。決められなければ None
+    pub fn param_text_to_value(&mut self, id: u32, info: &ParamInfo, text: &str) -> Option<f64> {
+        let native = each!(mut self, p => p.param_native_value(id, text));
+        info.value_of_text(text, native, |v| self.param_value_text(id, v))
     }
 
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapError> {

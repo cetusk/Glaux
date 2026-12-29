@@ -13,6 +13,7 @@
 
 mod backend;
 mod host;
+mod paramtext;
 mod plugin;
 mod presets;
 mod scan;

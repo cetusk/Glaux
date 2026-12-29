@@ -32,6 +32,7 @@ mod peaks;
 pub mod plan_store;
 pub mod plan_view;
 pub mod plugin_catalog;
+mod plugin_text;
 pub mod preset_index;
 pub mod presets;
 mod project_view;

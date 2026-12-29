@@ -17,7 +17,7 @@
   import { flip } from "svelte/animate";
   import { newClipId, newFxId } from "./ids";
   import { deviceIcon, deviceKind, deviceName } from "./instruments";
-  import { fmtValue, fromPos, SLIDER_MAX, toPos } from "./params";
+  import { fmtValue, fromPos, sliderMax, toPos } from "./params";
   import {
     effectiveLinks,
     insertBeforeOutput,
@@ -745,7 +745,7 @@
       <input
         type="range"
         min="0"
-        max={SLIDER_MAX}
+        max={sliderMax(p)}
         step="1"
         value={toPos(p, graphEdit.live[p.path] ?? Number(p.current))}
         oninput={(e) => onSliderInput(p, e)}

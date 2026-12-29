@@ -1220,6 +1220,8 @@ pub struct PluginFitParam {
     /// 探索の出発点(今の値)
     pub start: f64,
     pub stepped: bool,
+    /// 段の数([`glaux_clap::ParamInfo::step_count`])
+    pub step_count: u32,
 }
 
 /// 動かすつまみを名前で選ぶ(`module/name` を小文字にして判定)。`wanted` が空なら一般的なシンセの主要なつまみ
@@ -1283,6 +1285,7 @@ pub fn choose_plugin_params(
                 max: p.max,
                 start: v.clamp(p.min, p.max),
                 stepped: p.stepped,
+                step_count: p.step_count,
             });
         }
         if out.len() >= limit {
@@ -1335,11 +1338,20 @@ pub fn fit_plugin(
             .iter()
             .zip(x)
             .map(|(p, v)| {
-                let mut val = p.min + v.clamp(0.0, 1.0) * (p.max - p.min);
-                if p.stepped {
-                    val = val.round();
+                let mut t = v.clamp(0.0, 1.0);
+                // 段のあるつまみは、いちばん近い段の値(VST3 は 0〜1 を等分した値なので、整数には丸めない)
+                if p.step_count > 0 {
+                    t = (t * f64::from(p.step_count)).round() / f64::from(p.step_count);
                 }
-                (p.id, val)
+                let val = p.min + t * (p.max - p.min);
+                (
+                    p.id,
+                    if p.stepped && p.step_count == 0 {
+                        val.round()
+                    } else {
+                        val
+                    },
+                )
             })
             .collect()
     };

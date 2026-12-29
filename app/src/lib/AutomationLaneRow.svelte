@@ -15,6 +15,7 @@
   import { MASTER_FOCUS_ID } from "./selection.svelte";
   import { settings } from "./settings.svelte";
   import { trackParamsKey } from "./paramsKey";
+  import { snapToStep } from "./params";
   import { loadTrackParams } from "./trackParams";
   import type { AutomationPoint, Track } from "./types";
   import { color } from "./palette";
@@ -60,6 +61,8 @@
     unit: string;
     current: number;
     int: boolean;
+    /** 段の値だけを取るつまみの段の数(連続なら 0 か無し) */
+    steps?: number;
     /** 周波数のように範囲が広い正の値は対数目盛り */
     log: boolean;
   }
@@ -137,6 +140,7 @@
             unit: p.unit ? ` ${unitText(p.unit)}` : "",
             current: Number(p.current),
             int: p.range.kind === "int",
+            steps: p.range.step_count,
             log: min > 0 && max / min >= 100,
           });
         };
@@ -418,6 +422,7 @@
   }
 
   function roundValue(v: number): number {
+    if (cur.steps) return snapToStep(v, cur.min, cur.max, cur.steps);
     if (cur.int) return Math.round(v);
     // 範囲に応じた有効桁(範囲の 1/1000 程度)に丸める
     const span = Math.abs(v) > 0 && cur.log ? Math.abs(v) : range.max - range.min;

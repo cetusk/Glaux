@@ -9,6 +9,7 @@
 
 use crate::actor::{Mutated, SessionHandle};
 use glaux_core::{Author, Command, EntryId};
+use glaux_engine::plugins::PluginSite;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{ServerCapabilities, ServerConfig},
@@ -105,6 +106,10 @@ pub struct ListParamsParams {
     /// CLAP プラグインのつまみを最大何個返すか(既定 80)。
     #[serde(default)]
     pub limit: Option<usize>,
+    /// プラグインのつまみに choices(選べる値と表示の全部)・scale(0・25・50・75・100% の値と表示)を付けるか。
+    /// 省略で、filter を渡したときと 30 個以下のときだけ付く。
+    #[serde(default)]
+    pub include_scale: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4744,6 +4749,9 @@ fn range_default(range: &glaux_core::ParamRange) -> Value {
 }
 
 /// トラックの音源・エフェクトの「spec + 現在値 + path」ビュー。
+/// CLAP の音源のつまみを一覧に載せる数の既定の上限
+const CLAP_PARAM_LIMIT: usize = 80;
+
 /// CLAP エフェクトのつまみを一覧に載せる数の上限(多いものは list_params の filter で探す)
 const CLAP_EFFECT_PARAM_LIMIT: usize = 64;
 
@@ -4755,6 +4763,15 @@ pub fn effects_json(
     effects: &[glaux_core::Effect],
     fx_links: Option<&[glaux_core::FxLink]>,
 ) -> Vec<Value> {
+    effects_json_with(effects, fx_links, &PluginParamView::default())
+}
+
+/// [`effects_json`] の、プラグインのつまみの見せ方を選べる版
+fn effects_json_with(
+    effects: &[glaux_core::Effect],
+    fx_links: Option<&[glaux_core::FxLink]>,
+    view: &PluginParamView,
+) -> Vec<Value> {
     let valid = fx_links.filter(|l| glaux_core::model::routing::validate_links(effects, l).is_ok());
     let on = glaux_core::model::routing::sounding(&glaux_core::model::routing::effective_links(
         effects, valid,
@@ -4762,7 +4779,7 @@ pub fn effects_json(
     effects
         .iter()
         .map(|e| {
-            let mut v = effect_json(e);
+            let mut v = effect_json(e, view);
             v["sounding"] = json!(on.contains(&e.id));
             // 表示名・外してあるか・メモ・ノード表示での位置
             let ui = &e.ui;
@@ -4784,15 +4801,18 @@ pub fn effects_json(
         .collect()
 }
 
-fn effect_json(e: &glaux_core::Effect) -> Value {
+fn effect_json(e: &glaux_core::Effect, view: &PluginParamView) -> Value {
     // CLAP エフェクト: プラグインが公開しているつまみ(fx/<id>/clap:<param id>)
-    if let glaux_core::PluginSource::Clap { plugin_id, .. } = &e.source {
-        let (params, total) = clap_params_json(
-            &glaux_engine::plugins::PluginOwner::Effect(e.id.clone()),
-            plugin_id,
+    if let glaux_core::PluginSource::Clap { plugin_id, state } = &e.source {
+        let list = clap_params_json(
+            PluginSite {
+                owner: &glaux_engine::plugins::PluginOwner::Effect(e.id.clone()),
+                plugin_id,
+                state: state.as_deref(),
+            },
             &e.params,
-            None,
-            CLAP_EFFECT_PARAM_LIMIT,
+            view,
+            view.effect_limit.unwrap_or(CLAP_EFFECT_PARAM_LIMIT),
             &format!("fx/{}/", e.id),
         );
         let info = glaux_engine::plugins::find(plugin_id);
@@ -4803,8 +4823,9 @@ fn effect_json(e: &glaux_core::Effect) -> Value {
             "plugin_name": info.as_ref().map(|i| i.name.clone()),
             "missing": info.is_none(),
             "bypass": e.bypass,
-            "params": params,
-            "param_total": total,
+            "params": list.params,
+            "param_total": list.total,
+            "modules": list.modules,
         });
     }
     let name = match &e.source {
@@ -4844,95 +4865,214 @@ fn effect_json(e: &glaux_core::Effect) -> Value {
 }
 
 pub fn track_params_json(track: &glaux_core::Track) -> Result<Value, String> {
-    track_params_json_filtered(track, None, usize::MAX)
+    let view = PluginParamView {
+        limit: Some(usize::MAX),
+        ..Default::default()
+    };
+    track_params_json_with(track, &view)
 }
 
-/// CLAP プラグインのパラメータ一覧。`filter` は名前・所属の部分一致(大文字小文字を区別しない)。
+/// プラグインのつまみの見せ方
+#[derive(Default)]
+struct PluginParamView {
+    /// 名前・所属の部分一致(大文字小文字を区別しない)
+    filter: Option<String>,
+    /// 載せる数の上限(省略で音源は [`CLAP_PARAM_LIMIT`]、エフェクトは [`CLAP_EFFECT_PARAM_LIMIT`])
+    limit: Option<usize>,
+    effect_limit: Option<usize>,
+    labels: Labels,
+}
+
+/// 選択肢・目盛りを付けるか
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Labels {
+    /// 付けない(画面。プラグインに聞くので時間がかかることがある)
+    #[default]
+    Off,
+    /// 絞り込んだとき・少ないときだけ付ける
+    Auto,
+    On,
+}
+
+/// 絞り込みが無くても選択肢・目盛りを付ける、つまみの数の上限
+const LABELS_AUTO_MAX: usize = 30;
+
+/// [`clap_params_json`] の結果
+#[derive(Default)]
+struct PluginParamList {
+    params: Vec<Value>,
+    /// 絞り込みに当てはまった数
+    total: usize,
+    /// 所属ごとの数(絞り込む前の全体)
+    modules: Vec<Value>,
+}
+
+/// つまみの所属(前後の `/` を除く)
+fn param_module(p: &glaux_clap::ParamInfo) -> &str {
+    p.module.trim_matches('/')
+}
+
+/// つまみの値の取り方。`int` は整数の値だけを取るもの。段があっても整数でないもの(VST3 は 0〜1 を等分した値)は
+/// `float` に `step_count` を付ける(`int` にすると、間の段を選べない)
+fn param_range_json(p: &glaux_clap::ParamInfo) -> Value {
+    let whole = p
+        .steps()
+        .is_some_and(|n| p.min.fract() == 0.0 && (p.max - p.min - f64::from(n)).abs() <= 1e-6);
+    let mut v = json!({
+        "kind": if whole { "int" } else { "float" },
+        "min": p.min,
+        "max": p.max,
+        "default": p.default,
+    });
+    if let Some(n) = p.steps() {
+        v["step_count"] = json!(n);
+    }
+    v
+}
+
+/// (値, 表示)の並びを JSON に
+fn labels_json(list: &[(f64, String)], digits: Option<i32>) -> Value {
+    let round = |v: f64| match digits {
+        Some(d) => (v * 10f64.powi(d)).round() / 10f64.powi(d),
+        None => v,
+    };
+    json!(list
+        .iter()
+        .map(|(v, t)| json!([round(*v), t]))
+        .collect::<Vec<_>>())
+}
+
+/// CLAP プラグインのパラメータ一覧。
 /// 値は「プロジェクトの上書き値 → プラグインの今の値 → 既定値」の順に採る
 /// `path_prefix` はパスの頭(音源なら `device/`、エフェクトなら `fx/<id>/`)。
 fn clap_params_json(
-    owner: &glaux_engine::plugins::PluginOwner,
-    plugin_id: &str,
+    site: PluginSite,
     overrides: &glaux_core::ParamMap,
-    filter: Option<&str>,
+    view: &PluginParamView,
     limit: usize,
     path_prefix: &str,
-) -> (Vec<Value>, usize) {
-    let Some(infos) = glaux_engine::plugins::param_infos(plugin_id) else {
-        return (vec![], 0);
+) -> PluginParamList {
+    use glaux_engine::plugins::{self, ParamLabels};
+    let Some(infos) = plugins::param_infos(site.plugin_id) else {
+        return PluginParamList::default();
     };
-    let live = glaux_engine::plugins::live_values(owner).unwrap_or_default();
-    let needle = filter.map(str::to_lowercase);
-    let matched: Vec<&glaux_clap::ParamInfo> = infos
-        .iter()
-        .filter(|p| glaux_engine::plugins::is_public_param(p))
+    let live = plugins::live_values(site.owner).unwrap_or_default();
+    let needle = view.filter.as_ref().map(|f| f.to_lowercase());
+    let display_name = |p: &glaux_clap::ParamInfo| match param_module(p) {
+        "" => p.name.clone(),
+        m => format!("{m} / {}", p.name),
+    };
+    let public = || infos.iter().filter(|p| plugins::is_public_param(p));
+    let mut modules: Vec<(&str, usize)> = Vec::new();
+    for p in public() {
+        let m = param_module(p);
+        match modules.iter_mut().find(|(name, _)| *name == m) {
+            Some((_, n)) => *n += 1,
+            None => modules.push((m, 1)),
+        }
+    }
+    let matched: Vec<&glaux_clap::ParamInfo> = public()
         .filter(|p| {
             needle.as_ref().is_none_or(|n| {
-                p.name.to_lowercase().contains(n) || p.module.to_lowercase().contains(n)
+                p.module.to_lowercase().contains(n) || display_name(p).to_lowercase().contains(n)
             })
         })
         .collect();
     let total = matched.len();
-    let list = matched
+    let shown: Vec<&glaux_clap::ParamInfo> = matched.into_iter().take(limit).collect();
+
+    let overridden = |p: &glaux_clap::ParamInfo| match overrides.get(&plugins::param_key(p.id)) {
+        Some(glaux_core::ParamValue::Float(v)) => Some(*v),
+        Some(glaux_core::ParamValue::Int(v)) => Some(*v as f64),
+        _ => None,
+    };
+    let arrived = |v: f64, lv: f64| (v - lv).abs() <= 1e-6 * (1.0 + v.abs());
+    // 上書き値がまだプラグインに届いていない(届いたことが表に載っていない)つまみは、表示だけ聞く
+    let waiting: Vec<(u32, f64)> = shown
+        .iter()
+        .filter_map(|p| {
+            let v = overridden(p)?;
+            (!live.get(&p.id).is_some_and(|(lv, _)| arrived(v, *lv))).then_some((p.id, v))
+        })
+        .collect();
+    let waiting_texts: std::collections::HashMap<u32, String> = waiting
+        .iter()
+        .zip(plugins::live_param_texts(site, &waiting))
+        .filter_map(|((id, _), t)| Some((*id, t?)))
+        .collect();
+    let with_labels = match view.labels {
+        Labels::Off => false,
+        Labels::On => true,
+        Labels::Auto => needle.is_some() || shown.len() <= LABELS_AUTO_MAX,
+    };
+    let labels = if with_labels {
+        let ids: Vec<u32> = shown.iter().map(|p| p.id).collect();
+        plugins::param_labels(site, &ids).unwrap_or_else(|e| {
+            tracing::warn!("つまみの選択肢・目盛りを読めません: {e}");
+            vec![]
+        })
+    } else {
+        vec![]
+    };
+
+    let params = shown
         .into_iter()
-        .take(limit)
-        .map(|p| {
+        .enumerate()
+        .map(|(i, p)| {
             let key = glaux_engine::plugins::param_key(p.id);
-            let over = match overrides.get(&key) {
-                Some(glaux_core::ParamValue::Float(v)) => Some(*v),
-                Some(glaux_core::ParamValue::Int(v)) => Some(*v as f64),
-                _ => None,
-            };
-            let (current, text) = match (over, live.get(&p.id)) {
+            let (current, text) = match (overridden(p), live.get(&p.id)) {
                 // 上書き値がプラグインに届いていれば、プラグインの表示文字列も返す
-                (Some(v), Some((lv, t))) if (v - lv).abs() <= 1e-6 * (1.0 + v.abs()) => {
-                    (v, Some(t.clone()))
-                }
-                (Some(v), _) => (v, None),
+                (Some(v), Some((lv, t))) if arrived(v, *lv) => (v, Some(t.clone())),
+                (Some(v), _) => (v, waiting_texts.get(&p.id).cloned()),
                 (None, Some((lv, t))) => (*lv, Some(t.clone())),
                 (None, None) => (p.default, None),
             };
-            let module = p.module.trim_matches('/');
-            let display = if module.is_empty() {
-                p.name.clone()
-            } else {
-                format!("{module} / {}", p.name)
-            };
-            json!({
+            let mut v = json!({
                 "name": key,
                 "path": format!("{path_prefix}{key}"),
-                "display_name": display,
+                "display_name": display_name(p),
                 "unit": "",
-                "range": {
-                    "kind": if p.stepped { "int" } else { "float" },
-                    "min": p.min,
-                    "max": p.max,
-                    "default": p.default,
-                },
+                "range": param_range_json(p),
                 "current": current,
                 "current_text": text,
                 "description": "CLAP プラグインのパラメータ(値はプラグイン固有の単位。current_text が画面上の表示)",
-            })
+            });
+            match labels.get(i) {
+                // 選べる値は、そのまま送り返せるよう丸めない
+                Some(ParamLabels::Choices(c)) if !c.is_empty() => v["choices"] = labels_json(c, None),
+                Some(ParamLabels::Scale(s)) if !s.is_empty() => v["scale"] = labels_json(s, Some(6)),
+                _ => {}
+            }
+            v
         })
         .collect();
-    (list, total)
+    PluginParamList {
+        params,
+        total,
+        modules: modules
+            .into_iter()
+            .map(|(name, count)| json!({ "name": name, "count": count }))
+            .collect(),
+    }
 }
 
-/// [`track_params_json`] の、CLAP プラグインのつまみを絞り込める版。
-pub fn track_params_json_filtered(
+/// [`track_params_json`] の、プラグインのつまみの見せ方を選べる版。
+fn track_params_json_with(
     track: &glaux_core::Track,
-    filter: Option<&str>,
-    limit: usize,
+    view: &PluginParamView,
 ) -> Result<Value, String> {
     // CLAP プラグイン: つまみはプラグインが公開するパラメータ。エフェクトは Glaux 側
     if let Some(d) = &track.device {
-        if let glaux_core::PluginSource::Clap { plugin_id, .. } = &d.source {
-            let (params, total) = clap_params_json(
-                &glaux_engine::plugins::PluginOwner::Track(track.id.clone()),
-                plugin_id,
+        if let glaux_core::PluginSource::Clap { plugin_id, state } = &d.source {
+            let list = clap_params_json(
+                PluginSite {
+                    owner: &glaux_engine::plugins::PluginOwner::Track(track.id.clone()),
+                    plugin_id,
+                    state: state.as_deref(),
+                },
                 &d.params,
-                filter,
-                limit,
+                view,
+                view.limit.unwrap_or(CLAP_PARAM_LIMIT),
                 "device/",
             );
             return Ok(json!({
@@ -4940,14 +5080,16 @@ pub fn track_params_json_filtered(
                     "name": "clap",
                     "plugin_id": plugin_id,
                     "is_default_fallback": false,
-                    "note": "CLAP プラグインのつまみは set_param {track, path: \"device/clap:<id>\", value}(プラグインの単位)で動かせ、\
-                             set_automation_points の target にも使える。数が多いので filter で絞り込むこと",
+                    "note": "CLAP プラグインのつまみは set_param {track, path: \"device/clap:<id>\", value}で動かせ(値はプラグインの単位の数か、\
+                             画面の表示の文字 \"200 Hz\"・\"Comb+\")、set_automation_points の target にも使える(値は数)。\
+                             所属は modules。数が多いので filter で絞り込むこと(choices・scale も付く)",
                 },
-                "params": params,
-                "params_total": total,
+                "params": list.params,
+                "params_total": list.total,
+                "modules": list.modules,
                 // ビブラート・ベンドは 1 音ごとの音程変化として送る(CLAP のノート表現に対応したプラグインのみ)
                 "articulations": glaux_dsp::articulations_for("clap"),
-                "effects": effects_json(&track.effects, track.fx_links.as_deref()),
+                "effects": effects_json_with(&track.effects, track.fx_links.as_deref(), view),
                 "fx_links": track.fx_links,
             }));
         }
@@ -4987,7 +5129,7 @@ pub fn track_params_json_filtered(
         .collect();
 
     // エフェクトチェーン(spec + current)
-    let effects_list = effects_json(&track.effects, track.fx_links.as_deref());
+    let effects_list = effects_json_with(&track.effects, track.fx_links.as_deref(), view);
 
     Ok(json!({
         "device": {
@@ -5003,6 +5145,16 @@ pub fn track_params_json_filtered(
     }))
 }
 
+/// AI が書いた編集の列を読んだもの([`GlauxServer::parse_commands`])
+#[derive(Default)]
+struct Parsed {
+    commands: Vec<Command>,
+    /// サーバーが振った ID
+    assigned: Vec<Value>,
+    /// 画面の表示の文字から値に直した、プラグインのつまみ
+    resolved: Vec<crate::plugin_text::Touched>,
+}
+
 impl GlauxServer {
     pub fn new(handle: SessionHandle) -> Self {
         GlauxServer {
@@ -5013,11 +5165,9 @@ impl GlauxServer {
     }
 
     /// AI が書いた編集の列(JSON)を Command にする(簡潔なノートの書き方の展開・省略した ID の割り当て・
-    /// 新しいトラックの初期値・省略表示した CLAP の状態の復元)。apply_commands と propose_design で共通
-    async fn parse_commands(
-        &self,
-        values: Vec<Value>,
-    ) -> Result<(Vec<Command>, Vec<Value>), String> {
+    /// 新しいトラックの初期値・省略表示した CLAP の状態の復元・プラグインのつまみの表示を値に直す)。
+    /// apply_commands と propose_design で共通
+    async fn parse_commands(&self, values: Vec<Value>) -> Result<Parsed, String> {
         let mut commands = Vec::with_capacity(values.len());
         let mut current: Option<glaux_core::Project> = None;
         let mut assigned: Vec<Value> = Vec::new();
@@ -5106,7 +5256,23 @@ impl GlauxServer {
             }
             commands.push(cmd);
         }
-        Ok((commands, assigned))
+        let mut resolved = Vec::new();
+        if commands.iter().any(crate::plugin_text::has_text) {
+            let project = match current {
+                Some(p) => p,
+                None => self.handle.get_project().await?.0,
+            };
+            // プラグインに聞く(初めてなら読み込む)ので別スレッドで
+            (commands, resolved) =
+                tokio::task::spawn_blocking(move || crate::plugin_text::resolve(commands, project))
+                    .await
+                    .map_err(|e| e.to_string())??;
+        }
+        Ok(Parsed {
+            commands,
+            assigned,
+            resolved,
+        })
     }
 
     /// 接続中クライアントの名前から `Author::Ai` を作る。
@@ -5344,9 +5510,14 @@ impl GlauxServer {
         if p.commands.is_empty() {
             return Err("commands が空です".to_owned());
         }
-        let (commands, assigned) = self.parse_commands(p.commands).await?;
+        let Parsed {
+            commands,
+            assigned,
+            resolved,
+        } = self.parse_commands(p.commands).await?;
         // ソロは聴き方の設定なので履歴に積まない(undo の対象にせず、redo の並びも捨てない)
         let (solo, mut commands) = Command::take_solo(commands);
+        let touched = crate::plugin_text::touched(&commands);
         if !solo.is_empty() {
             let m = flatten(self.handle.set_listen(solo).await)?;
             if commands.is_empty() {
@@ -5405,6 +5576,17 @@ impl GlauxServer {
         }
         if !assigned.is_empty() {
             v["assigned_ids"] = json!(assigned);
+        }
+        if !touched.is_empty() {
+            let (after, _) = self.handle.get_project_shared().await?;
+            let set = tokio::task::spawn_blocking(move || {
+                crate::plugin_text::confirm(&after, &touched, &resolved)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if !set.is_empty() {
+                v["plugin_params"] = json!(set);
+            }
         }
         Ok(JsonText(v))
     }
@@ -5477,25 +5659,36 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "楽器・エフェクトのつまみの仕様(範囲と聴感上の効果)と現在値を返す。つまみを理解する唯一の情報源。track_id \
+        description = "楽器・エフェクトのつまみの仕様(範囲と聴感上の効果)と現在値を返す。track_id \
         を省略すると、内蔵の楽器・エフェクトのカタログと今のマスターのエフェクト(master_effects)。track_id を渡すと、\
         そのトラックの音源とエフェクトの spec + current。path は楽器 \"device/<名前>\"、\
         エフェクト \"fx/<fx_id>/<名前>\" で、set_param で動かす。音源は set_device(例 \
         {\"op\":\"set_device\",\"track\":\"trk_x\",\"device\":{\"type\":\"builtin\",\"name\":\"drum\"}})、エフェクトは \
         add_effect(例 {\"op\":\"add_effect\",\"track\":\"trk_x\",\"effect\":\
         {\"type\":\"builtin\",\"name\":\"reverb\"}})。ドラムのトラックには必ず drum を設定する(未設定は subtractive \
-        で鳴る)。プラグインのつまみは path \"device/clap:<id>\"・\"fx/<fx_id>/clap:<id>\"(値はプラグインの単位、\
-        current_text が画面の表示)。数百個あるので filter で絞る。"
+        で鳴る)。プラグインのつまみは \"device/clap:<id>\"・\"fx/<fx_id>/clap:<id>\"。数百個あるので modules(所属)を見て \
+        filter で絞る。choices・scale は値と表示の対応。set_param には表示(\"200 Hz\")も渡せる。"
     )]
     async fn list_params(&self, params: Parameters<ListParamsParams>) -> ToolResult {
         let _activity = self.handle.begin_activity("list_params");
+        let p = params.0;
         let (project, version) = self.handle.get_project_shared().await?;
+        let view = PluginParamView {
+            filter: p.filter.filter(|f| !f.trim().is_empty()),
+            limit: p.limit,
+            effect_limit: p.limit,
+            labels: match p.include_scale {
+                Some(true) => Labels::On,
+                Some(false) => Labels::Off,
+                None => Labels::Auto,
+            },
+        };
 
-        let Some(track_id) = params.0.track_id else {
+        let Some(track_id) = p.track_id else {
             // カタログモード(+ 今のマスターのエフェクトチェーン)
             let master = project.master.clone();
             let master_effects = tokio::task::spawn_blocking(move || {
-                effects_json(&master.effects, master.fx_links.as_deref())
+                effects_json_with(&master.effects, master.fx_links.as_deref(), &view)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -5514,13 +5707,10 @@ impl GlauxServer {
             .ok_or_else(|| format!("track not found: {track_id}"))?;
 
         let track = track.clone();
-        let (filter, limit) = (params.0.filter, params.0.limit.unwrap_or(80));
         // CLAP のつまみ一覧は初回にプラグインを読み込むことがあるので別スレッドで
-        let mut v = tokio::task::spawn_blocking(move || {
-            track_params_json_filtered(&track, filter.as_deref(), limit)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let mut v = tokio::task::spawn_blocking(move || track_params_json_with(&track, &view))
+            .await
+            .map_err(|e| e.to_string())??;
         v["project_version"] = json!(version);
         v["track_id"] = json!(track_id);
         Ok(JsonText(v))
@@ -14857,9 +15047,12 @@ impl GlauxServer {
         let _activity = self.handle.begin_activity("propose_design");
         let p = params.0;
         let note = plan_note(&p.why, p.trigger, None)?;
-        let (commands, assigned) = match p.commands {
+        // 案の中のプラグインのつまみの表示("200 Hz" など)も、ここで値の数に直る
+        let Parsed {
+            commands, assigned, ..
+        } = match p.commands {
             Some(c) if !c.is_empty() => self.parse_commands(c).await?,
-            _ => (vec![], vec![]),
+            _ => Parsed::default(),
         };
         let mut v = crate::plan_view::propose(
             &self.handle,

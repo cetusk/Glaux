@@ -35,7 +35,7 @@
   import { fxDrag, fxDropTargets, isOverShelf } from "./fxDrag.svelte";
   import { deviceName } from "./instruments";
   import { focusNow, keepInView } from "./menu";
-  import { fmtValue, fromPos, SLIDER_MAX, toPos } from "./params";
+  import { fmtValue, fromPos, sliderMax, toPos } from "./params";
   import { MASTER_FOCUS_ID, viewStore } from "./selection.svelte";
   import { masterParamsKey, trackParamsKey } from "./paramsKey";
   import { followTrackParams } from "./trackParams";
@@ -787,7 +787,7 @@
                 <input
                   type="range"
                   min="0"
-                  max={SLIDER_MAX}
+                  max={sliderMax(p)}
                   value={toPos(p, Number(p.current))}
                   oninput={(ev) => dragParam(p, fromPos(p, Number(ev.currentTarget.value)))}
                   onchange={(ev) => {

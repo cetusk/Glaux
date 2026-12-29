@@ -714,13 +714,19 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
         "- list_plugins で一覧(Surge XT などの音源、effect: true はエフェクト)。音源は set_device {type: \"clap\", plugin_id}。\n\
 - 入っていなければ、ユーザーに「音源を選ぶ → CLAP →『無料のプラグインを入手』」を案内する(Surge XT・Dexed・OB-Xf・Six Sines・\n\
   Dragonfly Reverb は作者の公式の配布から取得して入れられる。Vital・OTT・Valhalla Supermassive・Kontakt Player などは配布ページを開く)。\n\
-- 音色の大枠はプラグイン自身の画面で人間が作る。つまみは list_params(filter で絞る。例 \"cutoff\")で探し、\n\
-  set_param {path: \"device/clap:<id>\"} や set_automation_points で動かす(値はプラグインの単位、current_text が画面の表示)。\n\
+- 音色の大枠はプラグイン自身の画面で人間が作る。つまみは list_params の modules(所属ごとの数。例 \"Osc 1\")で\n\
+  全体を見てから、filter(例 \"cutoff\"・\"Osc 1\")で絞って探す。current_text が画面の表示。絞ると、離散のつまみに choices\n\
+  (選べる値と表示の全部)、連続のつまみに scale(0・25・50・75・100% の値と表示)が付く(include_scale: true でいつでも)。\n\
+- 動かすのは set_param {path: \"device/clap:<id>\", value}。value は choices・scale の値(プラグインの単位の数)か、画面の表示の文字\n\
+  (\"200 Hz\"・\"Comb+\"・\"1/8\"・\"-6 dB\")。文字は Glaux が値に直し、返り値の plugin_params に直した値と表示が載る。決められない文字は\n\
+  choices・scale 付きのエラーになる。range に step_count がある float は、0〜1 を等分した段の値だけを取る(整数ではない)。\n\
+  set_automation_points の値は数だけ。\n\
 - 音色の土台は list_plugin_presets(filter・category で絞る)→ load_plugin_preset。プリセットにはつまみで触れない設定\n\
   (LFO のテンポ同期・モジュレーション)も入っているので、動きのある音はまずプリセットから探す。\n\
 - CLAP のエフェクトも add_effect / add_master_effect に {type: \"clap\", plugin_id} で挿せる。つまみは list_params の effects\n\
   (path fx/<id>/clap:<番号>。最大 64 個なので filter で絞る)。プリセットの道具には fx_id を渡す。内蔵のエフェクトと混ぜてよく、チェーンの順に通る。\n\
-- VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値。\n\
+- VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値なので、\n\
+  scale で当たりを付けるか、表示の文字で指定する。\n\
   プリセットは標準の保存場所の .vstpreset を list_plugin_presets で一覧・load_plugin_preset で読む(プラグインが独自の形式で\n\
   持つものは出ない)。get_project ではプラグインの状態(state)は省略表示になる。\n\
 - ピアノロールのピッチカーブもプラグインに届く。",

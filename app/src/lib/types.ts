@@ -273,8 +273,9 @@ export interface RecentProject {
 // ---- 音作りビュー(get_track_params の返り値) ----
 
 export type ParamRangeView =
-  | { kind: "float"; min: number; max: number; default: number; skew?: number }
-  | { kind: "int"; min: number; max: number; default: number }
+  // step_count: 範囲を等分した段の値だけを取るプラグインのつまみ(値は step_count + 1 個)。連続なら無い
+  | { kind: "float"; min: number; max: number; default: number; skew?: number; step_count?: number }
+  | { kind: "int"; min: number; max: number; default: number; step_count?: number }
   | { kind: "bool"; default: boolean }
   | { kind: "enum"; default: string; choices: string[] };
 

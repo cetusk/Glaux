@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// プラグインを載せている所(トラックの音源、またはエフェクト)。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -440,13 +440,19 @@ fn param_info_cache() -> &'static Mutex<HashMap<String, Arc<Vec<ParamInfo>>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 調べてあるパラメータの一覧
+fn known_param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
+    param_info_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(plugin_id)
+        .cloned()
+}
+
 /// プラグインのパラメータの一覧。まだ誰も読み込んでいなければ、呼んだスレッドで一時的に
 /// インスタンスを作って調べる(以後はキャッシュ)。
 pub fn param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
-    let known = || {
-        let c = param_info_cache().lock().unwrap_or_else(|e| e.into_inner());
-        c.get(plugin_id).cloned()
-    };
+    let known = || known_param_infos(plugin_id);
     if let Some(v) = known() {
         return Some(v);
     }
@@ -510,6 +516,269 @@ pub fn set_live_values_for_test(owner: &PluginOwner, id: u32, value: f64, text: 
         .insert(id, (value, text.to_owned()));
 }
 
+// ---- つまみの表示(選択肢・目盛り・表示 → 値) ----
+
+/// 表示を聞く相手: 曲の中のプラグイン 1 つ
+#[derive(Clone, Copy, Debug)]
+pub struct PluginSite<'a> {
+    pub owner: &'a PluginOwner,
+    pub plugin_id: &'a str,
+    /// プロジェクトに書いてある状態(base64)。載っていないときに一時的に作るものへ読み込む
+    pub state: Option<&'a str>,
+}
+
+/// つまみの値の意味
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamLabels {
+    /// 離散(32 段まで): 選べる値と表示の全部
+    Choices(Vec<(f64, String)>),
+    /// 連続・段の多いもの: 範囲の 0・25・50・75・100% の値と表示
+    Scale(Vec<(f64, String)>),
+}
+
+/// 表示の問い合わせ 1 つ
+#[derive(Clone, Debug)]
+enum Ask {
+    /// 値の表示
+    Text(u32, f64),
+    /// 選択肢か目盛り
+    Labels(u32),
+    /// 表示 → 値
+    Value(u32, String),
+}
+
+#[derive(Clone, Debug)]
+enum Answer {
+    Text(Option<String>),
+    Labels(ParamLabels),
+    /// 値と、その値の表示
+    Value(Option<(f64, Option<String>)>),
+}
+
+/// 表示を、プラグインを載せているスレッドにまとめて聞く数(間にほかの仕事を挟めるように分ける)
+const ASK_CHUNK: usize = 32;
+/// 載っているプラグインの答えを待つ長さ
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 画面の表示のために聞くとき(答えが無くても困らない)の待つ長さ
+const ASK_WAIT_SHORT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 載っているプラグインへの問い合わせ先
+struct LiveHost {
+    tx: Weak<mpsc::Sender<HostCmd>>,
+    gen: u64,
+    plugin_id: String,
+}
+
+/// 持ち主 → 問い合わせ先([`PluginManager::sync`] が書く)。送り口は弱い参照で持つ
+/// (ここに残っていても、[`PluginManager`] を捨てればプラグインのスレッドは終わる)
+fn live_hosts() -> std::sync::MutexGuard<'static, HashMap<PluginOwner, LiveHost>> {
+    static C: OnceLock<Mutex<HashMap<PluginOwner, LiveHost>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+type TextFn = fn(u32, f64) -> Option<String>;
+
+fn test_texts() -> std::sync::MutexGuard<'static, HashMap<String, TextFn>> {
+    static C: OnceLock<Mutex<HashMap<String, TextFn>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// テスト用: 入っていないプラグインのつまみと、値の表示を置く。
+#[doc(hidden)]
+pub fn set_params_for_test(plugin_id: &str, infos: Vec<ParamInfo>, text: TextFn) {
+    param_info_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(plugin_id.to_owned(), Arc::new(infos));
+    test_texts().insert(plugin_id.to_owned(), text);
+}
+
+fn answer_with(p: &mut ClapPlugin, infos: &[ParamInfo], asks: &[Ask]) -> Vec<Answer> {
+    let info = |id: u32| infos.iter().find(|p| p.id == id);
+    asks.iter()
+        .map(|a| match a {
+            Ask::Text(id, v) => Answer::Text(p.param_value_text(*id, *v).filter(|t| !t.is_empty())),
+            Ask::Labels(id) => Answer::Labels(match info(*id) {
+                Some(i) if i.has_choices() => ParamLabels::Choices(p.param_choices(*id, i)),
+                Some(i) => ParamLabels::Scale(p.param_scale_samples(*id, i)),
+                None => ParamLabels::Scale(vec![]),
+            }),
+            Ask::Value(id, text) => {
+                let v = info(*id).and_then(|i| p.param_text_to_value(*id, i, text));
+                Answer::Value(v.map(|v| (v, p.param_value_text(*id, v))))
+            }
+        })
+        .collect()
+}
+
+/// 載っているプラグインに聞く。`Ok(None)` は載っていない、`Err` は忙しくて時間内に答えが無い
+fn ask_live(
+    site: PluginSite,
+    asks: &[Ask],
+    wait: std::time::Duration,
+) -> Result<Option<Vec<Answer>>, String> {
+    let Some((tx, gen)) = live_hosts()
+        .get(site.owner)
+        .filter(|h| h.plugin_id == site.plugin_id)
+        .and_then(|h| Some((h.tx.upgrade()?, h.gen)))
+    else {
+        return Ok(None);
+    };
+    let until = std::time::Instant::now() + wait;
+    let mut out = Vec::with_capacity(asks.len());
+    for part in asks.chunks(ASK_CHUNK) {
+        let (reply, rx) = mpsc::channel();
+        let ask = HostCmd::Ask {
+            gen,
+            asks: part.to_vec(),
+            reply,
+        };
+        if tx.send(ask).is_err() {
+            return Ok(None);
+        }
+        match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+            Ok(Some(a)) => out.extend(a),
+            // 読み込めなかった・外したところ
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("プラグインが応答しません(読み込み中かもしれません)".to_owned())
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// 一時的に作ったプラグインの答えの覚え(作るのに時間がかかるため)。鍵は (プラグイン, 状態, 問い合わせ)
+type AnswerCache = HashMap<(String, u64, String), Answer>;
+/// 覚える数の上限(超えたら捨てて覚え直す)
+const MAX_ANSWERS: usize = 8192;
+
+fn answer_cache() -> std::sync::MutexGuard<'static, AnswerCache> {
+    static C: OnceLock<Mutex<AnswerCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 載っていないプラグインを、呼んだスレッドで一時的に作って聞く(プロジェクトの状態を読み込む)
+fn ask_temporary(site: PluginSite, asks: &[Ask]) -> Result<Vec<Answer>, String> {
+    let sig = hash_str(site.state);
+    let key = |a: &Ask| (site.plugin_id.to_owned(), sig, format!("{a:?}"));
+    let known = || -> Option<Vec<Answer>> {
+        let c = answer_cache();
+        asks.iter().map(|a| c.get(&key(a)).cloned()).collect()
+    };
+    if let Some(v) = known() {
+        return Ok(v);
+    }
+    let missing = || format!("プラグインが見つかりません: {}", site.plugin_id);
+    let infos = param_infos(site.plugin_id).ok_or_else(missing)?;
+    let info = find(site.plugin_id).ok_or_else(missing)?;
+    let locks = dll_locks(&info.path);
+    let _one = locks.inspect.lock().unwrap_or_else(|e| e.into_inner());
+    // 待っている間にほかのスレッドが聞き終えていれば、それを使う
+    if let Some(v) = known() {
+        return Ok(v);
+    }
+    let mut p = temporary_plugin(&info, &locks)?;
+    if let Some(bytes) = site.state.and_then(decode_state) {
+        p.load_state(&bytes).map_err(|e| e.to_string())?;
+    }
+    let out = answer_with(&mut p, &infos, asks);
+    let mut c = answer_cache();
+    if c.len() + out.len() > MAX_ANSWERS {
+        c.clear();
+    }
+    c.extend(asks.iter().map(key).zip(out.iter().cloned()));
+    Ok(out)
+}
+
+/// 表示を聞く。載っているプラグインがあればそれに(今の状態での表示になる)、無ければ一時的に作って聞く
+fn ask(site: PluginSite, asks: &[Ask]) -> Result<Vec<Answer>, String> {
+    if asks.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(a) = answer_for_test(site, asks) {
+        return Ok(a);
+    }
+    match ask_live(site, asks, ASK_WAIT)? {
+        Some(a) => Ok(a),
+        None => ask_temporary(site, asks),
+    }
+}
+
+fn answer_for_test(site: PluginSite, asks: &[Ask]) -> Option<Vec<Answer>> {
+    let text = *test_texts().get(site.plugin_id)?;
+    let infos = param_infos(site.plugin_id)?;
+    let info = |id: &u32| infos.iter().find(|p| p.id == *id);
+    let answer = |a: &Ask| match a {
+        Ask::Text(id, v) => Answer::Text(text(*id, *v)),
+        Ask::Labels(id) => Answer::Labels(match info(id) {
+            Some(i) if i.has_choices() => ParamLabels::Choices(i.choices_with(|v| text(*id, v))),
+            Some(i) => ParamLabels::Scale(i.scale_with(|v| text(*id, v))),
+            None => ParamLabels::Scale(vec![]),
+        }),
+        Ask::Value(id, t) => {
+            let v = info(id).and_then(|i| i.value_of_text(t, None, |v| text(*id, v)));
+            Answer::Value(v.map(|v| (v, text(*id, v))))
+        }
+    };
+    Some(asks.iter().map(answer).collect())
+}
+
+/// 載っているプラグインに、値の表示を聞く(つまみの ID, 値)の並びの順に返す。
+/// 載っていない・忙しいときは全部 None(表示のためだけにプラグインを作ったり、長く待ったりしない)
+pub fn live_param_texts(site: PluginSite, values: &[(u32, f64)]) -> Vec<Option<String>> {
+    let asks: Vec<Ask> = values.iter().map(|(id, v)| Ask::Text(*id, *v)).collect();
+    if asks.is_empty() {
+        return vec![];
+    }
+    let answers = match answer_for_test(site, &asks) {
+        Some(a) => Some(a),
+        None => ask_live(site, &asks, ASK_WAIT_SHORT).unwrap_or_default(),
+    };
+    match answers {
+        Some(a) => a
+            .into_iter()
+            .map(|a| match a {
+                Answer::Text(t) => t,
+                _ => None,
+            })
+            .collect(),
+        None => vec![None; values.len()],
+    }
+}
+
+/// つまみの選択肢(離散)か目盛り(連続)を、`ids` の順に返す。
+/// プラグインを読み込むことがあるので UI スレッドで呼ばないこと
+pub fn param_labels(site: PluginSite, ids: &[u32]) -> Result<Vec<ParamLabels>, String> {
+    let asks: Vec<Ask> = ids.iter().map(|id| Ask::Labels(*id)).collect();
+    Ok(ask(site, &asks)?
+        .into_iter()
+        .map(|a| match a {
+            Answer::Labels(l) => l,
+            _ => ParamLabels::Scale(vec![]),
+        })
+        .collect())
+}
+
+/// 画面の表示(`Comb+`・`200 Hz` など)から、つまみの値(プラグインの単位)と、その値の表示を求める。
+/// 決められなければ `Ok(None)`。プラグインを読み込むことがあるので UI スレッドで呼ばないこと
+pub fn param_text_to_value(
+    site: PluginSite,
+    id: u32,
+    text: &str,
+) -> Result<Option<(f64, Option<String>)>, String> {
+    match ask(site, &[Ask::Value(id, text.to_owned())])?.pop() {
+        Some(Answer::Value(v)) => Ok(v),
+        _ => Ok(None),
+    }
+}
+
 fn hash_str(s: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -556,6 +825,12 @@ enum HostCmd {
     },
     CloseGui {
         gen: u64,
+    },
+    /// つまみの表示(載っていなければ None を返す)
+    Ask {
+        gen: u64,
+        asks: Vec<Ask>,
+        reply: mpsc::Sender<Option<Vec<Answer>>>,
     },
 }
 
@@ -604,12 +879,7 @@ impl Live {
         if self.dying {
             return; // 片付け待ち。消した値を書き戻さない
         }
-        let Some(infos) = param_info_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.plugin.id)
-            .cloned()
-        else {
+        let Some(infos) = known_param_infos(&self.plugin.id) else {
             return;
         };
         let ids: Vec<u32> = infos
@@ -796,6 +1066,16 @@ fn host_thread(
                     l.plugin.close_gui();
                 }
             }
+            Ok(HostCmd::Ask { gen, asks, reply }) => {
+                let r = live
+                    .iter_mut()
+                    .find(|l| l.gen == gen && !l.dying)
+                    .and_then(|l| {
+                        let infos = known_param_infos(&l.plugin.id)?;
+                        Some(answer_with(&mut l.plugin, &infos, &asks))
+                    });
+                let _ = reply.send(r);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -864,7 +1144,7 @@ struct Assigned {
 
 /// どのトラックにどのプラグインを載せているかを管理する(UI スレッドから使う)。
 pub struct PluginManager {
-    tx: mpsc::Sender<HostCmd>,
+    tx: Arc<mpsc::Sender<HostCmd>>,
     events: Arc<Mutex<Vec<(u64, PluginEvent)>>>,
     assigned: Mutex<HashMap<PluginOwner, Assigned>>,
     next_gen: AtomicU64,
@@ -880,7 +1160,7 @@ impl PluginManager {
             .spawn(move || host_thread(rx, slots, ev))
             .expect("plugin thread spawn");
         PluginManager {
-            tx,
+            tx: Arc::new(tx),
             events,
             assigned: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -914,6 +1194,7 @@ impl PluginManager {
         for tid in stale {
             if let Some(a) = assigned.remove(&tid) {
                 forget_live_values(&tid);
+                live_hosts().remove(&tid);
                 let _ = self.tx.send(HostCmd::Destroy {
                     slot: a.slot,
                     gen: a.gen,
@@ -969,6 +1250,14 @@ impl PluginManager {
                 params: as_vec(&params),
                 sample_rate,
             });
+            live_hosts().insert(
+                tid.clone(),
+                LiveHost {
+                    tx: Arc::downgrade(&self.tx),
+                    gen,
+                    plugin_id: info.id.clone(),
+                },
+            );
             assigned.insert(
                 tid,
                 Assigned {
@@ -1622,6 +1911,118 @@ mod tests {
             .iter()
             .find(|p| is_public_param(p) && !p.stepped && p.name.to_lowercase().contains(needle))
             .cloned()
+    }
+
+    /// 表示から値を求め、載っているプラグインに聞いても、一時的に作って聞いても同じ答えになる
+    fn check_displayed_texts(id: &str) {
+        let infos = param_infos(id).expect("つまみの一覧");
+        let public: Vec<&ParamInfo> = infos.iter().filter(|p| is_public_param(p)).collect();
+        let modules: std::collections::BTreeSet<&str> =
+            public.iter().map(|p| p.module.as_str()).collect();
+        eprintln!("{id}: つまみ {} 個、所属 {modules:?}", public.len());
+        let project = project_with_plugin(id);
+        let owner = PluginOwner::Track(project.tracks[0].id.clone());
+        let site = PluginSite {
+            owner: &owner,
+            plugin_id: id,
+            state: None,
+        };
+        let ids: Vec<u32> = public.iter().map(|p| p.id).collect();
+        let started = std::time::Instant::now();
+        assert!(ask_live(site, &[Ask::Labels(ids[0])], ASK_WAIT)
+            .unwrap()
+            .is_none());
+        let temporary = param_labels(site, &ids).expect("一時的に作って聞く");
+        eprintln!("一時的に作って {:?}", started.elapsed());
+
+        let shared = Arc::new(Shared::new(Default::default()));
+        let manager = PluginManager::start(shared.plugin_slots.clone());
+        manager.sync(&project, 48_000.0);
+        // 読み込みが終わるまで待ってもらう
+        while ask_live(site, &[Ask::Labels(ids[0])], ASK_WAIT).is_err() {}
+        let started = std::time::Instant::now();
+        let live = param_labels(site, &ids).expect("載っているプラグインに聞く");
+        eprintln!("載っているものに {:?}", started.elapsed());
+        assert_eq!(live.len(), temporary.len());
+        let same = live.iter().zip(&temporary).filter(|(a, b)| a == b).count();
+        eprintln!("同じ答え {same} / {}", live.len());
+        assert!(same * 10 >= live.len() * 9);
+
+        // 選択肢の名前・目盛りの表示をそのまま渡すと、その表示の値に戻る
+        let (mut asked, mut wrong) = (0, 0);
+        for (p, l) in public.iter().zip(&live) {
+            let list = match l {
+                ParamLabels::Choices(c) => {
+                    assert!(p.has_choices());
+                    c
+                }
+                ParamLabels::Scale(s) => s,
+            };
+            for (v, t) in list {
+                asked += 1;
+                let got = param_text_to_value(site, p.id, t).unwrap();
+                let squash = |s: &str| s.to_lowercase().replace(' ', "");
+                let ok = got
+                    .as_ref()
+                    .and_then(|(_, shown)| shown.as_deref())
+                    .is_some_and(|s| squash(s) == squash(t));
+                if !ok {
+                    wrong += 1;
+                    if wrong <= 20 {
+                        eprintln!("  {} / {}: {v} \"{t}\" → {got:?}", p.module, p.name);
+                    }
+                }
+            }
+        }
+        eprintln!("表示から戻らなかった {wrong} / {asked}");
+        assert!(wrong * 20 <= asked, "{wrong} / {asked}");
+        // 目盛りに無い周波数も、フィルターのカットオフに直せる
+        for (p, l) in public.iter().zip(&live) {
+            let ParamLabels::Scale(s) = l else { continue };
+            if !p.name.to_lowercase().contains("cutoff")
+                || !s.iter().all(|(_, t)| t.ends_with("Hz"))
+            {
+                continue;
+            }
+            let (v, shown) = param_text_to_value(site, p.id, "200 Hz").unwrap().unwrap();
+            let hz = shown
+                .as_deref()
+                .and_then(|t| t.split(' ').next()?.parse().ok());
+            let hz: f64 = hz.unwrap_or_else(|| panic!("{shown:?}"));
+            eprintln!("{} / {}: 200 Hz → {v} {shown:?}", p.module, p.name);
+            assert!((hz - 200.0).abs() < 2.0, "{shown:?}");
+        }
+        // 外すと、載っているものとしては聞けなくなる
+        manager.sync(&Project::new("t"), 48_000.0);
+        assert!(ask_live(site, &[Ask::Labels(ids[0])], ASK_WAIT)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn displayed_texts_of_a_real_clap_turn_back_into_values() {
+        let _serial = serial();
+        let Some(first) = setup() else {
+            eprintln!("GLAUX_TEST_CLAP が未設定のためスキップ");
+            return;
+        };
+        // ほかに入っている音源ではなく、指定したファイルのもの
+        let path = std::env::var_os("GLAUX_TEST_CLAP").map(PathBuf::from);
+        let id = catalog()
+            .into_iter()
+            .find(|p| Some(&p.path) == path.as_ref() && p.is_instrument())
+            .map_or(first, |p| p.id);
+        check_displayed_texts(&id);
+    }
+
+    #[test]
+    fn displayed_texts_of_a_real_vst3_turn_back_into_values() {
+        let _serial = serial();
+        let Some(id) = setup_vst3("GLAUX_TEST_VST3", true) else {
+            eprintln!("GLAUX_TEST_VST3 が未設定のためスキップ");
+            return;
+        };
+        check_displayed_texts(&id);
     }
 
     #[test]
