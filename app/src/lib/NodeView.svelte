@@ -26,6 +26,7 @@
     splitLink,
     IR_FROM_FILE,
     irChoices,
+    sidechainParams,
     trackChoices,
     unlinkBridging,
   } from "./fx";
@@ -779,7 +780,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div class="note" ondblclick={() => (noting = e.id)} title={tr("ダブルクリックで書き直す", "Double-click to edit")}><Icon name="pin" size={11} />{e.note}</div>
           {/if}
-          {#each shownParams(e) as p (p.path)}
+          {#each [...sidechainParams(e), ...shownParams(e)] as p (p.path)}
             <div class="pm" title={pDesc(e, p)}>
               <!-- 値の文字は数値のつまみだけ(選ぶつまみは選択欄に名前が出る。以前はトラックの ID がそのまま出ていた) -->
               <div class="top"><span>{pName(e, p)}</span>{#if p.range.kind === "float" || p.range.kind === "int"}<span>{fmtValue(p, dragValues[p.path])}</span>{/if}</div>

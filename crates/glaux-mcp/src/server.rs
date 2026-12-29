@@ -573,9 +573,12 @@ pub struct RefinePluginParamsParams {
     pub file: Option<String>,
     /// CLAP 音源のトラック ID。
     pub track_id: String,
-    /// 動かすつまみの名前の部分一致の並び(例 ["cutoff", "resonance", "amp eg release"])。省略で主なつまみを自動で選ぶ。
+    /// 動かすつまみの名前の部分一致の並び(例 ["cutoff", "resonance", "amp eg release"])。省略で profile から選ぶ。
     #[serde(default)]
     pub params: Option<Vec<String>>,
+    /// 音の役割(動かすつまみの選び方): auto(省略時。目標の音から決める)/ edm_bass / lead / pad / pluck / fx
+    #[serde(default)]
+    pub profile: Option<String>,
     /// 探す時間の上限(秒。既定 20)。
     #[serde(default)]
     pub max_seconds: Option<f32>,
@@ -4816,7 +4819,9 @@ fn effect_json(e: &glaux_core::Effect, view: &PluginParamView) -> Value {
             &format!("fx/{}/", e.id),
         );
         let info = glaux_engine::plugins::find(plugin_id);
-        return json!({
+        // 外部サイドチェインの入力があるか(読み込めなければ null)と、今のキーのトラック
+        let has_sidechain = glaux_engine::plugins::has_sidechain(plugin_id);
+        let mut v = json!({
             "id": e.id,
             "name": "clap",
             "plugin_id": plugin_id,
@@ -4826,7 +4831,13 @@ fn effect_json(e: &glaux_core::Effect, view: &PluginParamView) -> Value {
             "params": list.params,
             "param_total": list.total,
             "modules": list.modules,
+            "has_sidechain": has_sidechain,
+            "sidechain_source": e.sidechain_source(),
         });
+        if has_sidechain == Some(true) {
+            v["sidechain_path"] = json!(format!("fx/{}/source", e.id));
+        }
+        return v;
     }
     let name = match &e.source {
         glaux_core::PluginSource::Builtin { name } => name.clone(),
@@ -6785,9 +6796,9 @@ impl GlauxServer {
 
     #[tool(
         description = "CLAP 音源のつまみを目標の音に自動で合わせる(既定 20 秒)。今の音色から出発して、params(名前の部分一致)\
-        か自動で選んだ主なつまみを動かす。find_similar_presets → load_plugin_preset の後に詰めるのに使う。返り値: \
-        changed・initial_distance → distance・verdict。つまみとして公開されていない設定(LFO のテンポ同期・\
-        モジュレーションの割り当て)は変えられない。"
+        か、音の役割 profile(auto / edm_bass / lead / pad / pluck / fx)に応じて選んだつまみを動かす。find_similar_presets → load_plugin_preset の後に詰めるのに使う。返り値: \
+        changed・profile・initial_distance → distance・verdict。つまみとして公開されていない設定(LFO のテンポ同期・\
+        モジュレーションの割り当て)は変えられない(動きは modulate で付ける)。"
     )]
     async fn refine_plugin_params(
         &self,
@@ -6811,6 +6822,8 @@ impl GlauxServer {
         let (project, _) = self.handle.get_project_shared().await?;
         let dir = self.handle.project_dir().await?;
         let wanted = p.params.unwrap_or_default();
+        let profile =
+            glaux_engine::sound_match::FitProfile::parse(p.profile.as_deref().unwrap_or("auto"))?;
         let max_seconds = p.max_seconds.unwrap_or(20.0);
         let refined = tokio::task::spawn_blocking({
             let track_id = track_id.clone();
@@ -6821,6 +6834,7 @@ impl GlauxServer {
                     &track_id,
                     &target,
                     &wanted,
+                    profile,
                     max_seconds,
                 )
             }

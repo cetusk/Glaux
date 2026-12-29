@@ -2764,6 +2764,97 @@ async fn list_params_explains_plugin_params() {
     assert_eq!(e["params"][0]["scale"].as_array().unwrap().len(), 5);
 }
 
+/// 外部サイドチェインのあるプラグインのエフェクト: 有無が一覧に出て、元を選ぶと描き出しで沈む
+#[tokio::test]
+async fn a_plugin_effect_takes_a_sidechain_source() {
+    use glaux_clap::testing::{ducker_info, DUCKER_ID};
+    glaux_engine::plugins::add_plugin_for_test(ducker_info());
+    let no_side = fake_vst3("vst3:00000000000000000000000000000004");
+    let fx = setup().await;
+    ok_json(&call(&fx, "apply_commands", add_track_args("trk_scpad1", "Pad")).await);
+    ok_json(&call(&fx, "apply_commands", add_track_args("trk_sckey1", "Key")).await);
+    let clip = |track: &str, pos: u64, dur: u64| {
+        json!({ "op": "add_clip", "track": track, "clip": {
+            "name": "c", "start": 0, "length": 3840, "kind": "midi",
+            "notes": [{ "pos": pos, "dur": dur, "pitch": 57, "vel": 110 }] } })
+    };
+    let plugin = |id: &str, plugin: &str| {
+        json!({ "op": "add_effect", "track": "trk_scpad1",
+            "effect": { "id": id, "type": "clap", "plugin_id": plugin } })
+    };
+    let setup = json!([
+        clip("trk_scpad1", 0, 3840),
+        clip("trk_sckey1", 1920, 1920),
+        plugin("fx_duck01", DUCKER_ID),
+        plugin("fx_plain1", no_side),
+        { "op": "set_track_prop", "id": "trk_sckey1", "prop": "volume_db", "value": -150.0 },
+    ]);
+    let edit = |commands: Value| json!({ "label": "sc", "commands": commands });
+    ok_json(&call(&fx, "apply_commands", edit(setup)).await);
+
+    let effects = |v: Value| v["effects"].as_array().unwrap().clone();
+    let list = json!({ "track_id": "trk_scpad1" });
+    let v = effects(ok_json(&call(&fx, "list_params", list.clone()).await));
+    assert_eq!(v[0]["has_sidechain"], true, "{}", v[0]);
+    assert_eq!(v[0]["sidechain_source"], Value::Null);
+    assert_eq!(v[0]["sidechain_path"], "fx/fx_duck01/source");
+    assert_eq!(v[1]["has_sidechain"], false);
+    assert!(v[1].get("sidechain_path").is_none());
+
+    // 前半(キーが無い)と後半(キーがある)の音量
+    let halves = |p: glaux_core::Project| {
+        let bank = glaux_engine::SampleBank::default();
+        let y = glaux_engine::export::render_project(&p, 48_000.0, &bank).unwrap();
+        let rms = |a: usize, b: usize| {
+            let x = &y[a * 960..b * 960];
+            (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+        };
+        (rms(30, 90), rms(130, 190))
+    };
+    let project = || async { fx.handle.get_project().await.unwrap().0 };
+    let before = halves(project().await);
+    assert!(before.0 > 0.01, "{before:?}");
+    let set = |id: &str, key: &str| {
+        json!([{ "op": "set_param", "track": "trk_scpad1",
+            "path": format!("fx/{id}/source"), "value": key }])
+    };
+    ok_json(&call(&fx, "apply_commands", edit(set("fx_duck01", "trk_sckey1"))).await);
+    let v = effects(ok_json(&call(&fx, "list_params", list).await));
+    assert_eq!(v[0]["sidechain_source"], "trk_sckey1");
+    let keyed = halves(project().await);
+    assert!((keyed.0 - before.0).abs() < before.0 * 1e-3, "{keyed:?}");
+    assert!(keyed.1 < before.1 * 0.5, "{before:?} → {keyed:?}");
+    // 沈む側をソロにしても同じ
+    let solo =
+        json!([{ "op": "set_track_prop", "id": "trk_scpad1", "prop": "solo", "value": true }]);
+    ok_json(&call(&fx, "apply_commands", edit(solo)).await);
+    let alone = halves(project().await);
+    assert!((alone.1 - keyed.1).abs() < 1e-3, "{keyed:?} {alone:?}");
+    // 1 つ戻すと(ソロの切り替えは履歴に載らない)、元の選択も沈みも消える
+    ok_json(&call(&fx, "undo", json!({})).await);
+    let p = project().await;
+    assert_eq!(p.tracks[0].effects[0].sidechain_source(), None);
+    let back = halves(p);
+    assert!((back.1 - before.1).abs() < 1e-3, "{before:?} {back:?}");
+
+    // 効かない指定は断る
+    let bad = call(&fx, "apply_commands", edit(set("fx_duck01", "trk_nobody"))).await;
+    assert!(error_text(&bad).contains("trk_nobody"));
+    let bad = call(&fx, "apply_commands", edit(set("fx_plain1", "trk_sckey1"))).await;
+    assert!(error_text(&bad).contains("has_sidechain"));
+    // 外すのはいつでもよい
+    ok_json(&call(&fx, "apply_commands", edit(set("fx_duck01", ""))).await);
+}
+
+#[tokio::test]
+async fn refine_plugin_params_checks_the_profile_name() {
+    let fx = setup().await;
+    let args = json!({ "file": "none.wav", "track_id": "trk_none01", "profile": "wub" });
+    let r = call(&fx, "refine_plugin_params", args).await;
+    let e = error_text(&r);
+    assert!(e.contains("wub") && e.contains("edm_bass"), "{e}");
+}
+
 #[tokio::test]
 async fn plugin_params_take_the_displayed_text() {
     let fx = setup().await;

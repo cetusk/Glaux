@@ -34,6 +34,12 @@ pub use plugin::{GuiEvent, HostTransport, NoteMsg, ParamInfo, MAX_EVENTS, MAX_FR
 pub use presets::{list_presets, PresetEntry, PresetLocation};
 pub use scan::{default_search_paths, describe, scan, vst3_search_paths, PluginInfo};
 
+/// ほかのクレートの試験で使う偽のプラグイン(feature `test-support`)
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
+    pub use crate::vst3host::ducker::{ducker_info, DUCKER_ID};
+}
+
 /// プラグインの画面のためのウィンドウメッセージを処理する(プラグインのメインスレッドで
 /// こまめに呼ぶ。Windows 以外では何もしない。Linux はウィンドウごとに [`ClapPlugin::gui_tick`] で処理する)。
 pub fn pump_gui_events() {

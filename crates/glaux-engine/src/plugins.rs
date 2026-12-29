@@ -282,7 +282,24 @@ pub fn rescan() -> Vec<PluginInfo> {
     scan_now()
 }
 
+fn test_plugins() -> std::sync::MutexGuard<'static, Vec<PluginInfo>> {
+    static C: Mutex<Vec<PluginInfo>> = Mutex::new(Vec::new());
+    C.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// テスト用: 入っていないプラグイン(`glaux_clap::testing` の偽のもの)を [`find`] で見つかるようにする。
+#[doc(hidden)]
+pub fn add_plugin_for_test(info: PluginInfo) {
+    let mut list = test_plugins();
+    if !list.iter().any(|p| p.id == info.id) {
+        list.push(info);
+    }
+}
+
 pub fn find(id: &str) -> Option<PluginInfo> {
+    if let Some(p) = test_plugins().iter().find(|p| p.id == id) {
+        return Some(p.clone());
+    }
     catalog().into_iter().find(|p| p.id == id)
 }
 
@@ -435,24 +452,49 @@ fn overrides(params: &glaux_core::ParamMap) -> HashMap<u32, f64> {
         .collect()
 }
 
-fn param_info_cache() -> &'static Mutex<HashMap<String, Arc<Vec<ParamInfo>>>> {
-    static C: OnceLock<Mutex<HashMap<String, Arc<Vec<ParamInfo>>>>> = OnceLock::new();
+/// プラグインの種類ごとに決まっていること(1 度調べて覚える)
+#[derive(Clone)]
+struct PluginFacts {
+    params: Arc<Vec<ParamInfo>>,
+    /// 外部サイドチェインの入力があるか
+    sidechain: bool,
+}
+
+impl PluginFacts {
+    fn read(p: &mut ClapPlugin) -> Self {
+        PluginFacts {
+            params: Arc::new(p.param_infos()),
+            sidechain: p.has_sidechain(),
+        }
+    }
+}
+
+fn facts_cache() -> std::sync::MutexGuard<'static, HashMap<String, PluginFacts>> {
+    static C: OnceLock<Mutex<HashMap<String, PluginFacts>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// 調べてあるパラメータの一覧
 fn known_param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
-    param_info_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(plugin_id)
-        .cloned()
+    facts_cache().get(plugin_id).map(|f| f.params.clone())
 }
 
 /// プラグインのパラメータの一覧。まだ誰も読み込んでいなければ、呼んだスレッドで一時的に
 /// インスタンスを作って調べる(以後はキャッシュ)。
 pub fn param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
-    let known = || known_param_infos(plugin_id);
+    facts(plugin_id).map(|f| f.params)
+}
+
+/// プラグインに外部サイドチェインの入力(別のトラックの音をキーとして受ける)があるか。
+/// 読み込めないプラグインは None。[`param_infos`] と同じく、初めてならプラグインを一時的に作って調べる
+pub fn has_sidechain(plugin_id: &str) -> Option<bool> {
+    facts(plugin_id).map(|f| f.sidechain)
+}
+
+fn facts(plugin_id: &str) -> Option<PluginFacts> {
+    let known = || facts_cache().get(plugin_id).cloned();
     if let Some(v) = known() {
         return Some(v);
     }
@@ -464,12 +506,9 @@ pub fn param_infos(plugin_id: &str) -> Option<Arc<Vec<ParamInfo>>> {
         return Some(v);
     }
     let mut p = temporary_plugin(&info, &locks).ok()?;
-    let list = Arc::new(p.param_infos());
-    param_info_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(plugin_id.to_owned(), list.clone());
-    Some(list)
+    let f = PluginFacts::read(&mut p);
+    facts_cache().insert(plugin_id.to_owned(), f.clone());
+    Some(f)
 }
 
 /// AI に見せる・動かせるパラメータか(自動化でき、隠し・読み取り専用でない)
@@ -590,10 +629,13 @@ fn test_texts() -> std::sync::MutexGuard<'static, HashMap<String, TextFn>> {
 /// テスト用: 入っていないプラグインのつまみと、値の表示を置く。
 #[doc(hidden)]
 pub fn set_params_for_test(plugin_id: &str, infos: Vec<ParamInfo>, text: TextFn) {
-    param_info_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(plugin_id.to_owned(), Arc::new(infos));
+    facts_cache().insert(
+        plugin_id.to_owned(),
+        PluginFacts {
+            params: Arc::new(infos),
+            sidechain: false,
+        },
+    );
     test_texts().insert(plugin_id.to_owned(), text);
 }
 
@@ -971,11 +1013,10 @@ fn host_thread(
                 })();
                 match made {
                     Ok((mut plugin, proc)) => {
-                        param_info_cache()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .entry(info.id.clone())
-                            .or_insert_with(|| Arc::new(plugin.param_infos()));
+                        if !facts_cache().contains_key(&info.id) {
+                            let f = PluginFacts::read(&mut plugin);
+                            facts_cache().insert(info.id.clone(), f);
+                        }
                         let mut l = Live {
                             gen,
                             slot,
@@ -2851,7 +2892,7 @@ mod tests {
         let sr = 44_100.0f32;
         let mut r = PluginRenderer::new(&id, sr as f64).unwrap();
         let params = r.params();
-        let chosen = crate::sound_match::choose_plugin_params(&params, &[], 9);
+        let chosen = crate::sound_match::choose_plugin_params(&params, &[], None, None).params;
         eprintln!(
             "選んだつまみ: {:?}",
             chosen.iter().map(|p| &p.name).collect::<Vec<_>>()

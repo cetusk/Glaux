@@ -1675,6 +1675,23 @@ fn auto_at(points: &[AutoPoint], pos: u64) -> f32 {
     eval_auto(points, &mut cursor, pos)
 }
 
+/// プラグインの外部サイドチェインの入力に、キーの左右 `at(フレーム)` を書く(モノラルの入力なら左右の平均)
+fn write_key(l: &mut [f32], r: Option<&mut [f32]>, at: impl Fn(usize) -> (f32, f32)) {
+    match r {
+        Some(r) => {
+            for (f, (l, r)) in l.iter_mut().zip(r).enumerate() {
+                (*l, *r) = at(f);
+            }
+        }
+        None => {
+            for (f, l) in l.iter_mut().enumerate() {
+                let (a, b) = at(f);
+                *l = (a + b) * 0.5;
+            }
+        }
+    }
+}
+
 /// オートメーションの値を CLAP エフェクトのパラメータ(`clap:<id>`)として積む(ブロック頭の 1 回)。
 fn push_plugin_param(notes: &mut Vec<NoteMsg>, name: &str, value: f32) {
     let Some(id) = crate::plugins::parse_param_key(name) else {
@@ -3757,6 +3774,10 @@ impl Renderer {
         frames: usize,
     ) {
         {
+            let key_track = fx
+                .key_source()
+                .map(|t| t as usize)
+                .filter(|t| *t < data.tracks.len().min(MAX_TRACKS));
             if let Some((ps, gen)) = fx.plugin {
                 let ps = ps as usize;
                 let notes = &self.plugin_notes[ps];
@@ -3781,6 +3802,30 @@ impl Renderer {
                         }
                     }
                 }
+                // 外部サイドチェイン: キーのトラックの音(内蔵エフェクトのキーと同じく、エフェクト・音量の前)。
+                // 選んでいなければ無音を渡す(前のブロックの音を残さない)
+                if let Some((sl, sr)) = p.clap.sidechain_input_mut() {
+                    let (sl, sr) = (&mut sl[..frames], sr.map(|r| &mut r[..frames]));
+                    match key_track {
+                        None => {
+                            sl.fill(0.0);
+                            if let Some(sr) = sr {
+                                sr.fill(0.0);
+                            }
+                        }
+                        Some(t) if data.tracks[t].is_bus => {
+                            write_key(sl, sr, |f| (self.bus_l[t][f], self.bus_r[t][f]));
+                        }
+                        Some(t) => {
+                            let (mid, side) = (&self.blk_mono[t], &self.blk_side[t]);
+                            let out = self.track_plugin[t].map(|s| &self.plugin_out[s]);
+                            write_key(sl, sr, |f| {
+                                let (pl, pr) = out.map_or((0.0, 0.0), |o| (o[0][f], o[1][f]));
+                                (mid[f] + side[f] + pl, mid[f] - side[f] + pr)
+                            });
+                        }
+                    }
+                }
                 p.clap.process(frames, notes);
                 self.slot_done[ps] = true;
                 if let Some((ol, or)) = p.clap.output() {
@@ -3801,10 +3846,6 @@ impl Renderer {
             // サイドチェイン・ダイナミック EQ の検出信号: ソーストラックの生ミックス(エフェクト前)。
             // CLAP 音源のトラックは音源の出力も足し、バスはそのバスが受けた音(送る側より後に処理するので
             // 同じブロックの音。輪になって先に処理するときは 1 ブロック前の音)
-            let key_track = params
-                .key_source()
-                .map(|t| t as usize)
-                .filter(|t| *t < data.tracks.len().min(MAX_TRACKS));
             let key_bus = key_track.filter(|t| data.tracks[*t].is_bus);
             let key_plugin = key_track
                 .filter(|t| !data.tracks[*t].is_bus)

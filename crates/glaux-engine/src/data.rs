@@ -29,6 +29,16 @@ pub struct BakedEffect {
     pub slot: u32,
     /// CLAP エフェクト: プラグインの (スロット, 世代)。ブロック単位で処理する
     pub plugin: Option<(u32, u64)>,
+    /// プラグインの外部サイドチェインに送るトラックの添字(`source`)。内蔵エフェクトは `params` が持つ
+    pub plugin_key: Option<u32>,
+}
+
+impl BakedEffect {
+    /// 音をキーに使うトラックの添字(サイドチェイン。内蔵エフェクトとプラグインの両方)
+    #[inline]
+    pub fn key_source(&self) -> Option<u32> {
+        self.plugin_key.or_else(|| self.params.key_source())
+    }
 }
 
 /// 1 本のトラック(かマスター)の中で、つながりの順にエフェクトを通すための段取り。
@@ -304,7 +314,7 @@ pub struct TrackMix {
     pub gain_r: f32,
     /// mute / solo 判定の結果。false なら発音しない(`key_only` なら発音だけする)
     pub audible: bool,
-    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq・vocoder・gate の source)の元なので、
+    /// ソロで外れたが、ほかのトラックのサイドチェイン(sidechain・dynamic_eq・vocoder・gate・プラグインの source)の元なので、
     /// 発音してキーとしてだけ使う(ミックス・センド・エフェクトには入れない)。ソロにしてもダッキングが残る
     pub key_only: bool,
     /// 静的な音量(リニア)とパン。オートメーションと組み合わせるときに使う
@@ -2009,10 +2019,14 @@ fn bake_one(
     }
     let slot = *next_slot;
     *next_slot += 1;
+    let plugin_key = plugin
+        .and_then(|_| e.sidechain_source())
+        .and_then(resolve_track);
     Some(BakedEffect {
         params,
         slot,
         plugin,
+        plugin_key,
     })
 }
 
@@ -2813,18 +2827,21 @@ fn build_inner(
         }
         set
     };
-    // サイドチェインの元のトラック(sidechain・dynamic_eq・vocoder・gate の source。外したエフェクトは除く)
+    // サイドチェインの元のトラック(sidechain・dynamic_eq・vocoder・gate とプラグインの source。外したエフェクトは除く)
     let key_sources: std::collections::HashSet<usize> = project
         .tracks
         .iter()
         .flat_map(|t| t.effects.iter())
         .chain(project.master.effects.iter())
         .filter(|e| !e.bypass && !e.ui.parked)
-        .filter(|e| matches!(&e.source, glaux_core::PluginSource::Builtin { name } if ["sidechain", "dynamic_eq", "vocoder", "gate"].contains(&name.as_str())))
-        .filter_map(|e| match e.params.get("source") {
-            Some(glaux_core::ParamValue::Enum(id)) if !id.is_empty() => resolve_track(id).map(|i| i as usize),
-            _ => None,
+        .filter(|e| match &e.source {
+            glaux_core::PluginSource::Builtin { name } => {
+                ["sidechain", "dynamic_eq", "vocoder", "gate"].contains(&name.as_str())
+            }
+            glaux_core::PluginSource::Clap { .. } => true,
+            _ => false,
         })
+        .filter_map(|e| resolve_track(e.sidechain_source()?).map(|i| i as usize))
         .collect();
     let mut tracks: Vec<TrackMix> = project
         .tracks
@@ -3204,7 +3221,7 @@ pub fn routing_order(tracks: &[TrackMix]) -> Vec<u32> {
     let keys = |t: &TrackMix| -> Vec<usize> {
         t.effects
             .iter()
-            .filter_map(|e| e.params.key_source())
+            .filter_map(BakedEffect::key_source)
             .map(|k| k as usize)
             .filter(|k| *k < n && tracks[*k].is_bus)
             .collect()

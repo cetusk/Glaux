@@ -287,10 +287,7 @@ pub fn solo_view(project: &Project, ids: &[TrackId], master_fx: bool) -> Project
         .filter(|t| keep.contains(&t.id))
         .flat_map(|t| t.effects.iter())
         .chain(project.master.effects.iter())
-        .filter_map(|e| match e.params.get("source") {
-            Some(glaux_core::ParamValue::Enum(id)) if !id.is_empty() => TrackId::parse(id).ok(),
-            _ => None,
-        })
+        .filter_map(|e| TrackId::parse(e.sidechain_source()?).ok())
         .collect();
     keep.extend(keys);
     let mut p = project.clone();

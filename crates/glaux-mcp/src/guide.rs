@@ -408,6 +408,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   低域・中域・高域で分ける。同じ帯域に同じ役割の層を重ねると濁るだけ。\n\
 - 動き: 止まった音はプロっぽく聞こえない。analog 0.2〜0.4、ゆっくりした LFO(cutoff・position・pan)、modulate でテンポに合わせた揺れ、\n\
   ノートの強さで明るさ(vel_cutoff)。長い音はオートメーションで区間ごとに開閉する。\n\
+  CLAP / VST3 の音源も同じ: 中に LFO の配線が無くても、modulate で \"device/clap:<番号>\"(WT Pos・Cutoff・Warp・FM など)を\n\
+  外から揺らせば、ワブル・グロウル・フューチャーベースのうねりを直接作れる(手順は topic clap)。\n\
 - しゃべるベース(リディム・トークベース): filter_type formant は cutoff の高さで あ 200 → え 480 → い 1130 → お 2700 → う 6400 Hz とつながる。\n\
   cutoff 400〜800・resonance 0.5〜0.7 にして mod1_cutoff 0.3〜0.6 で母音を動かし、mod1_rate(write_wobble)でしゃべる速さを刻む。\n\
   comb なら金属の管のような唸り(cutoff 261.6・key_track 1・filter_env 0 で弾いた音程に合う)。後ろは distortion(low_cut 120)→\n\
@@ -729,6 +731,20 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   scale で当たりを付けるか、表示の文字で指定する。\n\
   プリセットは標準の保存場所の .vstpreset を list_plugin_presets で一覧・load_plugin_preset で読む(プラグインが独自の形式で\n\
   持つものは出ない)。get_project ではプラグインの状態(state)は省略表示になる。\n\
+- 動きはプラグインの中の配線が無くても付けられる: 初期化したパッチに LFO → Cutoff などのモジュレーションが組まれていなくても、\n\
+  Glaux の modulate(テンポに合う LFO)で、プラグインのつまみ(target \"device/clap:<番号>\"。WT Pos・Cutoff・Warp・FM など)を外から直接\n\
+  揺らせば、ワブル・グロウル・フューチャーベースのうねりになる。例 {target: \"device/clap:<Cutoff の番号>\", sync: \"1/8\", shape: \"sine\"}。\n\
+  形は sine / triangle / square / saw_up / saw_down / random。自由な曲線や拍ごとに変わる動きは set_automation_points で描く\n\
+  (LFO と重ねると、その曲線を中心に揺れる)。つまみは 1 トラック 8 個まで重ねられるので、Cutoff と WT Pos を別の周期にすると表情が出る。\n\
+- 現代的な音を作る手順: 1. list_params の modules で構造を見る。2. filter で絞り、choices・scale を読む。3. 種類のつまみを表示の文字で\n\
+  切り替えて骨組みを決める(フィルターを \"Comb+\"、カットオフを \"200 Hz\" など)。4. 動きは modulate・set_automation_points か、\n\
+  動きの入ったプリセット(list_plugin_presets)で。5. analyze_sound・check_distortion で確かめ、目標の音があるなら\n\
+  refine_plugin_params で詰める。profile は音の役割(edm_bass = 波形の位置・歪み・フィルター・LFO / lead = ユニゾン・2 つ目のオシレーター /\n\
+  pad = 立ち上がり・余韻・広がり / pluck = 減衰とフィルターエンベロープ / fx = 歪みと空間)。省略(auto)なら目標の音から選ぶ。\n\
+- 外部サイドチェイン: list_params の effects で has_sidechain: true のプラグイン(コンプ・ダッカーなど)は、set_param\n\
+  {path: \"fx/<id>/source\", value: \"<キックなどのトラック ID>\"} でキーの音を受ける(sidechain_source が今の元。\"\" で外す)。\n\
+  プラグインの側でも External / Sidechain などの外部キーを選ぶ。キーはフェーダーの前の音なので、音量を下げたトラックでもよい\n\
+  (ミュートすると届かない)。has_sidechain が false なら内蔵の sidechain を使う。\n\
 - ピアノロールのピッチカーブもプラグインに届く。",
     ),
 ];

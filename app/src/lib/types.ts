@@ -331,6 +331,10 @@ export interface EffectView {
   missing?: boolean;
   /** つまみの総数(一覧は最大 64 個) */
   param_total?: number;
+  /** プラグインに外部サイドチェインの入力があるか(読み込めないときは null) */
+  has_sidechain?: boolean | null;
+  /** サイドチェインの元に選んでいるトラックの ID */
+  sidechain_source?: string | null;
 }
 
 export interface EffectCatalogEntry {

@@ -269,10 +269,7 @@ fn plan(full: &PlaybackData, threads: usize) -> Option<Vec<Vec<usize>>> {
         .iter()
         .any(|t| t.plugin.is_some() || delayed(&t.effects))
         || full.master_effects.iter().any(|e| e.plugin.is_some())
-        || full
-            .master_effects
-            .iter()
-            .any(|e| e.params.key_source().is_some())
+        || full.master_effects.iter().any(|e| e.key_source().is_some())
     {
         return None;
     }
@@ -287,7 +284,7 @@ fn plan(full: &PlaybackData, threads: usize) -> Option<Vec<Vec<usize>>> {
     }
     for (i, t) in full.tracks.iter().enumerate() {
         for e in &t.effects {
-            let Some(k) = e.params.key_source().map(|k| k as usize) else {
+            let Some(k) = e.key_source().map(|k| k as usize) else {
                 continue;
             };
             if k >= n {

@@ -41,6 +41,7 @@ pub mod notefit;
 pub mod notestream;
 pub mod output;
 mod parallel;
+mod plugin_knobs;
 pub mod plugins;
 pub mod record;
 pub mod render;

@@ -28,6 +28,7 @@
     processingOrder,
     serialLinks,
     serialOrder,
+    sidechainParams,
     trackChoices,
     unlinkBridging,
     fxKindDesc,
@@ -1082,7 +1083,7 @@
                         {/if}
                         {#if detailOpen(fx)}
                           <div class="params">
-                            {#each fx.params as p (p.path)}
+                            {#each [...sidechainParams(fx), ...fx.params] as p (p.path)}
                               {@render paramCell(p, fx.name)}
                             {/each}
                           </div>

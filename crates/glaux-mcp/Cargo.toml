@@ -37,6 +37,8 @@ http.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# 試験でだけ、外部サイドチェインを受ける偽のプラグイン(glaux_clap::testing)を使う
+glaux-clap = { path = "../glaux-clap", features = ["test-support"] }
 tempfile.workspace = true
 # client: インプロセス(duplex)でクライアント⇔サーバーを繋ぐエンドツーエンドテスト用。
 # transport-streamable-http-server と axum・tokio の process / net: AI の CLI を比べる examples/ai_bench 用

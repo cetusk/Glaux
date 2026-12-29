@@ -5,6 +5,8 @@
 //! - 遅延 = 10 × そのインスタンスの起動回数。インスタンスごとに、最初の process で 1 回だけ再起動を頼む
 //! - パラメータ `probe`(id 7、0〜1、変調できる・1 音ごとにも変調できる): 出力に 値 × 0.01 + 変調 × 0.1 +
 //!   1 音ごとの変調 × 1.0 を足す(ホストが値と変調を分けて送ったかが分かる。値は変調で変わらない)
+//! - 外部サイドチェインの入力(2 番目の入力ポート `sidechain`): ブロックの中のキーの最大の大きさ k で、
+//!   入力を 1 / (1 + 20k) に沈める(キーが無音なら変わらない)
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
     PluginAudioPortsImpl,
@@ -119,16 +121,25 @@ impl PluginAudioProcessorParams for Proc<'_> {
 }
 
 impl PluginAudioPortsImpl for Main<'_> {
-    fn count(&self, _is_input: bool) -> u32 {
-        1
+    fn count(&self, is_input: bool) -> u32 {
+        if is_input {
+            2
+        } else {
+            1
+        }
     }
-    fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
-        if index == 0 {
+    fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        let side = is_input && index == 1;
+        if index == 0 || side {
             writer.set(&AudioPortInfo {
-                id: ClapId::new(0),
-                name: b"main",
+                id: ClapId::new(index),
+                name: if side { b"sidechain" } else { b"main" },
                 channel_count: 2,
-                flags: AudioPortFlags::IS_MAIN,
+                flags: if side {
+                    AudioPortFlags::empty()
+                } else {
+                    AudioPortFlags::IS_MAIN
+                },
                 port_type: Some(AudioPortType::STEREO),
                 in_place_pair: None,
             });
@@ -207,6 +218,15 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Proc<'a> {
             self.shared.host.request_restart();
         }
         let mut silent = true;
+        let mut key = 0.0f32;
+        if let Some(port) = audio.input_port(1) {
+            if let Some(channels) = port.channels()?.into_f32() {
+                for ch in channels.iter() {
+                    key = ch.iter().fold(key, |k, v| k.max(v.abs()));
+                }
+            }
+        }
+        let gain = 1.0 / (1.0 + 20.0 * key);
         for mut port in &mut audio {
             let Some(pairs) = port.channels()?.into_f32() else {
                 continue;
@@ -218,7 +238,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Proc<'a> {
                             if *a != 0.0 {
                                 silent = false;
                             }
-                            *b = a + 0.001 + extra;
+                            *b = a * gain + 0.001 + extra;
                         }
                     }
                     ChannelPair::InPlace(b) => {
@@ -226,7 +246,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Proc<'a> {
                             if *s != 0.0 {
                                 silent = false;
                             }
-                            *s += 0.001 + extra;
+                            *s = *s * gain + 0.001 + extra;
                         }
                     }
                     ChannelPair::OutputOnly(b) => b.fill(0.001),

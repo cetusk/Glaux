@@ -1210,90 +1210,7 @@ pub fn fit_subtractive(
 
 // ---- CLAP 音源のつまみの自動合わせ ----
 
-/// 自動合わせで動かすプラグインのつまみ。
-#[derive(Clone, Debug)]
-pub struct PluginFitParam {
-    pub id: u32,
-    pub name: String,
-    pub min: f64,
-    pub max: f64,
-    /// 探索の出発点(今の値)
-    pub start: f64,
-    pub stepped: bool,
-    /// 段の数([`glaux_clap::ParamInfo::step_count`])
-    pub step_count: u32,
-}
-
-/// 動かすつまみを名前で選ぶ(`module/name` を小文字にして判定)。`wanted` が空なら一般的なシンセの主要なつまみ
-/// (フィルター 1 のカットオフ・レゾナンス・エンベロープ量、アンプエンベロープの ADSR、フィルターエンベロープの
-/// ディケイ、ユニゾンのデチューン)を 1 つずつ。`wanted` は部分一致の語の並び(例 "cutoff"、"amp eg attack")。
-pub fn choose_plugin_params(
-    params: &[(glaux_clap::ParamInfo, f64)],
-    wanted: &[String],
-    limit: usize,
-) -> Vec<PluginFitParam> {
-    let full = |p: &glaux_clap::ParamInfo| format!("{}/{}", p.module, p.name).to_lowercase();
-    let excluded = ["shape", "lfo", "mute", "solo", "route", "link"];
-    let usable = |p: &glaux_clap::ParamInfo| {
-        let n = full(p);
-        !excluded.iter().any(|x| n.contains(x)) && p.max > p.min
-    };
-    // 語の並びの候補(先頭ほど優先)。どれか 1 つが当たれば採る
-    let default_groups: Vec<Vec<&str>> = vec![
-        vec!["filter 1 cutoff", "cutoff"],
-        vec!["filter 1 resonance", "resonance"],
-        vec![
-            "filter 1 feg mod amount",
-            "env amount",
-            "eg amount",
-            "env mod",
-        ],
-        vec!["amp eg attack", "amp attack", "attack"],
-        vec!["amp eg decay", "amp decay", "decay"],
-        vec!["amp eg sustain", "amp sustain", "sustain"],
-        vec!["amp eg release", "amp release", "release"],
-        vec!["filter eg decay", "filter decay"],
-        vec!["unison detune", "detune"],
-    ];
-    let groups: Vec<Vec<String>> = if wanted.is_empty() {
-        default_groups
-            .iter()
-            .map(|g| g.iter().map(|s| s.to_string()).collect())
-            .collect()
-    } else {
-        wanted.iter().map(|w| vec![w.to_lowercase()]).collect()
-    };
-    let mut out: Vec<PluginFitParam> = Vec::new();
-    for g in groups {
-        let found = g.iter().find_map(|word| {
-            params.iter().find(|(p, _)| {
-                usable(p) && full(p).contains(word.as_str()) && !out.iter().any(|o| o.id == p.id)
-            })
-        });
-        if let Some((p, v)) = found {
-            out.push(PluginFitParam {
-                id: p.id,
-                name: {
-                    let m = p.module.trim_matches('/');
-                    if m.is_empty() {
-                        p.name.clone()
-                    } else {
-                        format!("{m} / {}", p.name)
-                    }
-                },
-                min: p.min,
-                max: p.max,
-                start: v.clamp(p.min, p.max),
-                stepped: p.stepped,
-                step_count: p.step_count,
-            });
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
-}
+pub use crate::plugin_knobs::{choose_plugin_params, ChosenKnobs, FitProfile, PluginFitParam};
 
 /// CLAP 音源のつまみの自動合わせの結果。
 #[derive(Clone, Debug)]
@@ -1397,7 +1314,8 @@ pub fn fit_plugin(
             d
         };
         let mut cma = CMAESOptions::new(init.clone(), 0.15)
-            .population_size(10)
+            // つまみが多いほど 1 世代の数を増やす(CMA-ES の目安 4 + 3 ln n)
+            .population_size((4 + (3.0 * (params.len() as f64).ln()) as usize).max(10))
             .max_generations(200)
             .max_time(std::time::Duration::from_secs_f32(max_seconds.max(1.0)))
             .seed(seed)
@@ -1851,5 +1769,508 @@ mod tests {
         let b = fit_instrument(&target, sr, 48, 0.6, &d, FitInstrument::Wavetable, opts);
         assert_eq!(a.params, b.params);
         assert_eq!(a.evaluations, b.evaluations);
+    }
+
+    // ---- プラグインのつまみの選び方 ----
+
+    /// `名前` か `所属|名前` の並びから、つまみの表を作る(ID は並び順)
+    fn table(names: &[&str]) -> Vec<(glaux_clap::ParamInfo, f64)> {
+        let info = |(id, n): (usize, &&str)| {
+            let (module, name) = n.split_once('|').unwrap_or(("", n));
+            let p = glaux_clap::ParamInfo {
+                id: id as u32,
+                name: name.into(),
+                module: module.into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                stepped: false,
+                step_count: 0,
+                automatable: true,
+                modulatable: false,
+                per_note: false,
+                hidden: false,
+                readonly: false,
+            };
+            (p, 0.5)
+        };
+        names.iter().enumerate().map(info).collect()
+    }
+
+    fn pick(names: &[&str], profile: FitProfile) -> Vec<String> {
+        let got = choose_plugin_params(&table(names), &[], Some(profile), None);
+        assert_eq!((got.profile, got.auto), (Some(profile), false));
+        got.params.into_iter().map(|p| p.name).collect()
+    }
+
+    #[track_caller]
+    fn has_all(got: &[String], want: &[&str]) {
+        for w in want {
+            assert!(got.iter().any(|g| g == w), "{w} が無い: {got:?}");
+        }
+    }
+
+    const VITAL: &[&str] = &[
+        "bypass",
+        "volume",
+        "polyphony",
+        "pitch_bend_range",
+        "macro_control_1",
+        "chorus_dry_wet",
+        "compressor_attack",
+        "compressor_mix",
+        "delay_dry_wet",
+        "delay_feedback",
+        "delay_filter_cutoff",
+        "distortion_filter_cutoff",
+        "distortion_drive",
+        "distortion_mix",
+        "env_1_delay",
+        "env_1_attack_power",
+        "env_1_attack",
+        "env_1_decay",
+        "env_1_sustain",
+        "env_1_release",
+        "env_2_attack",
+        "env_2_decay",
+        "env_2_sustain",
+        "env_2_release",
+        "filter_1_model",
+        "filter_1_on",
+        "filter_1_cutoff",
+        "filter_1_resonance",
+        "filter_1_drive",
+        "filter_2_cutoff",
+        "lfo_1_frequency",
+        "lfo_1_phase",
+        "modulation_1_amount",
+        "osc_1_on",
+        "osc_1_level",
+        "osc_1_transpose",
+        "osc_1_wave_frame",
+        "osc_1_distortion_type",
+        "osc_1_distortion_amount",
+        "osc_1_spectral_morph_amount",
+        "osc_1_unison_voices",
+        "osc_1_unison_detune",
+        "osc_1_unison_blend",
+        "osc_1_stereo_spread",
+        "osc_2_level",
+        "osc_2_transpose",
+        "osc_2_tune",
+        "osc_2_wave_frame",
+        "phaser_dry_wet",
+        "reverb_decay_time",
+        "reverb_dry_wet",
+    ];
+
+    const SERUM: &[&str] = &[
+        "MasterVol",
+        "A Vol",
+        "A Octave",
+        "A UniDet",
+        "A UniBlend",
+        "A Unison",
+        "A WTPos",
+        "A Warp",
+        "A WarpMenu",
+        "B Vol",
+        "B Octave",
+        "B Fine",
+        "B UniDet",
+        "B WT Pos",
+        "Sub Osc Level",
+        "Noise Level",
+        "Fil Type",
+        "Fil Cutoff",
+        "Fil Reso",
+        "Fil Driv",
+        "Fil Mix",
+        "Env1 Atk",
+        "Env1 Hold",
+        "Env1 Dec",
+        "Env1 Sus",
+        "Env1 Rel",
+        "Env2 Atk",
+        "Env2 Dec",
+        "Env2 Sus",
+        "Env2 Rel",
+        "LFO1 Rate",
+        "LFO2 Rate",
+        "Dist Drive",
+        "Dist Wet",
+        "Hyper Mix",
+        "VerbWet",
+        "Dly_Wet",
+        "Macro 1",
+        "Mast.Tun",
+    ];
+
+    const SURGE: &[&str] = &[
+        "/Macros/|M1: -",
+        "/Global & FX/|Global Volume",
+        "/Global & FX/|FX A1 Param 1",
+        "/A Common/|A Volume",
+        "/A Common/|A FM Depth",
+        "/A Common/|A Waveshaper Drive",
+        "/A Common/|A Link Resonance",
+        "/A Oscillators/|A Osc 1 Pitch",
+        "/A Oscillators/|A Osc 1 Shape",
+        "/A Oscillators/|A Osc 1 Sub Mix",
+        "/A Oscillators/|A Osc 1 Sync",
+        "/A Oscillators/|A Osc 1 Unison Detune",
+        "/A Oscillators/|A Osc 1 Unison Voices",
+        "/A Oscillators/|A Osc 2 Octave",
+        "/A Oscillators/|A Osc 2 Shape",
+        "/A Mixer/|A Osc 1 Mute",
+        "/A Mixer/|A Osc 2 Volume",
+        "/A Filters/|A Filter 1 Type",
+        "/A Filters/|A Filter 1 Subtype",
+        "/A Filters/|A Filter 1 Cutoff",
+        "/A Filters/|A Filter 1 Resonance",
+        "/A Filters/|A Filter 1 FEG Mod Amount",
+        "/A Filters/|A Filter 1 Keytrack",
+        "/A Filters/|A Filter 2 Cutoff",
+        "/A Envelopes/|A Amp EG Attack Shape",
+        "/A Envelopes/|A Amp EG Attack",
+        "/A Envelopes/|A Amp EG Decay",
+        "/A Envelopes/|A Amp EG Sustain",
+        "/A Envelopes/|A Amp EG Release",
+        "/A Envelopes/|A Filter EG Attack",
+        "/A Envelopes/|A Filter EG Decay",
+        "/A Envelopes/|A Filter EG Sustain",
+        "/A LFOs/|A LFO 1 Rate",
+        "/A LFOs/|A LFO 1 Amplitude",
+        "/A LFOs/|A LFO 1 Attack",
+        "/B Common/|B Volume",
+        "/B Filters/|B Filter 1 Cutoff",
+    ];
+
+    /// 名前に「鳴らさない・全体・名前の無いマクロ」のつまみが混ざらない
+    const NEVER: [&str; 12] = [
+        "bypass",
+        "volume",
+        "polyphony",
+        "pitch_bend_range",
+        "macro_control_1",
+        "MasterVol",
+        "Macro 1",
+        "Mast.Tun",
+        "Macros / M1: -",
+        "Global & FX / Global Volume",
+        "A Common / A Link Resonance",
+        "A Mixer / A Osc 1 Mute",
+    ];
+
+    #[test]
+    fn vital_style_names_are_understood_by_every_profile() {
+        has_all(
+            &pick(VITAL, FitProfile::EdmBass),
+            &[
+                "osc_1_wave_frame",
+                "osc_1_distortion_amount",
+                "osc_1_spectral_morph_amount",
+                "filter_1_cutoff",
+                "filter_1_resonance",
+                "filter_1_drive",
+                "filter_1_model",
+                "distortion_drive",
+                "distortion_mix",
+                "osc_1_unison_voices",
+                "osc_1_unison_detune",
+                "lfo_1_frequency",
+                "env_1_attack",
+                "env_1_decay",
+                "env_2_decay",
+            ],
+        );
+        has_all(
+            &pick(VITAL, FitProfile::Lead),
+            &[
+                "osc_1_unison_blend",
+                "osc_2_level",
+                "osc_2_tune",
+                "osc_2_transpose",
+                "distortion_mix",
+                "chorus_dry_wet",
+                "reverb_dry_wet",
+            ],
+        );
+        has_all(
+            &pick(VITAL, FitProfile::Pad),
+            &[
+                "env_1_attack",
+                "env_1_release",
+                "env_1_sustain",
+                "osc_1_stereo_spread",
+                "phaser_dry_wet",
+                "chorus_dry_wet",
+                "reverb_dry_wet",
+            ],
+        );
+        has_all(
+            &pick(VITAL, FitProfile::Pluck),
+            &[
+                "env_1_decay",
+                "env_1_sustain",
+                "env_2_decay",
+                "env_2_sustain",
+                "osc_1_wave_frame",
+                "delay_dry_wet",
+            ],
+        );
+    }
+
+    #[test]
+    fn serum_style_names_are_understood_by_every_profile() {
+        let bass = pick(SERUM, FitProfile::EdmBass);
+        has_all(
+            &bass,
+            &[
+                "A WTPos",
+                "A Warp",
+                "Fil Cutoff",
+                "Fil Reso",
+                "Fil Driv",
+                "Fil Type",
+                "Dist Drive",
+                "Dist Wet",
+                "Sub Osc Level",
+                "A Unison",
+                "A UniDet",
+                "LFO1 Rate",
+                "Env1 Dec",
+            ],
+        );
+        assert!(!bass.iter().any(|n| n == "A WarpMenu"), "{bass:?}");
+        has_all(
+            &pick(SERUM, FitProfile::Lead),
+            &[
+                "A UniBlend",
+                "B Vol",
+                "B Fine",
+                "B Octave",
+                "Hyper Mix",
+                "VerbWet",
+            ],
+        );
+        has_all(&pick(SERUM, FitProfile::Pad), &["Env1 Atk", "Env1 Rel"]);
+        has_all(
+            &pick(SERUM, FitProfile::Pluck),
+            &["Env1 Dec", "Env1 Sus", "Env2 Dec", "Env2 Sus", "Dly_Wet"],
+        );
+    }
+
+    #[test]
+    fn surge_style_names_are_understood_by_every_profile() {
+        has_all(
+            &pick(SURGE, FitProfile::EdmBass),
+            &[
+                "A Oscillators / A Osc 1 Shape",
+                "A Oscillators / A Osc 1 Sync",
+                "A Common / A FM Depth",
+                "A Oscillators / A Osc 1 Sub Mix",
+                "A Filters / A Filter 1 Cutoff",
+                "A Filters / A Filter 1 Type",
+                "A Common / A Waveshaper Drive",
+                "A LFOs / A LFO 1 Rate",
+                "A LFOs / A LFO 1 Amplitude",
+                "A Envelopes / A Amp EG Attack",
+            ],
+        );
+        has_all(
+            &pick(SURGE, FitProfile::Lead),
+            &[
+                "A Filters / A Filter 1 FEG Mod Amount",
+                "A Mixer / A Osc 2 Volume",
+                "A Oscillators / A Osc 2 Octave",
+            ],
+        );
+        has_all(
+            &pick(SURGE, FitProfile::Pluck),
+            &[
+                "A Envelopes / A Filter EG Decay",
+                "A Envelopes / A Filter EG Sustain",
+            ],
+        );
+    }
+
+    #[test]
+    fn plugins_that_group_their_knobs_by_module_work_too() {
+        // Phase Plant 風(所属に種類と番号)・Sylenth1 風(つながった名前)
+        let phase_plant = &[
+            "Reverb 1|Mix",
+            "LFO 1|Rate",
+            "Analog Osc 1|Level",
+            "Wavetable Osc 1|Frame",
+            "Filter 1|Cutoff",
+            "Filter 1|Resonance",
+            "Distortion 1|Drive",
+            "Amp Envelope|Attack",
+            "Amp Envelope|Decay",
+        ];
+        has_all(
+            &pick(phase_plant, FitProfile::EdmBass),
+            &[
+                "Wavetable Osc 1 / Frame",
+                "Filter 1 / Cutoff",
+                "Distortion 1 / Drive",
+                "LFO 1 / Rate",
+                "Amp Envelope / Attack",
+            ],
+        );
+        let sylenth = &[
+            "AmpEnv A Attack",
+            "FilterA Cutoff",
+            "FilterA Reso",
+            "Distort Amount",
+        ];
+        has_all(&pick(sylenth, FitProfile::EdmBass), sylenth);
+    }
+
+    #[test]
+    fn effect_style_names_and_the_fx_profile() {
+        let fx = &[
+            "Bypass",
+            "Output Gain",
+            "Threshold",
+            "Ratio",
+            "Drive",
+            "Dry/Wet",
+            "Feedback",
+            "Room Size",
+            "Mod Depth",
+            "Mod Rate",
+            "Cutoff Freq",
+            "Resonance",
+        ];
+        has_all(&pick(fx, FitProfile::Fx), &fx[2..]);
+        // エフェクトの表なら、自動でも fx になる
+        let auto = choose_plugin_params(&table(fx), &[], None, None);
+        assert_eq!((auto.profile, auto.auto), (Some(FitProfile::Fx), true));
+        // シンセの中のエフェクトの段
+        has_all(
+            &pick(VITAL, FitProfile::Fx),
+            &[
+                "distortion_drive",
+                "distortion_mix",
+                "delay_feedback",
+                "filter_1_cutoff",
+                "reverb_dry_wet",
+            ],
+        );
+    }
+
+    #[test]
+    fn knobs_are_unique_and_never_include_global_ones() {
+        for names in [VITAL, SERUM, SURGE] {
+            for p in FitProfile::ALL {
+                let got = pick(names, p);
+                let mut ids = got.clone();
+                ids.sort();
+                ids.dedup();
+                assert_eq!(ids.len(), got.len(), "{p:?}: {got:?}");
+                assert!((4..=18).contains(&got.len()), "{p:?}: {got:?}");
+                for n in NEVER {
+                    assert!(!got.iter().any(|g| g == n), "{p:?} に {n}: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wanted_words_choose_exactly_those_knobs() {
+        let ask = |names: &[&str], w: &[&str]| -> Vec<String> {
+            let w: Vec<String> = w.iter().map(|s| s.to_string()).collect();
+            let got = choose_plugin_params(&table(names), &w, Some(FitProfile::Pad), None);
+            assert_eq!(got.profile, None, "名前の指定が先");
+            got.params.into_iter().map(|p| p.name).collect()
+        };
+        assert_eq!(
+            ask(
+                SURGE,
+                &["cutoff", "amp eg attack", "lfo 1 rate", "osc 1 shape"]
+            ),
+            [
+                "A Filters / A Filter 1 Cutoff",
+                "A Envelopes / A Amp EG Attack",
+                "A LFOs / A LFO 1 Rate",
+                "A Oscillators / A Osc 1 Shape",
+            ]
+        );
+        // 略語や区切りの違いを越えて当たる
+        assert_eq!(
+            ask(
+                SERUM,
+                &["filter cutoff", "wavetable position", "env 1 decay"]
+            ),
+            ["Fil Cutoff", "A WTPos", "Env1 Dec"]
+        );
+        // ふだん外すものも、名指しなら動かす
+        assert_eq!(
+            ask(VITAL, &["macro", "polyphony"]),
+            ["macro_control_1", "polyphony"]
+        );
+        assert!(ask(VITAL, &["no such knob"]).is_empty());
+    }
+
+    #[test]
+    fn the_profile_name_is_checked() {
+        for p in FitProfile::ALL {
+            assert_eq!(FitProfile::parse(p.name()), Ok(Some(p)));
+        }
+        assert_eq!(FitProfile::parse("auto"), Ok(None));
+        assert!(FitProfile::parse("bass").unwrap_err().contains("edm_bass"));
+    }
+
+    /// 自動の選び分け: 低いワブル・伸びる中高域・ゆっくり立ち上がる音・減衰する音
+    #[test]
+    fn auto_reads_the_role_from_the_target_sound() {
+        let sr = 44_100.0f32;
+        // ノコギリ波(倍音の数で明るさを変える)に音量の形を付ける
+        let sound = |hz: f32, amp: &dyn Fn(f32) -> f32, bright: &dyn Fn(f32) -> f32| {
+            (0..(sr * 2.0) as usize)
+                .map(|i| {
+                    let t = i as f32 / sr;
+                    let top = bright(t);
+                    let s: f32 = (1..60)
+                        .map(|k| k as f32)
+                        .filter(|k| k * hz < 12_000.0)
+                        .map(|k| {
+                            (std::f32::consts::TAU * hz * k * t).sin()
+                                / k
+                                / (1.0 + (k * hz / top).powi(4))
+                        })
+                        .sum();
+                    0.3 * s * amp(t)
+                })
+                .collect::<Vec<f32>>()
+        };
+        let hold = |t: f32| (t / 0.005).min(1.0) * ((2.0 - t) / 0.05).clamp(0.0, 1.0);
+        let still = |_: f32| 4000.0;
+        let auto = |x: &[f32]| {
+            let d = crate::timbre::describe(x, sr, None);
+            let got = choose_plugin_params(&table(VITAL), &[], None, Some(&d));
+            assert!(got.auto && got.params.len() <= 14);
+            let names: Vec<String> = got.params.into_iter().map(|p| p.name).collect();
+            (got.profile.unwrap(), names)
+        };
+        let lfo = |n: &[String]| n.iter().any(|n| n.starts_with("lfo"));
+
+        let (p, n) = auto(&sound(55.0, &hold, &still));
+        assert_eq!(p, FitProfile::EdmBass);
+        assert!(!lfo(&n), "動きの無い音では LFO を後回しにする: {n:?}");
+        for hz in [1.5, 3.0, 6.0] {
+            let wobble =
+                |t: f32| 150.0 * 30f32.powf(0.5 - 0.5 * (std::f32::consts::TAU * hz * t).cos());
+            let (p, n) = auto(&sound(55.0, &hold, &wobble));
+            assert_eq!(p, FitProfile::EdmBass);
+            assert!(lfo(&n), "{hz}Hz のワブルでは LFO も動かす: {n:?}");
+        }
+        assert_eq!(auto(&sound(440.0, &hold, &still)).0, FitProfile::Lead);
+        let slow = |t: f32| (t / 0.6).min(1.0) * ((2.0 - t) / 0.4).clamp(0.0, 1.0);
+        assert_eq!(auto(&sound(330.0, &slow, &still)).0, FitProfile::Pad);
+        let fade = |t: f32| (t / 0.003).min(1.0) * (-t * 5.0).exp();
+        assert_eq!(auto(&sound(440.0, &fade, &still)).0, FitProfile::Pluck);
     }
 }

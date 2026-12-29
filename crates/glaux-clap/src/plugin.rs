@@ -203,6 +203,16 @@ pub enum GuiEvent {
     Closed,
 }
 
+/// 音声ポートの構成(ポートごとのチャンネル数と、使うポートの添字)
+struct PortLayout {
+    inputs: Vec<u32>,
+    outputs: Vec<u32>,
+    main_in: Option<usize>,
+    /// 外部サイドチェインの入力
+    side_in: Option<usize>,
+    main_out: usize,
+}
+
 impl ClapImpl {
     /// `path` の `.clap` から `id` のプラグインを作る。呼んだスレッドをメインスレッドとして扱う。
     pub fn new(path: &std::path::Path, id: &str) -> Result<Self, ClapError> {
@@ -233,7 +243,13 @@ impl ClapImpl {
     /// 音声処理を始められる状態にし、オーディオスレッドへ渡す処理窓口を返す。
     pub fn activate(&mut self, sample_rate: f64) -> Result<ClapProcImpl, ClapError> {
         // 音声ポート(入出力とも、宣言された全ポートにバッファを用意する必要がある)
-        let (inputs, outputs, main_in, main_out) = self.audio_port_layout();
+        let PortLayout {
+            inputs,
+            outputs,
+            main_in,
+            side_in,
+            main_out,
+        } = self.audio_port_layout();
         let (dialect, midi_ok) = self.note_dialect();
         let config = PluginAudioConfiguration {
             sample_rate,
@@ -273,6 +289,7 @@ impl ClapImpl {
             in_bufs: alloc(&inputs),
             out_bufs: alloc(&outputs),
             main_in,
+            side_in,
             main_out,
             dialect,
             midi_ok,
@@ -306,15 +323,25 @@ impl ClapImpl {
         self.instance.is_active()
     }
 
-    /// (入力ポートごとのチャンネル数, 出力ポートごとのチャンネル数, メイン出力の添字)
-    /// (入力ポートのチャンネル数, 出力ポートのチャンネル数, メイン入力, メイン出力)
-    fn audio_port_layout(&mut self) -> (Vec<u32>, Vec<u32>, Option<usize>, usize) {
+    /// 外部サイドチェインの入力(メインのほかの入力ポート)があるか
+    pub fn has_sidechain(&mut self) -> bool {
+        self.audio_port_layout().side_in.is_some()
+    }
+
+    /// プラグインが宣言した音声ポートを調べる
+    fn audio_port_layout(&mut self) -> PortLayout {
         let ext = self
             .instance
             .access_shared_handler(|h| h.audio_ports.get().copied().flatten());
         let Some(ext) = ext else {
             // 拡張が無いプラグインはステレオ出力 1 本とみなす
-            return (vec![], vec![2], None, 0);
+            return PortLayout {
+                inputs: vec![],
+                outputs: vec![2],
+                main_in: None,
+                side_in: None,
+                main_out: 0,
+            };
         };
         let handle = self.instance.plugin_handle();
         let mut buf = AudioPortInfoBuffer::new();
@@ -338,12 +365,16 @@ impl ClapImpl {
         } else {
             Some(ins.iter().position(|(_, main)| *main).unwrap_or(0))
         };
-        (
-            ins.iter().map(|(c, _)| *c).collect(),
-            outs.iter().map(|(c, _)| *c).collect(),
+        // メインのほかの、最初の入力ポートを外部サイドチェインとみなす
+        let side_in =
+            main_in.and_then(|m| (0..ins.len()).find(|&i| i != m && !ins[i].1 && ins[i].0 > 0));
+        PortLayout {
+            inputs: ins.iter().map(|(c, _)| *c).collect(),
+            outputs: outs.iter().map(|(c, _)| *c).collect(),
             main_in,
+            side_in,
             main_out,
-        )
+        }
     }
 
     /// ノートを送る方式(ノート入力が無ければ None)と、MIDI メッセージを受けるか。
@@ -914,6 +945,8 @@ pub struct ClapProcImpl {
     out_bufs: Vec<Vec<Vec<f32>>>,
     /// メイン入力のポート(エフェクト)。入力の無いプラグイン(音源)は None
     main_in: Option<usize>,
+    /// 外部サイドチェインの入力のポート(無ければ None)
+    side_in: Option<usize>,
     main_out: usize,
     dialect: Option<NoteDialect>,
     /// MIDI メッセージを受けるか(ペダル・ピッチベンド)
@@ -1278,6 +1311,19 @@ impl ClapProcImpl {
         Some((&mut first[..], rest.first_mut().map(|v| &mut v[..])))
     }
 
+    /// 外部サイドチェインの入力の左右(キーにする音をここに書いてから [`process`](Self::process) を呼ぶ)。
+    /// 使わないブロックは 0 で埋めること(前の音が残る)。モノラルの入力なら右は None、入力が無ければ全体が None
+    pub fn sidechain_input_mut(&mut self) -> Option<(&mut [f32], Option<&mut [f32]>)> {
+        let port = self.in_bufs.get_mut(self.side_in?)?;
+        let (first, rest) = port.split_first_mut()?;
+        Some((&mut first[..], rest.first_mut().map(|v| &mut v[..])))
+    }
+
+    /// 外部サイドチェインの入力があるか
+    pub fn has_sidechain(&self) -> bool {
+        self.side_in.is_some()
+    }
+
     /// プラグインが申告した処理の遅延(サンプル。起動時に取得)。
     pub fn latency(&self) -> u32 {
         self.latency.load(Ordering::Acquire)
@@ -1304,13 +1350,11 @@ impl ClapProcImpl {
         self.steady
     }
 
-    /// メイン入力を無音にする(入力を使わないブロックで古い音を渡さないように)。
+    /// 入力(メインと外部サイドチェイン)を無音にする(入力を使わないブロックで古い音を渡さないように)。
     pub fn clear_input(&mut self, frames: usize) {
-        if let Some(port) = self.main_in.and_then(|i| self.in_bufs.get_mut(i)) {
-            for ch in port.iter_mut() {
-                let n = frames.min(ch.len());
-                ch[..n].fill(0.0);
-            }
+        for ch in self.in_bufs.iter_mut().flatten() {
+            let n = frames.min(ch.len());
+            ch[..n].fill(0.0);
         }
     }
 

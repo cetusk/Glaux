@@ -83,6 +83,10 @@ pub struct Spectrum {
     pub centroid_end_hz: f32,
     /// 重心の推移(鳴っている区間を 8 等分した各区間の平均)
     pub centroid_curve_hz: Vec<f32>,
+    /// 明るさ(振幅で重み付けした重心)が 0.3 オクターブを超えて上下した回数。ワブルなどの動きの目印
+    /// (8 等分の推移では速い動きが見えない)。つまみを選ぶための内部の値で、返り値には出さない
+    #[serde(skip)]
+    pub brightness_swings: u32,
     /// 帯域エネルギーの割合(低 <250Hz / 中 / 高 >4kHz)
     pub band_low: f32,
     pub band_mid: f32,
@@ -530,6 +534,46 @@ fn hann(n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// フレームごとの明るさ(振幅で重み付けした重心の番号の log2)。ごく小さい音のフレームは飛ばし、前後 1 つずつとならす
+fn brightness<F>(frames: &[F], of: impl Fn(&F) -> (f32, &Vec<f32>)) -> Vec<f32> {
+    let loudest = frames.iter().map(|f| of(f).0).fold(0.0, f32::max);
+    let raw: Vec<f32> = frames
+        .iter()
+        .map(&of)
+        .filter(|(power, _)| *power > loudest * 1e-4)
+        .map(|(_, mag)| {
+            let sum = mag.iter().sum::<f32>().max(1e-12);
+            let at: f32 = mag.iter().enumerate().map(|(k, m)| k as f32 * m).sum();
+            (at / sum).max(1e-3).log2()
+        })
+        .collect();
+    raw.windows(3)
+        .map(|w| w.iter().sum::<f32>() / 3.0)
+        .collect()
+}
+
+/// `depth` を超える上がり下がりの回数(向きが変わるごとに 1 回)
+fn count_swings(curve: &[f32], depth: f32) -> u32 {
+    let Some(&first) = curve.first() else {
+        return 0;
+    };
+    let (mut swings, mut edge, mut up) = (0, first, None);
+    for &v in curve {
+        match up {
+            // 同じ向きに進んでいる間は、端を動かすだけ
+            Some(true) if v > edge => edge = v,
+            Some(false) if v < edge => edge = v,
+            _ if (v - edge).abs() > depth => {
+                swings += 1;
+                up = Some(v > edge);
+                edge = v;
+            }
+            _ => {}
+        }
+    }
+    swings
+}
+
 fn describe_spectrum(x: &[f32], sr: f32, s: usize, e: usize) -> Spectrum {
     const N: usize = 2048;
     let hop = N / 4;
@@ -590,6 +634,7 @@ fn describe_spectrum(x: &[f32], sr: f32, s: usize, e: usize) -> Spectrum {
             break;
         }
     }
+    let brightness_swings = count_swings(&brightness(&frames, |f| (f.0, &f.3)), 0.3);
     // フラックス(正規化したスペクトルの差)
     let mut flux_sum = 0.0;
     for k in 1..frames.len() {
@@ -636,6 +681,7 @@ fn describe_spectrum(x: &[f32], sr: f32, s: usize, e: usize) -> Spectrum {
         centroid_curve_hz: (0..8)
             .map(|k| seg_centroid(k as f32 / 8.0, (k + 1) as f32 / 8.0))
             .collect(),
+        brightness_swings,
         band_low: bands[0] / btot,
         band_mid: bands[1] / btot,
         band_high: bands[2] / btot,

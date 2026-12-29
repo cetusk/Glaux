@@ -1151,6 +1151,7 @@ async fn refine_clap_params(
                 &tid,
                 &target,
                 &[],
+                None,
                 max_seconds.unwrap_or(20.0).clamp(5.0, 120.0),
             )
         })

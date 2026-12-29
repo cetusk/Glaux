@@ -154,6 +154,15 @@ impl Effect {
             ui: EffectUi::default(),
         }
     }
+
+    /// サイドチェインの元(`source`)に選ばれているトラックの ID の文字。内蔵エフェクト(sidechain・gate など)と、
+    /// 外部サイドチェインの入力があるプラグインで共通。選ばれていなければ None
+    pub fn sidechain_source(&self) -> Option<&str> {
+        match self.params.get("source") {
+            Some(super::ParamValue::Enum(id)) if !id.is_empty() => Some(id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

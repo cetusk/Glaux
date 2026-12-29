@@ -522,6 +522,49 @@ fn sleeping_plugin_is_skipped_and_restart_rereads_latency() {
     plugin.deactivate(proc);
 }
 
+/// 外部サイドチェインの入力(2 番目の入力ポート)にキーが届き、キーに音がある間は眠らない(`GLAUX_TEST_CLAP_SLEEPY`)
+#[test]
+fn the_second_input_port_receives_the_sidechain() {
+    let Some(path) = std::env::var_os("GLAUX_TEST_CLAP_SLEEPY").map(PathBuf::from) else {
+        eprintln!("GLAUX_TEST_CLAP_SLEEPY が未設定のためスキップ");
+        return;
+    };
+    let id = describe(&path).expect("記述子を読める")[0].id.clone();
+    let mut plugin = ClapPlugin::new(&path, &id).expect("生成できる");
+    assert!(plugin.has_sidechain());
+    let proc = plugin.activate(48_000.0).expect("起動できる");
+    let (proc, out) = std::thread::spawn(move || {
+        let mut proc = proc;
+        assert!(proc.has_sidechain());
+        let mut run = |v: f32, key: f32| {
+            let fill = |(l, r): (&mut [f32], Option<&mut [f32]>), v: f32| {
+                l[..256].fill(v);
+                if let Some(r) = r {
+                    r[..256].fill(v);
+                }
+            };
+            fill(proc.input_mut().unwrap(), v);
+            fill(proc.sidechain_input_mut().unwrap(), key);
+            proc.process(256, &[]);
+            proc.output().unwrap().0[0]
+        };
+        let out = [
+            run(0.5, 0.0),
+            run(0.5, 0.45),
+            run(0.0, 0.0),
+            run(0.0, 0.0),
+            run(0.0, 0.45),
+        ];
+        (proc, out)
+    })
+    .join()
+    .unwrap();
+    for (got, want) in out.iter().zip([0.501, 0.051, 0.001, 0.0, 0.001]) {
+        assert!((got - want).abs() < 1e-6, "{out:?}");
+    }
+    plugin.deactivate(proc);
+}
+
 /// ホストが曲の進み具合(テンポ・再生中)をプラグインへ渡す。`GLAUX_TEST_CLAP_SLEEPY` のテスト用エフェクトは、
 /// 受け取ったテンポ × 1e-6(再生中ならさらに 1e-5)を出力に足す
 #[test]

@@ -546,13 +546,14 @@ pub struct Refined {
     pub json: serde_json::Value,
 }
 
-/// トラックの CLAP 音源(今の状態 + 上書き値)から出発して、主要なつまみ(`wanted` が空なら自動で選ぶ)を
-/// 目標の音に合わせる。
+/// トラックの CLAP 音源(今の状態 + 上書き値)から出発して、主要なつまみを目標の音に合わせる。
+/// 動かすつまみは `wanted`(名前)か、`profile`(音の役割。`None` は目標の音から自動)で選ぶ。
 pub fn refine_params(
     project: &glaux_core::Project,
     track_id: &glaux_core::TrackId,
     target: &crate::sound::LoadedSound,
     wanted: &[String],
+    profile: Option<sound_match::FitProfile>,
     max_seconds: f32,
 ) -> Result<Refined, String> {
     use glaux_engine::plugins::{decode_state, param_key, parse_param_key, PluginRenderer};
@@ -578,7 +579,8 @@ pub fn refine_params(
             (p, cur)
         })
         .collect();
-    let chosen = sound_match::choose_plugin_params(&params, wanted, 12);
+    let picked = sound_match::choose_plugin_params(&params, wanted, profile, Some(&d));
+    let chosen = picked.params;
     if chosen.is_empty() {
         return Err("合わせるつまみが見つかりません(params で名前を指定してください)".to_owned());
     }
@@ -637,7 +639,7 @@ pub fn refine_params(
             "かなり違う"
         }
     };
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "track": track.name,
         "target": target.label,
         "pitch": pitch,
@@ -649,6 +651,10 @@ pub fn refine_params(
         "evaluations": fit.evaluations,
         "seconds": (fit.seconds as f64 * 10.0).round() / 10.0,
     });
+    if let Some(p) = picked.profile {
+        json["profile"] = serde_json::json!(p.name());
+        json["profile_auto"] = serde_json::json!(picked.auto);
+    }
     Ok(Refined { commands, json })
 }
 

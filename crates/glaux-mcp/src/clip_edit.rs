@@ -8,9 +8,8 @@
 use crate::assets::{import_wav, ImportedSample};
 use glaux_core::routing::{sounding, FxLink, FxNode};
 use glaux_core::{
-    AssetId, AutomationLane, Clip, ClipContent, ClipId, Command, FadeCurve, ParamPath, ParamValue,
-    PluginSource, Project, SourceCurve, Stretch, StretchQuality, Tick, Track, TrackId, TrackKind,
-    WarpMarker,
+    AssetId, AutomationLane, Clip, ClipContent, ClipId, Command, FadeCurve, ParamPath, Project,
+    SourceCurve, Stretch, StretchQuality, Tick, Track, TrackId, TrackKind, WarpMarker,
 };
 use glaux_dsp::spectral::{self, SpectralMode, SpectralRegion};
 use glaux_dsp::SampleData;
@@ -1238,9 +1237,7 @@ fn isolated(project: &Project, track: &Track, clip: &Clip) -> Result<Project, St
     let on: HashSet<_> = active_effects(track).into_iter().collect();
     let mut keys = HashSet::new();
     for e in track.effects.iter().filter(|e| on.contains(&e.id)) {
-        let (PluginSource::Builtin { .. }, Some(ParamValue::Enum(src))) =
-            (&e.source, e.params.get("source"))
-        else {
+        let Some(src) = e.sidechain_source() else {
             continue;
         };
         let Some(key) = project.tracks.iter().find(|t| t.id.as_str() == src) else {
@@ -1283,7 +1280,7 @@ fn isolated(project: &Project, track: &Track, clip: &Clip) -> Result<Project, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glaux_core::{Author, Effect, FxId, Session};
+    use glaux_core::{Author, Effect, FxId, ParamValue, Session};
     use std::slice::from_ref as one;
 
     const SR: u32 = 48_000;

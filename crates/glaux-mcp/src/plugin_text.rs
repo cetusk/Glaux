@@ -2,11 +2,13 @@
 //!
 //! 表示から値への変換はプラグインに聞かないとできないので、`Command` を作る前のここで絶対値の数に直す。
 //! `Command` に残るのは数だけで、適用・取り消し・履歴の再生はプラグインの有無によらず同じ結果になる。
+//!
+//! プラグインの外部サイドチェインの元(`fx/<id>/source`)も、効かない指定をここで断る。
 
-use glaux_core::{Command, ParamPath, ParamValue, Project, TrackId};
+use glaux_core::{Command, FxId, ParamPath, ParamValue, Project, TrackId};
 use glaux_engine::plugins::{
-    live_param_texts, param_infos, param_labels, param_text_to_value, parse_param_key, ParamLabels,
-    PluginOwner, PluginSite,
+    has_sidechain, live_param_texts, param_infos, param_labels, param_text_to_value,
+    parse_param_key, ParamLabels, PluginOwner, PluginSite,
 };
 use serde_json::{json, Value};
 
@@ -41,12 +43,57 @@ fn plugin_param(c: &mut Command) -> Option<(Option<&TrackId>, &ParamPath, &mut P
     param_id(path).map(|_| (track, path, value))
 }
 
-/// 表示の文字で指定したつまみがあるか
+/// サイドチェインの元(`fx/<id>/source`)を選ぶコマンドなら、(トラック, エフェクトの ID, 選んだトラックの ID)
+fn key_choice(c: &Command) -> Option<(Option<&TrackId>, &FxId, &str)> {
+    let (track, path, value) = match c {
+        Command::SetParam { track, path, value } => (Some(track), path, value),
+        Command::SetMasterParam { path, value } => (None, path, value),
+        _ => return None,
+    };
+    match (path, value) {
+        (ParamPath::Effect { id, name }, ParamValue::Enum(key)) if name == "source" => {
+            Some((track, id, key))
+        }
+        _ => None,
+    }
+}
+
+/// プラグインのエフェクトに、効かないサイドチェインの元を選んでいないか(内蔵エフェクトは見ない)
+fn check_key(c: &Command, project: &Project) -> Result<(), String> {
+    let Some((track, id, key)) = key_choice(c).filter(|(_, _, key)| !key.is_empty()) else {
+        return Ok(());
+    };
+    let effects = match track {
+        Some(t) => project.track(t).map(|t| &t.effects),
+        None => Some(&project.master.effects),
+    };
+    let Some(glaux_core::PluginSource::Clap { plugin_id, .. }) = effects
+        .and_then(|l| l.iter().find(|e| e.id == *id))
+        .map(|e| &e.source)
+    else {
+        return Ok(());
+    };
+    if has_sidechain(plugin_id) == Some(false) {
+        return Err(format!(
+            "fx/{id}/source: このプラグインに外部サイドチェインの入力はありません(list_params の has_sidechain で確かめる。\
+             別のトラックで沈めるなら内蔵の sidechain を使う)"
+        ));
+    }
+    if !project.tracks.iter().any(|t| t.id.as_str() == key) {
+        return Err(format!(
+            "fx/{id}/source: トラック \"{key}\" はありません(キーにするトラックかバスの ID を渡す。\"\" で外す)"
+        ));
+    }
+    Ok(())
+}
+
+/// プラグインに聞いて直す・確かめるもの(表示の文字で指定したつまみ・サイドチェインの元)があるか
 pub fn has_text(c: &Command) -> bool {
     match c {
         Command::Batch { commands, .. } => commands.iter().any(has_text),
         Command::SetParam { path, value, .. } | Command::SetMasterParam { path, value } => {
-            matches!(value, ParamValue::Enum(_)) && param_id(path).is_some()
+            (matches!(value, ParamValue::Enum(_)) && param_id(path).is_some())
+                || key_choice(c).is_some()
         }
         _ => false,
     }
@@ -88,6 +135,7 @@ fn resolve_one(
             });
         }
     }
+    check_key(c, project)?;
     // 失敗するコマンドは、本物の適用が「何番目がなぜ」を付けて断る
     let _ = project.apply(c);
     Ok(())

@@ -7,6 +7,10 @@ rust-version = "1.88"
 license.workspace = true
 description = "CLAP plugin hosting for Glaux (scan, load, process, state)"
 
+[features]
+# ほかのクレートの試験で、プラグインを入れずに使える偽のプラグイン(glaux_clap::testing)を出す。配布物では使わない
+test-support = []
+
 [dependencies]
 clack-host.workspace = true
 clack-extensions.workspace = true

@@ -1,6 +1,6 @@
 // エフェクトの名前・色・アイコン(ミキサーの列・ノード表示・インスペクターで共通)。
 import type { IconName } from "./icons";
-import type { EffectView, FxLink, ProjectEffect } from "./types";
+import type { EffectView, FxLink, ParamView, ProjectEffect } from "./types";
 import { tr } from "./i18n.svelte";
 
 /** 種類ごとの色(カードの帯・列の印)。値は app.css の --fx-<種類> */
@@ -185,15 +185,34 @@ export function fxKindName(kind: string): string | undefined {
 }
 
 /** 選択肢が空の「検出のトラック」(サイドチェイン・ダイナミック EQ・ゲート・ボコーダーの source)は、曲のトラックから選ばせる。
- *  `kind` はエフェクトの種類(ボコーダーは、選ばないと自分の音ではなく無音になる) */
+ *  `kind` はエフェクトの種類(ボコーダーとプラグインは、選ばないと自分の音ではなく無音になる) */
 export function trackChoices(
   p: { name: string; range: { kind: string; choices?: readonly string[] } },
   tracks: { id: string; name: string }[],
   kind?: string | null,
 ): { value: string; label: string }[] | null {
   if (p.name !== "source" || p.range.kind !== "enum" || (p.range.choices?.length ?? 0) > 0) return null;
-  const none = kind === "vocoder" ? tr("なし(無音)", "None (silent)") : tr("なし(自分の音)", "None (own signal)");
+  const none = kind === "vocoder" || kind === "clap" ? tr("なし(無音)", "None (silent)") : tr("なし(自分の音)", "None (own signal)");
   return [{ value: "", label: none }, ...tracks.map((t) => ({ value: t.id, label: t.name }))];
+}
+
+/** 外部サイドチェインの入力があるプラグインの「サイドチェイン元トラック」。内蔵エフェクトの source と同じ選択欄で出せる形
+ *  (プラグイン自身のつまみの一覧には無いので、ここで足す)。無ければ空 */
+export function sidechainParams(e: EffectView): ParamView[] {
+  if (fxKind(e) !== "clap" || e.has_sidechain !== true) return [];
+  return [
+    {
+      name: "source",
+      display_name: tr("サイドチェイン元トラック", "Sidechain source track"),
+      range: { kind: "enum", default: "", choices: [] },
+      description: tr(
+        "このプラグインの外部サイドチェインに送る音。選んだトラック(キックなど)の音に合わせて、コンプなどが動きます。プラグインの側でも外部キー(External / Sidechain)を選んでください",
+        "Audio sent to this plugin's external sidechain input. Compressors and the like react to the chosen track (e.g. the kick). Also pick the external key (External / Sidechain) in the plugin itself",
+      ),
+      path: `fx/${e.id}/source`,
+      current: e.sidechain_source ?? "",
+    },
+  ];
 }
 
 /** 選択肢の「ファイルから読み込む…」 */

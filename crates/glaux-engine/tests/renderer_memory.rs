@@ -353,3 +353,53 @@ fn the_live_renderer_never_touches_the_heap_while_playing_or_swapping_songs() {
     }
     assert!(heard, "鳴っている");
 }
+
+/// プラグインのエフェクトの外部サイドチェインに、キーのトラックの音を送っても確保しない
+#[test]
+fn feeding_a_plugin_sidechain_never_touches_the_heap() {
+    use glaux_clap::testing::{ducker_info, DUCKER_ID};
+    plugins::add_plugin_for_test(ducker_info());
+    let mut p = Project::new("sc");
+    p.tracks = vec![
+        playing("Pad", "subtractive", &[57], &["eq"]),
+        playing("Key", "subtractive", &[45], &[]),
+        track("Bus", TrackKind::Bus, &[]),
+    ];
+    p.tracks[1].output = Some(p.tracks[2].id.clone());
+    // キーは音源のトラックとバスの両方
+    for key in [1, 2] {
+        let mut fx = Effect::builtin(FxId::new(), "");
+        fx.source = glaux_core::PluginSource::Clap {
+            plugin_id: DUCKER_ID.into(),
+            state: None,
+        };
+        fx.params.insert(
+            "source".into(),
+            glaux_core::ParamValue::Enum(p.tracks[key].id.to_string()),
+        );
+        p.tracks[0].effects.push(fx);
+    }
+    // 書き出し用のレンダラは鳴らしながらボイスの置き場を伸ばすので、再生用で測る
+    let shared = Arc::new(Shared::new(Default::default()));
+    let (made, map) = plugins::OfflinePlugins::create(&p, SR, &shared.plugin_slots);
+    assert_eq!(map.len(), 2);
+    let mut bank = SampleBank::default();
+    bank.plugin_slots = map;
+    shared
+        .data
+        .store(Arc::new(build_playback_data(&p, SR, &bank)));
+    let mut r = Renderer::new(shared.clone());
+    let mut out = vec![0.0f32; BLOCK * 2];
+    // 最初の 1 回は、プラグインの処理窓口の受け取りとスレッドごとの準備がある
+    r.process(&mut out, 2);
+    shared.playing.store(true, Ordering::Release);
+    let mut heard = false;
+    for block in 0..200 {
+        let n = heap_uses(|| r.process(&mut out, 2));
+        assert_eq!(n, 0, "{block} 回目");
+        heard |= out.iter().any(|x| x.abs() > 0.001);
+    }
+    assert!(heard, "鳴っている");
+    assert!(r.plugin_frames_processed(1).unwrap() > 0);
+    made.finish(r.take_plugins());
+}

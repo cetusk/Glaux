@@ -72,6 +72,13 @@ macro_rules! each_proc {
 impl ClapPlugin {
     /// `path`(`.clap` か `.vst3`)から `id` のプラグインを作る。呼んだスレッドをメインスレッドとして扱う。
     pub fn new(path: &std::path::Path, id: &str) -> Result<Self, ClapError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if id == crate::vst3host::ducker::DUCKER_ID {
+            return Ok(ClapPlugin {
+                id: id.to_owned(),
+                inner: Inner::Vst3(Box::new(crate::vst3host::ducker::plugin()?)),
+            });
+        }
         let inner = if is_vst3_id(id) {
             Inner::Vst3(Box::new(Vst3Plugin::new(path, id)?))
         } else {
@@ -117,6 +124,11 @@ impl ClapPlugin {
 
     pub fn is_active(&self) -> bool {
         each!(self, p => p.is_active())
+    }
+
+    /// 外部サイドチェインの入力(別のトラックの音をキーとして受ける補助の入力)があるか
+    pub fn has_sidechain(&mut self) -> bool {
+        each!(mut self, p => p.has_sidechain())
     }
 
     pub fn param_infos(&mut self) -> Vec<ParamInfo> {
@@ -248,6 +260,17 @@ impl ClapProcessor {
         each_proc!(mut self, p => p.input_mut())
     }
 
+    /// 外部サイドチェインの入力の左右(起動時に確保済み)。[`Self::process`] の前に、キーにする音か 0 を書く。
+    /// 入力が無いプラグインは None、モノラルの入力は右が None
+    pub fn sidechain_input_mut(&mut self) -> Option<(&mut [f32], Option<&mut [f32]>)> {
+        each_proc!(mut self, p => p.sidechain_input_mut())
+    }
+
+    /// 外部サイドチェインの入力があるか
+    pub fn has_sidechain(&self) -> bool {
+        each_proc!(self, p => p.has_sidechain())
+    }
+
     pub fn latency(&self) -> u32 {
         each_proc!(self, p => p.latency())
     }
@@ -269,6 +292,7 @@ impl ClapProcessor {
         each_proc!(self, p => p.frames_processed())
     }
 
+    /// 入力(メインと外部サイドチェイン)を無音にする
     pub fn clear_input(&mut self, frames: usize) {
         each_proc!(mut self, p => p.clear_input(frames))
     }

@@ -1148,8 +1148,22 @@ struct Layout {
     ins: Vec<u32>,
     outs: Vec<u32>,
     main_in: Option<usize>,
+    /// 外部サイドチェインの入力(補助のバス)
+    side_in: Option<usize>,
     main_out: usize,
     events: bool,
+}
+
+/// 入力の音声バスから、(メイン, 外部サイドチェイン = 最初の補助のバス)を選ぶ。
+/// メインの入力が無いもの(音源など)の補助のバスは使わない
+fn pick_inputs(infos: &[Option<BusInfo>]) -> (Option<usize>, Option<usize>) {
+    let find = |kind: i32| {
+        infos
+            .iter()
+            .position(|b| b.as_ref().is_some_and(|b| b.busType == kind))
+    };
+    let main = find(BusTypes_::kMain as i32);
+    (main, main.and_then(|_| find(BusTypes_::kAux as i32)))
 }
 
 /// プラグインに渡すホストの窓口の一式
@@ -1393,27 +1407,40 @@ impl Vst3Plugin {
         }
     }
 
+    /// `media`・`dir` のバスの情報(答えないバスは None)
+    unsafe fn bus_infos(&self, media: u32, dir: u32) -> Vec<Option<BusInfo>> {
+        let c = &self.component;
+        let n = c.getBusCount(media as MediaType, dir as BusDirection);
+        (0..n.max(0))
+            .map(|i| {
+                let mut b: BusInfo = std::mem::zeroed();
+                (c.getBusInfo(media as MediaType, dir as BusDirection, i, &mut b) == kResultOk)
+                    .then_some(b)
+            })
+            .collect()
+    }
+
+    /// 外部サイドチェインの入力(補助の入力バス)があるか
+    pub fn has_sidechain(&mut self) -> bool {
+        // SAFETY: 生成済みのプラグインにバスの情報を尋ねるだけ
+        let ins =
+            unsafe { self.bus_infos(MediaTypes_::kAudio as u32, BusDirections_::kInput as u32) };
+        pick_inputs(&ins).1.is_some()
+    }
+
     /// バスを調べ、メインのバスをステレオにする
     unsafe fn setup_buses(&self) -> Layout {
         let c = &self.component;
-        let count = |m: u32, d: u32| c.getBusCount(m as MediaType, d as BusDirection).max(0);
-        let info = |m: u32, d: u32, i: i32| {
-            let mut b: BusInfo = std::mem::zeroed();
-            (c.getBusInfo(m as MediaType, d as BusDirection, i, &mut b) == kResultOk).then_some(b)
-        };
         let (audio, input, output) = (
             MediaTypes_::kAudio as u32,
             BusDirections_::kInput as u32,
             BusDirections_::kOutput as u32,
         );
-        let n_in = count(audio, input);
-        let n_out = count(audio, output);
-        let main = BusTypes_::kMain as i32;
-        let is_main = |b: &Option<BusInfo>| b.as_ref().is_some_and(|b| b.busType == main);
-        let in_infos: Vec<Option<BusInfo>> = (0..n_in).map(|i| info(audio, input, i)).collect();
-        let out_infos: Vec<Option<BusInfo>> = (0..n_out).map(|i| info(audio, output, i)).collect();
-        let main_in = in_infos.iter().position(is_main);
-        let main_out = out_infos.iter().position(is_main).unwrap_or(0);
+        let in_infos = self.bus_infos(audio, input);
+        let out_infos = self.bus_infos(audio, output);
+        let (n_in, n_out) = (in_infos.len() as i32, out_infos.len() as i32);
+        let (main_in, side_in) = pick_inputs(&in_infos);
+        let main_out = pick_inputs(&out_infos).0.unwrap_or(0);
         // メインをステレオ、ほかはプラグインの既定のまま
         let arr = |d: u32, i: i32| {
             let mut a: SpeakerArrangement = 0;
@@ -1431,27 +1458,43 @@ impl Vst3Plugin {
         if let Some(o) = outs.get_mut(main_out) {
             *o = SpeakerArr::kStereo;
         }
-        if self
-            .processor
-            .setBusArrangements(ins.as_mut_ptr(), n_in, outs.as_mut_ptr(), n_out)
-            != kResultOk
-        {
+        // サイドチェインのバスはプラグインの既定のまま。閉じている(チャンネルが無い)ものだけステレオで開く
+        let closed_side = side_in.filter(|&s| ins[s] == 0);
+        if let Some(s) = closed_side {
+            ins[s] = SpeakerArr::kStereo;
+        }
+        let mut arrange = |ins: &mut [SpeakerArrangement]| {
+            self.processor
+                .setBusArrangements(ins.as_mut_ptr(), n_in, outs.as_mut_ptr(), n_out)
+                == kResultOk
+        };
+        let mut accepted = arrange(&mut ins);
+        if let (false, Some(s)) = (accepted, closed_side) {
+            ins[s] = 0;
+            accepted = arrange(&mut ins);
+        }
+        if !accepted {
             // 断られたらプラグインの既定のまま
             ins = (0..n_in).map(|i| arr(input, i)).collect();
             outs = (0..n_out).map(|i| arr(output, i)).collect();
         }
+        let mut side_in = side_in.filter(|&s| ins[s] != 0);
         let channels = |a: SpeakerArrangement| a.count_ones().max(1);
-        // メインのバスと、既定で有効なバスを有効にする
+        // メインとサイドチェインのバスと、既定で有効なバスを有効にする
         let default_active = BusInfo_::BusFlags_::kDefaultActive as u32;
         for (i, b) in in_infos.iter().enumerate() {
-            let on =
-                Some(i) == main_in || b.as_ref().is_some_and(|b| b.flags & default_active != 0);
-            c.activateBus(
+            let on = Some(i) == main_in
+                || Some(i) == side_in
+                || b.as_ref().is_some_and(|b| b.flags & default_active != 0);
+            let done = c.activateBus(
                 audio as MediaType,
                 input as BusDirection,
                 i as i32,
                 on as TBool,
             );
+            if Some(i) == side_in && done != kResultOk {
+                side_in = None;
+            }
         }
         for (i, b) in out_infos.iter().enumerate() {
             let on = i == main_out || b.as_ref().is_some_and(|b| b.flags & default_active != 0);
@@ -1462,7 +1505,7 @@ impl Vst3Plugin {
                 on as TBool,
             );
         }
-        let events = count(MediaTypes_::kEvent as u32, input) > 0;
+        let events = c.getBusCount(MediaTypes_::kEvent as MediaType, input as BusDirection) > 0;
         if events {
             c.activateBus(
                 MediaTypes_::kEvent as MediaType,
@@ -1475,6 +1518,7 @@ impl Vst3Plugin {
             ins: ins.into_iter().map(channels).collect(),
             outs: outs.into_iter().map(channels).collect(),
             main_in,
+            side_in,
             main_out,
             events,
         }
@@ -2831,6 +2875,17 @@ impl Vst3Processor {
         Some((&mut first[..], rest.first_mut().map(|v| &mut v[..])))
     }
 
+    /// 外部サイドチェインの入力の左右(使わないブロックは 0 で埋めること)。モノラルなら右は None
+    pub fn sidechain_input_mut(&mut self) -> Option<(&mut [f32], Option<&mut [f32]>)> {
+        let bus = self.in_bufs.get_mut(self.layout.side_in?)?;
+        let (first, rest) = bus.split_first_mut()?;
+        Some((&mut first[..], rest.first_mut().map(|v| &mut v[..])))
+    }
+
+    pub fn has_sidechain(&self) -> bool {
+        self.layout.side_in.is_some()
+    }
+
     /// プラグインが申告した処理の遅れ(サンプル)。鳴らしている間に変わることがある
     pub fn latency(&self) -> u32 {
         self.shared.latency.load(Ordering::Acquire)
@@ -2855,11 +2910,9 @@ impl Vst3Processor {
     }
 
     pub fn clear_input(&mut self, frames: usize) {
-        if let Some(bus) = self.layout.main_in.and_then(|i| self.in_bufs.get_mut(i)) {
-            for ch in bus.iter_mut() {
-                let n = frames.min(ch.len());
-                ch[..n].fill(0.0);
-            }
+        for ch in self.in_bufs.iter_mut().flatten() {
+            let n = frames.min(ch.len());
+            ch[..n].fill(0.0);
         }
     }
 
@@ -2882,6 +2935,11 @@ impl Drop for Vst3Processor {
         let _ = (&self.in_ptrs, &self.out_ptrs);
     }
 }
+
+/// 試験用の、外部サイドチェインで音を沈める偽のプラグイン
+#[cfg(any(test, feature = "test-support"))]
+#[path = "vst3host_ducker.rs"]
+pub(crate) mod ducker;
 
 #[cfg(test)]
 #[path = "vst3host_tests.rs"]
@@ -3051,6 +3109,7 @@ mod tests {
                 ins: vec![2],
                 outs: vec![2],
                 main_in: Some(0),
+                side_in: None,
                 main_out: 0,
                 events,
             };

@@ -166,8 +166,13 @@ pub fn findings(
     // ---- キックとベース ----
     if let (Some(k), Some(b), Some(ov)) = (kick, bass, check.kick_bass_overlap) {
         let separated = b.effects.iter().any(|e| {
-            matches!(&e.source, PluginSource::Builtin { name } if name == "sidechain" || name == "dynamic_eq")
-                && e.params.get("source") == Some(&ParamValue::Enum(k.id.to_string()))
+            // プラグインは、外部サイドチェインにキックを選んでいれば沈めているとみなす
+            let ducks = match &e.source {
+                PluginSource::Builtin { name } => name == "sidechain" || name == "dynamic_eq",
+                PluginSource::Clap { .. } => true,
+                _ => false,
+            };
+            ducks && e.sidechain_source() == Some(k.id.as_str())
         });
         if ov >= 0.5 && !separated {
             out.push(json!({

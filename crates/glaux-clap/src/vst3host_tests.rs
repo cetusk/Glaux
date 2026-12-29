@@ -909,6 +909,7 @@ fn changes_beyond_one_block_arrive_in_the_next() {
         ins: vec![2],
         outs: vec![2],
         main_in: Some(0),
+        side_in: None,
         main_out: 0,
         events: true,
     };
@@ -1313,4 +1314,110 @@ fn continuous_params_take_a_displayed_value() {
     assert!(plugin
         .param_text_to_value(info.id, &info, "440 Hz")
         .is_some());
+}
+
+// ---- 外部サイドチェイン(補助の入力バス) ----
+
+use super::ducker::{self, Ducker};
+
+const N: usize = 480;
+
+/// 偽のプラグインを起動する
+fn duck(d: Ducker) -> (ComWrapper<Ducker>, Vst3Plugin, Vst3Processor) {
+    let d = ComWrapper::new(d);
+    let mut plugin = ducker::assemble(&d).unwrap();
+    let proc = plugin.activate(48_000.0).unwrap();
+    (d, plugin, proc)
+}
+
+/// メインに `main`、サイドチェインに `key` を入れて 1 ブロック進め、左の出力の最後の値を返す
+fn duck_block(p: &mut Vst3Processor, main: f32, key: f32) -> f32 {
+    let fill = |l: &mut [f32], r: Option<&mut [f32]>, v: f32| {
+        l[..N].fill(v);
+        if let Some(r) = r {
+            r[..N].fill(v);
+        }
+    };
+    let (l, r) = p.input_mut().unwrap();
+    fill(l, r, main);
+    if let Some((l, r)) = p.sidechain_input_mut() {
+        fill(l, r, key);
+    }
+    p.process(N, &[]);
+    p.output().unwrap().0[N - 1]
+}
+
+#[test]
+fn the_sidechain_bus_receives_the_key_and_ducks_the_main_input() {
+    let (d, mut plugin, mut p) = duck(Ducker::new(SpeakerArr::kStereo));
+    assert!(plugin.has_sidechain() && p.has_sidechain());
+    assert!(d.side_active.load(R), "補助のバスが有効になる");
+    // キーが無ければそのまま通り、補助のバスには無音の印が付く
+    assert_eq!(duck_block(&mut p, 0.5, 0.0), 0.5);
+    assert_eq!(d.inputs.load(R), 2);
+    assert_eq!(d.side_flags.load(R), 0b11);
+    let ducked = duck_block(&mut p, 0.5, 0.5);
+    assert!(ducked < 0.1, "キーで沈む: {ducked}");
+    assert_eq!(d.side_flags.load(R), 0);
+    // 入力を消すと、補助のバスに前の音が残らない
+    p.clear_input(N);
+    p.process(N, &[]);
+    assert_eq!(d.side_flags.load(R), 0b11);
+}
+
+#[test]
+fn a_plugin_without_a_sidechain_bus_gets_only_the_main_input() {
+    let (d, mut plugin, mut p) = duck(Ducker::without_side());
+    assert!(!plugin.has_sidechain() && !p.has_sidechain());
+    assert!(p.sidechain_input_mut().is_none());
+    assert_eq!(duck_block(&mut p, 0.5, 0.5), 0.5);
+    assert_eq!(d.inputs.load(R), 1);
+}
+
+#[test]
+fn sidechain_buses_open_as_stereo_stay_mono_or_are_left_closed() {
+    // 既定で閉じている(チャンネルの無い)バスはステレオで開く
+    let (_, _, mut p) = duck(Ducker::new(SpeakerArr::kEmpty));
+    assert!(p.sidechain_input_mut().unwrap().1.is_some());
+    assert!(duck_block(&mut p, 0.5, 0.5) < 0.1);
+    // モノラルのバスはモノラルのまま
+    let (_, _, mut p) = duck(Ducker::new(SpeakerArr::kMono));
+    assert!(p.sidechain_input_mut().unwrap().1.is_none());
+    assert!(duck_block(&mut p, 0.5, 0.5) < 0.1);
+    // 開くのを断るものは使わず、メインの入力だけで動く
+    let (d, _, mut p) = duck(Ducker::locked(SpeakerArr::kEmpty));
+    assert!(p.sidechain_input_mut().is_none() && !d.side_active.load(R));
+    assert_eq!(duck_block(&mut p, 0.5, 0.5), 0.5);
+}
+
+#[test]
+fn a_key_keeps_the_plugin_awake_and_wakes_it() {
+    let (d, _plugin, mut p) = duck(Ducker::new(SpeakerArr::kStereo));
+    let blocks = 5 * 48_000 / N;
+    // メインが無音でも、キーに音がある間は休まない
+    for _ in 0..blocks {
+        duck_block(&mut p, 0.0, 0.3);
+    }
+    assert!(!p.idle.asleep);
+    assert_eq!(d.calls.load(R), blocks);
+    for _ in 0..blocks {
+        duck_block(&mut p, 0.0, 0.0);
+    }
+    assert!(p.idle.asleep, "キーも無音なら休む");
+    let before = d.calls.load(R);
+    duck_block(&mut p, 0.0, 0.3);
+    assert!(!p.idle.asleep);
+    assert_eq!(d.calls.load(R), before + 1, "同じブロックから処理する");
+}
+
+#[test]
+fn feeding_the_sidechain_never_touches_the_heap() {
+    let (_, _plugin, mut p) = duck(Ducker::new(SpeakerArr::kStereo));
+    let n = heap_uses(|| {
+        for k in 0..100 {
+            duck_block(&mut p, 0.5, (k % 5) as f32 * 0.1);
+        }
+        p.clear_input(N);
+    });
+    assert_eq!(n, 0);
 }
