@@ -45,6 +45,7 @@ pub use state_edit::{edit_state, inspect_state, list_wavetables, StateAction, St
 pub mod testing {
     pub use crate::testing_state::{vital_json, vital_state, vital_table};
     pub use crate::vst3host::ducker::{ducker_info, vital_info, DUCKER_ID, VITAL_ID};
+    pub use crate::vst3host::fake_synth::{gentle_info, steep_info, GENTLE_ID, STEEP_ID};
 }
 
 /// プラグインの画面のためのウィンドウメッセージを処理する(プラグインのメインスレッドで

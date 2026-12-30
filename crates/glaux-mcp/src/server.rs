@@ -2239,9 +2239,36 @@ pub struct SetCharacterParams {
     /// 歪み(上げると倍音が増えてざらつく)
     #[serde(default)]
     pub grit: Option<f64>,
+    /// 余韻(上げると離した後も残る)
+    #[serde(default)]
+    pub release: Option<f64>,
+    /// ほかの軸の値(0〜100): presence / air / resonance / metallic / noise / punch / decay / detune
+    #[serde(default)]
+    pub more: Option<std::collections::BTreeMap<String, f64>>,
+    /// 作るつまみ。省略で基本の 8 つ(上の 8 つ)、["all"] で 16 全部、["air", "punch"] のように選んでもよい
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
     /// true なら今の音を 50 にしてつまみを作り直す(つまみを作った後に音色を作り変えたとき)
     #[serde(default)]
     pub rebuild: Option<bool>,
+    /// 音を鳴らして測り、0 と 100 の変化をどの音源でもそろえるか(既定 true。省略時に測るのは CLAP / VST3 が
+    /// あるトラックだけ。内蔵だけの音も測るなら true を渡す。false で決まった幅)
+    #[serde(default)]
+    pub calibrate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShapeSoundParams {
+    /// トラック ID
+    pub track_id: String,
+    /// 軸ごとの、今の音からの変化(-1〜1)。0.1 = わずか、0.3 = はっきり分かる、1 = 別の音。例 {"brightness": 0.3, "space": -0.2}
+    pub deltas: std::collections::BTreeMap<String, f64>,
+    /// true なら、今のつまみで動かせない軸のために内蔵エフェクトを足す(既定 false)
+    #[serde(default)]
+    pub auto_fx: Option<bool>,
+    /// 測る音の高さ(MIDI ノート番号。省略でクリップの音符の真ん中、無ければ C4)
+    #[serde(default)]
+    pub pitch: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -5328,6 +5355,54 @@ impl GlauxServer {
         let plans = self.handle.get_plans().await?;
         Ok(glaux_core::plan::current_song_plan(plans.doc())
             .and_then(|(_, s)| genre::infer(s.genre.as_deref(), &s.mood)))
+    }
+
+    /// set_character のつまみ `keys` を実測で作る。空間を動かせるものが無ければ、リバーブを `work` に足して測り直す。
+    /// 戻り値は (作れたもの, 作れなかったキー, 足したリバーブ)
+    async fn calibrate_knobs(
+        &self,
+        project: &std::sync::Arc<glaux_core::Project>,
+        work: &mut glaux_core::Track,
+        keys: &[&'static str],
+    ) -> Result<
+        (
+            Vec<glaux_engine::shaping::AxisMacro>,
+            Vec<&'static str>,
+            Option<glaux_core::Effect>,
+        ),
+        String,
+    > {
+        use glaux_engine::perceptual::Axis;
+        let dir = self.handle.project_dir().await?;
+        let (project, track) = (project.clone(), work.clone());
+        let axes: Vec<Axis> = keys.iter().filter_map(|k| Axis::parse(k)).collect();
+        let mut taken = crate::character::kept_targets(work, keys);
+        // プラグインは作ったスレッドから動かせないので、測る間は 1 つのスレッドで
+        let (macros, missing, reverb) = tokio::task::spawn_blocking(move || {
+            let dir = std::path::Path::new(&dir);
+            let first = crate::shape_sound::calibrate(&project, &track, dir, &axes, &taken)?;
+            let (mut macros, mut missing) = (first.macros, first.missing);
+            let mut reverb = None;
+            if missing.contains(&Axis::Space) {
+                let e = crate::character::space_reverb();
+                let mut t = track;
+                t.effects.push(e.clone());
+                let targets = macros.iter().flat_map(|m| &m.targets);
+                taken.extend(targets.map(|t| t.target.clone()));
+                let space = [Axis::Space];
+                let more = crate::shape_sound::calibrate(&project, &t, dir, &space, &taken)?;
+                if !more.macros.is_empty() {
+                    missing.retain(|a| *a != Axis::Space);
+                    macros.extend(more.macros);
+                    reverb = Some(e);
+                }
+            }
+            Ok::<_, String>((macros, missing, reverb))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        work.effects.extend(reverb.clone());
+        Ok((macros, missing.iter().map(|a| a.key()).collect(), reverb))
     }
 
     /// 編集を適用し、ノートが変わったら編集の後の確認(glaux_core::aftercare)を応答に付ける。
@@ -13978,7 +14053,7 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "トラックのマクロ(最大 8 個)を作る・変える。1 つの値(0〜1)で、割り当てた複数のつまみをそれぞれの min〜max \
+        description = "トラックのマクロ(最大 16 個)を作る・変える。1 つの値(0〜1)で、割り当てた複数のつまみをそれぞれの min〜max \
         の間で動かす(「明るさ」= cutoff と reverb.mix など)。値は macro/N として set_param・\
         オートメーションでも動かせる。割り当てたつまみはマクロが上書きする(元のオートメーションより優先)。CLAP \
         のつまみ(device/clap:<id>・fx/<id>/clap:<id>)は list_params の range を見て min・max を決める。index \
@@ -14319,16 +14394,17 @@ impl GlauxServer {
     }
 
     #[tool(
-        description = "どの音色にも効く 7 つの大きなつまみ(明るさ・太さ・動き・広がり・空間・アタック・歪み)を 0〜100 で動かす(50 = \
-        つまみを作ったときの音)。「もう少し明るく・遠く」は brightness 60〜65・space 60 のように 1〜2 個で。\
-        中身はトラックのマクロなので、macro/N のオートメーションで時間でも動かせる。値を渡さないと 7 つを 50 で作るだけ。\
-        音色を作り変えたら rebuild: true で今の音を 50 に置き直す。"
+        description = "どの音色にも効く大きなつまみ(基本の 8 つ: 明るさ・太さ・動き・広がり・空間・アタック・歪み・余韻)を \
+        0〜100 で動かす(50 = つまみを作ったときの音)。「もう少し明るく・遠く」は brightness 60〜65・space 60 のように 1〜2 個で。\
+        中身はトラックのマクロなので、macro/N のオートメーションで時間でも動かせる。値を渡さないと 50 で作るだけ。CLAP / VST3 の\
+        音は鳴らして測り、同じ値でどの音源も同じだけ変わるようにする。音色を作り変えたら rebuild: true。1 回だけ音を変えるなら shape_sound。"
     )]
     async fn set_character(
         &self,
         params: Parameters<SetCharacterParams>,
         ctx: RequestContext<RoleServer>,
     ) -> ToolResult {
+        use crate::character::{self, name_of, FEELS};
         let _activity = self.handle.begin_activity("set_character");
         let p = params.0;
         let tid = glaux_core::TrackId::parse(&p.track_id).map_err(|e| e.to_string())?;
@@ -14337,7 +14413,7 @@ impl GlauxServer {
         if track.kind == glaux_core::TrackKind::Bus {
             return Err("バスには音源が無いので、つまみはエフェクトのものだけになります(音のトラックで使ってください)".into());
         }
-        let wanted: Vec<(&str, f64)> = [
+        let mut wanted: Vec<(&'static str, f64)> = [
             ("brightness", p.brightness),
             ("body", p.body),
             ("motion", p.motion),
@@ -14345,84 +14421,101 @@ impl GlauxServer {
             ("space", p.space),
             ("attack", p.attack),
             ("grit", p.grit),
+            ("release", p.release),
         ]
         .into_iter()
         .filter_map(|(k, v)| v.map(|v| (k, v)))
         .collect();
+        for (k, v) in p.more.iter().flatten() {
+            let key = character::axis_of(k)?.key();
+            if wanted.iter().any(|(w, _)| *w == key) {
+                return Err(format!("{key} の値が 2 回あります"));
+            }
+            wanted.push((key, *v));
+        }
         for (k, v) in &wanted {
             if !(0.0..=100.0).contains(v) {
                 return Err(format!("{k} は 0〜100(got: {v})"));
             }
         }
-        let name_of = |key: &str| {
-            crate::character::FEELS
-                .iter()
-                .find(|f| f.0 == key)
-                .map(|f| f.1)
-                .unwrap_or_default()
-        };
-        // 作るつまみ: 値を渡したもののうち、まだ無いもの(rebuild なら全部)。何も渡さなければ 7 つ全部
+        // 作るつまみ: 指定したものか値を渡したもののうち、まだ無いもの(rebuild なら全部)。何も渡さなければ基本の 8 つ
         let rebuild = p.rebuild.unwrap_or(false);
-        let all: Vec<&str> = crate::character::FEELS.iter().map(|f| f.0).collect();
-        let keys: Vec<&str> = if wanted.is_empty() {
-            all.iter()
-                .copied()
-                .filter(|k| rebuild || !track.macros.iter().any(|m| m.name == name_of(k)))
-                .collect()
-        } else {
-            wanted
-                .iter()
-                .map(|(k, _)| *k)
-                .filter(|k| rebuild || !track.macros.iter().any(|m| m.name == name_of(k)))
-                .collect()
-        };
-        let mut cmds = Vec::new();
+        let named = crate::shape_sound::wanted_keys(p.keys.as_deref().unwrap_or(&[]))?;
+        let keys: Vec<&'static str> = FEELS
+            .iter()
+            .enumerate()
+            .filter(|(i, (k, name, _))| {
+                let asked = match &named {
+                    Some(named) => named.contains(k) || wanted.iter().any(|(w, _)| w == k),
+                    None if wanted.is_empty() => *i < character::BASIC,
+                    None => wanted.iter().any(|(w, _)| w == k),
+                };
+                asked && (rebuild || !track.macros.iter().any(|m| m.name == *name))
+            })
+            .map(|(_, f)| f.0)
+            .collect();
         let mut work = track.clone();
-        // 空間の行き先(リバーブ・畳み込み・ディレイ)が無ければ、控えめのリバーブを足す
-        if keys.contains(&"space")
-            && !work.effects.iter().any(|e| {
+        let mut reverb = None;
+        let add_reverb = |work: &mut glaux_core::Track| {
+            let e = character::space_reverb();
+            work.effects.push(e.clone());
+            Some(e)
+        };
+        let has_space = |t: &glaux_core::Track| {
+            t.effects.iter().any(|e| {
                 matches!(&e.source, glaux_core::PluginSource::Builtin { name }
                     if name == "reverb" || name == "convolution" || name == "delay")
             })
-        {
-            let e = crate::character::space_reverb();
-            work.effects.push(e.clone());
-            cmds.push(Command::AddEffect {
-                track: tid.clone(),
-                effect: e,
-                index: None,
-            });
-        }
-        // CLAP 音源のつまみ(名前から推定する)
-        let clap: Vec<crate::character::ClapParam> = match work.device.as_ref().map(|d| &d.source) {
-            // 初めてのプラグインは読み込んでつまみを調べる(同じスレッドのまま、ほかの要求を逃がす)
-            Some(glaux_core::PluginSource::Clap { plugin_id, .. }) => cpu_bound(|| {
-                glaux_engine::plugins::param_infos(plugin_id)
-                    .map(|infos| {
-                        infos
-                            .iter()
-                            .filter(|i| glaux_engine::plugins::is_public_param(i))
-                            .filter_map(|i| {
-                                let path = glaux_core::ParamPath::device(
-                                    glaux_engine::plugins::param_key(i.id),
-                                );
-                                clap_param_range(&work, &path).map(|(lo, hi, cur)| {
-                                    (i.id, format!("{} {}", i.module, i.name), lo, hi, cur)
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }),
-            _ => vec![],
         };
-        let (mut macros, made, missing) = crate::character::build_macros(&work, &clap, &keys)?;
+        let mut notes: Vec<String> = Vec::new();
+        let mut measured: Vec<glaux_engine::shaping::AxisMacro> = Vec::new();
+        let mut table: Option<(Vec<character::Knob>, Vec<&'static str>)> = None;
+        let measure = match p.calibrate {
+            Some(x) => x,
+            None => crate::shape_sound::has_plugin(track),
+        } && track.kind == glaux_core::TrackKind::Midi;
+        if measure && !keys.is_empty() {
+            match self.calibrate_knobs(&project, &mut work, &keys).await {
+                Ok((macros, missing, added)) => {
+                    reverb = added;
+                    let knobs = macros
+                        .iter()
+                        .map(|m| (m.axis.key(), m.targets.clone()))
+                        .collect();
+                    measured = macros;
+                    table = Some((knobs, missing));
+                }
+                Err(e) => {
+                    work = track.clone();
+                    notes.push(format!("測れなかったので、決まった幅で作った({e})"));
+                }
+            }
+        }
+        let (knobs, missing) = match table {
+            Some(t) => t,
+            None => {
+                // 空間の行き先(リバーブ・畳み込み・ディレイ)が無ければ、控えめのリバーブを足す
+                if keys.contains(&"space") && !has_space(&work) {
+                    reverb = add_reverb(&mut work);
+                }
+                character::table_knobs(&work, &clap_params_of(&work), &keys)
+            }
+        };
+        let mut macros = character::add_knobs(&work, &knobs)?;
         for (k, v) in &wanted {
             if let Some(m) = macros.iter_mut().find(|m| m.name == name_of(k)) {
                 m.value = (v / 100.0).clamp(0.0, 1.0);
             }
         }
         glaux_core::check_macros(&macros)?;
+        let mut cmds: Vec<Command> = reverb
+            .into_iter()
+            .map(|effect| Command::AddEffect {
+                track: tid.clone(),
+                effect,
+                index: None,
+            })
+            .collect();
         cmds.push(Command::SetTrackProp {
             id: tid.clone(),
             prop: glaux_core::TrackProp::Macros(macros.clone()),
@@ -14452,27 +14545,95 @@ impl GlauxServer {
         let (entry_id, m) = self.apply_checked(command, author, label).await?;
         let mut v = mutated_json(&m);
         v["entry_id"] = json!(entry_id);
-        v["knobs"] = json!(crate::character::FEELS
+        v["knobs"] = FEELS
             .iter()
             .filter_map(|(key, name, desc)| {
                 let (i, mc) = macros.iter().enumerate().find(|(_, m)| m.name == *name)?;
-                Some(json!({
+                let mut k = json!({
                     "key": key,
                     "name": name,
                     "value": (mc.value * 1000.0).round() / 10.0,
                     "macro": format!("macro/{}", i + 1),
                     "targets": mc.targets.iter().map(|t| t.target.to_string()).collect::<Vec<_>>(),
                     "meaning": desc,
-                }))
+                });
+                // 実測した、0 と 100 での変化(shape_sound の deltas と同じ単位)
+                if let Some(a) = measured.iter().find(|a| a.axis.key() == *key) {
+                    let r = |x: f32| (f64::from(x) * 100.0).round() / 100.0;
+                    k["range"] = json!([r(a.low), r(a.high)]);
+                }
+                Some(k)
             })
-            .collect::<Vec<_>>());
-        v["made"] = json!(made);
+            .collect();
+        v["made"] = json!(knobs.iter().map(|(k, _)| k).collect::<Vec<_>>());
+        v["calibrated"] = json!(!measured.is_empty());
         if !missing.is_empty() {
             v["missing"] = json!(missing);
-            v["note"] = json!(
+            notes.push(
                 "missing のつまみは、この音源・エフェクトに動かせる行き先が無いので作っていない"
+                    .to_owned(),
             );
         }
+        if !notes.is_empty() {
+            v["note"] = json!(notes.join("。"));
+        }
+        Ok(JsonText(v))
+    }
+
+    #[tool(
+        description = "トラックの音を、聞こえ方の変化で指定して作り変える(「もう少し明るく」= {\"brightness\": 0.3})。音を鳴らして測りながら\
+        つまみを決めるので、内蔵の音源でも CLAP / VST3(Vital・Serum・Surge XT など)でも、同じ数で同じだけ変わる。効いていない\
+        つまみ(切ってあるフィルタなど)は自動で避ける。軸: brightness body presence air / grit resonance metallic noise / \
+        attack punch decay release / detune motion width space(get_guide sound_design)。結果の results で目標と実際の変化、\
+        side_effects で一緒に動いた軸が分かる。1 回の undo で戻る。"
+    )]
+    async fn shape_sound(
+        &self,
+        params: Parameters<ShapeSoundParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        use crate::shape_sound as shape;
+        let _activity = self.handle.begin_activity("shape_sound");
+        let p = params.0;
+        let goal = shape::goals(&p.deltas)?;
+        if p.pitch.is_some_and(|x| x > 127) {
+            return Err("pitch は 0〜127".into());
+        }
+        let tid = glaux_core::TrackId::parse(&p.track_id).map_err(|e| e.to_string())?;
+        let (project, _) = self.handle.get_project_shared().await?;
+        let track = project.track(&tid).ok_or("トラックが見つかりません")?;
+        shape::check_track(track)?;
+        let track = track.clone();
+        let auto_fx = p.auto_fx.unwrap_or(false);
+        let dir = self.handle.project_dir().await?;
+        let text = goal
+            .iter()
+            .map(|(a, d)| {
+                let i = a.info();
+                format!("{} {d:+.2}", glaux_core::i18n::t(i.name, i.en))
+            })
+            .collect::<Vec<_>>()
+            .join(glaux_core::i18n::t("・", ", "));
+        // プラグインは作ったスレッドから動かせないので、測る間は 1 つのスレッドで
+        let (track, shaped) = tokio::task::spawn_blocking(move || {
+            let dir = std::path::Path::new(&dir);
+            shape::plan(&project, &track, dir, &goal, auto_fx, p.pitch).map(|s| (track, s))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let label = glaux_core::tr!("音を変える: {}", "Shape sound: {}", text);
+        let mut v = match shape::command(&track, &shaped, &label) {
+            Some(command) => {
+                let author = self.author(&ctx);
+                let (entry_id, m) = self.apply_checked(command, author, label).await?;
+                let mut v = mutated_json(&m);
+                v["entry_id"] = json!(entry_id);
+                v
+            }
+            // 動かせるものが無ければ、曲は変えない
+            None => json!({ "changes": [] }),
+        };
+        shape::describe(&mut v, &shaped, auto_fx);
         Ok(JsonText(v))
     }
 
@@ -15887,6 +16048,27 @@ fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
         }
         _ => f(),
     }
+}
+
+/// 音源がプラグインなら、公開されているつまみと今の値(set_character が名前から割り当て先を推定するため)
+fn clap_params_of(track: &glaux_core::Track) -> Vec<crate::character::ClapParam> {
+    use glaux_engine::plugins::{is_public_param, param_infos, param_key};
+    let Some(glaux_core::PluginSource::Clap { plugin_id, .. }) =
+        track.device.as_ref().map(|d| &d.source)
+    else {
+        return vec![];
+    };
+    // 初めてのプラグインは読み込んでつまみを調べる(同じスレッドのまま、ほかの要求を逃がす)
+    let infos = cpu_bound(|| param_infos(plugin_id)).unwrap_or_default();
+    infos
+        .iter()
+        .filter(|i| is_public_param(i))
+        .filter_map(|i| {
+            let path = glaux_core::ParamPath::device(param_key(i.id));
+            let (lo, hi, cur) = clap_param_range(track, &path)?;
+            Some((i.id, format!("{} {}", i.module, i.name), lo, hi, cur))
+        })
+        .collect()
 }
 
 /// CLAP のつまみ(`device/clap:<id>`・`fx/<id>/clap:<id>`)なら、(最小, 最大, 今の値)。

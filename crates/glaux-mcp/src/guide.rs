@@ -332,8 +332,14 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   読み取るのは役割(ベース・リード・パッド・プラック・エレピ・ベル・オルガン・ストリングス・ブラス・スーパーソー・ウォブル・母音)と、\n\
   明るさ・太さ・動き・広がり・空間・アタック・歪み・ローファイ・8bit・息っぽさ。CLAP のモデルがあれば、言葉との近さを測って少し追い込む。\n\
 - **迷ったら mutate_sound**: 今の音色から互いに違う変種を言葉付きで出し、人に選んでもらう(apply で当てる。当ててから呼ぶと次の世代)。\n\
-- **言葉の指示は set_character**: 「もう少し明るく・太く・遠く・柔らかく」は、どの音色でも共通の大きなつまみ\n\
-  (brightness・body・motion・width・space・attack・grit、0〜100、50 = 作ったときの音)で 1〜2 個動かす。細かいつまみを探す前に使う。\n\
+- **言葉の指示は shape_sound**: 「もう少し明るく・太く・遠く・柔らかく」は、聞こえ方の変化で頼む({brightness: 0.3} など 1〜2 軸。\n\
+  0.15 = 少し、0.3 = はっきり、0.6 = 大きく。−1〜1)。音を測りながらつまみを決めるので、内蔵でもプラグインでも同じ数で同じだけ変わる。\n\
+  細かいつまみを探す前に使う。軸: 音色 brightness(明るさ)body(太さ)presence(存在感)air(空気感)/ 質感 grit(歪み)resonance(クセ)\n\
+  metallic(金属感)noise(ノイズ感)/ 時間 attack(速さ。柔らかく = マイナス)punch(パンチ)decay(伸び)release(余韻)/\n\
+  空間と動き detune(厚み)motion(動き)width(広がり)space(空間)。結果の short に出た軸は届いていない: auto_fx: true で\n\
+  エフェクトで補うか、音源を替える。side_effects が邪魔ならその軸も deltas に入れて打ち消す。level_change_db は volume_db で戻す。\n\
+- **後から動かす・人が触る取っ手は set_character**: 同じ軸の大きなつまみ(0〜100、50 = 作ったときの音)をマクロとして作る。\n\
+  省略なら基本の 8 つ、keys で選ぶ(\"all\" で 16)。曲の中で明るさを開くなどは、返った macro/N に set_automation_points。\n\
 - fm: エレピ・ベル・マレット・FM ベースなど金属的・打鍵的な音。\n\
 - 音を重ねるなら set_layer(本体 + 3 層。キックにサブ〈key_range 35-36〉、リード・コードに 1 オクターブ下のサイン、\n\
   強く弾いたときだけ鳴る層〈vel_range 90-127〉、ピアノに弦のパッドを薄く)。意味の取っ手は set_macro(「明るさ」= cutoff と\n\
@@ -444,7 +450,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   響きが止まったままのドローンになる(初めからオンだと残響は無音)。手本はプリセット「フリーズシネマティックパッド」。\n\
 - 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
   ベースは平たくなる。critique_mix の squashed_drums も見る。\n\
-- 言葉の調整: 「明るく・太く・遠く・柔らかく」は set_character、細かい追い込みは refine_by_words(聴き比べながらつまみを決める)。\n\
+- 言葉の調整: 「明るく・太く・遠く・柔らかく」は shape_sound、細かい追い込みは refine_by_words(聴き比べながらつまみを決める)。\n\
   音色を数で確かめるなら analyze_sound、2 つの音を比べるなら compare_sounds、参考の音に寄せるなら match_sound。\n\
 - 音色は単体だけで決めない: analyze_sound(1 音)・analyze_audio の track_ids(曲の中のそのトラック単体)で作り、\n\
   最後に全体(analyze_audio、compare_mix)で、ほかのパートの中で聞こえるか・かぶらないかを確かめる。単体で太く良い音ほど全体では邪魔になりやすい。\n\
@@ -743,6 +749,9 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   (path fx/<id>/clap:<番号>。最大 64 個なので filter で絞る)。プリセットの道具には fx_id を渡す。内蔵のエフェクトと混ぜてよく、チェーンの順に通る。\n\
 - VST3 は plugin_id が \"vst3:<クラス ID>\" で、使い方は CLAP と同じ(type は \"clap\" のまま)。つまみの値は 0〜1 の正規化値なので、\n\
   scale で当たりを付けるか、表示の文字で指定する。get_project ではプラグインの状態(state)は省略表示になる。\n\
+- 音色の調整はまず shape_sound({brightness: 0.3} など。topic sound_design): つまみを鳴らして試し、効くものだけを動かすので、\n\
+  切ってあるフィルタを掴まず、プラグインが違っても同じだけ変わる。決まったつまみを決まった値にしたいときだけ set_param。\n\
+  set_character もプラグインがあれば実測で幅をそろえたつまみを作る。\n\
 - 動きはプラグインの中の配線が無くても付けられる: 初期化したパッチに LFO → Cutoff などのモジュレーションが組まれていなくても、\n\
   Glaux の modulate(テンポに合う LFO)で、プラグインのつまみ(target \"device/clap:<番号>\"。WT Pos・Cutoff・Warp・FM など)を外から直接\n\
   揺らせば、ワブル・グロウル・フューチャーベースのうねりになる。例 {target: \"device/clap:<Cutoff の番号>\", sync: \"1/8\", shape: \"sine\"}。\n\

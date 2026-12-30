@@ -9,7 +9,7 @@
 //!
 //! 結果は普通に編集できるパッチ(音源 + エフェクト)。マクロは作らない(後から set_character で動かせる)。
 
-use crate::character::{feel_targets, FEELS};
+use crate::character::{classic_targets, CLASSIC, FEELS};
 use glaux_core::{Device, Effect, FxId, ParamPath, ParamValue, Track, TrackId, TrackKind};
 
 /// 役割(土台の音色)
@@ -650,7 +650,7 @@ pub struct Matched {
 pub struct Intent {
     pub role: Role,
     /// つまみの動かす量(FEELS の順。−0.5〜0.5)
-    pub feels: [f64; 7],
+    pub feels: [f64; CLASSIC],
     pub extras: Vec<Extra>,
     /// 近づけたい・遠ざけたい音色語(CLAP)
     pub toward: Vec<&'static str>,
@@ -690,7 +690,7 @@ pub fn read(text: &str) -> Intent {
     hits.sort_by_key(|h| h.0);
     let mut intent = Intent {
         role: Role::Lead,
-        feels: [0.0; 7],
+        feels: [0.0; CLASSIC],
         extras: Vec::new(),
         toward: Vec::new(),
         away: Vec::new(),
@@ -1061,7 +1061,7 @@ pub fn phrase(role: Role) -> Vec<(u64, u64, u8, u8)> {
 }
 
 /// 読み取ったことからパッチを作る。`offsets` は 2 段目の追い込みで足すつまみの量(FEELS の順)
-pub fn patch(intent: &Intent, offsets: &[f64; 7]) -> (Device, Vec<Effect>) {
+pub fn patch(intent: &Intent, offsets: &[f64; CLASSIC]) -> (Device, Vec<Effect>) {
     let (mut device, mut effects) = base(intent.role);
     for x in &intent.extras {
         match x {
@@ -1107,7 +1107,7 @@ pub fn patch(intent: &Intent, offsets: &[f64; 7]) -> (Device, Vec<Effect>) {
             }),
         }
     }
-    let total: Vec<f64> = (0..7)
+    let total: Vec<f64> = (0..CLASSIC)
         .map(|i| (intent.feels[i] + offsets[i]).clamp(-0.5, 0.5))
         .collect();
     // 空間を足したいのに行き先が無ければ、控えめのリバーブを足す
@@ -1123,7 +1123,7 @@ pub fn patch(intent: &Intent, offsets: &[f64; 7]) -> (Device, Vec<Effect>) {
     let mut t = Track::new(TrackId::new(), "tmp", TrackKind::Midi);
     t.device = Some(device.clone());
     t.effects = effects.clone();
-    for (key, target) in feel_targets(&t, &[]) {
+    for (key, target) in classic_targets(&t) {
         let d = total[feel_index(key)];
         if d == 0.0 {
             continue;
@@ -1199,7 +1199,7 @@ pub fn describe_changes(intent: &Intent, device: &Device, effects: &[Effect]) ->
 /// 2 段目の結果
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Refined {
-    pub offsets: [f64; 7],
+    pub offsets: [f64; CLASSIC],
     pub score_before: f64,
     pub score_after: f64,
     pub evaluations: usize,
@@ -1274,14 +1274,14 @@ pub fn refine(intent: &Intent, max_evals: usize) -> Result<Option<Refined>, Stri
     if tw.is_empty() && aw.is_empty() {
         return Ok(None);
     }
-    let dims: Vec<usize> = (0..7).filter(|&i| intent.feels[i] != 0.0).collect();
+    let dims: Vec<usize> = (0..CLASSIC).filter(|&i| intent.feels[i] != 0.0).collect();
     if dims.is_empty() {
         return Ok(None);
     }
     let _job = glaux_engine::budget::heavy();
     // 言葉の意図は覆さない: 向きは変えず、強さは半分までしか弱めない(採点が言葉と逆の向きを好むことがあるため)
     let offsets_of = |x: &[f64]| {
-        let mut o = [0.0; 7];
+        let mut o = [0.0; CLASSIC];
         for (k, &i) in dims.iter().enumerate() {
             let want = intent.feels[i];
             let total = (want + x[k].clamp(-0.25, 0.25)).clamp(-0.5, 0.5);
@@ -1340,7 +1340,7 @@ pub fn refine(intent: &Intent, max_evals: usize) -> Result<Option<Refined>, Stri
     let (offsets, after) = if after > before {
         (offsets_of(&best), after)
     } else {
-        ([0.0; 7], before)
+        ([0.0; CLASSIC], before)
     };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     Ok(Some(Refined {
@@ -1383,18 +1383,18 @@ mod tests {
     #[test]
     fn patches_follow_the_words() {
         let cutoff = |text: &str| {
-            let (d, _) = patch(&read(text), &[0.0; 7]);
+            let (d, _) = patch(&read(text), &[0.0; CLASSIC]);
             d.params.get("cutoff").and_then(ParamValue::as_f64).unwrap()
         };
         assert!(cutoff("明るいベース") > cutoff("ベース"));
         assert!(cutoff("暗いベース") < cutoff("ベース"));
         // ローファイはテープ、ゲーム機は矩形 + ビットクラッシュ、リバーブなしは空間を外す
-        let (_, fx) = patch(&read("ローファイなエレピ"), &[0.0; 7]);
+        let (_, fx) = patch(&read("ローファイなエレピ"), &[0.0; CLASSIC]);
         assert!(fx.iter().any(|e| e.source
             == glaux_core::PluginSource::Builtin {
                 name: "tape".into()
             }));
-        let (d, fx) = patch(&read("8bit のリード"), &[0.0; 7]);
+        let (d, fx) = patch(&read("8bit のリード"), &[0.0; CLASSIC]);
         assert_eq!(
             d.params.get("waveform"),
             Some(&ParamValue::Enum("square".into()))
@@ -1403,11 +1403,11 @@ mod tests {
             == glaux_core::PluginSource::Builtin {
                 name: "bitcrush".into()
             }));
-        let (_, fx) = patch(&read("リバーブなしのパッド"), &[0.0; 7]);
+        let (_, fx) = patch(&read("リバーブなしのパッド"), &[0.0; CLASSIC]);
         assert!(fx.is_empty(), "{fx:?}");
         // 説明にエフェクトの変化も出る
         let i = read("遠いリード");
-        let (d, fx) = patch(&i, &[0.0; 7]);
+        let (d, fx) = patch(&i, &[0.0; CLASSIC]);
         assert!(
             describe_changes(&i, &d, &fx)
                 .iter()
@@ -1416,8 +1416,8 @@ mod tests {
             describe_changes(&i, &d, &fx)
         );
         // 遠いリードには空間が足される(delay か reverb の mix が上がる)
-        let (_, near) = patch(&read("リード"), &[0.0; 7]);
-        let (_, far) = patch(&read("遠いリード"), &[0.0; 7]);
+        let (_, near) = patch(&read("リード"), &[0.0; CLASSIC]);
+        let (_, far) = patch(&read("遠いリード"), &[0.0; CLASSIC]);
         let mix = |fx: &[Effect]| {
             fx.iter()
                 .filter_map(|e| e.params.get("mix").and_then(ParamValue::as_f64))

@@ -4,6 +4,7 @@
 //! 区切り・大文字の境・略語をそろえた語の並びにしてから比べる。どのつまみを動かすかは
 //! 音の役割([`FitProfile`])ごとの表で決め、指定が無ければ目標の音の記述子から選ぶ。
 
+use crate::perceptual::Axis;
 use crate::timbre::SoundDescriptors;
 use glaux_clap::ParamInfo;
 
@@ -324,6 +325,167 @@ const SIZE: Knob = &["size", "room", "reverb decay", "reverb time"];
 const DEPTH: Knob = &["depth -fm -osc -env"];
 const RATE: Knob = &["rate -scaling -env", "speed"];
 
+const NOISE_LEVEL: Knob = &["noise level", "noise mix", "noise gain", "noise amount"];
+const LOW_CUT: Knob = &["low cut", "lowcut", "highpass", "hp cutoff", "hpf"];
+const EQ_LOW: Knob = &["eq low gain", "low shelf gain", "low gain", "bass"];
+const EQ_MID: Knob = &["eq mid gain", "mid gain", "presence", "band 2 gain"];
+const EQ_HIGH: Knob = &["eq high gain", "high shelf gain", "high gain", "treble"];
+const TONE: Knob = &["brightness", "tone", "tilt"];
+const CRUSH: Knob = &["bitcrush", "crush", "downsample", "distortion"];
+const RING: Knob = &["ring level", "ring mod", "ring amount", "inharmonic"];
+const SYNC: Knob = &["osc sync -key", "sync amount"];
+const VIBRATO: Knob = &["vibrato", "mod depth", "modulation depth", "drift"];
+const OP_LEVEL: Knob = &[
+    "op 2 output level",
+    "op 4 output level",
+    "op 3 output level",
+    "op 2 level -env",
+    "op 4 level -env",
+    "op 3 level -env",
+    "operator level -env",
+];
+// DX7 の流儀のエンベロープ(速さ 1〜4 とレベル 1〜4。Dexed など)。音の出口になりやすい演算子から
+const OP_ATTACK: Knob = &["op 1 env rate 1", "op 3 env rate 1", "op 2 env rate 1"];
+const OP_DECAY: Knob = &["op 1 env rate 2", "op 3 env rate 2", "op 2 env rate 2"];
+const OP_SUSTAIN: Knob = &["op 1 env level 3", "op 3 env level 3", "op 2 env level 3"];
+const OP_RELEASE: Knob = &["op 1 env rate 4", "op 3 env rate 4", "op 2 env rate 4"];
+const STEREO: Knob = &["stereo width", "width -osc -pulse", "spread", "stereo"];
+const DRY_WET: Knob = &["mix -osc -sub -filter"];
+
+/// 感覚の軸を動かせそうなつまみ(先頭ほど有望。向きと効き方は実測で決めるので、ここでは探す名前だけ)
+fn axis_knobs(axis: Axis) -> &'static [Knob] {
+    match axis {
+        Axis::Brightness => &[
+            CUTOFF,
+            FILTER_ENV_AMOUNT,
+            WT_POSITION,
+            FM,
+            TONE,
+            EQ_HIGH,
+            OP_LEVEL,
+        ],
+        Axis::Body => &[SUB_LEVEL, LOW_CUT, EQ_LOW, CUTOFF, OSC2_LEVEL, OP_LEVEL],
+        Axis::Presence => &[EQ_MID, CUTOFF, RESONANCE, WT_POSITION, FM],
+        Axis::Air => &[EQ_HIGH, CUTOFF, NOISE_LEVEL, DIST_DRIVE, FM],
+        Axis::Grit => &[
+            DIST_DRIVE,
+            DIST_MIX,
+            FILTER_DRIVE,
+            FEEDBACK,
+            WARP,
+            FM,
+            CRUSH,
+            WT_POSITION,
+            OP_LEVEL,
+        ],
+        Axis::Resonance => &[RESONANCE, FEEDBACK, EQ_MID, CUTOFF],
+        Axis::Metallic => &[RING, FM, SPECTRAL, SYNC, WARP, OSC2_OCTAVE],
+        Axis::Noise => &[NOISE_LEVEL, CRUSH, FEEDBACK],
+        Axis::Attack => &[AMP_ATTACK, OP_ATTACK, FILTER_ATTACK],
+        Axis::Punch => &[
+            AMP_SUSTAIN,
+            AMP_DECAY,
+            FILTER_ENV_AMOUNT,
+            FILTER_DECAY,
+            THRESHOLD,
+            OP_DECAY,
+            OP_SUSTAIN,
+        ],
+        Axis::Decay => &[
+            AMP_DECAY,
+            AMP_SUSTAIN,
+            OP_DECAY,
+            OP_SUSTAIN,
+            FILTER_DECAY,
+            FILTER_SUSTAIN,
+        ],
+        Axis::Release => &[AMP_RELEASE, OP_RELEASE, REVERB_MIX, DELAY_MIX],
+        Axis::Detune => &[
+            UNISON_DETUNE,
+            UNISON_VOICES,
+            OSC2_DETUNE,
+            UNISON_BLEND,
+            CHORUS_MIX,
+        ],
+        Axis::Motion => &[LFO_AMOUNT, VIBRATO, CHORUS_MIX, PHASER_MIX, LFO_RATE],
+        Axis::Width => &[UNISON_SPREAD, STEREO, CHORUS_MIX],
+        Axis::Space => &[REVERB_MIX, DELAY_MIX, SIZE, DRY_WET],
+    }
+}
+
+/// 同じ働きのつまみを何番目の候補まで試すか(Filter 1 が切ってあって Filter 2 を使う音がある)
+const RANKS: usize = 3;
+/// [`axis_knobs`] の先頭のいくつまでを、その軸の本命とするか
+const MAIN_KINDS: usize = 2;
+
+/// 感覚の軸を動かす候補のつまみと、それを候補にした軸(と、その軸の本命か)。1 つのつまみは 1 回だけ。
+/// どの軸にも 1 番目を配ってから 2 番目へ進み、`limit` 個で切る。スイッチ・選択肢は入れない
+pub(crate) fn perceptual_candidates(
+    params: &[(ParamInfo, f64)],
+    axes: &[Axis],
+    limit: usize,
+) -> Vec<(Vec<(Axis, bool)>, PluginFitParam)> {
+    let entries: Vec<Entry> = params
+        .iter()
+        .filter(|(p, _)| p.max > p.min && !p.readonly && !p.hidden && p.automatable)
+        // 連続のつまみか、数を選ぶつまみ(ユニゾンの声の数など)だけ
+        .filter(|(p, _)| !p.stepped || (2..=64).contains(&p.step_count))
+        .map(|(p, v)| Entry::new(p, *v))
+        .filter(|e| !e.excluded(&[]) && !e.is_choice())
+        .collect();
+    // 軸ごとに、つまみの種類ごとの順位の表
+    let ranked: Vec<(Axis, Vec<Vec<&Entry>>)> = axes
+        .iter()
+        .map(|&axis| {
+            let lists = axis_knobs(axis)
+                .iter()
+                .map(|k| ranked(&entries, k))
+                .collect();
+            (axis, lists)
+        })
+        .collect();
+    let mut out: Vec<(Vec<(Axis, bool)>, PluginFitParam)> = Vec::new();
+    let longest = ranked.iter().map(|(_, l)| l.len()).max().unwrap_or(0);
+    // 順位 0 の全種類 → 順位 1 の全種類 …
+    for (rank, kind) in (0..RANKS).flat_map(|r| (0..longest).map(move |k| (r, k))) {
+        for (axis, lists) in &ranked {
+            let Some(e) = lists.get(kind).and_then(|l| l.get(rank)) else {
+                continue;
+            };
+            let role = (*axis, kind < MAIN_KINDS);
+            let room = out.len() < limit;
+            match out.iter_mut().find(|(_, o)| o.id == e.info.id) {
+                Some((roles, _)) if roles.iter().any(|(a, _)| a == axis) => {}
+                Some((roles, _)) => roles.push(role),
+                None if room => out.push((vec![role], e.picked())),
+                None => {}
+            }
+        }
+    }
+    out
+}
+
+/// 種類 `knob` に当たるつまみを、合う順に [`RANKS`] 個まで
+fn ranked<'e, 'a>(entries: &'e [Entry<'a>], knob: Knob) -> Vec<&'e Entry<'a>> {
+    let mut hits: Vec<(usize, usize, &Entry)> = Vec::new();
+    for (order, p) in knob.iter().enumerate() {
+        let p = split(p);
+        for e in entries {
+            if let Some(c) = e.cost(&p, false) {
+                hits.push((order, c, e));
+            }
+        }
+    }
+    hits.sort_by_key(|(order, c, _)| (*c + order * 2, *order));
+    let mut out: Vec<&Entry> = Vec::new();
+    for (_, _, e) in hits {
+        if out.len() < RANKS && !out.iter().any(|o| o.info.id == e.info.id) {
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// どのシンセにもたいていあるつまみ
 const GENERAL: [Knob; 9] = [
     CUTOFF,
@@ -524,9 +686,9 @@ impl<'a> Entry<'a> {
         if EXCLUDED.iter().any(|w| self.has(w) && !ask(w)) {
             return true;
         }
-        // 全体の音量・音程
+        // 全体の音量・音程(FM の演算子ごとの「OP2 OUTPUT LEVEL」は、音色を決めるつまみ)
         let whole = ["master", "main", "global", "output", "out"];
-        let whole = self.words.len() == 1 || whole.iter().any(|w| self.has(w));
+        let whole = self.words.len() == 1 || (!self.has("op") && whole.iter().any(|w| self.has(w)));
         let level = ["level", "gain", "tune", "transpose", "octave"];
         if whole && level.iter().any(|w| name.iter().any(|x| x == w) && !ask(w)) {
             return true;
@@ -537,6 +699,24 @@ impl<'a> Entry<'a> {
             && !name
                 .iter()
                 .any(|w| w != "macro" && w.chars().filter(|c| c.is_alphabetic()).count() > 1)
+    }
+
+    /// 名前からスイッチ・選択肢と分かるもの(連続のつまみとして公開しているプラグインがある)
+    fn is_choice(&self) -> bool {
+        const CHOICE: [&str; 9] = [
+            "on",
+            "enable",
+            "switch",
+            "type",
+            "mode",
+            "model",
+            "style",
+            "destination",
+            "sync",
+        ];
+        self.words
+            .last()
+            .is_some_and(|w| CHOICE.contains(&w.as_str()))
     }
 
     /// 候補の語 `pattern` に当たるか。当たれば、余計な語の少なさ(小さいほど良い)

@@ -69,7 +69,8 @@ pub enum ParamPath {
     Track {
         name: String,
     },
-    /// トラックのマクロ(1 始まり。`macro/1` 〜 `macro/8`)。値は 0〜1
+    /// トラックのマクロ(1 始まり。`macro/1` 〜 `macro/16`。上限は
+    /// [`MAX_MACROS`](super::MAX_MACROS))。値は 0〜1
     Macro {
         index: u8,
     },
@@ -103,14 +104,16 @@ impl ParamPath {
     pub fn parse(s: &str) -> Result<Self, IdError> {
         let err = || IdError {
             id: s.to_owned(),
-            expected: "device/<name> | fx/<fx_id>/<name> | track/<name> | macro/<1..8>",
+            expected: "device/<name> | fx/<fx_id>/<name> | track/<name> | macro/<1..16>",
         };
         let mut parts = s.splitn(3, '/');
         match (parts.next(), parts.next(), parts.next()) {
             (Some("device"), Some(name), None) if !name.is_empty() => Ok(Self::device(name)),
             (Some("track"), Some(name), None) if !name.is_empty() => Ok(Self::track(name)),
             (Some("macro"), Some(n), None) => match n.parse::<u8>() {
-                Ok(index) if (1..=8).contains(&index) => Ok(ParamPath::Macro { index }),
+                Ok(index) if (1..=super::MAX_MACROS).contains(&usize::from(index)) => {
+                    Ok(ParamPath::Macro { index })
+                }
                 _ => Err(err()),
             },
             (Some("fx"), Some(id), Some(name)) if !name.is_empty() => {

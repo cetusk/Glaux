@@ -332,6 +332,13 @@ pub fn describe(frames: &[f32], sr: f32, pitch: Option<&[PitchFrame]>) -> SoundD
     d
 }
 
+/// 音程の軌跡 `track` を、鳴っている区間でまとめる([`describe`] の音程の部分だけ)。音程が無ければ None
+pub(crate) fn pitch_summary(x: &[f32], sr: f32, track: &[PitchFrame]) -> Option<Pitch> {
+    let (from, to) = active_range(x, sr);
+    let env = envelope(x, sr);
+    describe_pitch(track, from as f32 / sr, to as f32 / sr, &env, ENV_HOP)
+}
+
 /// 鳴っている区間(-40dB を超えている最初と最後のサンプル)。
 fn active_range(x: &[f32], sr: f32) -> (usize, usize) {
     let hop = ((ENV_HOP * sr) as usize).max(1);

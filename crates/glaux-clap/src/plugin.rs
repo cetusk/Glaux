@@ -279,7 +279,14 @@ impl ClapImpl {
         let mut per_note: Vec<u32> = infos.iter().filter(|i| i.per_note).map(|i| i.id).collect();
         modulatable.sort_unstable();
         per_note.sort_unstable();
+        let mut ranges: Vec<(u32, f64, f64)> = infos
+            .iter()
+            .filter(|i| i.min <= i.max)
+            .map(|i| (i.id, i.min, i.max))
+            .collect();
+        ranges.sort_unstable_by_key(|r| r.0);
         Ok(ClapProcImpl {
+            ranges,
             latency: self.latency.clone(),
             modulatable,
             per_note,
@@ -951,6 +958,8 @@ pub struct ClapProcImpl {
     /// 非破壊の変調を受けるパラメータ / 1 音ごとの変調も受けるパラメータ(昇順)
     modulatable: Vec<u32>,
     per_note: Vec<u32>,
+    /// パラメータの範囲(ID の順)。範囲の外の値は CLAP の決まりで送れないので、端の値にする
+    ranges: Vec<(u32, f64, f64)>,
     /// 処理に失敗した(以後は無音を返す)
     failed: bool,
     /// プラグインが「眠ってよい」と返した。入力が無音でイベントも無い間は process を呼ばない(CPU の節約)
@@ -1060,6 +1069,10 @@ impl ClapProcImpl {
         // パラメータはノート入力の無いプラグイン(エフェクト)にも送る
         if let NoteMsg::Param { id, value, .. } = msg {
             if let Some(cid) = ClapId::from_raw(id) {
+                let value = match self.ranges.binary_search_by_key(&id, |r| r.0) {
+                    Ok(i) => value.max(self.ranges[i].1).min(self.ranges[i].2),
+                    Err(_) => value,
+                };
                 self.events
                     .push(&ParamValueEvent::new(t, cid, Pckn::match_all(), value));
             }

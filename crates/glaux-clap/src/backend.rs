@@ -76,10 +76,11 @@ impl ClapPlugin {
     pub fn new(path: &std::path::Path, id: &str) -> Result<Self, ClapError> {
         #[cfg(any(test, feature = "test-support"))]
         {
-            use crate::vst3host::ducker;
+            use crate::vst3host::{ducker, fake_synth};
             let fake = match id {
                 ducker::DUCKER_ID => Some(ducker::plugin()?),
                 ducker::VITAL_ID => Some(ducker::vital()?),
+                fake_synth::GENTLE_ID | fake_synth::STEEP_ID => Some(fake_synth::plugin(id)?),
                 _ => None,
             };
             if let Some(p) = fake {

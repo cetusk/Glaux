@@ -2946,6 +2946,11 @@ impl Drop for Vst3Processor {
 #[path = "vst3host_ducker.rs"]
 pub(crate) mod ducker;
 
+/// 試験用の、つまみの効き方だけが違う偽のシンセ 2 種
+#[cfg(any(test, feature = "test-support"))]
+#[path = "vst3host_synth.rs"]
+pub(crate) mod fake_synth;
+
 #[cfg(test)]
 #[path = "vst3host_tests.rs"]
 mod plugin_tests;

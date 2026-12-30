@@ -172,6 +172,12 @@ fn fixture_parses_and_roundtrips() {
         ParamPath::parse("macro/2").unwrap(),
         ParamPath::Macro { index: 2 }
     );
+    // マクロは 16 個まで(8 個だった頃の曲はそのまま読める。書き方は同じなので FORMAT_VERSION は据え置き)
+    assert_eq!(
+        ParamPath::parse("macro/16").unwrap(),
+        ParamPath::Macro { index: 16 }
+    );
+    assert!(ParamPath::parse("macro/17").is_err());
 
     let (_, vocal_clip) = p.clip(&"clp_7w6v5u".parse().unwrap()).unwrap();
     assert!(!vocal_clip.is_midi());

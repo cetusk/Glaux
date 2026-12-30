@@ -28,6 +28,8 @@ fn pin_clap_model() {
         if std::env::var_os("GLAUX_CLAP_MODEL").is_none() {
             std::env::set_var("GLAUX_CLAP_MODEL", glaux_ml::clap::model_path());
         }
+        // 感覚の実測の覚えを、利用者の設定フォルダに書かない
+        std::env::set_var("GLAUX_PERCEPTUAL_CACHE", "off");
     });
 }
 
@@ -618,7 +620,7 @@ async fn design_sound_turns_words_into_a_patch() {
     );
 }
 
-/// 共通の大きなつまみ: 7 つ作る(空間の行き先が無ければリバーブを足す)、明るさを上げると焼き込んだ cutoff が上がる
+/// 共通の大きなつまみ: 8 つ作る(空間の行き先が無ければリバーブを足す)、明るさを上げると焼き込んだ cutoff が上がる
 #[tokio::test]
 async fn set_character_makes_macros_that_move_the_sound() {
     let fx = setup().await;
@@ -632,7 +634,7 @@ async fn set_character_makes_macros_that_move_the_sound() {
     ok_json(&r);
     let r = call(&fx, "set_character", json!({ "track_id": "trk_lead01" })).await;
     let v = ok_json(&r);
-    assert_eq!(v["knobs"].as_array().unwrap().len(), 7, "{v}");
+    assert_eq!(v["knobs"].as_array().unwrap().len(), 8, "{v}");
     let track = |fx_v: &Value| -> glaux_core::Track {
         serde_json::from_value(fx_v["project"]["tracks"][0].clone()).unwrap()
     };
@@ -665,7 +667,7 @@ async fn set_character_makes_macros_that_move_the_sound() {
     let r = call(&fx, "get_project", json!({})).await;
     let t = track(&ok_json(&r));
     assert!(cutoff(&t) > 3000.0, "明るさ 80 で開く: {}", cutoff(&t));
-    assert_eq!(t.macros.len(), 7, "作り直しで増えない");
+    assert_eq!(t.macros.len(), 8, "作り直しで増えない");
     // 範囲外は弾く
     let r = call(
         &fx,
@@ -674,6 +676,190 @@ async fn set_character_makes_macros_that_move_the_sound() {
     )
     .await;
     assert_eq!(r.is_error, Some(true));
+}
+
+/// 今のプロジェクト(get_project の中身)
+async fn project_json(fx: &Fixture) -> Value {
+    ok_json(&call(fx, "get_project", json!({})).await)["project"].clone()
+}
+
+/// 偽の VST3 シンセ(カーブが緩いものと急なもの)と内蔵の音源のトラックを足す
+async fn add_shape_tracks(fx: &Fixture) -> [&'static str; 3] {
+    use glaux_clap::testing::{gentle_info, steep_info, GENTLE_ID, STEEP_ID};
+    glaux_engine::plugins::add_plugin_for_test(gentle_info());
+    glaux_engine::plugins::add_plugin_for_test(steep_info());
+    let add = |id: &str, device: Value| json!({ "op": "add_track", "track": { "id": id, "name": id, "kind": "midi", "device": device } });
+    let commands = json!([
+        add(
+            "trk_shape1",
+            json!({ "type": "builtin", "name": "subtractive", "params": { "cutoff": 2000.0 } })
+        ),
+        add(
+            "trk_shape2",
+            json!({ "type": "clap", "plugin_id": GENTLE_ID })
+        ),
+        add(
+            "trk_shape3",
+            json!({ "type": "clap", "plugin_id": STEEP_ID })
+        ),
+    ]);
+    let r = call(
+        fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": commands }),
+    )
+    .await;
+    ok_json(&r);
+    ["trk_shape1", "trk_shape2", "trk_shape3"]
+}
+
+/// 聞こえ方で指定した変化が、内蔵の音源でもカーブの違うプラグインでも同じだけ起き、1 回の undo で戻る
+#[tokio::test]
+async fn shape_sound_changes_every_track_equally() {
+    let fx = setup().await;
+    for id in add_shape_tracks(&fx).await {
+        let before = project_json(&fx).await;
+        let args = json!({ "track_id": id, "deltas": { "brightness": 0.3, "attack": -0.3 } });
+        let v = ok_json(&call(&fx, "shape_sound", args).await);
+        for (axis, goal) in [("brightness", 0.3), ("attack", -0.3)] {
+            let got = v["results"][axis]["got"].as_f64().unwrap();
+            assert!((got - goal).abs() < 0.05, "{id} {axis}: {v}");
+            let moved = v["after"][axis].as_f64().unwrap() - v["before"][axis].as_f64().unwrap();
+            assert!((moved - goal).abs() < 0.06, "{id} {axis}: {v}");
+        }
+        assert_eq!(v["after"].as_object().unwrap().len(), 16);
+        assert!(v.get("short").is_none(), "{v}");
+        let changed = v["changed"].as_array().unwrap();
+        assert!(!changed.is_empty());
+        for c in changed {
+            let name = c["name"].as_str().unwrap();
+            assert!(
+                !["Filter 2 Cutoff", "Fil B Cutoff"].contains(&name),
+                "切ってあるフィルタを動かした: {v}"
+            );
+        }
+        assert_ne!(project_json(&fx).await["tracks"], before["tracks"]);
+        ok_json(&call(&fx, "undo", json!({})).await);
+        assert_eq!(
+            project_json(&fx).await["tracks"],
+            before["tracks"],
+            "1 回の undo で戻る"
+        );
+    }
+}
+
+/// 動かせるつまみの無い軸は、そのままなら何も変えずに伝え、auto_fx ならエフェクトで補う(これも 1 回の undo で戻る)
+#[tokio::test]
+async fn shape_sound_can_add_effects() {
+    let fx = setup().await;
+    let [id, ..] = add_shape_tracks(&fx).await;
+    let before = project_json(&fx).await;
+    let args = |auto: bool| json!({ "track_id": id, "deltas": { "space": 0.4 }, "auto_fx": auto });
+    let v = ok_json(&call(&fx, "shape_sound", args(false)).await);
+    assert_eq!(v["short"], json!(["space"]), "{v}");
+    assert!(v.get("added_fx").is_none());
+    assert!(v["note"].as_str().unwrap().contains("auto_fx"));
+    assert!(project_json(&fx).await["tracks"][0]
+        .get("effects")
+        .is_none_or(|e| e == &json!([])));
+
+    let v = ok_json(&call(&fx, "shape_sound", args(true)).await);
+    assert_eq!(v["added_fx"][0]["name"], "reverb", "{v}");
+    let got = v["results"]["space"]["got"].as_f64().unwrap();
+    assert!((got - 0.4).abs() < 0.06, "{v}");
+    let after = project_json(&fx).await;
+    assert_eq!(
+        after["tracks"][0]["effects"][0]["id"],
+        v["added_fx"][0]["id"]
+    );
+    ok_json(&call(&fx, "undo", json!({})).await);
+    assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+}
+
+#[tokio::test]
+async fn shape_sound_rejects_bad_arguments() {
+    let fx = setup().await;
+    let [id, ..] = add_shape_tracks(&fx).await;
+    let bus = json!({ "commands": [{ "op": "add_track", "track": { "id": "trk_shbus1", "name": "B", "kind": "bus" } }], "label": "x" });
+    ok_json(&call(&fx, "apply_commands", bus).await);
+    for args in [
+        json!({ "track_id": id, "deltas": { "shiny": 0.3 } }),
+        json!({ "track_id": id, "deltas": { "grit": 1.5 } }),
+        json!({ "track_id": id, "deltas": {} }),
+        json!({ "track_id": id, "deltas": { "grit": 0.3 }, "pitch": 200 }),
+        json!({ "track_id": "trk_nothere", "deltas": { "grit": 0.3 } }),
+        json!({ "track_id": "trk_shbus1", "deltas": { "grit": 0.3 } }),
+    ] {
+        let r = call(&fx, "shape_sound", args.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{args}");
+    }
+}
+
+/// プラグインのトラックの共通のつまみは、実測で幅をそろえる。calibrate: false なら決まった幅で、"all" なら 16 個
+#[tokio::test]
+async fn set_character_measures_plugins() {
+    let fx = setup().await;
+    let ids = add_shape_tracks(&fx).await;
+    let mut highs = Vec::new();
+    for id in &ids[1..] {
+        let v = ok_json(&call(&fx, "set_character", json!({ "track_id": id })).await);
+        assert_eq!(v["calibrated"], true, "{v}");
+        let knobs = v["knobs"].as_array().unwrap();
+        let bright = knobs.iter().find(|k| k["key"] == "brightness").unwrap();
+        highs.push(bright["range"][1].as_f64().unwrap());
+    }
+    assert!((highs[0] - highs[1]).abs() < 0.06, "{highs:?}");
+    assert!((highs[0] - 0.6).abs() < 0.1, "{highs:?}");
+
+    let args = json!({ "track_id": ids[1], "calibrate": false, "rebuild": true });
+    let v = ok_json(&call(&fx, "set_character", args).await);
+    assert_ne!(v["calibrated"], true, "{v}");
+    // 内蔵の音源でも頼めば測る。新しい軸は more で値を渡せる
+    let args =
+        json!({ "track_id": ids[0], "keys": ["all"], "calibrate": true, "more": { "air": 70.0 } });
+    let v = ok_json(&call(&fx, "set_character", args).await);
+    let (knobs, missing) = (v["knobs"].as_array().unwrap(), v["missing"].as_array());
+    assert_eq!(knobs.len() + missing.map_or(0, Vec::len), 16, "{v}");
+    assert!(knobs.len() > 8, "{v}");
+    let bad = call(
+        &fx,
+        "set_character",
+        json!({ "track_id": ids[0], "keys": ["shiny"] }),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
+}
+
+/// 実物のプラグイン(`GLAUX_TEST_CLAP`・`GLAUX_TEST_VST3` に音源のファイル)で、音を変える・つまみを作る・戻す
+#[tokio::test]
+async fn shape_and_character_work_on_a_real_plugin() {
+    let files = ["GLAUX_TEST_CLAP", "GLAUX_TEST_VST3"].map(std::env::var_os);
+    for file in files.into_iter().flatten() {
+        let infos = glaux_clap::describe(std::path::Path::new(&file)).unwrap();
+        let info = infos.into_iter().find(|i| i.is_instrument()).unwrap();
+        let device = json!({ "type": "clap", "plugin_id": info.id });
+        glaux_engine::plugins::add_plugin_for_test(info);
+        let fx = setup().await;
+        let add = json!({ "label": "x", "commands": [{ "op": "add_track", "track":
+            { "id": "trk_real01", "name": "R", "kind": "midi", "device": device } }] });
+        ok_json(&call(&fx, "apply_commands", add).await);
+        let before = project_json(&fx).await;
+        let args = json!({ "track_id": "trk_real01", "deltas": { "brightness": 0.3, "space": 0.3 }, "auto_fx": true });
+        let v = ok_json(&call(&fx, "shape_sound", args).await);
+        println!("{} {} {}", v["results"], v["changed"], v["added_fx"]);
+        for axis in ["brightness", "space"] {
+            let got = v["results"][axis]["got"].as_f64().unwrap();
+            assert!((got - 0.3).abs() < 0.1, "{v}");
+        }
+        ok_json(&call(&fx, "undo", json!({})).await);
+        assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+        let args = json!({ "track_id": "trk_real01", "calibrate": true });
+        let v = ok_json(&call(&fx, "set_character", args).await);
+        assert_eq!(v["calibrated"], true, "{v}");
+        for k in v["knobs"].as_array().unwrap() {
+            println!("{} {} {}", k["key"], k["range"], k["targets"]);
+        }
+    }
 }
 
 /// 音の点検: キックとベースのぶつかり・低域の広がり・中央に重なったユニゾンを指摘し、レシピで直すと消える

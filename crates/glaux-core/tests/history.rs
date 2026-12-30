@@ -185,7 +185,7 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                                 .collect(),
                         ),
                         5 => TrackProp::Macros(
-                            (0..rng.gen_range(0..3))
+                            (0..rng.gen_range(0..=glaux_core::MAX_MACROS))
                                 .map(|i| glaux_core::Macro {
                                     name: format!("m{i}"),
                                     value: rng.gen_range(0.0..1.0),

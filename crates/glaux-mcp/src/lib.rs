@@ -43,6 +43,7 @@ pub mod recon_timbre;
 pub mod roles;
 pub mod server;
 pub mod sfz_packs;
+pub mod shape_sound;
 pub mod sound;
 pub mod stems;
 pub mod store;

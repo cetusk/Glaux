@@ -318,8 +318,9 @@ pub fn check_layers(layers: &[Layer]) -> Result<(), String> {
     Ok(())
 }
 
-/// 1 トラックのマクロの上限
-pub const MAX_MACROS: usize = 8;
+/// 1 トラックのマクロの上限(共通の大きなつまみ 16 軸を全部置ける数。2026-12-30 に 8 から広げた。
+/// 8 個以下の曲の書き方は変わらない)
+pub const MAX_MACROS: usize = 16;
 
 /// マクロ: 1 つの値(0〜1)で、割り当てたつまみを最小〜最大の間で動かす
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -799,8 +800,12 @@ mod layer_macro_tests {
             ParamPath::parse("macro/3").unwrap(),
             ParamPath::Macro { index: 3 }
         );
-        assert_eq!(ParamPath::Macro { index: 8 }.to_string(), "macro/8");
-        assert!(ParamPath::parse("macro/9").is_err());
+        assert_eq!(ParamPath::Macro { index: 16 }.to_string(), "macro/16");
+        assert_eq!(
+            ParamPath::parse("macro/16").unwrap(),
+            ParamPath::Macro { index: 16 }
+        );
+        assert!(ParamPath::parse("macro/17").is_err());
         assert!(ParamPath::parse("macro/0").is_err());
     }
 
@@ -875,6 +880,10 @@ mod layer_macro_tests {
         assert!(check_macros(&bad).is_ok());
         bad[0].targets[0].target = ParamPath::track("glide_ms");
         assert!(check_macros(&bad).is_err());
+        // 16 個まで
+        let many = |n: usize| vec![track.macros[0].clone(); n];
+        assert!(check_macros(&many(MAX_MACROS)).is_ok());
+        assert!(check_macros(&many(MAX_MACROS + 1)).is_err());
         let mut bad = track.macros.clone();
         bad[0].value = 1.5;
         assert!(check_macros(&bad).is_err());

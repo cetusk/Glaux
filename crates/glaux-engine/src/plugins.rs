@@ -1475,26 +1475,7 @@ impl PluginRenderer {
 
     /// つまみの情報と今の値(公開されているもの)。
     pub fn params(&mut self) -> Vec<(ParamInfo, f64)> {
-        let infos: Vec<ParamInfo> = self
-            .plugin
-            .param_infos()
-            .into_iter()
-            .filter(is_public_param)
-            .collect();
-        let ids: Vec<u32> = infos.iter().map(|p| p.id).collect();
-        let values: HashMap<u32, f64> = self
-            .plugin
-            .param_values(&ids)
-            .into_iter()
-            .map(|(id, v, _)| (id, v))
-            .collect();
-        infos
-            .into_iter()
-            .map(|p| {
-                let v = values.get(&p.id).copied().unwrap_or(p.default);
-                (p, v)
-            })
-            .collect()
+        params_with_values(&mut self.plugin, is_public_param)
     }
 
     /// つまみ `params`(プラグインの単位)を送ってから 1 音鳴らす(モノラル)。前の音の余韻は消してから鳴らす。
@@ -1579,6 +1560,27 @@ impl Drop for PluginRenderer {
     }
 }
 
+/// `keep` のつまみの情報と今の値
+fn params_with_values(
+    plugin: &mut ClapPlugin,
+    keep: impl Fn(&ParamInfo) -> bool,
+) -> Vec<(ParamInfo, f64)> {
+    let infos: Vec<ParamInfo> = plugin.param_infos().into_iter().filter(keep).collect();
+    let ids: Vec<u32> = infos.iter().map(|p| p.id).collect();
+    let values: HashMap<u32, f64> = plugin
+        .param_values(&ids)
+        .into_iter()
+        .map(|(id, v, _)| (id, v))
+        .collect();
+    infos
+        .into_iter()
+        .map(|p| {
+            let v = values.get(&p.id).copied().unwrap_or(p.default);
+            (p, v)
+        })
+        .collect()
+}
+
 /// 同じプラグイン 1 つでプリセットを順に読み込み、1 音ずつ鳴らす(モノラル)。
 /// 呼んだスレッドでプラグインを作る(再生中のプラグインには触らない。別スレッドで呼ぶこと)。
 /// `each(何番目か, 結果)` が false を返したらそこでやめる。
@@ -1646,6 +1648,15 @@ impl OfflinePlugins {
             }
         }
         (OfflinePlugins { plugins }, map)
+    }
+
+    /// 世代 `gen` のプラグインのつまみと今の値(状態を読み込んだ後の値。曲の上書き値は入っていない)
+    pub(crate) fn params_of(&mut self, gen: u64) -> Vec<(ParamInfo, f64)> {
+        self.plugins
+            .iter_mut()
+            .find(|(g, _)| *g == gen)
+            .map(|(_, p)| params_with_values(p, |_| true))
+            .unwrap_or_default()
     }
 
     /// レンダラから回収した窓口を渡して片付ける。

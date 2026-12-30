@@ -14,6 +14,8 @@
 //! - [`midi`]: MIDI キーボード入力(ライブ発音キュー・MIDI 録音)
 //! - [`separate`]: 内蔵の音源分離(HPSS。打楽器 / 音程楽器)
 //! - [`sf2`]: SoundFont の読み込みとゾーン構築
+//! - [`perceptual`]: 聞こえ方の 16 の軸(明るさ・歪み・余韻など)と、その実測
+//! - [`shaping`]: 音を 1 つずつ鳴らして測りながら、聞こえ方の目標をかなえるつまみの動かし方を決める
 //!
 //! 割り切り(将来課題):
 //! - 音声クリップのテンポ追従(Stretch::Follow)は WSOLA でオフライン伸縮(`SampleBank` にキャッシュ)。
@@ -37,10 +39,13 @@ pub mod mir_eval;
 pub mod mixcheck;
 pub mod monitor;
 mod note_key;
+pub mod note_probe;
 pub mod notefit;
 pub mod notestream;
 pub mod output;
 mod parallel;
+pub mod perceptual;
+pub mod perceptual_knobs;
 mod plugin_knobs;
 pub mod plugin_state;
 pub mod plugins;
@@ -50,6 +55,7 @@ pub mod render;
 pub mod separate;
 pub mod sf2;
 pub mod sfz;
+pub mod shaping;
 pub mod sound_match;
 pub mod structure;
 pub mod timbre;
