@@ -10517,3 +10517,120 @@ async fn recommend_sound_explains_bad_arguments() {
     }
     assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
 }
+
+// ---- 画面の「かんたん音色」(easy_sound。MCP の道具と同じ本体) ----
+
+/// 画面から呼んでも、選ぶ・組む・聞こえ方を変える・つまみを作るが、それぞれ人の 1 回の編集になり、1 回の undo で戻る
+#[tokio::test(flavor = "multi_thread")]
+async fn easy_sound_edits_are_one_human_undo_each() {
+    use glaux_core::Author;
+    use glaux_mcp::easy_sound;
+    use glaux_mcp::recommend::inventory::Inventory;
+    use glaux_mcp::server::{RecommendSoundParams, SetCharacterParams, ShapeSoundParams};
+    let fx = setup().await;
+    let id = add_shape_tracks(&fx).await[0].to_owned();
+    let inv = Some(std::sync::Arc::new(Inventory::builtin_only()));
+    let entries = |v: Value| v["total"].as_u64().unwrap();
+    let total = |fx: &Fixture| {
+        let h = fx.handle.clone();
+        async move {
+            let page = h.get_history(None, None, Some(1)).await.unwrap().unwrap();
+            serde_json::to_value(page).unwrap()
+        }
+    };
+    let ask = |apply: bool, pick: usize| RecommendSoundParams {
+        intent: "広いパッド".into(),
+        track_id: Some(id.clone()),
+        apply: Some(apply),
+        pick: Some(pick),
+        setup_character: Some(apply),
+        ..Default::default()
+    };
+    let before = project_json(&fx).await;
+    let n = entries(total(&fx).await);
+    let list = easy_sound::recommend(&fx.handle, inv.clone(), ask(false, 0), Author::Human)
+        .await
+        .unwrap();
+    assert_eq!(entries(total(&fx).await), n, "選ぶだけでは履歴に残らない");
+
+    let used = easy_sound::recommend(&fx.handle, inv, ask(true, 1), Author::Human)
+        .await
+        .unwrap();
+    assert_eq!(used["applied"]["pick"], 1, "{used}");
+    assert_eq!(used["applied"]["name"], list["candidates"][1]["name"]);
+    let page = total(&fx).await;
+    assert_eq!(page["entries"][0]["author"]["kind"], "human", "{page}");
+    assert_eq!(entries(page), n + 1);
+
+    let shaped = easy_sound::shape(
+        &fx.handle,
+        ShapeSoundParams {
+            track_id: id.clone(),
+            deltas: [("brightness".to_owned(), 0.2)].into(),
+            auto_fx: Some(true),
+            pitch: None,
+        },
+        Author::Human,
+    )
+    .await
+    .unwrap();
+    assert!(
+        shaped["results"]["brightness"]["got"].as_f64().unwrap() > 0.1,
+        "{shaped}"
+    );
+    let page = total(&fx).await;
+    assert_eq!(page["entries"][0]["author"]["kind"], "human", "{page}");
+
+    let knobs = |keys: &[&str]| SetCharacterParams {
+        track_id: id.clone(),
+        keys: Some(keys.iter().map(|k| (*k).to_owned()).collect()),
+        rebuild: Some(true),
+        calibrate: Some(true),
+        ..Default::default()
+    };
+    let made = easy_sound::set_character(&fx.handle, knobs(&["brightness"]), Author::Human)
+        .await
+        .unwrap();
+    assert_eq!(made["calibrated"], true, "{made}");
+    assert!(made.get("entry_id").is_some(), "{made}");
+    let page = total(&fx).await;
+    assert_eq!(page["entries"][0]["author"]["kind"], "human", "{page}");
+    assert_eq!(entries(page), n + 3);
+    for _ in 0..3 {
+        ok_json(&call(&fx, "undo", json!({})).await);
+    }
+    assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+}
+
+/// マクロを動かした後で作り直しても、受け持ちから外れたつまみが元の値に戻らない(音が変わらない)
+#[tokio::test]
+async fn rebuilding_knobs_keeps_the_current_sound() {
+    let fx = setup().await;
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": [
+            { "op": "add_track", "track": { "id": "trk_lead01", "name": "Lead", "kind": "midi",
+                "device": { "type": "builtin", "name": "subtractive", "params": { "cutoff": 2000.0, "osc2_level": 0.1 } } } },
+            { "op": "set_track_prop", "id": "trk_lead01", "prop": "macros", "value": [
+                { "name": "明るさ", "value": 1.0, "targets": [
+                    { "target": "device/cutoff", "min": 500.0, "max": 6000.0 },
+                    { "target": "device/osc2_level", "min": 0.0, "max": 0.8 } ] } ] } ] }),
+    )
+    .await;
+    ok_json(&r);
+    let args = json!({ "track_id": "trk_lead01", "keys": ["brightness"], "calibrate": false, "rebuild": true });
+    let v = ok_json(&call(&fx, "set_character", args).await);
+    let t = &project_json(&fx).await["tracks"][0];
+    let targets = t["macros"][0]["targets"].as_array().unwrap();
+    assert!(
+        !targets.iter().any(|x| x["target"] == "device/osc2_level"),
+        "{v}"
+    );
+    assert_eq!(t["device"]["params"]["osc2_level"], 0.8, "{t}");
+
+    // 作れるつまみが無ければ、履歴に何も積まない
+    let args = json!({ "track_id": "trk_lead01", "keys": ["brightness"] });
+    let v = ok_json(&call(&fx, "set_character", args).await);
+    assert!(v.get("entry_id").is_none(), "{v}");
+}

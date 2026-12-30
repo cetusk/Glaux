@@ -383,3 +383,45 @@ fn every_role_has_a_candidate_even_without_extras() {
         }
     }
 }
+
+/// 組み立てるときの番号は、見せた並びと同じものを指す(画面は 5 個を見せ、選ばれた番号で選び直して組み立てる)
+#[test]
+fn a_pick_means_the_candidate_that_was_shown() {
+    for inv in [Inventory::builtin_only(), with_font(), with_plugins()] {
+        for text in [
+            "太いシンセベース",
+            "広いパッド",
+            "warm piano",
+            "punchy drum bus",
+        ] {
+            let i = read_intent(text, None, genre_in(text), &[]);
+            let titles = |l: Vec<Candidate>| l.into_iter().map(|c| c.title).collect::<Vec<_>>();
+            let shown = titles(recommend(&i, &inv, 5));
+            let built = titles(recommend_with_spares(&i, &inv, 5));
+            assert_eq!(shown[..], built[..shown.len()], "{text}");
+            let mut once = built.clone();
+            once.sort_unstable();
+            once.dedup();
+            assert_eq!(once.len(), built.len(), "{text}: {built:?}");
+        }
+    }
+}
+
+/// 画面の見出しに使う名前には、どこのものかを混ぜない
+#[test]
+fn names_leave_out_the_origin() {
+    let list = recommend(&read_intent("piano", None, None, &[]), &with_font(), 10);
+    let c = list.iter().find(|c| matches!(c.source, Source::Sf2 { .. }));
+    let c = c.unwrap_or_else(|| panic!("{}", show(&list)));
+    assert_eq!(c.title, format!("{}.sf2 / {}", c.origin, c.name));
+    let list = recommend(
+        &read_intent("super saw lead", None, None, &[]),
+        &with_plugins(),
+        10,
+    );
+    let c = list
+        .iter()
+        .find(|c| matches!(c.source, Source::Plugin { .. }));
+    let c = c.unwrap_or_else(|| panic!("{}", show(&list)));
+    assert_eq!(c.title, format!("{}「{}」", c.origin, c.name));
+}

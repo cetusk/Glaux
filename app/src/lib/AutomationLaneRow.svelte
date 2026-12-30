@@ -17,6 +17,7 @@
   import { trackParamsKey } from "./paramsKey";
   import { snapToStep } from "./params";
   import { loadTrackParams } from "./trackParams";
+  import { macroLabel } from "./senseAxes";
   import type { AutomationPoint, Track } from "./types";
   import { color } from "./palette";
 
@@ -156,7 +157,21 @@
     };
   });
 
-  const allTargets = $derived([...BUILTIN, ...paramTargets, ...CC]);
+  /// マクロ(値は 0〜1 で持ち、画面には 0〜100 で出す)
+  const MACROS: Target[] = $derived(
+    (track.macros ?? []).map((m, i) => ({
+      path: `macro/${i + 1}`,
+      label: `${tr("マクロ", "Macro")}: ${macroLabel(m.name)}`,
+      min: 0,
+      max: 1,
+      unit: "",
+      current: m.value,
+      int: false,
+      log: false,
+    })),
+  );
+
+  const allTargets = $derived([...BUILTIN, ...MACROS, ...paramTargets, ...CC]);
   /// つまみが多い(CLAP プラグインは数百)ときの絞り込み
   let paramFilter = $state("");
   const shownTargets = $derived(
@@ -432,6 +447,7 @@
   }
 
   function fmt(v: number): string {
+    if (target.startsWith("macro/")) return String(Math.round(v * 100));
     if (isCc) return `${Math.round(v * 127)} (${Math.round(v * 100)}%)`;
     const digits = cur.int || Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2;
     return `${v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}${cur.unit}`;
@@ -623,7 +639,7 @@
       >
       <button class="btn sm icon ghost close" onclick={onClose} title={tr("レーンを閉じる", "Close lane")} aria-label={tr("レーンを閉じる", "Close lane")}><Icon name="x" /></button>
     </div>
-    {#if paramTargets.length > 0 || CC.length > 0}
+    {#if paramTargets.length > 0 || CC.length > 0 || MACROS.length > 0}
       <select
         class="param-pick"
         value={target.startsWith("track/") && !isCc ? "" : target}
@@ -638,6 +654,13 @@
         {#if CC.length > 0}
           <optgroup label={tr("MIDI の CC(演奏の抑揚)", "MIDI CC (playing dynamics)")}>
             {#each CC as t (t.path)}
+              <option value={t.path} disabled={openElsewhere(t.path)}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
+            {/each}
+          </optgroup>
+        {/if}
+        {#if MACROS.length > 0}
+          <optgroup label={tr("マクロ", "Macros")}>
+            {#each MACROS as t (t.path)}
               <option value={t.path} disabled={openElsewhere(t.path)}>{lanePaths.has(t.path) ? "● " : ""}{t.label}</option>
             {/each}
           </optgroup>

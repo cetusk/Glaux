@@ -470,12 +470,20 @@ pub fn plugin_preset_profile(info: &PluginInfo, p: &PresetEntry) -> Profile {
 pub struct Base {
     pub key: &'static str,
     pub title: &'static str,
+    pub title_en: &'static str,
     /// 使う内蔵音源
     pub instrument: &'static str,
     pub roles: &'static [Role],
     pub tags: &'static [Tag],
     pub nature: Nature,
     pub make: Make,
+}
+
+impl Base {
+    /// 画面に出す名前(今の表示の言語)
+    pub fn label(&self) -> &'static str {
+        glaux_core::i18n::t(self.title, self.title_en)
+    }
 }
 
 /// 土台の作り方
@@ -493,40 +501,40 @@ pub const BASES: &[Base] = &{
     use Make::{Design, Params};
     use Nature::{Electronic as E, Hybrid as H};
     use Role::*;
-    const fn b(key: &'static str, title: &'static str, instrument: &'static str, roles: &'static [Role], tags: &'static [Tag],
+    const fn b(key: &'static str, (title, title_en): (&'static str, &'static str), instrument: &'static str, roles: &'static [Role], tags: &'static [Tag],
         nature: Nature, make: Make) -> Base {
-        Base { key, title, instrument, roles, tags, nature, make }
+        Base { key, title, title_en, instrument, roles, tags, nature, make }
     }
     [
-        b("bass", "シンセベース", "subtractive", &[Bass], &[Tag::Synth, Tag::Sub, Tag::Analog], E, Design(D::Bass)),
-        b("wobble", "ワブルベース", "wavetable", &[Bass], &[Tag::Synth, Tag::Wobble], E, Design(D::Wobble)),
-        b("lead", "アナログリード", "subtractive", &[Lead], &[Tag::Synth, Tag::Analog], E, Design(D::Lead)),
-        b("supersaw", "スーパーソー", "subtractive", &[Lead, Pad], &[Tag::Synth, Tag::Supersaw, Tag::Wide, Tag::Bright], E, Design(D::Supersaw)),
-        b("pad", "アナログパッド", "subtractive", &[Pad], &[Tag::Synth, Tag::Warm, Tag::Wide, Tag::Wet], E, Design(D::Pad)),
-        b("pluck", "シンセプラック", "subtractive", &[Pluck], &[Tag::Synth, Tag::Punchy], E, Design(D::Pluck)),
-        b("epiano", "FM エレピ", "fm", &[Keys], &[Tag::EPiano, Tag::Fm, Tag::Glassy], H, Design(D::Keys)),
-        b("bell", "FM ベル", "fm", &[Keys, Pluck], &[Tag::Bell, Tag::Fm, Tag::Glassy], H, Design(D::Bell)),
-        b("organ", "オルガン", "wavetable", &[Keys], &[Tag::Organ], H, Design(D::Organ)),
-        b("strings", "シンセストリングス", "subtractive", &[Strings, Pad], &[Tag::Ensemble, Tag::Synth, Tag::Warm], E, Design(D::Strings)),
-        b("brass", "シンセブラス", "subtractive", &[Brass], &[Tag::Synth, Tag::Analog], E, Design(D::Brass)),
-        b("voice", "母音のシンセ", "wavetable", &[Choir, Pad], &[Tag::Voice, Tag::Vowel, Tag::Synth], E, Design(D::Vocal)),
+        b("bass", ("シンセベース", "Synth bass"), "subtractive", &[Bass], &[Tag::Synth, Tag::Sub, Tag::Analog], E, Design(D::Bass)),
+        b("wobble", ("ワブルベース", "Wobble bass"), "wavetable", &[Bass], &[Tag::Synth, Tag::Wobble], E, Design(D::Wobble)),
+        b("lead", ("アナログリード", "Analog lead"), "subtractive", &[Lead], &[Tag::Synth, Tag::Analog], E, Design(D::Lead)),
+        b("supersaw", ("スーパーソー", "Supersaw"), "subtractive", &[Lead, Pad], &[Tag::Synth, Tag::Supersaw, Tag::Wide, Tag::Bright], E, Design(D::Supersaw)),
+        b("pad", ("アナログパッド", "Analog pad"), "subtractive", &[Pad], &[Tag::Synth, Tag::Warm, Tag::Wide, Tag::Wet], E, Design(D::Pad)),
+        b("pluck", ("シンセプラック", "Synth pluck"), "subtractive", &[Pluck], &[Tag::Synth, Tag::Punchy], E, Design(D::Pluck)),
+        b("epiano", ("FM エレピ", "FM electric piano"), "fm", &[Keys], &[Tag::EPiano, Tag::Fm, Tag::Glassy], H, Design(D::Keys)),
+        b("bell", ("FM ベル", "FM bell"), "fm", &[Keys, Pluck], &[Tag::Bell, Tag::Fm, Tag::Glassy], H, Design(D::Bell)),
+        b("organ", ("オルガン", "Organ"), "wavetable", &[Keys], &[Tag::Organ], H, Design(D::Organ)),
+        b("strings", ("シンセストリングス", "Synth strings"), "subtractive", &[Strings, Pad], &[Tag::Ensemble, Tag::Synth, Tag::Warm], E, Design(D::Strings)),
+        b("brass", ("シンセブラス", "Synth brass"), "subtractive", &[Brass], &[Tag::Synth, Tag::Analog], E, Design(D::Brass)),
+        b("voice", ("母音のシンセ", "Vowel synth"), "wavetable", &[Choir, Pad], &[Tag::Voice, Tag::Vowel, Tag::Synth], E, Design(D::Vocal)),
         // 弦の物理モデル(生の弦に近い)
-        b("string_piano", "弦の物理モデル(ピアノの代わり)", "pluck", &[Keys], &[Tag::Piano, Tag::Soft], H,
+        b("string_piano", ("弦の物理モデル(ピアノの代わり)", "Modeled strings (piano stand-in)"), "pluck", &[Keys], &[Tag::Piano, Tag::Soft], H,
             Params(&[("decay", 5.0), ("brightness", 0.35), ("pick", 0.15), ("gain_db", -6.0)])),
-        b("string_guitar", "弦の物理モデル(ギター)", "pluck", &[Guitar, Pluck], &[Tag::AcGuitar], H,
+        b("string_guitar", ("弦の物理モデル(ギター)", "Modeled strings (guitar)"), "pluck", &[Guitar, Pluck], &[Tag::AcGuitar], H,
             Params(&[("decay", 3.0), ("brightness", 0.5), ("pick", 0.6), ("gain_db", -6.0)])),
-        b("string_bass", "弦の物理モデル(ベース)", "pluck", &[Bass], &[Tag::ElBass, Tag::Warm], H,
+        b("string_bass", ("弦の物理モデル(ベース)", "Modeled strings (bass)"), "pluck", &[Bass], &[Tag::ElBass, Tag::Warm], H,
             Params(&[("decay", 3.5), ("brightness", 0.25), ("pick", 0.3), ("gain_db", -4.0)])),
-        b("string_harp", "弦の物理モデル(ハープ)", "pluck", &[Pluck, Strings], &[Tag::Harp, Tag::Pizzicato, Tag::FolkString], H,
+        b("string_harp", ("弦の物理モデル(ハープ)", "Modeled strings (harp)"), "pluck", &[Pluck, Strings], &[Tag::Harp, Tag::Pizzicato, Tag::FolkString], H,
             Params(&[("decay", 4.0), ("brightness", 0.45), ("pick", 0.25), ("gain_db", -6.0)])),
         // 笛に近い、倍音の少ない FM
-        b("flute", "FM の笛", "fm", &[Woodwind, Lead], &[Tag::Flute, Tag::Soft, Tag::Clean], E,
+        b("flute", ("FM の笛", "FM flute"), "fm", &[Woodwind, Lead], &[Tag::Flute, Tag::Soft, Tag::Clean], E,
             Params(&[("ratio", 1.0), ("index", 0.6), ("index_decay", 0.2), ("index_sustain", 0.4), ("attack", 0.06), ("decay", 0.5),
                 ("sustain", 0.85), ("release", 0.2), ("gain_db", -10.0)])),
-        b("clank", "FM の金属打撃", "fm", &[Percussion], &[Tag::Metallic, Tag::Industrial, Tag::Sharp], E,
+        b("clank", ("FM の金属打撃", "FM metal hit"), "fm", &[Percussion], &[Tag::Metallic, Tag::Industrial, Tag::Sharp], E,
             Params(&[("ratio", 7.13), ("index", 7.0), ("index_decay", 0.12), ("index_sustain", 0.05), ("feedback", 0.35), ("attack", 0.001),
                 ("decay", 0.35), ("sustain", 0.0), ("release", 0.25), ("gain_db", -10.0)])),
-        b("drums", "ドラム", "drum", &[Drums, Percussion], &[Tag::Punchy, Tag::Synth], H, Params(&[])),
+        b("drums", ("ドラム", "Drums"), "drum", &[Drums, Percussion], &[Tag::Punchy, Tag::Synth], H, Params(&[])),
     ]
 };
 

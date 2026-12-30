@@ -10,6 +10,7 @@
   import * as api from "./api";
   import { openAutomationLane } from "./automationLanes.svelte";
   import { isDynKind } from "./dynCurve";
+  import EasySoundPanel from "./EasySoundPanel.svelte";
   import FxDynamicsGraph from "./FxDynamicsGraph.svelte";
   import FxEqGraph from "./FxEqGraph.svelte";
   import { GraphEdit } from "./graphEdit.svelte";
@@ -17,6 +18,7 @@
   import { flip } from "svelte/animate";
   import { newClipId, newFxId } from "./ids";
   import { deviceIcon, deviceKind, deviceName } from "./instruments";
+  import MacroKnobs from "./MacroKnobs.svelte";
   import { fmtValue, fromPos, sliderMax, toPos } from "./params";
   import {
     effectiveLinks,
@@ -37,6 +39,7 @@
   import { loadIrFromFile } from "./ir";
   import { keepInView } from "./menu";
   import { masterParamsKey, trackParamsKey } from "./paramsKey";
+  import { macroLabel } from "./senseAxes";
   import { followTrackParams } from "./trackParams";
   import { transportStore } from "./transport.svelte";
   import { PHRASE_LEN, PHRASE_NAME, phraseNotes } from "./phrase";
@@ -257,6 +260,9 @@
     new Set(((isMaster ? project.master.automation : track?.automation) ?? []).filter((l) => l.points.length > 0).map((l) => l.target)),
   );
 
+  // ---- マクロが受け持つつまみ(マクロの値が優先なので、ここで動かしても音は変わらない) ----
+  const macroOwned = $derived(new Map((track?.macros ?? []).flatMap((m) => m.targets.map((t): [string, string] => [t.target, m.name]))));
+
   // ---- つまみのグループ(名前で分ける。知らない名前は「その他」) ----
   const GROUPS: [string, string, string[]][] = [
     ["音の元", "Source", ["waveform", "pulse_width", "osc_level", "unison", "detune", "osc2_level", "osc2_waveform", "osc2_semi", "osc2_detune", "osc2_sync", "sub", "noise", "noise_color", "crackle", "table", "position", "ratio", "feedback", "pick", "root", "tune", "algorithm", "sample", "partials"]],
@@ -298,6 +304,25 @@
     } catch {
       // 保存できなくても動作には関係しない
     }
+  }
+
+  /// つまみのパスから表示名へ(「かんたん音色」が、動いたつまみを知らせるのに使う)
+  function knobName(path: string): string | undefined {
+    if (!info) return undefined;
+    const own = info.params.find((p) => p.path === path);
+    if (own) return pLabel(own, info.device.name);
+    for (const fx of info.effects) {
+      const p = fx.params.find((x) => x.path === path);
+      if (p) return `${fxKindName(fx.name) ?? fxLabel(fx)}: ${pLabel(p, fx.name)}`;
+    }
+    return undefined;
+  }
+
+  /// 「かんたん音色」から、下の音源・エフェクトのつまみへ
+  let details = $state<HTMLElement | undefined>(undefined);
+  function showDetails() {
+    if (closed.src) toggleSec("src");
+    details?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
   // ---- 幅の変更(左端をドラッグ) ----
@@ -728,6 +753,10 @@
   <div class="pm" title={pDesc(p, kind)}>
     <div class="pm-top">
       <span class="pm-name">{pLabel(p, kind)}</span>
+      {#if macroOwned.has(p.path)}
+        {@const by = macroLabel(macroOwned.get(p.path) ?? "")}
+        <span class="pm-macro" title={tr(`マクロ「${by}」が動かしている(このつまみより優先)`, `Controlled by the "${by}" macro (it overrides this knob)`)}>{tr("マクロ", "macro")}</span>
+      {/if}
       {#if p.range.kind === "float" || p.range.kind === "int"}
         {@const auto = automated.has(p.path)}
         <span class="pm-val">{fmtValue(p, dragValues[p.path] ?? graphEdit.live[p.path])}</span>
@@ -842,8 +871,32 @@
       {/if}
 
       {#if track && track.kind === "midi"}
-        <!-- 音源 -->
+        <!-- かんたん音色(どの音源でも同じ操作) -->
         <section class="sec">
+          {@render secHead("easy", tr("かんたん音色", "Easy sound"), tr("イメージから探す・聞こえ方で調整", "Find by description, adjust by feel"))}
+          {#if !closed.easy}
+            {#key track.id}
+              <EasySoundPanel {track} {knobName} onDetails={showDetails} />
+            {/key}
+          {/if}
+        </section>
+      {/if}
+
+      {#if track && track.macros && track.macros.length > 0}
+        <!-- マクロ(ドラッグしながら聴ける) -->
+        <section class="sec">
+          {@render secHead("macros", tr("マクロ", "Macros"), track.macros.map((m) => macroLabel(m.name)).join(tr("・", ", ")))}
+          {#if !closed.macros}
+            {#key track.id}
+              <MacroKnobs {track} />
+            {/key}
+          {/if}
+        </section>
+      {/if}
+
+      {#if track && track.kind === "midi"}
+        <!-- 音源 -->
+        <section class="sec" bind:this={details}>
           {@render secHead("src", tr("音源", "Instrument"), deviceName(track.device))}
           {#if !closed.src}
             <div class="sec-b">
@@ -1556,6 +1609,15 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pm-macro {
+    padding: 0 3px;
+    border-radius: 3px;
+    background: var(--bg-raised);
+    color: var(--accent-dim);
+    font-size: 10px;
     white-space: nowrap;
   }
 

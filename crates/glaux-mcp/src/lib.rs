@@ -18,6 +18,7 @@ pub mod clap_presets;
 pub mod clip_edit;
 pub mod compact;
 pub mod design;
+pub mod easy_sound;
 pub mod export;
 pub mod fx_presets;
 pub mod game_export;

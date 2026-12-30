@@ -185,6 +185,69 @@ export interface Track {
   fx_io_pos?: FxIoPos | null;
   clips: Clip[];
   automation: AutomationLane[];
+  /** マクロ(1 つの値で複数のつまみを動かす。`macro/1` から)。省略 = なし */
+  macros?: Macro[];
+}
+
+export interface Macro {
+  name: string;
+  /** 0〜1 */
+  value: number;
+  /** 動かすつまみ。min = 0 のとき、max = 1 のときの値 */
+  targets: { target: string; min: number; max: number; curve?: number }[];
+}
+
+// ---- かんたん音色(recommend_track_sound などの返り値) ----
+
+/** 音色の候補 1 つ */
+export interface SoundCandidate {
+  /** 組み立てるときに渡す番号 */
+  pick: number;
+  title: string;
+  /** 音色の名前だけ */
+  name: string;
+  /** どこのものか(プラグイン・SoundFont の名前、内蔵など) */
+  origin: string;
+  why: string;
+  /** 合わせて足すエフェクト。内蔵のものは name が種類の名前(reverb など) */
+  fx: { name: string; plugin_id?: string; why: string }[];
+  /** 音色がもう持っているエフェクト(内蔵の種類の名前) */
+  own_effects?: string[];
+}
+
+export interface SoundRecommendation {
+  candidates: SoundCandidate[];
+  /** 言葉を読み取れなかったとき */
+  note?: string;
+}
+
+export interface AppliedSound {
+  applied: { pick: number; name: string; track_id: string };
+  notes?: string[];
+  /** 使えずに次の候補へ回したもの */
+  skipped?: { pick: number; title: string; reason: string }[];
+}
+
+/** 聞こえ方を変えた結果。量は -1〜1(軸のキーごと) */
+export interface ShapedSound {
+  /** 動かせるものが無く、曲を変えなかったときは無い */
+  entry_id?: string;
+  results: Record<string, { goal: number; got: number }>;
+  changed: { path: string; name: string; from: unknown; to: unknown }[];
+  added_fx?: { id: string; name: string }[];
+  /** 頼んでいないのに一緒に動いた軸 */
+  side_effects?: Record<string, number>;
+  /** 目標に届かなかった軸 */
+  short?: string[];
+  level_change_db: number;
+}
+
+export interface MadeKnobs {
+  /** 今あるものと同じで、曲を変えなかったときは無い */
+  entry_id?: string;
+  made: string[];
+  missing?: string[];
+  calibrated: boolean;
 }
 
 export interface FxIoPos {

@@ -8,6 +8,8 @@ use super::chain::{external_source, Slot};
 use super::inventory::{Base, Make, BASES};
 use super::{Candidate, Intent, Role, Source};
 use crate::presets::{Preset, PresetEffect, PRESET_FORMAT, PRESET_VERSION};
+use glaux_core::i18n::t;
+use glaux_core::tr;
 use glaux_core::{
     Command, Device, Effect, EffectUi, FxId, ParamMap, ParamValue, PluginSource, Project, Track,
     TrackId, TrackKind,
@@ -127,7 +129,10 @@ pub fn build(
         let mut b = build_with(project, intent, order, c, &c.builtin_chain)?;
         b.notes.insert(
             0,
-            format!("外部のエフェクトを使えなかったので、内蔵のものに替えた({e})"),
+            tr!(
+                "外部のエフェクトを使えなかったので、内蔵のものに替えた({e})",
+                "Couldn't use the external effects, so built-in ones were used ({e})"
+            ),
         );
         Ok(b)
     })
@@ -214,10 +219,16 @@ fn build_with(
     let pitch = match (heard, before, &sound) {
         (Some((p, _)), _, _) => p,
         (None, None, None) => {
-            notes.push("このトラックは今も 1 音では鳴らないので、音は確かめていない".to_owned());
+            notes.push(
+                t(
+                    "このトラックは今も 1 音では鳴らないので、音は確かめていない",
+                    "This track makes no sound on a single note, so the result wasn't checked",
+                )
+                .to_owned(),
+            );
             default_pitch(d.track()?)
         }
-        _ => return Err("鳴らしてみたが音が出ない".to_owned()),
+        _ => return Err(t("鳴らしてみたが音が出ない", "It made no sound").to_owned()),
     };
 
     // 聞こえ方を合わせる
@@ -265,14 +276,19 @@ fn build_with(
             effect: e,
             index: None,
         })?;
-        notes.push(format!(
+        notes.push(tr!(
             "大きく鳴る音なので({:.1} dBFS)、割れ止めのリミッターを最後に置いた",
+            "It's a loud sound ({:.1} dBFS), so a limiter was added at the end",
             20.0 * peak.log10()
         ));
         peak = d.peak(pitch)?;
     }
     if peak > ceiling.max(1.0) {
-        return Err(format!("音が割れる({:.1} dBFS)", 20.0 * peak.log10()));
+        return Err(tr!(
+            "音が割れる({:.1} dBFS)",
+            "It clips ({:.1} dBFS)",
+            20.0 * peak.log10()
+        ));
     }
     let track = d.track()?.clone();
     Ok(Built {
@@ -307,14 +323,18 @@ fn check_plugins(project: &Project, track: &Track) -> Result<(), String> {
         .collect();
     for id in &ids {
         if glaux_engine::plugins::find(id).is_none() {
-            return Err(format!("プラグインが見つからない: {id}"));
+            return Err(tr!(
+                "プラグインが見つからない: {id}",
+                "Plugin not found: {id}"
+            ));
         }
     }
     let max = glaux_engine::plugins::MAX_PLUGINS;
     let used = glaux_engine::plugins::project_plugins(project).len();
     if !ids.is_empty() && used > max {
-        return Err(format!(
-            "同時に使えるプラグインは {max} 個まで(今の曲に足すと {used} 個)"
+        return Err(tr!(
+            "同時に使えるプラグインは {max} 個まで(今の曲に足すと {used} 個)",
+            "At most {max} plugins can run at once (this would make {used})"
         ));
     }
     Ok(())
@@ -342,10 +362,12 @@ fn add_knobs(d: &mut Draft, notes: &mut Vec<String>) -> Result<Vec<AxisMacro>, S
                 work = d.track()?.clone();
             }
             if !missing.is_empty() {
-                let names: Vec<&str> = missing.iter().map(|a: &Axis| a.info().name).collect();
-                notes.push(format!(
+                let name = |a: &Axis| t(a.info().name, a.info().en);
+                let names: Vec<&str> = missing.iter().map(name).collect();
+                notes.push(tr!(
                     "この音で動かせない「{}」のつまみは作っていない",
-                    names.join("・")
+                    "No knob was made for {}: nothing in this sound can change it",
+                    names.join(t("・", ", "))
                 ));
             }
             let knobs = macros
@@ -356,7 +378,10 @@ fn add_knobs(d: &mut Draft, notes: &mut Vec<String>) -> Result<Vec<AxisMacro>, S
             knobs
         }
         Err(e) => {
-            notes.push(format!("測れなかったので、つまみは決まった幅で作った({e})"));
+            notes.push(tr!(
+                "測れなかったので、つまみは決まった幅で作った({e})",
+                "Couldn't measure the sound, so the knobs use preset ranges ({e})"
+            ));
             let params = crate::server::clap_params_of(&work);
             character::table_knobs(&work, &params, &keys).0
         }
@@ -419,8 +444,11 @@ fn sound_patch(
                 if gone {
                     e.params.remove("source");
                     notes.push(
-                        "サイドチェインの元のトラックがこの曲に無いので外した。使うなら source を選び直す"
-                            .to_owned(),
+                        t(
+                            "サイドチェインの元のトラックがこの曲に無いので外した。使うなら source を選び直す",
+                            "The sidechain source track isn't in this song, so it was cleared. Pick a source to use it",
+                        )
+                        .to_owned(),
                     );
                 }
             }

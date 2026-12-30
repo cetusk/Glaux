@@ -2790,6 +2790,106 @@ async fn load_preset(
     .await
 }
 
+// ---- かんたん音色(MCP の recommend_sound・shape_sound・set_character と同じ本体 = glaux_mcp::easy_sound) -------
+// 鳴らして測る・素材を集める重い所は easy_sound の中で spawn_blocking に回るので、画面は止まらない。
+// 履歴の作者は人(どれも 1 つの Batch = 1 回の undo)
+
+/// 聞こえ方の変化(軸 → -1〜1)で音を変える。`auto_fx` なら、動かせるつまみの無い軸をエフェクトで補う
+#[tauri::command]
+async fn shape_track_sound(
+    state: State<'_, AppState>,
+    track_id: String,
+    deltas: std::collections::BTreeMap<String, f64>,
+    auto_fx: Option<bool>,
+) -> Result<Value, String> {
+    guard::catching("shape_track_sound", async move {
+        let p = glaux_mcp::server::ShapeSoundParams {
+            track_id,
+            deltas,
+            auto_fx,
+            pitch: None,
+        };
+        glaux_mcp::easy_sound::shape(&state.handle, p, Author::Human).await
+    })
+    .await
+}
+
+/// 感覚のつまみ(マクロ)を作る。`keys` は軸のキー(省略で基本の 8 つ、["all"] で 16)。
+/// もうあるつまみも、今の音を 50 にして作り直す(押すたびに、今の音に合ったものになる)
+#[tauri::command]
+async fn setup_track_character(
+    state: State<'_, AppState>,
+    track_id: String,
+    keys: Option<Vec<String>>,
+    calibrate: Option<bool>,
+) -> Result<Value, String> {
+    guard::catching("setup_track_character", async move {
+        let p = glaux_mcp::server::SetCharacterParams {
+            track_id,
+            keys,
+            rebuild: Some(true),
+            calibrate: Some(calibrate.unwrap_or(true)),
+            ..Default::default()
+        };
+        glaux_mcp::easy_sound::set_character(&state.handle, p, Author::Human).await
+    })
+    .await
+}
+
+/// 欲しい音の言葉から、入っている素材の全部を比べて合う順に返す(曲は変えない)。
+/// `track_id` は、エフェクトだけの頼み(「ドラムバスを太く」)で何の音かを読むのに使う
+#[tauri::command]
+async fn recommend_track_sound(
+    state: State<'_, AppState>,
+    intent: String,
+    role: Option<String>,
+    genre: Option<String>,
+    limit: Option<usize>,
+    track_id: Option<String>,
+) -> Result<Value, String> {
+    guard::catching("recommend_track_sound", async move {
+        let p = glaux_mcp::server::RecommendSoundParams {
+            intent,
+            role,
+            genre,
+            limit,
+            track_id,
+            apply: Some(false),
+            ..Default::default()
+        };
+        glaux_mcp::easy_sound::recommend(&state.handle, None, p, Author::Human).await
+    })
+    .await
+}
+
+/// 候補の `pick` 番目(0 始まり。[`recommend_track_sound`] を同じ言葉・`limit` 省略で呼んだときの並び)を組み立てる。
+/// 1 音鳴らして確かめ、だめなら次の候補に回す(返り値の skipped)
+#[tauri::command]
+async fn apply_recommended_sound(
+    state: State<'_, AppState>,
+    track_id: String,
+    intent: String,
+    role: Option<String>,
+    genre: Option<String>,
+    pick: usize,
+    setup_character: bool,
+) -> Result<Value, String> {
+    guard::catching("apply_recommended_sound", async move {
+        let p = glaux_mcp::server::RecommendSoundParams {
+            intent,
+            role,
+            genre,
+            track_id: Some(track_id),
+            apply: Some(true),
+            pick: Some(pick),
+            setup_character: Some(setup_character),
+            ..Default::default()
+        };
+        glaux_mcp::easy_sound::recommend(&state.handle, None, p, Author::Human).await
+    })
+    .await
+}
+
 // ---- エフェクトのプリセット(glaux-mcp の fx_presets モジュールを共用) -------
 
 #[tauri::command]
@@ -5202,6 +5302,10 @@ fn main() -> Result<()> {
             delete_fx_preset,
             save_preset,
             load_preset,
+            shape_track_sound,
+            setup_track_character,
+            recommend_track_sound,
+            apply_recommended_sound,
             get_track_params,
             import_sample,
             import_ir,
@@ -5410,6 +5514,36 @@ mod plugin_state_tests {
         strip_plugin_state_typed(None, &mut c.master.effects);
         assert_eq!(serde_json::to_value(&c).unwrap(), want);
         assert!(!serde_json::to_string(&c).unwrap().contains("AAAA"));
+    }
+}
+
+#[cfg(test)]
+mod sense_axes_tests {
+    use glaux_engine::perceptual::{AxisGroup, AXES};
+
+    /// 画面の軸の表(senseAxes.ts)が、エンジンの定義と同じキー・名前・説明・まとまり・並びか
+    #[test]
+    fn the_screen_table_matches_the_engine() {
+        let src = include_str!("../../src/lib/senseAxes.ts");
+        let rows: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("axis(\""))
+            .collect();
+        assert_eq!(rows.len(), AXES.len());
+        for (row, a) in rows.iter().zip(&AXES) {
+            let group = match a.group {
+                AxisGroup::Tone => "tone",
+                AxisGroup::Texture => "texture",
+                AxisGroup::Envelope => "envelope",
+                AxisGroup::SpaceMotion => "space_motion",
+            };
+            let want = format!(
+                "axis(\"{group}\", \"{}\", \"{}\", \"{}\", \"{}\",",
+                a.key, a.name, a.en, a.description
+            );
+            assert!(row.starts_with(&want), "{row}\n{want}");
+        }
     }
 }
 

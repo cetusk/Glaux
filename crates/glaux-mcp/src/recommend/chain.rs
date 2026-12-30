@@ -89,32 +89,87 @@ impl Purpose {
     }
 
     fn why(self) -> &'static str {
+        use glaux_core::i18n::t;
         use Purpose::*;
         match self {
-            Transient => "打点を立ててパンチを出す",
-            LowSafeDrive => "120Hz から下を割らずに、中高域だけ歪ませる",
-            Drive => "歪みで荒さと押し出しを足す",
-            Saturate => "倍音を足して密度を上げる",
-            Amp => "アンプとキャビネットでギターの音にする",
-            Resonate => "鉄板や配管のような金属の響きを足す",
-            RingMod => "割り切れない倍音で金属・機械の質感を足す",
-            Filter => "フィルタをテンポに合わせて開け閉めしてうねらせる",
-            Ott => "小さい音を持ち上げて、密度と前に出る感じを作る(OTT)",
-            BusComp => "まとまりを出す(のりのように貼り付ける)バスコンプ",
-            Eq => "要らない低域を切り、抜けを整える",
-            Tape => "テープの揺れと丸さでローファイにする",
-            Crush => "ビットを落として荒いデジタルの質感にする",
-            Chorus => "ゆっくり揺らして厚みと広がりを出す",
-            Widen => "低域は真ん中に残したまま左右に広げる",
-            Grain => "音の粒を散らして、にじむような残像を作る",
-            Gate => "16 分の型で刻む",
-            Pump => "4 分ごとに沈めて呼吸させる",
-            Clip => "はみ出す山だけを切って音圧を稼ぐ",
-            Limit => "頭打ちを作って割れを防ぐ",
-            Delay => "こだまで奥行きを出す",
-            Hall => "大きな空間の長い残響",
-            Plate => "明るくなめらかな板の残響",
-            Room => "近い部屋の響きを薄く",
+            Transient => t(
+                "打点を立ててパンチを出す",
+                "Sharpens the hit for more punch",
+            ),
+            LowSafeDrive => t(
+                "120Hz から下を割らずに、中高域だけ歪ませる",
+                "Distorts only the mids and highs, keeping everything below 120 Hz clean",
+            ),
+            Drive => t(
+                "歪みで荒さと押し出しを足す",
+                "Adds grit and push with distortion",
+            ),
+            Saturate => t("倍音を足して密度を上げる", "Adds harmonics for density"),
+            Amp => t(
+                "アンプとキャビネットでギターの音にする",
+                "Guitar amp and cabinet",
+            ),
+            Resonate => t(
+                "鉄板や配管のような金属の響きを足す",
+                "Adds a metallic ring like sheet metal or pipes",
+            ),
+            RingMod => t(
+                "割り切れない倍音で金属・機械の質感を足す",
+                "Adds metallic, mechanical inharmonic tones",
+            ),
+            Filter => t(
+                "フィルタをテンポに合わせて開け閉めしてうねらせる",
+                "Opens and closes a filter in time with the tempo",
+            ),
+            Ott => t(
+                "小さい音を持ち上げて、密度と前に出る感じを作る(OTT)",
+                "Lifts quiet detail for density and presence (OTT)",
+            ),
+            BusComp => t(
+                "まとまりを出す(のりのように貼り付ける)バスコンプ",
+                "Glues the sound together (bus compression)",
+            ),
+            Eq => t(
+                "要らない低域を切り、抜けを整える",
+                "Cuts unneeded lows and clears the tone",
+            ),
+            Tape => t(
+                "テープの揺れと丸さでローファイにする",
+                "Lo-fi tape wobble and warmth",
+            ),
+            Crush => t(
+                "ビットを落として荒いデジタルの質感にする",
+                "Rough digital texture from reduced bits",
+            ),
+            Chorus => t(
+                "ゆっくり揺らして厚みと広がりを出す",
+                "Slow movement for thickness and width",
+            ),
+            Widen => t(
+                "低域は真ん中に残したまま左右に広げる",
+                "Widens the stereo image while keeping the lows centered",
+            ),
+            Grain => t(
+                "音の粒を散らして、にじむような残像を作る",
+                "Scatters grains for a blurred afterimage",
+            ),
+            Gate => t("16 分の型で刻む", "Chops the sound in a 16th-note pattern"),
+            Pump => t(
+                "4 分ごとに沈めて呼吸させる",
+                "Ducks every quarter note so it breathes",
+            ),
+            Clip => t(
+                "はみ出す山だけを切って音圧を稼ぐ",
+                "Trims stray peaks for loudness",
+            ),
+            Limit => t(
+                "頭打ちを作って割れを防ぐ",
+                "Caps the peaks to prevent clipping",
+            ),
+            Delay => t("こだまで奥行きを出す", "Adds depth with echoes"),
+            Hall => t("大きな空間の長い残響", "Long reverb of a large space"),
+            Plate => t("明るくなめらかな板の残響", "Bright, smooth plate reverb"),
+            Room => t("近い部屋の響きを薄く", "A touch of close room reverb"),
         }
     }
 

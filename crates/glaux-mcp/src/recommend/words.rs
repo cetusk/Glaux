@@ -14,6 +14,10 @@ macro_rules! roles {
             pub const ALL: &'static [Role] = &[$(Role::$id,)*];
             pub fn key(self) -> &'static str { match self { $(Role::$id => $key,)* } }
             pub fn name(self) -> &'static str { match self { $(Role::$id => $name,)* } }
+            /// 画面に出す名前(今の表示の言語)
+            pub fn label(self) -> &'static str {
+                if glaux_core::i18n::is_en() { self.key() } else { self.name() }
+            }
         }
     };
 }
@@ -33,6 +37,18 @@ roles! {
     Percussion = "percussion" "打楽器",
     Fx = "fx" "エフェクト",
     Sfx = "sfx" "効果音",
+}
+
+/// 「PalmMute」→「palm mute」
+fn split_words(id: &str) -> String {
+    let mut out = String::new();
+    for c in id.chars() {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
 }
 
 impl Role {
@@ -79,6 +95,15 @@ impl Nature {
             Nature::Electronic => "電子音",
         }
     }
+
+    /// 画面に出す名前(今の表示の言語)
+    pub fn label(self) -> &'static str {
+        if glaux_core::i18n::is_en() {
+            self.key()
+        } else {
+            self.name()
+        }
+    }
 }
 
 macro_rules! tags {
@@ -89,6 +114,14 @@ macro_rules! tags {
         impl Tag {
             pub fn weight(self) -> u8 { match self { $(Tag::$id => $weight,)* } }
             pub fn name(self) -> &'static str { match self { $(Tag::$id => $name,)* } }
+            /// 画面に出す名前(今の表示の言語。英語は識別子を語に分けたもの)
+            pub fn label(self) -> String {
+                if glaux_core::i18n::is_en() {
+                    split_words(match self { $(Tag::$id => stringify!($id),)* })
+                } else {
+                    self.name().to_owned()
+                }
+            }
         }
     };
 }
@@ -611,6 +644,12 @@ pub fn read(text: &str) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifiers_become_english_words() {
+        assert_eq!(split_words("PalmMute"), "palm mute");
+        assert_eq!(split_words("Wobble"), "wobble");
+    }
 
     #[test]
     fn names_are_split_into_words() {

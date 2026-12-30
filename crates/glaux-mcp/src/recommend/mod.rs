@@ -15,6 +15,8 @@ pub mod words;
 
 use crate::presets::Preset;
 use chain::Slot;
+use glaux_core::i18n::t;
+use glaux_core::tr;
 use glaux_engine::genre::GenreProfile;
 use glaux_engine::perceptual::Axis;
 use inventory::{plain, Inventory, Profile, BASES};
@@ -228,6 +230,9 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub title: String,
+    /// 音色の名前だけ(画面の見出し)と、どこのものか(プラグイン・SoundFont の名前など)
+    pub name: String,
+    pub origin: String,
     pub source: Source,
     /// 0〜100
     pub score: f64,
@@ -664,6 +669,67 @@ pub fn recommend(intent: &Intent, inv: &Inventory, limit: usize) -> Vec<Candidat
         .collect()
 }
 
+/// 候補の題・音色の名前・どこのものか(今の表示の言語)。`title` は [`all_sounds`] が付けた題
+fn titles(source: &Source, title: String) -> (String, String, String) {
+    let builtin = || t("内蔵", "Built-in").to_owned();
+    match source {
+        Source::Base(i) => {
+            let name = BASES[*i].label();
+            (format!("{} {name}", builtin()), name.to_owned(), builtin())
+        }
+        Source::Preset(p) => (
+            tr!("Glaux プリセット「{}」", "Glaux preset \"{}\"", p.name),
+            p.name.clone(),
+            t("Glaux のプリセット", "Glaux preset").to_owned(),
+        ),
+        Source::Sf2 { soundfont, .. } => {
+            let name = title.split_once(" / ").map_or("", |x| x.1).to_owned();
+            let file = soundfont.strip_suffix(".sf2").unwrap_or(soundfont);
+            (title, name, file.to_owned())
+        }
+        Source::Sfz(s) => {
+            let file = s.trim_end_matches(".sfz");
+            let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            (title, name.to_owned(), "SFZ".to_owned())
+        }
+        Source::Plugin { name, preset, .. } => match preset {
+            Some((_, p)) => (
+                tr!("{}「{}」", "{} \"{}\"", name, p),
+                p.clone(),
+                name.clone(),
+            ),
+            None => (
+                tr!("{}(初期の音)", "{} (initial sound)", name),
+                t("初期の音", "Initial sound").to_owned(),
+                name.clone(),
+            ),
+        },
+        Source::Effects => {
+            let name = title.clone();
+            (title, name, t("エフェクト", "Effects").to_owned())
+        }
+        Source::FxPreset(p) => (
+            tr!("保存したエフェクト「{}」", "Saved effect \"{}\"", p.name),
+            p.name.clone(),
+            t("保存したエフェクト", "Saved effect").to_owned(),
+        ),
+    }
+}
+
+/// 候補の数の上限
+pub const MAX: usize = 10;
+
+/// 組み立てるときの候補。はじめの `shown` 個は [`recommend`] が見せたものと同じ並びで、その後ろに、
+/// 組めなかったときの替えを足す(選ぶ数を変えて選び直すと、同じ番号が別の候補を指すことがある)
+pub fn recommend_with_spares(intent: &Intent, inv: &Inventory, shown: usize) -> Vec<Candidate> {
+    let mut list = recommend(intent, inv, shown);
+    let mut more = recommend(intent, inv, MAX);
+    more.retain(|c| !list.iter().any(|x| x.title == c.title));
+    list.extend(more);
+    list.truncate(MAX);
+    list
+}
+
 /// 音源の候補に、つながりと理由を付ける
 fn finish(intent: &Intent, inv: &Inventory, f: Found, shortage: &Option<String>) -> Candidate {
     let own: Vec<String> = match &f.source {
@@ -691,28 +757,54 @@ fn finish(intent: &Intent, inv: &Inventory, f: Found, shortage: &Option<String>)
     let mut why = Vec::new();
     if let Some(r) = intent.role {
         if f.profile.roles.first() == Some(&r) {
-            why.push(format!("{}の音", r.name()));
+            why.push(tr!("{}の音", "A {} sound", r.label()));
         } else {
-            why.push(format!("{}としても使える音", r.name()));
+            why.push(tr!("{}としても使える音", "Also works as {}", r.label()));
         }
     }
     if !f.score.hit.is_empty() {
-        let names: Vec<&str> = f.score.hit.iter().map(|t| t.name()).collect();
-        why.push(format!("頼みの「{}」に合う", names.join("・")));
+        let names: Vec<String> = f.score.hit.iter().map(|t| t.label()).collect();
+        why.push(tr!(
+            "頼みの「{}」に合う",
+            "Matches \"{}\"",
+            names.join(t("・", ", "))
+        ));
     }
     if f.profile.nature == intent.nature {
-        why.push(format!("{}の頼みに合う素材", intent.nature.name()));
+        why.push(tr!(
+            "{}の頼みに合う素材",
+            "Fits the {} character you asked for",
+            intent.nature.label()
+        ));
     }
     why.push(
         match &f.source {
-            Source::Base(_) => "内蔵の音源なので、全部のつまみを細かく直せる",
-            Source::Preset(_) => "作り込んだ音を、そのまま内蔵のつまみで直せる",
-            Source::Sf2 { .. } => "録音した楽器の音(細かい音作りはエフェクトで)",
-            Source::Sfz(_) => "弾き分けまで録音した楽器の音",
+            Source::Base(_) => t(
+                "内蔵の音源なので、全部のつまみを細かく直せる",
+                "Built-in, so every knob can be fine-tuned",
+            ),
+            Source::Preset(_) => t(
+                "作り込んだ音を、そのまま内蔵のつまみで直せる",
+                "A finished sound you can still tweak with the built-in knobs",
+            ),
+            Source::Sf2 { .. } => t(
+                "録音した楽器の音(細かい音作りはエフェクトで)",
+                "A recorded instrument (shape it with effects)",
+            ),
+            Source::Sfz(_) => t(
+                "弾き分けまで録音した楽器の音",
+                "A recorded instrument with multiple playing dynamics",
+            ),
             Source::Plugin {
                 preset: Some(_), ..
-            } => "入っている専用の音源の、作り込まれた音色",
-            _ => "入っている専用の音源(音色はプラグインの画面か list_presets で選ぶ)",
+            } => t(
+                "入っている専用の音源の、作り込まれた音色",
+                "A finished sound from an installed instrument",
+            ),
+            _ => t(
+                "入っている専用の音源(音色はプラグインの画面か list_presets で選ぶ)",
+                "An installed instrument (choose its sound in the plugin window)",
+            ),
         }
         .to_owned(),
     );
@@ -722,8 +814,11 @@ fn finish(intent: &Intent, inv: &Inventory, f: Found, shortage: &Option<String>)
         missing.extend(shortage.clone());
     }
     missing.extend(replaced(&chain));
+    let (title, name, origin) = titles(&f.source, f.title);
     Candidate {
-        title: f.title,
+        title,
+        name,
+        origin,
         source: f.source,
         score: f.score.total,
         why,
@@ -782,8 +877,11 @@ fn effect_candidates(intent: &Intent, inv: &Inventory, limit: usize) -> Vec<Cand
         if chain.is_empty() || out.iter().any(|c| c.title == title) {
             return;
         }
+        let (title, name, origin) = titles(&Source::Effects, title);
         out.push(Candidate {
             title,
+            name,
+            origin,
             source: Source::Effects,
             score,
             why: vec![why.to_owned()],
@@ -798,34 +896,52 @@ fn effect_candidates(intent: &Intent, inv: &Inventory, limit: usize) -> Vec<Cand
             full,
             builtin.clone(),
             90.0,
-            "入っている専用のエフェクトを使い、足りない所を内蔵で補う",
+            t(
+                "入っている専用のエフェクトを使い、足りない所を内蔵で補う",
+                "Uses your installed effects and fills the gaps with built-in ones",
+            ),
         );
     }
     add(
         builtin.clone(),
         builtin.clone(),
         if externals > 0 { 80.0 } else { 88.0 },
-        "内蔵だけで組む。どの環境でも同じ音になり、全部のつまみを直せる",
+        t(
+            "内蔵だけで組む。どの環境でも同じ音になり、全部のつまみを直せる",
+            "Built-in effects only: sounds the same everywhere and every knob is editable",
+        ),
     );
     let short: Vec<Slot> = builtin.into_iter().take(minimal.len()).collect();
-    add(minimal, short, 60.0, "要の処理だけにした、控えめな組み方");
+    let gentle = t(
+        "要の処理だけにした、控えめな組み方",
+        "A lighter chain with only the essentials",
+    );
+    add(minimal, short, 60.0, gentle);
     // 保存してあるエフェクトのうち、言葉の合うもの
     for p in &inv.fx_presets {
         let r = read(&format!("{} {}", p.name, p.note.as_deref().unwrap_or("")));
-        let hit: Vec<&str> = r
+        let hit: Vec<String> = r
             .tags
             .iter()
             .filter(|t| intent.tags.contains(t))
-            .map(|t| t.name())
+            .map(|t| t.label())
             .collect();
         if hit.is_empty() {
             continue;
         }
+        let source = Source::FxPreset(p.clone());
+        let (title, name, origin) = titles(&source, String::new());
         out.push(Candidate {
-            title: format!("保存したエフェクト「{}」", p.name),
-            source: Source::FxPreset(p.clone()),
+            title,
+            name,
+            origin,
+            source,
             score: (65.0 + 8.0 * hit.len() as f64).min(92.0),
-            why: vec![format!("前に保存した設定で「{}」に合う", hit.join("・"))],
+            why: vec![tr!(
+                "前に保存した設定で「{}」に合う",
+                "Your saved settings, matching \"{}\"",
+                hit.join(t("・", ", "))
+            )],
             chain: vec![],
             builtin_chain: vec![],
             missing: vec![],
@@ -882,9 +998,11 @@ pub fn candidate_json(index: usize, c: &Candidate) -> Value {
     let mut v = json!({
         "pick": index,
         "title": c.title,
+        "name": c.name,
+        "origin": c.origin,
         "kind": c.source.kind(),
         "score": c.score,
-        "why": c.why.join("。"),
+        "why": c.why.join(t("。", ". ")),
         "fx": c.chain.iter().map(slot_json).collect::<Vec<_>>(),
     });
     if !source.is_null() {

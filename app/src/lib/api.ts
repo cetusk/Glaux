@@ -6,10 +6,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AiActivity,
   AppInfo,
+  AppliedSound,
   ChatEvent,
   HistorySnapshot,
+  MadeKnobs,
   MonitorMode,
   PresetInfo,
+  ShapedSound,
+  SoundRecommendation,
   SpeakerSim,
   ProjectSnapshot,
   RecentProject,
@@ -132,6 +136,40 @@ export async function setListen(commands: unknown[]): Promise<{ project_version:
     showError(tr("ミュート・ソロを変えられませんでした", "Couldn't change mute / solo"), e);
     throw e;
   }
+}
+
+// ---- かんたん音色(どれも 1 回の編集。鳴らして測るので数秒かかることがある) ----
+
+/** 聞こえ方の変化(軸のキー → -1〜1)で音を変える */
+export async function shapeTrackSound(trackId: string, deltas: Record<string, number>, autoFx: boolean): Promise<ShapedSound> {
+  await settlePreview();
+  return invoke("shape_track_sound", { trackId, deltas, autoFx });
+}
+
+/** 感覚のマクロを、今の音を 50 にして作る(もうあるものは作り直す) */
+export async function setupTrackCharacter(trackId: string, keys: string[], calibrate: boolean): Promise<MadeKnobs> {
+  await settlePreview();
+  return invoke("setup_track_character", { trackId, keys, calibrate });
+}
+
+/** 欲しい音の言葉から、入っている素材の全部を比べた候補(曲は変えない) */
+export function recommendTrackSound(
+  intent: string,
+  opts: { role?: string; genre?: string; limit?: number; trackId?: string } = {},
+): Promise<SoundRecommendation> {
+  return invoke("recommend_track_sound", { intent, ...opts });
+}
+
+/** 候補の pick 番目を組み立てる。pick は、同じ言葉で recommendTrackSound を呼んだときの番号 */
+export async function applyRecommendedSound(
+  trackId: string,
+  intent: string,
+  pick: number,
+  setupCharacter: boolean,
+  opts: { role?: string; genre?: string } = {},
+): Promise<AppliedSound> {
+  await settlePreview();
+  return invoke("apply_recommended_sound", { trackId, intent, pick, setupCharacter, ...opts });
 }
 
 // ---- プロジェクト管理 ----
