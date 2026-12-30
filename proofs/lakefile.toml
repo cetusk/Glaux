@@ -1,0 +1,7 @@
+# 譜起こしの理論(拍と小節で折り畳むテンソル)の形式検証。外部の依存は無い(Lean 4 の標準だけ)
+name = "GlauxTheory"
+version = "0.1.0"
+defaultTargets = ["GlauxTheory"]
+
+[[lean_lib]]
+name = "GlauxTheory"

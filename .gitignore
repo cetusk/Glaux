@@ -8,6 +8,8 @@ node_modules/
 /release/
 # Godot 拡張の配布物(godot/build_windows.bat が作る)。デモ側の .godot/ と bin/ は godot/demo/.gitignore
 /godot/dist/
+# 形式検証(Lean 4)のビルド成果物
+/proofs/.lake/
 
 # ---- 手元にだけ置くデータ(公開しない) ----
 # テスト用プロジェクト・デバッグ用スクショ(チャットのセッション ID 等を含む)

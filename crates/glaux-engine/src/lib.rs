@@ -15,6 +15,7 @@
 //! - [`separate`]: 内蔵の音源分離(HPSS。打楽器 / 音程楽器)
 //! - [`sf2`]: SoundFont の読み込みとゾーン構築
 //! - [`perceptual`]: 聞こえ方の 16 の軸(明るさ・歪み・余韻など)と、その実測
+//! - [`tensor_fold`]: 曲全体の音を小節の格子に折り畳み、 起こした音符を決め直して、トラックへ振り分ける(試作。調査文書 13.26 節)
 //! - [`shaping`]: 音を 1 つずつ鳴らして測りながら、聞こえ方の目標をかなえるつまみの動かし方を決める
 //!
 //! 割り切り(将来課題):
@@ -58,6 +59,7 @@ pub mod sfz;
 pub mod shaping;
 pub mod sound_match;
 pub mod structure;
+pub mod tensor_fold;
 pub mod timbre;
 pub mod timeline;
 pub mod tonal;
