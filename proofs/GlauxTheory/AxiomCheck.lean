@@ -1,7 +1,8 @@
 import GlauxTheory.TensorFold
+import GlauxTheory.PhaseCarrier
 
 /-!
-5 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+10 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -24,3 +25,23 @@ import GlauxTheory.TensorFold
 /-- info: 'GlauxTheory.theorem_1_5_median_majority' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_1_5_median_majority
+
+/-- info: 'GlauxTheory.theorem_2_1_phase_continuity_vs_reset' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_2_1_phase_continuity_vs_reset
+
+/-- info: 'GlauxTheory.theorem_2_2_harmonic_phase_lock' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_2_2_harmonic_phase_lock
+
+/-- info: 'GlauxTheory.theorem_2_3_harmonic_ghost_necessary' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_2_3_harmonic_ghost_necessary
+
+/-- info: 'GlauxTheory.theorem_2_4_carrier_modulation_lossless' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_2_4_carrier_modulation_lossless
+
+/-- info: 'GlauxTheory.theorem_2_5_harmonicity_separation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_2_5_harmonicity_separation

@@ -207,7 +207,7 @@ pub fn transcribe_poly(
 }
 
 /// フレーム番号 → 秒(窓ごとの端数補正込み。公式 `model_frames_to_time`)。
-fn frame_to_secs(frame: usize) -> f64 {
+pub fn frame_to_secs(frame: usize) -> f64 {
     let hop_secs = FFT_HOP as f64 / MODEL_SAMPLE_RATE as f64;
     let window_offset =
         hop_secs * (ANNOT_N_FRAMES as f64 - AUDIO_N_SAMPLES as f64 / FFT_HOP as f64) + 0.0018;

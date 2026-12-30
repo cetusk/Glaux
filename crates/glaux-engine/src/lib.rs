@@ -16,6 +16,7 @@
 //! - [`sf2`]: SoundFont の読み込みとゾーン構築
 //! - [`perceptual`]: 聞こえ方の 16 の軸(明るさ・歪み・余韻など)と、その実測
 //! - [`tensor_fold`]: 曲全体の音を小節の格子に折り畳み、 起こした音符を決め直して、トラックへ振り分ける(試作。調査文書 13.26 節)
+//! - [`phase_carrier`]: 位相・倍音・低い音の経路を証拠として足し合わせ、起こした音符を選び直す(試作。調査文書 13.27 節)
 //! - [`shaping`]: 音を 1 つずつ鳴らして測りながら、聞こえ方の目標をかなえるつまみの動かし方を決める
 //!
 //! 割り切り(将来課題):
@@ -47,6 +48,7 @@ pub mod output;
 mod parallel;
 pub mod perceptual;
 pub mod perceptual_knobs;
+pub mod phase_carrier;
 mod plugin_knobs;
 pub mod plugin_state;
 pub mod plugins;

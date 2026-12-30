@@ -445,6 +445,12 @@ pub fn transcribe_candidates(
     sr: f32,
     kind: PartKind,
 ) -> Result<Vec<glaux_engine::notefit::Note>, String> {
+    let audio = glaux_ml::resample(frames, sr, glaux_ml::MODEL_SAMPLE_RATE);
+    let act = glaux_ml::infer(&audio).map_err(|e| e.to_string())?;
+    Ok(loose_notes(&act, kind))
+}
+
+fn loose_notes(act: &glaux_ml::Activations, kind: PartKind) -> Vec<glaux_engine::notefit::Note> {
     let (lo, hi) = kind.range();
     let popts = glaux_ml::PolyOptions {
         min_pitch: lo as u8,
@@ -452,8 +458,7 @@ pub fn transcribe_candidates(
         min_note_secs: 2.0 / 86.0,
         ..Default::default()
     };
-    Ok(glaux_ml::transcribe_poly(frames, sr, &popts)
-        .map_err(|e| e.to_string())?
+    glaux_ml::notes_from_activations(act, &popts)
         .into_iter()
         .map(|n| glaux_engine::notefit::Note {
             start: n.start_sec,
@@ -461,7 +466,32 @@ pub fn transcribe_candidates(
             pitch: n.pitch,
             vel: (40.0 + n.amplitude.clamp(0.0, 1.0) * 87.0) as u8,
         })
-        .collect())
+        .collect()
+}
+
+/// 緩い候補([`transcribe_candidates`])と、basic-pitch のフレームごとの活性。活性は、候補が本物かを決める手がかりの 1 つにする
+/// (`glaux_engine::phase_carrier`)
+pub fn candidates_with_prior(
+    frames: &[f32],
+    sr: f32,
+) -> Result<
+    (
+        Vec<glaux_engine::notefit::Note>,
+        glaux_engine::phase_carrier::PitchPrior,
+    ),
+    String,
+> {
+    let audio = glaux_ml::resample(frames, sr, glaux_ml::MODEL_SAMPLE_RATE);
+    let act = glaux_ml::infer(&audio).map_err(|e| e.to_string())?;
+    let notes = loose_notes(&act, PartKind::Poly);
+    let prior = glaux_engine::phase_carrier::PitchPrior {
+        times: (0..act.note.len()).map(glaux_ml::frame_to_secs).collect(),
+        lo: PartKind::Poly.range().0 as u8,
+        pitches: act.note.first().map_or(0, |r| r.len()),
+        note: act.note.concat(),
+        onset: act.onset.concat(),
+    };
+    Ok((notes, prior))
 }
 
 /// 分けていない曲(ミックス)から、複数のパートをまとめて起こす。basic-pitch で 1 回起こし、声部に分ける:

@@ -1,2 +1,3 @@
 import GlauxTheory.TensorFold
+import GlauxTheory.PhaseCarrier
 import GlauxTheory.AxiomCheck

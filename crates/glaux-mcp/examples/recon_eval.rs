@@ -36,6 +36,10 @@
 //!   --tensor         曲全体の音(左右の差も使う)を小節の格子に折り畳む手がかり(`glaux_engine::tensor_fold`、調査文書 13.26 節)で
 //!                    音符を決め直して振り分ける経路を、今の曲全体の経路と比べる。自動生成の曲でも測る。
 //!                    環境変数 RECON_TENSOR_DEBUG で、トラックの数ごとの点と、正解のトラックごとの手がかりの散らばりも出す
+//!   --phase          位相・倍音・低い音の経路などの手がかり(`glaux_engine::phase_carrier`、調査文書 13.27 節)で候補の音符を選び直す
+//!                    経路を、今の版・折り畳みと比べる。自分の曲が 2 曲以上あれば、試す曲を抜いて学んだ重みで測り、
+//!                    無ければ(--cases だけのとき)同梱の重みをそのまま当てる
+//!   --phase-save FILE  (--phase と)この回のすべての曲で学んだ重みを書き出す
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
@@ -1842,13 +1846,14 @@ fn main() {
     let save = arg("--save").map(PathBuf::from);
     let with_parts = args.iter().any(|a| a == "--parts");
     let tensor = args.iter().any(|a| a == "--tensor");
+    let phase = args.iter().any(|a| a == "--phase");
 
     let started = std::time::Instant::now();
     let mut cases: Vec<Case> = Vec::new();
     for i in 0..n_cases {
         // SoundFont があれば半分をそれで鳴らす
         let use_sf2 = sf2.as_deref().filter(|_| i % 2 == 1);
-        cases.push(synth_case(i, seed, use_sf2, with_parts || tensor));
+        cases.push(synth_case(i, seed, use_sf2, with_parts || tensor || phase));
     }
     if let Some(d) = arg("--dataset") {
         cases.extend(dataset_cases(Path::new(&d)));
@@ -1978,6 +1983,9 @@ fn main() {
     }
     if tensor {
         eval_tensor(&cases);
+    }
+    if phase {
+        eval_phase(&cases, arg("--phase-save").as_deref().map(Path::new));
     }
     if let (Some(labels), Some(sep), true) = (
         arg("--labels"),
@@ -2999,32 +3007,174 @@ fn truth_classes(truth: &[NoteSpan], est: &[NoteSpan]) -> [usize; 6] {
     out
 }
 
+/// 曲から起こした結果 1 つの採点
+struct ReconRow {
+    song: String,
+    real: bool,
+    system: String,
+    score: mir_eval::MultiTrackScores,
+    truth: [usize; 6],
+    extra: [usize; 4],
+}
+
+impl ReconRow {
+    fn new(
+        c: &Case,
+        system: &str,
+        truth: &[Vec<NoteSpan>],
+        est: &[Vec<NoteSpan>],
+        drums: &[f64],
+    ) -> ReconRow {
+        let flat: Vec<NoteSpan> = truth.iter().flatten().copied().collect();
+        let all: Vec<NoteSpan> = est.iter().flatten().copied().collect();
+        ReconRow {
+            song: c.name.clone(),
+            real: !c.pitched.is_empty(),
+            system: system.to_string(),
+            score: mir_eval::multitrack_f(truth, est),
+            truth: truth_classes(&flat, &all),
+            extra: note_classes(&flat, &all, drums).1,
+        }
+    }
+}
+
+/// 採点の正解: 音程のあるトラックごとの音符と、ドラムの打点。自動生成の曲はパートの正解から
+fn recon_truth(c: &Case) -> (Vec<(String, Vec<NoteSpan>)>, Vec<f64>) {
+    use recon::PartKind;
+    if c.pitched.is_empty() {
+        let truth = c
+            .parts
+            .iter()
+            .filter(|p| p.kind != PartKind::Drums && !p.truth.is_empty())
+            .map(|p| (format!("{:?}", p.kind), p.truth.clone()))
+            .collect();
+        let drums = c
+            .parts
+            .iter()
+            .filter(|p| p.kind == PartKind::Drums)
+            .flat_map(|p| p.truth.iter().map(|n| n.onset))
+            .collect();
+        return (truth, drums);
+    }
+    let truth = c
+        .pitched
+        .iter()
+        .filter_map(|n| c.tracks.iter().find(|t| &t.0 == n).cloned())
+        .collect();
+    let kit = |name: &str| {
+        c.song.as_ref().is_some_and(|(p, _)| {
+            p.tracks.iter().any(|t| {
+                t.name == name && t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
+            })
+        })
+    };
+    let drums = c
+        .tracks
+        .iter()
+        .filter(|t| kit(&t.0))
+        .flat_map(|t| t.1.iter().map(|n| n.onset))
+        .collect();
+    (truth, drums)
+}
+
+fn cand_span(n: &glaux_engine::notefit::Note) -> NoteSpan {
+    NoteSpan {
+        onset: n.start,
+        offset: n.end,
+        pitch: n.pitch,
+    }
+}
+
+/// 音符を今の版と同じ声部(旋律・ベース・和音)に分ける
+fn voice_tracks(v: &[recon::RawNote]) -> Vec<Vec<NoteSpan>> {
+    use recon::PartKind;
+    recon::split_voices(v, &[PartKind::Melody, PartKind::Bass, PartKind::Poly])
+        .iter()
+        .map(|v| {
+            v.iter()
+                .map(|n| NoteSpan {
+                    onset: n.start,
+                    offset: n.end,
+                    pitch: n.pitch,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 採点の表: 曲ごと(`songs` のとき)と、自分の曲・自動生成の曲の平均
+fn print_recon_rows(rows: &[ReconRow], songs: impl Fn(&ReconRow) -> bool) {
+    println!("\n== 振り分ける前 → 後の F 値と、失点の中身(正解の割合・余分の数)==");
+    let header = format!(
+        "{:<18}{:<16}{:>7}{:>7}{:>7}{:>7}{:>8} |{:>7}{:>7}{:>7}{:>7}{:>7}{:>7} |{:>7}{:>8}{:>7}{:>7}",
+        "曲", "方式", "前", "後", "比", "漏れ", "K 正/推", "当たり", "ずれ", "oct", "半音",
+        "ほか", "無し", "倍音", "弾き直し", "ドラム", "ほか"
+    );
+    println!("{header}");
+    let print = |song: &str, v: &[&ReconRow]| {
+        let n = v.len() as f64;
+        let m = |f: &dyn Fn(&ReconRow) -> f64| v.iter().map(|r| f(r)).sum::<f64>() / n;
+        let total: usize = v.iter().map(|r| r.truth.iter().sum::<usize>()).sum();
+        print!(
+            "{:<18}{:<16}{:>7.3}{:>7.3}{:>7.2}{:>7.2}{:>8} |",
+            song,
+            v[0].system,
+            m(&|r| r.score.pre.f),
+            m(&|r| r.score.post.f),
+            m(&|r| r.score.ratio),
+            m(&|r| r.score.leakage),
+            format!(
+                "{:.1}/{:.1}",
+                m(&|r| r.score.k_truth as f64),
+                m(&|r| r.score.k_estimate as f64)
+            )
+        );
+        for k in 0..6 {
+            let x: usize = v.iter().map(|r| r.truth[k]).sum();
+            print!("{:>7.3}", x as f64 / total.max(1) as f64);
+        }
+        print!(" |");
+        for k in 0..4 {
+            print!("{:>7}", v.iter().map(|r| r.extra[k]).sum::<usize>());
+        }
+        println!();
+    };
+    for r in rows.iter().filter(|r| songs(r)) {
+        print(&r.song, &[r]);
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for r in rows {
+        if !names.contains(&r.system.as_str()) {
+            names.push(&r.system);
+        }
+    }
+    for (label, real) in [("平均・自分の曲", true), ("平均・自動生成", false)] {
+        for n in &names {
+            let v: Vec<&ReconRow> = rows
+                .iter()
+                .filter(|r| r.real == real && r.system == *n)
+                .collect();
+            if !v.is_empty() {
+                print(label, &v);
+            }
+        }
+    }
+}
+
 /// 折り畳んだテンソルによる決め直しと振り分け(`glaux_engine::tensor_fold`、調査文書 13.26 節)を、今の版と比べる。
 /// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。曲のトラックの音符は採点にだけ使う
 fn eval_tensor(cases: &[Case]) {
     use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
     use recon::{NoteMethod, PartKind};
-    struct Row {
-        song: String,
-        real: bool,
-        system: &'static str,
-        score: mir_eval::MultiTrackScores,
-        truth: [usize; 6],
-        extra: [usize; 4],
-    }
     let debug = std::env::var("RECON_TENSOR_DEBUG").is_ok();
-    let span = |n: &Cand| NoteSpan {
-        onset: n.start,
-        offset: n.end,
-        pitch: n.pitch,
-    };
+    let span = cand_span;
     let to_raw = |n: &Cand| recon::RawNote {
         start: n.start,
         end: n.end,
         pitch: n.pitch,
         vel: n.vel,
     };
-    let mut rows: Vec<Row> = Vec::new();
+    let mut rows: Vec<ReconRow> = Vec::new();
     const COSTS: [f64; 5] = [0.1, 0.2, 0.35, 0.6, 1.0];
     let mut grid_scores: Vec<(bool, Vec<f64>)> = Vec::new();
     println!("\n== 折り畳んだテンソルの解析(曲全体の音だけから)==");
@@ -3045,42 +3195,10 @@ fn eval_tensor(cases: &[Case]) {
         "倍率"
     );
     for c in cases {
-        // 正解(採点にだけ使う)。自動生成の曲はパートの正解から
-        let truth: Vec<(String, Vec<NoteSpan>)> = if c.pitched.is_empty() {
-            c.parts
-                .iter()
-                .filter(|p| p.kind != PartKind::Drums && !p.truth.is_empty())
-                .map(|p| (format!("{:?}", p.kind), p.truth.clone()))
-                .collect()
-        } else {
-            c.pitched
-                .iter()
-                .filter_map(|n| c.tracks.iter().find(|t| &t.0 == n).cloned())
-                .collect()
-        };
+        let (truth, drum_on) = recon_truth(c);
         if truth.is_empty() {
             continue;
         }
-        let drum_on: Vec<f64> = if c.pitched.is_empty() {
-            c.parts
-                .iter()
-                .filter(|p| p.kind == PartKind::Drums)
-                .flat_map(|p| p.truth.iter().map(|n| n.onset))
-                .collect()
-        } else {
-            let kit = |name: &str| {
-                c.song.as_ref().is_some_and(|(p, _)| {
-                    p.tracks.iter().any(|t| {
-                        t.name == name && t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
-                    })
-                })
-            };
-            c.tracks
-                .iter()
-                .filter(|t| kit(&t.0))
-                .flat_map(|t| t.1.iter().map(|n| n.onset))
-                .collect()
-        };
         // ここから先の解析の入力は、曲全体の音だけ
         let (mix, side, sr) = (&c.frames[..], c.side.as_deref(), c.sample_rate);
         let Ok(sk) = recon::analyze(mix, sr, Default::default()) else {
@@ -3157,20 +3275,7 @@ fn eval_tensor(cases: &[Case]) {
             main.merged,
             secs / (mix.len() as f64 / sr as f64)
         );
-        let voices = |v: &[recon::RawNote]| -> Vec<Vec<NoteSpan>> {
-            recon::split_voices(v, &[PartKind::Melody, PartKind::Bass, PartKind::Poly])
-                .iter()
-                .map(|v| {
-                    v.iter()
-                        .map(|n| NoteSpan {
-                            onset: n.start,
-                            offset: n.end,
-                            pitch: n.pitch,
-                        })
-                        .collect()
-                })
-                .collect()
-        };
+        let voices = voice_tracks;
         let tracks = |r: &tf::TensorResult| -> Vec<Vec<NoteSpan>> {
             r.tracks()
                 .iter()
@@ -3208,7 +3313,6 @@ fn eval_tensor(cases: &[Case]) {
         systems.push(("  Side の候補も", tracks(&run(&both, &opts))));
         systems.push(("  ベース別経路", with_bass));
         let notes: Vec<Vec<NoteSpan>> = truth.iter().map(|t| t.1.clone()).collect();
-        let flat: Vec<NoteSpan> = notes.iter().flatten().copied().collect();
         // 候補の出し方と、トラックを増やす重みの組
         {
             let mut v = Vec::new();
@@ -3228,15 +3332,7 @@ fn eval_tensor(cases: &[Case]) {
             grid_scores.push((!c.pitched.is_empty(), v));
         }
         for (system, est) in systems {
-            let all: Vec<NoteSpan> = est.iter().flatten().copied().collect();
-            rows.push(Row {
-                song: c.name.clone(),
-                real: !c.pitched.is_empty(),
-                system,
-                score: mir_eval::multitrack_f(&notes, &est),
-                truth: truth_classes(&flat, &all),
-                extra: note_classes(&flat, &all, &drum_on).1,
-            });
+            rows.push(ReconRow::new(c, system, &notes, &est, &drum_on));
         }
         if debug {
             println!("  位置ごとのゲイン: {:.2?}", x.pump.gain);
@@ -3292,61 +3388,7 @@ fn eval_tensor(cases: &[Case]) {
             }
         }
     }
-    println!("\n== 振り分ける前 → 後の F 値と、失点の中身(正解の割合・余分の数)==");
-    let header = format!(
-        "{:<18}{:<16}{:>7}{:>7}{:>7}{:>7}{:>8} |{:>7}{:>7}{:>7}{:>7}{:>7}{:>7} |{:>7}{:>8}{:>7}{:>7}",
-        "曲", "方式", "前", "後", "比", "漏れ", "K 正/推", "当たり", "ずれ", "oct", "半音",
-        "ほか", "無し", "倍音", "弾き直し", "ドラム", "ほか"
-    );
-    println!("{header}");
-    let print = |song: &str, v: &[&Row]| {
-        let n = v.len() as f64;
-        let m = |f: &dyn Fn(&Row) -> f64| v.iter().map(|r| f(r)).sum::<f64>() / n;
-        let total: usize = v.iter().map(|r| r.truth.iter().sum::<usize>()).sum();
-        print!(
-            "{:<18}{:<16}{:>7.3}{:>7.3}{:>7.2}{:>7.2}{:>8} |",
-            song,
-            v[0].system,
-            m(&|r| r.score.pre.f),
-            m(&|r| r.score.post.f),
-            m(&|r| r.score.ratio),
-            m(&|r| r.score.leakage),
-            format!(
-                "{:.1}/{:.1}",
-                m(&|r| r.score.k_truth as f64),
-                m(&|r| r.score.k_estimate as f64)
-            )
-        );
-        for k in 0..6 {
-            let x: usize = v.iter().map(|r| r.truth[k]).sum();
-            print!("{:>7.3}", x as f64 / total.max(1) as f64);
-        }
-        print!(" |");
-        for k in 0..4 {
-            print!("{:>7}", v.iter().map(|r| r.extra[k]).sum::<usize>());
-        }
-        println!();
-    };
-    for r in rows.iter().filter(|r| r.real || debug) {
-        print(&r.song, &[r]);
-    }
-    let mut names: Vec<&'static str> = Vec::new();
-    for r in &rows {
-        if !names.contains(&r.system) {
-            names.push(r.system);
-        }
-    }
-    for (label, real) in [("平均・自分の曲", true), ("平均・自動生成", false)] {
-        for n in &names {
-            let v: Vec<&Row> = rows
-                .iter()
-                .filter(|r| r.real == real && r.system == *n)
-                .collect();
-            if !v.is_empty() {
-                print(label, &v);
-            }
-        }
-    }
+    print_recon_rows(&rows, |r| r.real || debug);
     for (label, real) in [("自分の曲", true), ("自動生成", false)] {
         let grid_scores: Vec<&Vec<f64>> = grid_scores
             .iter()
@@ -3383,6 +3425,352 @@ fn eval_tensor(cases: &[Case]) {
                 .sum::<f64>()
                 / n;
             println!("  1 曲を抜いた交差検証 {held:.3}");
+        }
+    }
+}
+
+/// 評価する曲 1 つの、柱2 の解析
+struct PhaseSong<'a> {
+    case: &'a Case,
+    real: bool,
+    /// 交差検証で一緒に抜く組(自分の曲は 1 曲ずつ、自動生成の曲は 4 組)
+    fold: usize,
+    truth: Vec<Vec<NoteSpan>>,
+    drums: Vec<f64>,
+    tensor: glaux_engine::tensor_fold::TensorAnalysis,
+    field: glaux_engine::phase_carrier::PhaseField,
+    /// 候補の集合([`PHASE_SETS`] の並び)
+    sets: Vec<PhaseSet>,
+    base: Vec<recon::RawNote>,
+}
+
+/// 候補と手がかりと、正解の音符に当たったか(学習と採点にだけ使う)
+struct PhaseSet {
+    notes: Vec<glaux_engine::notefit::Note>,
+    x: Vec<Vec<f32>>,
+    hit: Vec<bool>,
+}
+
+const PHASE_SETS: [&str; 4] = ["緩い", "緩い+Side", "全部(Side なし)", "全部"];
+
+/// 位相の手がかりによる候補の選び直し(`glaux_engine::phase_carrier`、調査文書 13.27 節)を、今の版・折り畳みと比べる。
+///
+/// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、手がかりの重みの学習と採点にだけ使う。
+/// 自分の曲が 2 曲以上あれば、試す曲(の組)を抜いて学んだ重みで測る。無ければ同梱の重みをそのまま当てる(見ていない曲での確かめ)。
+/// `save` には、この回のすべての曲で学んだ重みを書き出す
+fn eval_phase(cases: &[Case], save: Option<&Path>) {
+    use glaux_engine::phase_carrier::{self as pc, Cue, EvidenceModel};
+    use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
+    use recon::{NoteMethod, PartKind};
+    println!("\n== 位相の手がかり: 候補の数・当たりの上限・時間(曲全体の音だけから)==");
+    let mut songs: Vec<PhaseSong> = Vec::new();
+    for c in cases {
+        let (truth, drums) = recon_truth(c);
+        if truth.is_empty() {
+            continue;
+        }
+        let truth: Vec<Vec<NoteSpan>> = truth.into_iter().map(|t| t.1).collect();
+        // ここから先の解析の入力は、曲全体の音だけ
+        let (mix, side, sr) = (&c.frames[..], c.side.as_deref(), c.sample_rate);
+        let Ok(sk) = recon::analyze(mix, sr, Default::default()) else {
+            continue;
+        };
+        let tuning = sk.tuning_cents;
+        let (Ok(base), Ok((loose, prior))) = (
+            recon::transcribe_part(mix, sr, PartKind::Poly, NoteMethod::BasicPitch, tuning),
+            recon::candidates_with_prior(mix, sr),
+        ) else {
+            continue;
+        };
+        let side_prior = side.and_then(|s| recon::candidates_with_prior(s, sr).ok());
+        let mut both = loose.clone();
+        for n in side_prior.iter().flat_map(|s| &s.0) {
+            let known = |m: &Cand| m.pitch == n.pitch && (m.start - n.start).abs() <= 0.05;
+            if !loose.iter().any(known) {
+                both.push(*n);
+            }
+        }
+        let grid = tf::BarGrid::new(
+            &sk.beats,
+            &sk.downbeats,
+            sk.beats_per_bar.unwrap_or(4) as usize,
+        );
+        let tensor = tf::analyze(mix, side, sr, tuning, grid, &Default::default());
+        let secs = mix.len() as f64 / sr as f64;
+        let t0 = std::time::Instant::now();
+        let field = pc::PhaseField::new(mix, side, sr, tuning);
+        let field_secs = t0.elapsed().as_secs_f64();
+        let cx = pc::Context {
+            beats: &sk.beats,
+            mid: Some(&prior),
+            side: side_prior.as_ref().map(|s| &s.1),
+        };
+        let all = pc::propose(&field, &both);
+        let x = pc::describe(&field, &all, &cx);
+        let all_secs = t0.elapsed().as_secs_f64();
+        let hits = |notes: &[Cand]| -> Vec<bool> {
+            let mut hit = vec![false; notes.len()];
+            for t in truth.iter().flatten() {
+                let gap = |n: &Cand| (n.start - t.onset).abs();
+                let best = (0..notes.len())
+                    .filter(|j| !hit[*j] && notes[*j].pitch == t.pitch && gap(&notes[*j]) <= 0.05)
+                    .min_by(|a, b| gap(&notes[*a]).total_cmp(&gap(&notes[*b])));
+                if let Some(j) = best {
+                    hit[j] = true;
+                }
+            }
+            hit
+        };
+        let set = |notes: Vec<Cand>| PhaseSet {
+            x: pc::describe(&field, &notes, &cx),
+            hit: hits(&notes),
+            notes,
+        };
+        let without_side = pc::propose(&field, &loose);
+        let sets = vec![
+            set(loose),
+            set(both),
+            set(without_side),
+            PhaseSet {
+                hit: hits(&all),
+                notes: all,
+                x,
+            },
+        ];
+        let n = truth.iter().map(|t| t.len()).sum::<usize>();
+        print!("{:<18}正解 {n:>5}", c.name);
+        for (name, s) in PHASE_SETS.iter().zip(&sets) {
+            let h = s.hit.iter().filter(|h| **h).count();
+            print!("  {name} {} ({:.3})", s.notes.len(), h as f64 / n as f64);
+        }
+        println!(
+            "  時間: 位相場 {:.2}% 全体 {:.2}%",
+            100.0 * field_secs / secs,
+            100.0 * all_secs / secs
+        );
+        let real = !c.pitched.is_empty();
+        let same = songs.iter().filter(|s| s.real == real).count();
+        songs.push(PhaseSong {
+            case: c,
+            real,
+            fold: if real { 100 + same } else { same % 4 },
+            truth,
+            drums,
+            tensor,
+            field,
+            sets,
+            base,
+        });
+    }
+    let cross = songs.iter().filter(|s| s.real).count() >= 2;
+    // `fold` の曲を除いて、候補の集合 `set` で学ぶ。`own` なら自分の曲だけから
+    let fit = |set: usize, without: &[Cue], fold: Option<usize>, own: bool| {
+        let rows: Vec<(&[f32], bool)> = songs
+            .iter()
+            .filter(|s| Some(s.fold) != fold && (s.real || !own))
+            .flat_map(|s| {
+                let s = &s.sets[set];
+                s.x.iter().map(|x| &x[..]).zip(s.hit.iter().copied())
+            })
+            .collect();
+        EvidenceModel::fit(&rows, without)
+    };
+    let mut folds: Vec<usize> = songs.iter().map(|s| s.fold).collect();
+    folds.sort_unstable();
+    folds.dedup();
+    // 曲ごとの重み(その曲を抜いて学んだもの。交差検証をしない回は同梱のもの)
+    let models = |set: usize, without: &[Cue], own: bool| -> Vec<EvidenceModel> {
+        if !cross {
+            return vec![EvidenceModel::builtin(true); songs.len()];
+        }
+        let by_fold: BTreeMap<usize, EvidenceModel> = folds
+            .iter()
+            .map(|f| (*f, fit(set, without, Some(*f), own)))
+            .collect();
+        songs.iter().map(|s| by_fold[&s.fold].clone()).collect()
+    };
+    let to_raw = |n: &Cand| recon::RawNote {
+        start: n.start,
+        end: n.end,
+        pitch: n.pitch,
+        vel: n.vel,
+    };
+    let cluster = |s: &PhaseSong, notes: &[Cand], o: &tf::RefineOptions| -> Vec<Vec<NoteSpan>> {
+        tf::refine_and_cluster_with_tensor(&s.tensor, notes, o)
+            .tracks()
+            .iter()
+            .map(|t| t.iter().map(cand_span).collect())
+            .collect()
+    };
+    // 柱2 で選んだ後は、つなぐ処理は済んでいる
+    let after = tf::RefineOptions {
+        merge: false,
+        ..Default::default()
+    };
+    let refine = |s: &PhaseSong, set: usize, m: &EvidenceModel, coverage: f32| -> pc::Refined {
+        let o = pc::RefineOptions {
+            coverage,
+            ..Default::default()
+        };
+        pc::refine_described(&s.field, &s.sets[set].notes, &s.sets[set].x, m, &o)
+    };
+    let coverage = pc::RefineOptions::default().coverage;
+    let mut rows: Vec<ReconRow> = Vec::new();
+    let mut push = |s: &PhaseSong, name: &str, est: Vec<Vec<NoteSpan>>| {
+        rows.push(ReconRow::new(s.case, name, &s.truth, &est, &s.drums));
+    };
+    // 比べる相手
+    for s in &songs {
+        let loose = &s.sets[0].notes;
+        push(s, "今・声部", voice_tracks(&s.base));
+        let raw: Vec<_> = loose.iter().map(to_raw).collect();
+        push(s, "緩い・声部", voice_tracks(&raw));
+        push(s, "緩い・柱1", cluster(s, loose, &Default::default()));
+        let wobble: Vec<Cand> = pc::track_wobble_carriers(&s.field)
+            .iter()
+            .map(|n| n.note)
+            .collect();
+        push(s, "経路だけ", vec![wobble.iter().map(cand_span).collect()]);
+        // 緩い候補の低い音(E4 以下)が無い所だけ、経路の音符で埋める
+        let mut mixed = loose.clone();
+        mixed.extend(wobble.iter().filter(|w| {
+            !loose
+                .iter()
+                .any(|n| n.pitch <= 64 && n.start < w.end && n.end > w.start)
+        }));
+        push(
+            s,
+            "緩い+空白に経路",
+            cluster(s, &mixed, &Default::default()),
+        );
+    }
+    // 柱2
+    const NO_SIDE: &[Cue] = &[Cue::SidePrior];
+    let main = models(3, &[], false);
+    let mut dropped = [[0usize; 5]; 2];
+    for (set, name) in PHASE_SETS.iter().enumerate() {
+        let without = if set % 2 == 0 { NO_SIDE } else { &[] };
+        let m = models(set, without, false);
+        for (s, m) in songs.iter().zip(&m) {
+            let r = refine(s, set, m, coverage);
+            push(s, &format!("{name}+柱2"), cluster(s, &r.notes, &after));
+        }
+    }
+    for (s, m) in songs.iter().zip(&main) {
+        let r = refine(s, 3, m, coverage);
+        let d = &mut dropped[usize::from(!s.real)];
+        d.iter_mut().zip(r.dropped).for_each(|(a, b)| *a += b);
+        d[4] += r.notes.len();
+        let raw: Vec<_> = r.notes.iter().map(to_raw).collect();
+        push(s, "全部+柱2・声部", voice_tracks(&raw));
+    }
+    if cross {
+        for (s, m) in songs.iter().zip(&models(3, &[], true)) {
+            let r = refine(s, 3, m, coverage);
+            push(s, "  自分の曲で学ぶ", cluster(s, &r.notes, &after));
+        }
+        let seen = fit(3, &[], None, false);
+        for s in &songs {
+            let r = refine(s, 3, &seen, coverage);
+            push(s, "  (見た曲)", cluster(s, &r.notes, &after));
+        }
+        let off: [(&str, &[Cue]); 11] = [
+            ("基本なし", &[Cue::Basic]),
+            ("立ち上がりなし", &[Cue::Attack]),
+            ("位相なし", &[Cue::Phase]),
+            ("倍音なし", &[Cue::Ghost]),
+            ("調波なし", &[Cue::Harmonic]),
+            ("定理 3 種なし", &[Cue::Phase, Cue::Ghost, Cue::Harmonic]),
+            ("経路なし", &[Cue::Carrier]),
+            ("繰り返しなし", &[Cue::Repeat]),
+            ("Side 活性なし", &[Cue::SidePrior]),
+            ("モデルなし", &[Cue::Prior, Cue::SidePrior]),
+            (
+                "定理 3 種だけ",
+                &[
+                    Cue::Attack,
+                    Cue::Carrier,
+                    Cue::Repeat,
+                    Cue::Prior,
+                    Cue::SidePrior,
+                ],
+            ),
+        ];
+        for (name, without) in off {
+            for (s, m) in songs.iter().zip(&models(3, without, false)) {
+                let r = refine(s, 3, m, coverage);
+                push(s, &format!("  {name}"), cluster(s, &r.notes, &after));
+            }
+        }
+    }
+    print_recon_rows(&rows, |r| r.real && !r.system.starts_with("  "));
+    for (label, d) in [("自分の曲", dropped[0]), ("自動生成", dropped[1])] {
+        println!(
+            "{label}: 残した {} / 落とした 続き {}・倍音 {}・音程なし {}・証拠不足 {}",
+            d[4], d[0], d[1], d[2], d[3]
+        );
+    }
+    // 残す量と、トラックを増やす重みの組
+    const COVERAGES: [f32; 5] = [0.4, 0.5, 0.65, 0.8, 1.0];
+    const COSTS: [f64; 4] = [0.2, 0.35, 0.6, 1.0];
+    for (label, real) in [("自分の曲", true), ("自動生成", false)] {
+        let grid: Vec<Vec<f64>> = songs
+            .iter()
+            .zip(&main)
+            .filter(|(s, _)| s.real == real)
+            .map(|(s, m)| {
+                let mut v = Vec::new();
+                for coverage in COVERAGES {
+                    let r = refine(s, 3, m, coverage);
+                    for source_cost in COSTS {
+                        let o = tf::RefineOptions {
+                            source_cost,
+                            ..after
+                        };
+                        let est = cluster(s, &r.notes, &o);
+                        v.push(mir_eval::multitrack_f(&s.truth, &est).post.f);
+                    }
+                }
+                v
+            })
+            .collect();
+        if grid.len() < 2 {
+            continue;
+        }
+        println!(
+            "\n-- 後の F: 覆う割合の見積もり(行)× トラックを増やす重み(列 {COSTS:?})・{label} --"
+        );
+        let total = |skip: usize, k: usize| -> f64 {
+            let it = grid.iter().enumerate().filter(|(i, _)| *i != skip);
+            it.map(|(_, v)| v[k]).sum()
+        };
+        for (i, c) in COVERAGES.iter().enumerate() {
+            print!("{c:>5}:");
+            for j in 0..COSTS.len() {
+                let m = total(usize::MAX, i * COSTS.len() + j) / grid.len() as f64;
+                print!("  {m:.3}");
+            }
+            println!();
+        }
+        let held: f64 = (0..grid.len())
+            .map(|out| {
+                let k = (0..COVERAGES.len() * COSTS.len())
+                    .max_by(|a, b| total(out, *a).total_cmp(&total(out, *b)))
+                    .unwrap_or(0);
+                grid[out][k]
+            })
+            .sum::<f64>()
+            / grid.len() as f64;
+        println!("1 曲を抜いて組を選んだ値 {held:.3}");
+    }
+    if let Some(path) = save {
+        let v = [
+            fit(3, &[], None, false),
+            fit(3, &[Cue::Prior, Cue::SidePrior], None, false),
+        ];
+        match serde_json::to_string(&v).map(|s| std::fs::write(path, s + "\n")) {
+            Ok(Ok(())) => println!("重みを書き出しました: {}", path.display()),
+            e => eprintln!("重みを書き出せません: {e:?}"),
         }
     }
 }
