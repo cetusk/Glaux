@@ -1,3 +1,4 @@
 import GlauxTheory.TensorFold
 import GlauxTheory.PhaseCarrier
+import GlauxTheory.InverseRender
 import GlauxTheory.AxiomCheck

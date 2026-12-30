@@ -1,8 +1,9 @@
 import GlauxTheory.TensorFold
 import GlauxTheory.PhaseCarrier
+import GlauxTheory.InverseRender
 
 /-!
-10 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+15 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -45,3 +46,23 @@ import GlauxTheory.PhaseCarrier
 /-- info: 'GlauxTheory.theorem_2_5_harmonicity_separation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_2_5_harmonicity_separation
+
+/-- info: 'GlauxTheory.theorem_3_1_greedy_monotone_finite' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_3_1_greedy_monotone_finite
+
+/-- info: 'GlauxTheory.theorem_3_2_ghost_elimination' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_3_2_ghost_elimination
+
+/-- info: 'GlauxTheory.theorem_3_3_true_octave_vs_ghost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_3_3_true_octave_vs_ghost
+
+/-- info: 'GlauxTheory.theorem_3_4_sub_oscillator_vs_octave_down' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_3_4_sub_oscillator_vs_octave_down
+
+/-- info: 'GlauxTheory.theorem_3_5_nonneg_projection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_3_5_nonneg_projection

@@ -34,11 +34,11 @@ const TINY: f32 = 1e-24;
 /// STFT の刻み(秒)
 const HOP_SECS: f64 = 512.0 / 48_000.0;
 /// セルの音の高さの範囲(MIDI)。上は、いちばん高い候補の第 6 倍音まで
-const LO: usize = 24;
-const HI: usize = 139;
-const BINS: usize = HI - LO + 1;
+pub(crate) const LO: usize = 24;
+pub(crate) const HI: usize = 139;
+pub(crate) const BINS: usize = HI - LO + 1;
 /// 候補の音の高さの上限(MIDI)
-const TOP_PITCH: usize = 104;
+pub(crate) const TOP_PITCH: usize = 104;
 const PITCHES: usize = TOP_PITCH - LO + 1;
 /// 第 1〜6 倍音の、基音からの半音と、その間(倍音でない所)の半音
 const PARTIALS: [usize; 6] = [0, 12, 19, 24, 28, 31];
@@ -77,7 +77,7 @@ fn unit(c: C) -> C {
     }
 }
 
-fn hann(n: usize) -> Vec<f32> {
+pub(crate) fn hann(n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
         .collect()
@@ -132,7 +132,7 @@ pub struct PhaseField {
     /// セルの大きさ(曲の中の最大からの dB)
     level: Vec<f32>,
     /// 曲の中の最大のパワー
-    top: f32,
+    pub(crate) top: f32,
     /// 高さごとの立ち上がりの強さ(部分音の増え方の重み付き平均、dB。フレーム × 高さ)
     onset: Vec<f32>,
     /// 全帯域の増え方(dB)
@@ -246,7 +246,7 @@ impl PhaseField {
     }
 
     /// 区間の平均の大きさ(パワー)
-    fn mean(&self, r: &Range<usize>, midi: usize) -> f32 {
+    pub(crate) fn mean(&self, r: &Range<usize>, midi: usize) -> f32 {
         r.clone().map(|t| power(&self.cell(t, midi))).sum::<f32>() / r.len().max(1) as f32
     }
 
@@ -1172,7 +1172,7 @@ impl EvidenceModel {
 }
 
 /// 正定値の対称な連立方程式を解く(コレスキー分解)
-fn solve(mut a: Vec<f64>, mut b: Vec<f64>) -> Vec<f64> {
+pub(crate) fn solve(mut a: Vec<f64>, mut b: Vec<f64>) -> Vec<f64> {
     let n = b.len();
     for i in 0..n {
         for j in 0..=i {
@@ -1301,7 +1301,18 @@ pub fn refine_described(
     opts: &RefineOptions,
 ) -> Refined {
     let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
-    let floor = select(&p, opts.coverage);
+    refine_scored(field, candidates, x, &p, opts)
+}
+
+/// 確率 `p` まで決まっている候補から残すものを選び、落とした続きを前の音符へまとめる
+pub fn refine_scored(
+    field: &PhaseField,
+    candidates: &[Note],
+    x: &[Vec<f32>],
+    p: &[f32],
+    opts: &RefineOptions,
+) -> Refined {
+    let floor = select(p, opts.coverage);
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|a, b| candidates[*a].start.total_cmp(&candidates[*b].start));
     let mut out = Refined::default();

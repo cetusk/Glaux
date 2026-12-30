@@ -40,6 +40,10 @@
 //!                    経路を、今の版・折り畳みと比べる。自分の曲が 2 曲以上あれば、試す曲を抜いて学んだ重みで測り、
 //!                    無ければ(--cases だけのとき)同梱の重みをそのまま当てる
 //!   --phase-save FILE  (--phase と)この回のすべての曲で学んだ重みを書き出す
+//!   --inverse        選び直した音符を合成して元の曲から差し引き、残りで決め直す経路と、低い音の経路と鳴らして比べる選択
+//!                    (`glaux_engine::inverse_render`、調査文書 13.28 節)を、今の版・折り畳み・選び直しと比べる。
+//!                    響きの差が縮む向きと正解に近づく向きが同じかの確かめと、起こした結果を鳴らした音の、元の曲との差も出す。
+//!                    重みの扱いは --phase と同じ
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
@@ -1847,13 +1851,19 @@ fn main() {
     let with_parts = args.iter().any(|a| a == "--parts");
     let tensor = args.iter().any(|a| a == "--tensor");
     let phase = args.iter().any(|a| a == "--phase");
+    let inverse = args.iter().any(|a| a == "--inverse");
 
     let started = std::time::Instant::now();
     let mut cases: Vec<Case> = Vec::new();
     for i in 0..n_cases {
         // SoundFont があれば半分をそれで鳴らす
         let use_sf2 = sf2.as_deref().filter(|_| i % 2 == 1);
-        cases.push(synth_case(i, seed, use_sf2, with_parts || tensor || phase));
+        cases.push(synth_case(
+            i,
+            seed,
+            use_sf2,
+            with_parts || tensor || phase || inverse,
+        ));
     }
     if let Some(d) = arg("--dataset") {
         cases.extend(dataset_cases(Path::new(&d)));
@@ -1986,6 +1996,9 @@ fn main() {
     }
     if phase {
         eval_phase(&cases, arg("--phase-save").as_deref().map(Path::new));
+    }
+    if inverse {
+        eval_inverse(&cases);
     }
     if let (Some(labels), Some(sep), true) = (
         arg("--labels"),
@@ -3439,6 +3452,8 @@ struct PhaseSong<'a> {
     drums: Vec<f64>,
     tensor: glaux_engine::tensor_fold::TensorAnalysis,
     field: glaux_engine::phase_carrier::PhaseField,
+    /// 曲全体の音から推定した、チューニングのずれ(セント)
+    tuning: f64,
     /// 候補の集合([`PHASE_SETS`] の並び)
     sets: Vec<PhaseSet>,
     base: Vec<recon::RawNote>,
@@ -3453,13 +3468,9 @@ struct PhaseSet {
 
 const PHASE_SETS: [&str; 4] = ["緩い", "緩い+Side", "全部(Side なし)", "全部"];
 
-/// 位相の手がかりによる候補の選び直し(`glaux_engine::phase_carrier`、調査文書 13.27 節)を、今の版・折り畳みと比べる。
-///
-/// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、手がかりの重みの学習と採点にだけ使う。
-/// 自分の曲が 2 曲以上あれば、試す曲(の組)を抜いて学んだ重みで測る。無ければ同梱の重みをそのまま当てる(見ていない曲での確かめ)。
-/// `save` には、この回のすべての曲で学んだ重みを書き出す
-fn eval_phase(cases: &[Case], save: Option<&Path>) {
-    use glaux_engine::phase_carrier::{self as pc, Cue, EvidenceModel};
+/// 位相の手がかりの評価の材料を曲ごとにそろえる。解析に渡すのは曲全体の音(`frames` と `side`)だけ
+fn phase_songs(cases: &[Case]) -> Vec<PhaseSong<'_>> {
+    use glaux_engine::phase_carrier as pc;
     use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
     use recon::{NoteMethod, PartKind};
     println!("\n== 位相の手がかり: 候補の数・当たりの上限・時間(曲全体の音だけから)==");
@@ -3558,37 +3569,67 @@ fn eval_phase(cases: &[Case], save: Option<&Path>) {
             drums,
             tensor,
             field,
+            tuning,
             sets,
             base,
         });
     }
-    let cross = songs.iter().filter(|s| s.real).count() >= 2;
-    // `fold` の曲を除いて、候補の集合 `set` で学ぶ。`own` なら自分の曲だけから
-    let fit = |set: usize, without: &[Cue], fold: Option<usize>, own: bool| {
-        let rows: Vec<(&[f32], bool)> = songs
-            .iter()
-            .filter(|s| Some(s.fold) != fold && (s.real || !own))
-            .flat_map(|s| {
-                let s = &s.sets[set];
-                s.x.iter().map(|x| &x[..]).zip(s.hit.iter().copied())
-            })
-            .collect();
-        EvidenceModel::fit(&rows, without)
-    };
+    songs
+}
+
+/// 候補の集合 `set` で学ぶ曲を `keep` で選んで、手がかりの重みを求める
+fn phase_fit(
+    songs: &[PhaseSong],
+    set: usize,
+    without: &[glaux_engine::phase_carrier::Cue],
+    keep: impl Fn(&PhaseSong) -> bool,
+) -> glaux_engine::phase_carrier::EvidenceModel {
+    let rows: Vec<(&[f32], bool)> = songs
+        .iter()
+        .filter(|s| keep(s))
+        .flat_map(|s| {
+            let s = &s.sets[set];
+            s.x.iter().map(|x| &x[..]).zip(s.hit.iter().copied())
+        })
+        .collect();
+    glaux_engine::phase_carrier::EvidenceModel::fit(&rows, without)
+}
+
+/// 曲ごとの重み(その曲の組を抜いて学んだもの。自分の曲が 2 曲に満たない回は同梱のもの)。`own` なら自分の曲だけから学ぶ
+fn phase_models(
+    songs: &[PhaseSong],
+    set: usize,
+    without: &[glaux_engine::phase_carrier::Cue],
+    own: bool,
+) -> Vec<glaux_engine::phase_carrier::EvidenceModel> {
+    use glaux_engine::phase_carrier::EvidenceModel;
+    if songs.iter().filter(|s| s.real).count() < 2 {
+        return vec![EvidenceModel::builtin(true); songs.len()];
+    }
     let mut folds: Vec<usize> = songs.iter().map(|s| s.fold).collect();
     folds.sort_unstable();
     folds.dedup();
-    // 曲ごとの重み(その曲を抜いて学んだもの。交差検証をしない回は同梱のもの)
-    let models = |set: usize, without: &[Cue], own: bool| -> Vec<EvidenceModel> {
-        if !cross {
-            return vec![EvidenceModel::builtin(true); songs.len()];
-        }
-        let by_fold: BTreeMap<usize, EvidenceModel> = folds
-            .iter()
-            .map(|f| (*f, fit(set, without, Some(*f), own)))
-            .collect();
-        songs.iter().map(|s| by_fold[&s.fold].clone()).collect()
-    };
+    let by_fold: BTreeMap<usize, EvidenceModel> = folds
+        .iter()
+        .map(|f| {
+            let keep = |s: &PhaseSong| s.fold != *f && (s.real || !own);
+            (*f, phase_fit(songs, set, without, keep))
+        })
+        .collect();
+    songs.iter().map(|s| by_fold[&s.fold].clone()).collect()
+}
+
+/// 位相の手がかりによる候補の選び直し(`glaux_engine::phase_carrier`、調査文書 13.27 節)を、今の版・折り畳みと比べる。
+///
+/// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、手がかりの重みの学習と採点にだけ使う。
+/// 自分の曲が 2 曲以上あれば、試す曲(の組)を抜いて学んだ重みで測る。無ければ同梱の重みをそのまま当てる(見ていない曲での確かめ)。
+/// `save` には、この回のすべての曲で学んだ重みを書き出す
+fn eval_phase(cases: &[Case], save: Option<&Path>) {
+    use glaux_engine::phase_carrier::{self as pc, Cue, EvidenceModel};
+    use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
+    let songs = phase_songs(cases);
+    let cross = songs.iter().filter(|s| s.real).count() >= 2;
+    let models = |set: usize, without: &[Cue], own: bool| phase_models(&songs, set, without, own);
     let to_raw = |n: &Cand| recon::RawNote {
         start: n.start,
         end: n.end,
@@ -3669,7 +3710,7 @@ fn eval_phase(cases: &[Case], save: Option<&Path>) {
             let r = refine(s, 3, m, coverage);
             push(s, "  自分の曲で学ぶ", cluster(s, &r.notes, &after));
         }
-        let seen = fit(3, &[], None, false);
+        let seen = phase_fit(&songs, 3, &[], |_| true);
         for s in &songs {
             let r = refine(s, 3, &seen, coverage);
             push(s, "  (見た曲)", cluster(s, &r.notes, &after));
@@ -3765,12 +3806,334 @@ fn eval_phase(cases: &[Case], save: Option<&Path>) {
     }
     if let Some(path) = save {
         let v = [
-            fit(3, &[], None, false),
-            fit(3, &[Cue::Prior, Cue::SidePrior], None, false),
+            phase_fit(&songs, 3, &[], |_| true),
+            phase_fit(&songs, 3, &[Cue::Prior, Cue::SidePrior], |_| true),
         ];
         match serde_json::to_string(&v).map(|s| std::fs::write(path, s + "\n")) {
             Ok(Ok(())) => println!("重みを書き出しました: {}", path.display()),
             e => eprintln!("重みを書き出せません: {e:?}"),
+        }
+    }
+}
+
+/// 足し引きして鳴らして確かめる段(`glaux_engine::inverse_render`、調査文書 13.28 節)を、今の版・折り畳み・選び直しと比べる。
+///
+/// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、手がかりの重みの学習(試す曲は抜く)・採点と、
+/// 「響きの差が縮む向き」と「正解に近づく向き」が同じかを先に確かめる表にだけ使う
+fn eval_inverse(cases: &[Case]) {
+    use glaux_engine::inverse_render as ir;
+    use glaux_engine::phase_carrier as pc;
+    use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
+    let songs = phase_songs(cases);
+    let models = phase_models(&songs, 3, &[], false);
+    let after = tf::RefineOptions {
+        merge: false,
+        ..Default::default()
+    };
+    let cluster = |s: &PhaseSong, notes: &[Cand], o: &tf::RefineOptions| -> Vec<Vec<NoteSpan>> {
+        tf::refine_and_cluster_with_tensor(&s.tensor, notes, o)
+            .tracks()
+            .iter()
+            .map(|t| t.iter().map(cand_span).collect())
+            .collect()
+    };
+    let from_span = |n: &NoteSpan| Cand {
+        start: n.onset,
+        end: n.offset,
+        pitch: n.pitch,
+        vel: 100,
+    };
+    let options = |residual, adapt, octave, low_voice| ir::InverseOptions {
+        rescore: ir::RescoreOptions {
+            residual,
+            adapt,
+            octave,
+        },
+        low_voice,
+    };
+    let variants = [
+        ("柱3", options(true, true, false, true)),
+        ("  低音の選択なし", options(true, true, false, false)),
+        ("  残りだけ", options(true, false, false, false)),
+        ("  学び直しだけ", options(false, true, false, false)),
+        ("  低音の選択だけ", options(false, false, false, true)),
+        ("  +オクターブ", options(true, true, true, false)),
+        ("  オクターブだけ", options(false, false, true, false)),
+    ];
+    let mut rows: Vec<ReconRow> = Vec::new();
+    // 曲ごとの (名前, 音符の数, 前の F, 響きの差) の並び
+    let mut gaps: Vec<Vec<(&str, usize, f64, ir::Gap)>> = Vec::new();
+    let mut first: Vec<Vec<(&str, usize, f64, ir::Gap)>> = Vec::new();
+    println!("\n== 低い音を鳴らして選ぶ(低い音の響きの差 dB: 選び直した音符 / 経路)==");
+    for (s, m) in songs.iter().zip(&models) {
+        let (audio, sr) = (&s.case.frames[..], s.case.sample_rate);
+        let set = &s.sets[3];
+        let original = ir::Spectrum::new(audio, sr, s.tuning);
+        let flat: Vec<NoteSpan> = s.truth.iter().flatten().copied().collect();
+        let gap = |name: &'static str, notes: &[Cand]| {
+            let est: Vec<NoteSpan> = notes.iter().map(cand_span).collect();
+            let f = mir_eval::multitrack_f(&s.truth, &[est]).pre.f;
+            let g = ir::resynthesis_gap(&s.field, &original, notes, sr, audio.len());
+            (name, notes.len(), f, g)
+        };
+        let mut push = |name: &str, est: Vec<Vec<NoteSpan>>| {
+            rows.push(ReconRow::new(s.case, name, &s.truth, &est, &s.drums));
+        };
+        let p: Vec<f32> = set.x.iter().map(|x| m.probability(x)).collect();
+        // 比べる相手
+        let base: Vec<Cand> = s
+            .base
+            .iter()
+            .map(|n| Cand {
+                start: n.start,
+                end: n.end,
+                pitch: n.pitch,
+                vel: n.vel,
+            })
+            .collect();
+        push("今・声部", voice_tracks(&s.base));
+        let folded =
+            tf::refine_and_cluster_with_tensor(&s.tensor, &s.sets[0].notes, &Default::default())
+                .tracks();
+        push(
+            "緩い・柱1",
+            folded
+                .iter()
+                .map(|t| t.iter().map(cand_span).collect())
+                .collect(),
+        );
+        let second = pc::refine_described(&s.field, &set.notes, &set.x, m, &Default::default());
+        push("全部+柱2", cluster(s, &second.notes, &after));
+        let wobble: Vec<Cand> = pc::track_wobble_carriers(&s.field)
+            .iter()
+            .map(|n| n.note)
+            .collect();
+        push("経路だけ", vec![wobble.iter().map(cand_span).collect()]);
+        // 柱3
+        let song = ir::Song {
+            field: &s.field,
+            audio,
+            sample_rate: sr,
+            tuning_cents: s.tuning,
+        };
+        let secs = audio.len() as f64 / sr as f64;
+        let mut last = Vec::new();
+        for (name, o) in &variants {
+            let t0 = std::time::Instant::now();
+            let r = ir::refine(&song, &set.notes, &set.x, &p, o);
+            let took = 100.0 * t0.elapsed().as_secs_f64() / secs;
+            let carriers = r.low_voice.is_some_and(|l| l.use_carriers);
+            push(
+                name,
+                if carriers {
+                    // 1 本の線なので、振り分けはいらない
+                    vec![r.notes.iter().map(cand_span).collect()]
+                } else {
+                    cluster(s, &r.notes, &after)
+                },
+            );
+            if let Some(l) = &r.low_voice {
+                println!(
+                    "{:<18}{name:<18}{:>7.2} /{:>6.2} ({:+.1}%) → {}  時間 {took:.2}%",
+                    s.case.name,
+                    l.notes.low_db,
+                    l.carriers.low_db,
+                    100.0 * (l.carriers.low_db / l.notes.low_db.max(1e-6) - 1.0),
+                    if l.use_carriers { "経路" } else { "音符" },
+                );
+            }
+            if *name == "柱3" {
+                last.push(gap("柱3", &r.notes));
+            }
+            if r.swapped > 0 {
+                println!("{:<18}{name}: 入れ替え {}", s.case.name, r.swapped);
+            }
+        }
+        let truth: Vec<Cand> = flat.iter().map(from_span).collect();
+        let right = gap("正解", &truth);
+        let mut v = vec![
+            right,
+            gap("今", &base),
+            gap("柱1", &folded.concat()),
+            gap("柱2", &second.notes),
+        ];
+        v.append(&mut last);
+        v.push(gap("経路だけ", &wobble));
+        let carriers = v[v.len() - 1];
+        gaps.push(v);
+
+        // 物差しの確かめ: 正解をわざと崩した集合と、選び直しで残した候補から余分を抜いた集合
+        let changed = |each: &dyn Fn(usize, &Cand) -> Vec<Cand>| -> Vec<Cand> {
+            truth
+                .iter()
+                .enumerate()
+                .flat_map(|(i, n)| each(i, n))
+                .collect()
+        };
+        // 音符の番号から決まる、散らばった選び方
+        let pick = |i: usize, share: f64| Rng::new(i as u64 + 1).f() < share;
+        let shifted = |n: &Cand, by: i32| Cand {
+            pitch: (n.pitch as i32 + by).clamp(24, 108) as u8,
+            ..*n
+        };
+        let floor = pc::select(&p, 1.0);
+        let kept = |hits: bool| -> Vec<Cand> {
+            (0..set.notes.len())
+                .filter(|i| p[*i] >= floor && (!hits || set.hit[*i]))
+                .map(|i| set.notes[i])
+                .collect()
+        };
+        first.push(vec![
+            right,
+            gap(
+                "正解 + 倍音 30%",
+                &changed(&|i, n| {
+                    let mut v = vec![*n];
+                    if pick(i, 0.3) {
+                        v.push(shifted(n, [12, 19, 24][i % 3]));
+                    }
+                    v
+                }),
+            ),
+            gap(
+                "正解 + 弾き直し 30%",
+                &changed(&|i, n| {
+                    let mut v = vec![*n];
+                    if pick(i, 0.3) {
+                        v.push(Cand {
+                            start: 0.5 * (n.start + n.end),
+                            ..*n
+                        });
+                    }
+                    v
+                }),
+            ),
+            gap(
+                "正解 − 20%",
+                &changed(&|i, n| if pick(i, 0.2) { vec![] } else { vec![*n] }),
+            ),
+            gap(
+                "正解 − 50%",
+                &changed(&|i, n| if pick(i, 0.5) { vec![] } else { vec![*n] }),
+            ),
+            gap(
+                "オクターブ違い 30%",
+                &changed(&|i, n| {
+                    let by = if pick(i, 0.3) { [12, -12][i % 2] } else { 0 };
+                    vec![shifted(n, by)]
+                }),
+            ),
+            gap("柱2 の候補", &kept(false)),
+            gap("柱2 の当たりだけ", &kept(true)),
+            carriers,
+        ]);
+    }
+
+    let groups = [("自分の曲", true), ("自動生成", false)];
+    println!("\n== 物差しの確かめ: F が高い方の響きの差が小さい曲の割合(差の平均 dB。正なら F の高い方が近い)==");
+    println!(
+        "{:<44}{:>16}{:>16}{:>16}",
+        "F の高い方 / 低い方", "平均", "時刻ごと", "低い音"
+    );
+    for (label, real) in groups {
+        let v: Vec<_> = songs
+            .iter()
+            .zip(&first)
+            .filter(|(s, _)| s.real == real)
+            .map(|(_, f)| f)
+            .collect();
+        if v.is_empty() {
+            continue;
+        }
+        let pairs = (1..6).map(|k| (0, k)).chain([(7, 6), (6, 8)]);
+        for (a, b) in pairs {
+            print!("{label} {:<36}", format!("{} / {}", v[0][a].0, v[0][b].0));
+            let of: [fn(&ir::Gap) -> f32; 3] = [|g| g.average_db, |g| g.frame_db, |g| g.low_db];
+            for f in of {
+                let d: Vec<f32> = v
+                    .iter()
+                    .map(|r| {
+                        // F の低い方の差 − 高い方の差
+                        let d = f(&r[b].3) - f(&r[a].3);
+                        if r[a].2 >= r[b].2 {
+                            d
+                        } else {
+                            -d
+                        }
+                    })
+                    .collect();
+                let n = d.len() as f32;
+                let agree = d.iter().filter(|d| **d > 0.0).count() as f32 / n;
+                print!("{agree:>7.2} ({:+.2})", d.iter().sum::<f32>() / n);
+            }
+            println!();
+        }
+    }
+
+    println!("\n== 鳴らした結果と元の曲の響きの差(dB。平均 / 時刻ごと / 低い音)==");
+    print!("{:<18}", "曲");
+    for g in gaps.first().into_iter().flatten() {
+        print!("{:>22}", g.0);
+    }
+    println!();
+    let print = |label: &str, v: &[&Vec<(&str, usize, f64, ir::Gap)>]| {
+        print!("{label:<18}");
+        for k in 0..v[0].len() {
+            let m =
+                |f: fn(&ir::Gap) -> f32| v.iter().map(|r| f(&r[k].3)).sum::<f32>() / v.len() as f32;
+            print!(
+                "   {:>5.2} /{:>5.2} /{:>5.2}",
+                m(|g| g.average_db),
+                m(|g| g.frame_db),
+                m(|g| g.low_db)
+            );
+        }
+        println!();
+    };
+    for (s, g) in songs.iter().zip(&gaps) {
+        if s.real {
+            print(&s.case.name, &[g]);
+        }
+    }
+    for (label, real) in groups {
+        let v: Vec<_> = songs
+            .iter()
+            .zip(&gaps)
+            .filter(|(s, _)| s.real == real)
+            .map(|(_, g)| g)
+            .collect();
+        if !v.is_empty() {
+            print(label, &v);
+        }
+    }
+    print_recon_rows(&rows, |r| r.real && !r.system.starts_with("  "));
+    println!("\n== 柱2 からの変化(曲ごとの差の平均 ± 標準誤差、上がった曲の数)==");
+    for (label, real) in groups {
+        let of = |system: &str| -> Vec<&ReconRow> {
+            rows.iter()
+                .filter(|r| r.real == real && r.system == system)
+                .collect()
+        };
+        let before = of("全部+柱2");
+        if before.len() < 2 {
+            continue;
+        }
+        for (name, _) in &variants {
+            print!("{label} {name:<20}");
+            let pick: [fn(&ReconRow) -> f64; 2] = [|r| r.score.pre.f, |r| r.score.post.f];
+            for (kind, f) in ["前", "後"].iter().zip(pick) {
+                let d: Vec<f64> = of(name)
+                    .iter()
+                    .zip(&before)
+                    .map(|(a, b)| f(a) - f(b))
+                    .collect();
+                let n = d.len() as f64;
+                let mean = d.iter().sum::<f64>() / n;
+                let var = d.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
+                let up = d.iter().filter(|d| **d > 0.0).count();
+                print!("  {kind} {mean:+.4} ± {:.4}({up}/{n})", (var / n).sqrt());
+            }
+            println!();
         }
     }
 }
