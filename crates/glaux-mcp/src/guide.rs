@@ -13,7 +13,7 @@ apply_commands か専用の道具で編集(どの編集も 1 回の呼び出し�
 作業の前に get_guide {topic} で定石を読む(commands・workflow・revise・melody・groove・arrangement・instruments・sound_design・\
 genres・expression・mix・mastering・audio・reference・sound_match・clap。user: はユーザーの定石で、先に読む)。\
 曲作りは workflow の工程: set_song_plan で区間 → save_plan で曲全体とパートの計画 → 骨格(suggest_progression・write_drums・\
-write_chords・write_bassline・write_transition)→ 旋律(critique_melody で点検)→ 表情 → 音作り・ミックス → master_mix → 点検。\
+write_chords・write_bassline・write_transition)→ 旋律(critique_melody で点検)→ 表情 → 音作り(recommend_sound から)・ミックス → master_mix → 点検。\
 直すときは revise: 応答の aftercare の warn を直し、報告前に review_edits。\
 音・ミックスを変えたら critique_mix の warn を直し compare_mix。音は単体と全体で聴く。\
 報告前は critique_arrangement と check_clashes の warn を直し、analyze_harmony・analyze_audio の結果を添える。\
@@ -314,7 +314,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
     (
         "instruments",
         "音源の選び方",
-        "- トラックの音源は set_device {track, device: {type: \"builtin\", name}}。つまみは list_params で意味・範囲・現在値を見て set_param。\n\
+        "- どの音源にするか迷ったら recommend_sound {intent}(入っているもの全部から合う順に。topic sound_design)。\n\
+- トラックの音源は set_device {track, device: {type: \"builtin\", name}}。つまみは list_params で意味・範囲・現在値を見て set_param。\n\
 - subtractive: シンセ全般(リード・ベース・パッド)。unison + detune で厚く(supersaw)。\n\
   2 本目のオシレータ osc2_level(osc2_semi・osc2_detune で太く、osc2_sync でギラつくシンクリード)、pulse_width + mod1_pw で PWM、\n\
   noise_color lfsr と pulse_width 0.25 / 0.125 でゲーム機の音、pitch_env_semi・pitch_env_decay(wavetable にも)で頭の音程だけ跳ねる・落ちる。\n\
@@ -406,7 +407,12 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
     (
         "sound_design",
         "音作りの定石(役割ごとの作り方・重ね方・歪みの使い分けと確かめ方)",
-        "- 役割から決める: ベース = 低域の芯(サイン・三角の基音)+ 中域の輪郭(倍音。小さいスピーカーで聞こえるのはこちら)/\n\
+        "- **進め方はどの音源でも同じ 2 段**: ① まず recommend_sound {intent: \"重くて鋭いワブルベース\"}(role・genre・target_feel は任意)。\n\
+  内蔵の音源・Glaux のプリセット・SoundFont・SFZ・入っている CLAP / VST3 とそのプリセットを全部比べ、合わせるエフェクトまで付けて\n\
+  返す。apply: true と pick で組み立てる(target_feel と setup_character: true まで 1 回の undo)。ドラムバスや質感の足しは\n\
+  role: \"fx\"(音源は残してエフェクトだけ)。② 微調整は種類を問わず shape_sound(16 の軸・実測)か set_character。\n\
+  list_params・set_param・plugin_state は、決まったつまみを決まった値にしたいときだけ。\n\
+- 役割から決める: ベース = 低域の芯(サイン・三角の基音)+ 中域の輪郭(倍音。小さいスピーカーで聞こえるのはこちら)/\n\
   リード = 中域 1〜4 kHz の存在感・動き(ビブラート・グライド)/ パッド = 広さと時間の変化(遅い立ち上がり・フィルタの揺れ・spread)/\n\
   プラック = 速い減衰(filter_decay + filter_env で頭だけ明るく)/ キー = 打鍵の頭と減衰(fm4 のエレピ・additive のベル)。\n\
 - 低域はモノで 1 つだけ: 150 Hz 以下はベースかキックのどちらかが主役。重ねたベースの低域側の層は spread 0。サブベースはサイン 1 本。\n\
@@ -719,7 +725,9 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
     (
         "clap",
         "CLAP / VST3 プラグイン",
-        "- list_plugins で一覧(Surge XT などの音源、effect: true はエフェクト)。音源は set_device {type: \"clap\", plugin_id}。\n\
+        "- 音を選ぶのは recommend_sound {intent, apply: true} から(プラグインのプリセットも、内蔵や SoundFont と同じ物差しで比べる。\n\
+  OTT・Valhalla などのエフェクトも、入っていればつながりに使う)。微調整は shape_sound か set_character。以下は自分で選ぶ・細かく触るとき。\n\
+- list_plugins で一覧(Surge XT などの音源、effect: true はエフェクト)。音源は set_device {type: \"clap\", plugin_id}。\n\
 - 入っていなければ、ユーザーに「音源を選ぶ → CLAP →『無料のプラグインを入手』」を案内する(Surge XT・Dexed・OB-Xf・Six Sines・\n\
   Dragonfly Reverb は作者の公式の配布から取得して入れられる。Vital・OTT・Valhalla Supermassive・Kontakt Player などは配布ページを開く)。\n\
 - 音色の大枠はプラグイン自身の画面で人間が作る。つまみは list_params の modules(所属ごとの数。例 \"Osc 1\")で\n\

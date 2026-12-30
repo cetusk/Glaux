@@ -10181,3 +10181,339 @@ async fn huge_numeric_arguments_are_rejected_at_the_entrance() {
         .await,
     );
 }
+
+// ---- recommend_sound ----
+
+/// 決まった素材だけを使うサーバー(この PC に入っているものに左右されない)
+async fn setup_with(inv: glaux_mcp::recommend::inventory::Inventory) -> Fixture {
+    pin_clap_model();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("Song.glaux");
+    let (store, session) = Store::open_or_create(dir.to_str().unwrap()).unwrap();
+    let handle = SessionHandle::spawn(session, store);
+    let (server_transport, client_transport) = tokio::io::duplex(1 << 16);
+    let server_handle = handle.clone();
+    tokio::spawn(async move {
+        let server = GlauxServer::new(server_handle).with_inventory(inv);
+        if let Ok(running) = server.serve(server_transport).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let client = ().serve(client_transport).await.unwrap();
+    Fixture {
+        client,
+        handle,
+        _tmp: tmp,
+        dir,
+    }
+}
+
+/// 偽のプラグインに、本物のような名前を付ける
+fn fake_plugin(
+    info: glaux_clap::PluginInfo,
+    name: &str,
+) -> glaux_mcp::recommend::inventory::Plugin {
+    glaux_engine::plugins::add_plugin_for_test(info.clone());
+    glaux_mcp::recommend::inventory::Plugin {
+        info: glaux_clap::PluginInfo {
+            name: name.into(),
+            ..info
+        },
+        presets: Default::default(),
+    }
+}
+
+/// プロジェクトの 1 小節を実際に描き出した山(ノートは `pitches` の和音)
+async fn rendered_peak(fx: &Fixture, track: &str, pitches: &[u8]) -> f32 {
+    let notes: Vec<Value> = pitches
+        .iter()
+        .enumerate()
+        .map(|(i, p)| json!({ "id": format!("nt_rec{i}"), "pos": 0, "dur": 1920, "pitch": p, "vel": 110 }))
+        .collect();
+    let r = call(
+        fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": [{ "op": "add_clip", "track": track, "clip": {
+            "id": "clp_rec001", "name": "c", "start": 0, "length": 3840,
+            "kind": "midi", "notes": notes
+        } }] }),
+    )
+    .await;
+    ok_json(&r);
+    let (project, _) = fx.handle.get_project_shared().await.unwrap();
+    let dir = fx.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let bank = glaux_engine::SampleBank::for_offline(&project, &dir);
+        // マスターのクリップ防止を通さない(割れていれば 1 を超える)
+        let samples = glaux_engine::export::render_stem(&project, 44_100.0, &bank).unwrap();
+        samples.iter().fold(0.0_f32, |m, x| m.max(x.abs()))
+    })
+    .await
+    .unwrap()
+}
+
+/// 内蔵だけの環境で、音源 + エフェクト + 聞こえ方 + つまみを 1 回で組み、鳴り、割れず、1 回の undo で戻る
+#[tokio::test(flavor = "multi_thread")]
+async fn recommend_sound_builds_in_one_undo() {
+    use glaux_mcp::recommend::inventory::Inventory;
+    let fx = setup_with(Inventory::builtin_only()).await;
+    // 元の音源とエフェクトがあるトラックを作り変える
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": [{ "op": "add_track", "track": {
+            "id": "trk_rec001", "name": "Old", "kind": "midi",
+            "device": { "type": "builtin", "name": "pluck" },
+            "effects": [{ "id": "fx_oldone", "type": "builtin", "name": "chorus" }]
+        } }] }),
+    )
+    .await;
+    ok_json(&r);
+    let before = project_json(&fx).await;
+
+    // 選ぶだけなら曲は変わらない
+    let ask = json!({ "intent": "重くて鋭いダブステップのワブルベース" });
+    let v = ok_json(&call(&fx, "recommend_sound", ask).await);
+    assert_eq!(v["intent"]["role"], "bass");
+    assert_eq!(v["candidates"].as_array().unwrap().len(), 5);
+    assert!(v.get("applied").is_none());
+    assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+
+    let args = json!({
+        "intent": "重くて鋭いダブステップのワブルベース", "track_id": "trk_rec001", "apply": true,
+        "target_feel": { "brightness": 0.2 }, "setup_character": true,
+    });
+    let v = ok_json(&call(&fx, "recommend_sound", args).await);
+    assert_eq!(v["applied"]["pick"], 0, "{v}");
+    assert_eq!(v["applied"]["track_id"], "trk_rec001");
+    let got = v["applied"]["feel"]["results"]["brightness"]["got"]
+        .as_f64()
+        .unwrap();
+    assert!(got > 0.1, "{v}");
+    assert_eq!(v["applied"]["calibrated"], true, "{v}");
+    assert!(v["applied"]["knobs"].as_array().unwrap().len() >= 6, "{v}");
+    let after = project_json(&fx).await;
+    let track = &after["tracks"][0];
+    assert_ne!(track["device"]["name"], "pluck");
+    let names: Vec<&str> = track["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !names.contains(&"chorus"),
+        "前のエフェクトは残らない: {names:?}"
+    );
+    assert!(names.contains(&"distortion") && names.contains(&"multiband"));
+
+    let peak = rendered_peak(&fx, "trk_rec001", &[36]).await;
+    assert!((0.05..=1.0).contains(&peak), "{peak}");
+    ok_json(&call(&fx, "undo", json!({})).await); // クリップ
+    ok_json(&call(&fx, "undo", json!({})).await);
+    assert_eq!(
+        project_json(&fx).await["tracks"],
+        before["tracks"],
+        "1 回の undo で戻る"
+    );
+}
+
+/// トラックを指定しなければ新しく作る。和音で弾いても割れない
+#[tokio::test(flavor = "multi_thread")]
+async fn recommend_sound_makes_a_track_that_does_not_clip() {
+    use glaux_mcp::recommend::inventory::Inventory;
+    for intent in [
+        "広いシネマティックパッド",
+        "太いスーパーソー",
+        "アコースティックピアノ",
+    ] {
+        let fx = setup_with(Inventory::builtin_only()).await;
+        let args = json!({ "intent": intent, "apply": true });
+        let v = ok_json(&call(&fx, "recommend_sound", args).await);
+        let id = v["applied"]["track_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            project_json(&fx).await["tracks"].as_array().unwrap().len(),
+            1
+        );
+        let peak = rendered_peak(&fx, &id, &[48, 60, 64, 67]).await;
+        assert!((0.02..=1.0).contains(&peak), "{intent}: {peak} {v}");
+        for _ in 0..2 {
+            ok_json(&call(&fx, "undo", json!({})).await);
+        }
+        assert_eq!(project_json(&fx).await["tracks"], json!([]), "{intent}");
+    }
+}
+
+/// エフェクトの頼みでは音源も前のエフェクトも残し、つながりだけを足す
+#[tokio::test(flavor = "multi_thread")]
+async fn recommend_sound_fx_keeps_the_instrument() {
+    use glaux_mcp::recommend::inventory::Inventory;
+    let fx = setup_with(Inventory::builtin_only()).await;
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": [
+            { "op": "add_track", "track": { "id": "trk_drums1", "name": "Drums", "kind": "midi",
+                "device": { "type": "builtin", "name": "drum" },
+                "effects": [{ "id": "fx_reverb", "type": "builtin", "name": "reverb", "params": { "mix": 0.1 } },
+                    { "id": "fx_limit1", "type": "builtin", "name": "limiter" }] } },
+            { "op": "add_track", "track": { "id": "trk_bus001", "name": "Drum Bus", "kind": "bus" } },
+        ] }),
+    )
+    .await;
+    ok_json(&r);
+    let before = project_json(&fx).await;
+    for (track, args) in [
+        (
+            0,
+            json!({ "intent": "punchy drum bus", "track_id": "trk_drums1", "apply": true }),
+        ),
+        (
+            0,
+            json!({ "intent": "金属的な質感", "role": "fx", "track_id": "trk_drums1", "apply": true }),
+        ),
+        (
+            1,
+            json!({ "intent": "パンチのあるバスコンプ", "track_id": "trk_bus001", "apply": true }),
+        ),
+    ] {
+        let v = ok_json(&call(&fx, "recommend_sound", args.clone()).await);
+        assert_eq!(v["intent"]["role"], "fx", "{args}");
+        let after = project_json(&fx).await;
+        assert_eq!(
+            after["tracks"][track]["device"],
+            before["tracks"][track]["device"]
+        );
+        let effects = after["tracks"][track]["effects"].as_array().unwrap();
+        assert!(effects.len() >= 3, "{args}: {effects:?}");
+        if track == 0 {
+            // 前からある残響と割れ止めは、足したものの後ろに残る
+            let i = effects.iter().position(|e| e["id"] == "fx_reverb").unwrap();
+            assert!(i >= 2 && effects[i + 1]["id"] == "fx_limit1", "{effects:?}");
+            assert_eq!(effects[i]["params"]["mix"], 0.1);
+        }
+        ok_json(&call(&fx, "undo", json!({})).await);
+        assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+    }
+}
+
+/// 入っているプラグインを使って組む。読み込めないプリセットは飛ばして次の候補にし、曲を半端な状態にしない
+#[tokio::test(flavor = "multi_thread")]
+async fn recommend_sound_falls_back_when_a_plugin_fails() {
+    use glaux_clap::testing::{gentle_info, steep_info, vital_info, GENTLE_ID, STEEP_ID, VITAL_ID};
+    use glaux_mcp::recommend::inventory::Inventory;
+    let mut inv = Inventory::builtin_only();
+    // 1 番に来るが、プリセットのファイルが無い音源
+    let mut broken = fake_plugin(steep_info(), "Serum");
+    broken.presets = std::sync::Arc::new(vec![glaux_clap::PresetEntry {
+        name: "Warm Analog Synth Lead".into(),
+        location: glaux_clap::PresetLocation::File("no/such/file.fxp".into()),
+        load_key: None,
+        category: "Lead".into(),
+        collection: "Factory".into(),
+        factory: true,
+        creators: vec![],
+        description: String::new(),
+        features: vec![],
+    }]);
+    inv.plugins.push(broken);
+    inv.plugins.push(fake_plugin(gentle_info(), "Vital"));
+    // 音をそのまま通す偽のエフェクトを OTT の代わりに
+    inv.plugins.push(fake_plugin(vital_info(), "OTT"));
+    let fx = setup_with(inv).await;
+
+    let ask = json!({ "intent": "warm analog synth lead" });
+    let v = ok_json(&call(&fx, "recommend_sound", ask.clone()).await);
+    assert_eq!(v["candidates"][0]["source"]["plugin_id"], STEEP_ID, "{v}");
+    let mut args = ask;
+    args["apply"] = json!(true);
+    let v = ok_json(&call(&fx, "recommend_sound", args).await);
+    assert_eq!(v["skipped"][0]["pick"], 0, "{v}");
+    assert!(v["applied"]["pick"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        project_json(&fx).await["tracks"].as_array().unwrap().len(),
+        1
+    );
+    ok_json(&call(&fx, "undo", json!({})).await);
+
+    // 名指しのプラグインの音源に、つながりの OTT も外部のもので
+    let args = json!({ "intent": "Vital でワブルのシンセベース", "apply": true, "limit": 10, "target_feel": { "brightness": 0.2 } });
+    let v = ok_json(
+        &call(
+            &fx,
+            "recommend_sound",
+            json!({ "intent": args["intent"], "limit": 10 }),
+        )
+        .await,
+    );
+    let pick = v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["source"]["plugin_id"] == GENTLE_ID)
+        .unwrap_or_else(|| panic!("{v}"));
+    let mut args = args;
+    args["pick"] = json!(pick);
+    let v = ok_json(&call(&fx, "recommend_sound", args).await);
+    assert_eq!(v["applied"]["pick"], pick, "{v}");
+    let track = &project_json(&fx).await["tracks"][0];
+    assert_eq!(track["device"]["plugin_id"], GENTLE_ID);
+    assert!(
+        track["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["plugin_id"] == VITAL_ID),
+        "{track}"
+    );
+    let id = v["applied"]["track_id"].as_str().unwrap().to_owned();
+    let peak = rendered_peak(&fx, &id, &[40]).await;
+    assert!((0.01..=1.0).contains(&peak), "{peak}");
+}
+
+#[tokio::test]
+async fn recommend_sound_explains_bad_arguments() {
+    use glaux_mcp::recommend::inventory::Inventory;
+    let fx = setup_with(Inventory::builtin_only()).await;
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({ "label": "x", "commands": [
+            { "op": "add_track", "track": { "id": "trk_audio1", "name": "Vo", "kind": "audio" } }] }),
+    )
+    .await;
+    ok_json(&r);
+    let before = project_json(&fx).await;
+    for (args, word) in [
+        (json!({ "intent": " " }), "intent"),
+        (json!({ "intent": "x", "role": "banjoist" }), "role"),
+        (json!({ "intent": "パッド", "limit": 11 }), "limit"),
+        (
+            json!({ "intent": "パッド", "target_feel": { "nope": 0.1 } }),
+            "nope",
+        ),
+        (
+            json!({ "intent": "パッド", "track_id": "trk_none01" }),
+            "トラック",
+        ),
+        (
+            json!({ "intent": "パッド", "track_id": "trk_audio1", "apply": true }),
+            "MIDI",
+        ),
+        (json!({ "intent": "drum bus", "apply": true }), "track_id"),
+        (
+            json!({ "intent": "drum bus", "track_id": "trk_audio1", "apply": true, "setup_character": true }),
+            "setup_character",
+        ),
+        (
+            json!({ "intent": "drum bus", "track_id": "trk_audio1", "apply": true, "pick": 9 }),
+            "pick",
+        ),
+    ] {
+        let r = call(&fx, "recommend_sound", args.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{args}");
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains(word), "{args}: {text}");
+    }
+    assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+}

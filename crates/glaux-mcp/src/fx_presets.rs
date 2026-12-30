@@ -213,6 +213,21 @@ impl Target {
     }
 }
 
+/// プリセットを、曲に入れるエフェクトにする(新しい ID・名前・メモ付き)
+pub fn to_effect(preset: &FxPreset) -> Effect {
+    Effect {
+        id: FxId::new(),
+        source: preset.effect.source.clone(),
+        bypass: false,
+        params: preset.effect.params.clone(),
+        ui: EffectUi {
+            label: Some(preset.name.clone()),
+            note: preset.note.clone(),
+            ..EffectUi::default()
+        },
+    }
+}
+
 /// プリセットのエフェクトを足すコマンド(1 件)。`parked` なら、つながずに置く。`pos` はノード表示での位置
 pub fn add_command(
     project: &Project,
@@ -222,19 +237,10 @@ pub fn add_command(
     parked: bool,
     pos: Option<[f32; 2]>,
 ) -> Result<(Command, FxId), String> {
-    let id = FxId::new();
-    let effect = Effect {
-        id: id.clone(),
-        source: preset.effect.source.clone(),
-        bypass: false,
-        params: preset.effect.params.clone(),
-        ui: EffectUi {
-            label: Some(preset.name.clone()),
-            parked,
-            note: preset.note.clone(),
-            pos,
-        },
-    };
+    let mut effect = to_effect(preset);
+    effect.ui.parked = parked;
+    effect.ui.pos = pos;
+    let id = effect.id.clone();
     let cmd = match target {
         Target::Master => Command::AddMasterEffect { effect, index },
         Target::Track(t) => {

@@ -227,7 +227,7 @@ pub fn list(dir: &Path) -> Vec<PresetInfo> {
 }
 
 /// 出荷時プリセット。初回起動時に一度だけ書き込む(ユーザーが削除したら復活させない)。
-fn factory_presets() -> Vec<Preset> {
+pub(crate) fn factory_presets() -> Vec<Preset> {
     let float = |v: f64| glaux_core::ParamValue::Float(v);
     let device = |name: &str, params: &[(&str, f64)]| {
         let mut d = Device::builtin(name);
@@ -1660,6 +1660,20 @@ fn factory_presets() -> Vec<Preset> {
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
 const FACTORY_VERSION: &str = "v14";
+
+/// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
+pub(crate) fn has_factory(dir: &Path) -> bool {
+    dir.join(".factory-installed").is_file()
+}
+
+/// 保存済みのプリセットを中身ごと全部(名前順)。壊れたファイルは黙って飛ばす
+pub(crate) fn load_all(dir: &Path) -> Vec<std::sync::Arc<Preset>> {
+    list(dir)
+        .iter()
+        .filter_map(|i| load(dir, &i.name).ok())
+        .map(std::sync::Arc::new)
+        .collect()
+}
 
 /// 出荷時プリセットを導入・更新する(アプリ起動時に呼ぶ)。
 /// - マーカーが現行版: 何もしない(ユーザーが削除したものを復活させない)

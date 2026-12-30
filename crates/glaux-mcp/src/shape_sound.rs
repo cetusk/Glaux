@@ -70,6 +70,42 @@ pub fn calibrate(
     shaping::calibrate_macros(project, track, &bank, axes, None, &taken)
 }
 
+/// [`calibrate_with_space`] の結果: (作れたつまみ, 動かせなかった軸, 足したリバーブ)
+pub type Calibrated = (
+    Vec<shaping::AxisMacro>,
+    Vec<Axis>,
+    Option<glaux_core::Effect>,
+);
+
+/// set_character のつまみ `keys` を実測で作る。空間を動かせるものが無ければ、リバーブを最後に足した形で測り直す
+/// (足すかどうかは呼び出し側が、返したリバーブで決める)
+pub fn calibrate_with_space(
+    project: &Project,
+    track: &Track,
+    dir: &Path,
+    keys: &[&str],
+) -> Result<Calibrated, String> {
+    let axes: Vec<Axis> = keys.iter().filter_map(|k| Axis::parse(k)).collect();
+    let mut taken = crate::character::kept_targets(track, keys);
+    let first = calibrate(project, track, dir, &axes, &taken)?;
+    let (mut macros, mut missing) = (first.macros, first.missing);
+    let mut reverb = None;
+    if missing.contains(&Axis::Space) {
+        let e = crate::character::space_reverb();
+        let mut t = track.clone();
+        t.effects.push(e.clone());
+        let targets = macros.iter().flat_map(|m| &m.targets);
+        taken.extend(targets.map(|t| t.target.clone()));
+        let more = calibrate(project, &t, dir, &[Axis::Space], &taken)?;
+        if !more.macros.is_empty() {
+            missing.retain(|a| *a != Axis::Space);
+            macros.extend(more.macros);
+            reverb = Some(e);
+        }
+    }
+    Ok((macros, missing, reverb))
+}
+
 /// トラックの音源かエフェクトに、外部のプラグインがあるか
 pub fn has_plugin(track: &Track) -> bool {
     !glaux_engine::note_probe::plugin_owners(track).is_empty()

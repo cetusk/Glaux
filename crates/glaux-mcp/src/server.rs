@@ -32,6 +32,8 @@ pub struct GlauxServer {
     tool_router: ToolRouter<Self>,
     /// アプリのチャットで今動いている AI のモデル名(履歴の作者名に使う。アプリだけが設定する)
     chat_model: ChatModel,
+    /// recommend_sound が選ぶ素材。None なら、この PC にあるものを集める
+    inventory: Option<std::sync::Arc<crate::recommend::inventory::Inventory>>,
 }
 
 // ---- パラメータ型 -------------------------------------------------------
@@ -2269,6 +2271,36 @@ pub struct ShapeSoundParams {
     /// 測る音の高さ(MIDI ノート番号。省略でクリップの音符の真ん中、無ければ C4)
     #[serde(default)]
     pub pitch: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecommendSoundParams {
+    /// 欲しい音(例「重くて鋭いワブルベース」「warm acoustic grand piano」「punchy drum bus」)
+    pub intent: String,
+    /// 役割: bass / lead / pad / pluck / keys / guitar / strings / brass / woodwind / choir / drums / percussion / sfx / fx。省略で intent から。fx = エフェクトだけ
+    #[serde(default)]
+    pub role: Option<String>,
+    /// ジャンル。省略で intent か曲の計画から
+    #[serde(default)]
+    pub genre: Option<String>,
+    /// 仕上げに動かす聞こえ方(軸 → -1〜1。shape_sound の deltas と同じ)
+    #[serde(default)]
+    pub target_feel: Option<std::collections::BTreeMap<String, f64>>,
+    /// 組み立てる先のトラック。apply で省略すると新しいトラックを作る
+    #[serde(default)]
+    pub track_id: Option<String>,
+    /// true なら候補を曲に組み立てる(既定 false = 選ぶだけ)
+    #[serde(default)]
+    pub apply: Option<bool>,
+    /// 組み立てる候補の番号(既定 0 = 一番)
+    #[serde(default)]
+    pub pick: Option<usize>,
+    /// true なら set_character の 8 つのつまみも作る(既定 false)
+    #[serde(default)]
+    pub setup_character: Option<bool>,
+    /// 候補の数(既定 5、上限 10)
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -5217,7 +5249,14 @@ impl GlauxServer {
             handle,
             tool_router: Self::tool_router(),
             chat_model: ChatModel::default(),
+            inventory: None,
         }
+    }
+
+    /// recommend_sound が選ぶ素材を決めておく(試験や、素材を絞った環境で使う)
+    pub fn with_inventory(mut self, inventory: crate::recommend::inventory::Inventory) -> Self {
+        self.inventory = Some(std::sync::Arc::new(inventory));
+        self
     }
 
     /// AI が書いた編集の列(JSON)を Command にする(簡潔なノートの書き方の展開・省略した ID の割り当て・
@@ -5372,32 +5411,12 @@ impl GlauxServer {
         ),
         String,
     > {
-        use glaux_engine::perceptual::Axis;
         let dir = self.handle.project_dir().await?;
-        let (project, track) = (project.clone(), work.clone());
-        let axes: Vec<Axis> = keys.iter().filter_map(|k| Axis::parse(k)).collect();
-        let mut taken = crate::character::kept_targets(work, keys);
+        let (project, track, keys) = (project.clone(), work.clone(), keys.to_vec());
         // プラグインは作ったスレッドから動かせないので、測る間は 1 つのスレッドで
         let (macros, missing, reverb) = tokio::task::spawn_blocking(move || {
             let dir = std::path::Path::new(&dir);
-            let first = crate::shape_sound::calibrate(&project, &track, dir, &axes, &taken)?;
-            let (mut macros, mut missing) = (first.macros, first.missing);
-            let mut reverb = None;
-            if missing.contains(&Axis::Space) {
-                let e = crate::character::space_reverb();
-                let mut t = track;
-                t.effects.push(e.clone());
-                let targets = macros.iter().flat_map(|m| &m.targets);
-                taken.extend(targets.map(|t| t.target.clone()));
-                let space = [Axis::Space];
-                let more = crate::shape_sound::calibrate(&project, &t, dir, &space, &taken)?;
-                if !more.macros.is_empty() {
-                    missing.retain(|a| *a != Axis::Space);
-                    macros.extend(more.macros);
-                    reverb = Some(e);
-                }
-            }
-            Ok::<_, String>((macros, missing, reverb))
+            crate::shape_sound::calibrate_with_space(&project, &track, dir, &keys)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -14394,6 +14413,232 @@ impl GlauxServer {
     }
 
     #[tool(
+        description = "音色作りの最初に使う。欲しい音の言葉から、内蔵の音源・Glaux のプリセット・SoundFont・SFZ・入っている CLAP / VST3 と\
+        そのプリセットの全部を同じ物差しで比べ、合う順に、合わせるエフェクトのつながり付きで返す。apply: true で pick 番目を track_id に\
+        組み立てる(音源とエフェクトを置き換え。target_feel と setup_character まで 1 回の undo)。鳴らして確かめ、だめなら次の候補に回す\
+        (skipped)。role: fx や「drum bus」なら、音源は残してエフェクトだけ足す。その後の微調整は、どの音源でも shape_sound か set_character。"
+    )]
+    async fn recommend_sound(
+        &self,
+        params: Parameters<RecommendSoundParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        use crate::recommend::{self, build, words::Role};
+        use glaux_core::{Track, TrackId, TrackKind};
+        let _activity = self.handle.begin_activity("recommend_sound");
+        let p = params.0;
+        if p.intent.trim().is_empty() {
+            return Err("intent にどんな音かを書いてください".into());
+        }
+        let role = p.role.as_deref().map(Role::parse).transpose()?;
+        let feel = p.target_feel.filter(|m| !m.is_empty());
+        let goals = match &feel {
+            Some(m) => crate::shape_sound::goals(m)?,
+            None => vec![],
+        };
+        let limit = p.limit.unwrap_or(5);
+        if !(1..=10).contains(&limit) {
+            return Err(format!("limit は 1〜10(got: {limit})"));
+        }
+        let pick = p.pick.unwrap_or(0);
+        if pick >= 10 {
+            return Err(format!("pick は 0〜9(got: {pick})"));
+        }
+        let (apply, knobs) = (p.apply.unwrap_or(false), p.setup_character.unwrap_or(false));
+        let (project, _) = self.handle.get_project_shared().await?;
+        let target = match &p.track_id {
+            Some(t) => {
+                let id = TrackId::parse(t).map_err(|e| e.to_string())?;
+                Some(
+                    project
+                        .track(&id)
+                        .ok_or("トラックが見つかりません")?
+                        .clone(),
+                )
+            }
+            None => None,
+        };
+        // ジャンル: 引数 → intent の言葉 → 曲の計画
+        let given = p.genre.as_deref().map(str::trim).filter(|g| !g.is_empty());
+        let genre = match given {
+            Some(g) => glaux_engine::genre::infer(Some(g), &[]).map(|g| g.0),
+            None => match recommend::genre_in(&p.intent) {
+                Some(g) => Some(g),
+                None => self.genre_for(None).await?.map(|g| g.0),
+            },
+        };
+        let mut intent = recommend::read_intent(&p.intent, role, genre, &goals);
+        // 処理だけの頼みで何の音か書いていなければ、足す先の音から
+        if intent.fx_only && intent.role.is_none() {
+            intent.role = target.as_ref().and_then(|t| {
+                let kit = t.device.as_ref().is_some_and(|d| d.source.is_drum_kit());
+                let named = recommend::words::read(&t.name).roles;
+                kit.then_some(Role::Drums).or(named.last().copied())
+            });
+        }
+        if apply {
+            match &target {
+                Some(t) if intent.fx_only => {
+                    if t.kind != TrackKind::Midi && (knobs || !goals.is_empty()) {
+                        return Err("target_feel と setup_character は、音源のあるトラック(MIDI)だけで使えます".into());
+                    }
+                }
+                Some(t) if t.kind != TrackKind::Midi => {
+                    return Err("音源を置けるのは MIDI のトラックだけです(エフェクトだけ足すなら role: \"fx\")".into());
+                }
+                None if intent.fx_only => {
+                    return Err("エフェクトを足すトラックを track_id で指定してください".into());
+                }
+                _ => {}
+            }
+        }
+        let shown = limit.max(pick + 1);
+        let given_inventory = self.inventory.clone();
+        let dir = self.handle.project_dir().await?;
+        // プラグインは作ったスレッドから動かせないので、集める・組む・測るを 1 つのスレッドで
+        let (intent, inv, list, built, skipped) = tokio::task::spawn_blocking(move || {
+            let inv = given_inventory
+                .unwrap_or_else(|| std::sync::Arc::new(recommend::inventory::collect()));
+            // 組めなかったときの替えのために、少し多めに選んでおく
+            let list = recommend::recommend(&intent, &inv, if apply { 10 } else { shown });
+            let mut skipped: Vec<Value> = Vec::new();
+            let mut built = None;
+            if apply {
+                let is_new = target.is_none();
+                let track = target.unwrap_or_else(|| {
+                    let name = intent.role.map_or("音色", Role::name);
+                    Track::new(TrackId::new(), name, TrackKind::Midi)
+                });
+                let order = build::Order {
+                    track,
+                    is_new,
+                    goals: &goals,
+                    knobs,
+                    dir: std::path::Path::new(&dir),
+                };
+                for (i, c) in list.iter().enumerate().skip(pick) {
+                    match build::build(&project, &intent, &order, c) {
+                        Ok(b) => {
+                            built = Some((i, b));
+                            break;
+                        }
+                        Err(e) => skipped.push(json!({ "pick": i, "title": c.title, "reason": e })),
+                    }
+                }
+            }
+            (intent, inv, list, built, skipped)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if list.is_empty() {
+            return Err("合う素材が見つかりません。role を省くか、別の言葉で書いてください".into());
+        }
+        let describe = |v: &mut Value, shown: usize| {
+            v["intent"] = recommend::intent_json(&intent);
+            v["candidates"] = list
+                .iter()
+                .take(shown)
+                .enumerate()
+                .map(|(i, c)| recommend::candidate_json(i, c))
+                .collect();
+            v["compared"] = recommend::inventory_json(&inv);
+            if intent.matched.is_empty() {
+                v["note"] = json!("言葉を読み取れなかったので、当てずっぽうに近い並び。楽器や役割(ベース・ピアノ…)と質感(暗い・広い・歪んだ…)を書くと絞れる");
+            }
+            if !inv.notes.is_empty() {
+                v["inventory_notes"] = json!(inv.notes);
+            }
+        };
+        if !apply {
+            let mut v = json!({});
+            describe(&mut v, shown);
+            v["next"] =
+                json!("apply: true と pick で組み立てる。微調整は shape_sound / set_character");
+            return Ok(JsonText(v));
+        }
+        let Some((used, b)) = built else {
+            let why = if skipped.is_empty() {
+                format!("pick {pick} の候補はありません(候補は {} 個)", list.len())
+            } else {
+                format!(
+                    "組み立てられる候補がありませんでした(曲は変えていません): {}",
+                    json!(skipped)
+                )
+            };
+            return Err(why);
+        };
+        let c = &list[used];
+        let label = glaux_core::tr!(
+            "音色を選んで組む「{}」: {}",
+            "Recommend a sound \"{}\": {}",
+            intent.text,
+            c.title
+        );
+        let command = Command::batch(label.clone(), b.commands);
+        let author = self.author(&ctx);
+        let (entry_id, m) = self.apply_checked(command, author, label).await?;
+        let mut v = mutated_json(&m);
+        v["entry_id"] = json!(entry_id);
+        describe(&mut v, shown.min(3));
+        let effects: Vec<Value> = b
+            .track
+            .effects
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "name": match &e.source {
+                        glaux_core::PluginSource::Builtin { name } => name.clone(),
+                        glaux_core::PluginSource::Clap { plugin_id, .. } => {
+                            glaux_engine::plugins::find(plugin_id).map_or(plugin_id.clone(), |p| p.name)
+                        }
+                        _ => String::new(),
+                    },
+                    "added": b.added.contains(&e.id),
+                })
+            })
+            .collect();
+        v["applied"] = json!({
+            "pick": used,
+            "title": c.title,
+            "track_id": b.track.id,
+            "effects": effects,
+            "peak_db": b.peak_db,
+        });
+        if let Some(s) = &b.shaped {
+            let mut shaped = json!({});
+            crate::shape_sound::describe(&mut shaped, s, true);
+            let mut feel = json!({ "results": shaped["results"] });
+            for k in ["short", "note"] {
+                if let Some(x) = shaped.get(k) {
+                    feel[k] = x.clone();
+                }
+            }
+            v["applied"]["feel"] = feel;
+        }
+        if knobs {
+            v["applied"]["knobs"] = b
+                .track
+                .macros
+                .iter()
+                .enumerate()
+                .map(|(i, m)| json!({ "macro": format!("macro/{}", i + 1), "name": m.name, "value": m.value * 100.0 }))
+                .collect();
+            v["applied"]["calibrated"] = json!(!b.knobs.is_empty());
+        }
+        if !b.notes.is_empty() {
+            v["notes"] = json!(b.notes);
+        }
+        if !skipped.is_empty() {
+            v["skipped"] = json!(skipped);
+        }
+        v["next"] = json!(
+            "微調整は、どの音源でも shape_sound(聞こえ方の変化で)か set_character(大きなつまみで)"
+        );
+        Ok(JsonText(v))
+    }
+
+    #[tool(
         description = "どの音色にも効く大きなつまみ(基本の 8 つ: 明るさ・太さ・動き・広がり・空間・アタック・歪み・余韻)を \
         0〜100 で動かす(50 = つまみを作ったときの音)。「もう少し明るく・遠く」は brightness 60〜65・space 60 のように 1〜2 個で。\
         中身はトラックのマクロなので、macro/N のオートメーションで時間でも動かせる。値を渡さないと 50 で作るだけ。CLAP / VST3 の\
@@ -16051,7 +16296,7 @@ fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// 音源がプラグインなら、公開されているつまみと今の値(set_character が名前から割り当て先を推定するため)
-fn clap_params_of(track: &glaux_core::Track) -> Vec<crate::character::ClapParam> {
+pub(crate) fn clap_params_of(track: &glaux_core::Track) -> Vec<crate::character::ClapParam> {
     use glaux_engine::plugins::{is_public_param, param_infos, param_key};
     let Some(glaux_core::PluginSource::Clap { plugin_id, .. }) =
         track.device.as_ref().map(|d| &d.source)
