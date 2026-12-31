@@ -305,6 +305,17 @@ const LABEL_EN: Record<string, string> = {
   "grain_delay:spray": "Spray",
   "grain_delay:spread": "Stereo spread",
   "grain_delay:mix": "Mix",
+  // studio_mic
+  "studio_mic:room": "Room",
+  "studio_mic:miking": "Mic placement",
+  "studio_mic:mic": "Microphone",
+  "studio_mic:polar": "Polar pattern",
+  "studio_mic:distance_m": "Distance",
+  "studio_mic:angle_deg": "Angle",
+  "studio_mic:room_mic": "Room mics",
+  "studio_mic:width": "Width",
+  "studio_mic:preamp": "Preamp",
+  "studio_mic:mix": "Mix",
   // deesser
   "deesser:split": "Split band only",
   // resonator
@@ -724,6 +735,17 @@ const DESC_EN: Record<string, string> = {
   "grain_delay:spray": "Randomness of grain position and timing. 0 is a regular delay, 0.2-0.4 blurs naturally, 0.7+ scatters the grains.",
   "grain_delay:spread": "Randomness of grain panning. 0 keeps the original placement; 1 scatters across the full width.",
   "grain_delay:mix": "Blend of dry sound and grains. 0.15-0.35 for leads and vocals, 0.5+ to dissolve a pad, 1 on a send bus.",
+  // studio_mic
+  "studio_mic:room": "The room you record in. dead_booth is a damped booth (about 0.2 s; voice, close acoustic guitar), wood_room a wooden live room (about 0.4 s; piano, acoustic guitar, strings), drum_room a high-ceilinged room (about 0.5 s; powerful drums and percussion), dry_close has no room at all (mic colour only).",
+  "studio_mic:miking": "How the mics are placed. mono_close is one mic (a solid center for bass, snare, layered guitars). xy is a coincident pair at 90 degrees (stays full in mono; start here). ortf is a 17 cm, 110 degree pair (natural width like human ears; acoustic guitar, strings). ab_spaced is a pair 40 cm apart (wide and enveloping; piano, ensembles; the tone changes a little in mono). ms is a front mic plus a sideways mic (set the width later; in mono you get exactly the front mic).",
+  "studio_mic:mic": "Type of microphone. condenser is a large-diaphragm condenser (bright, glossy, detailed). ribbon is round and warm on top (brass, strings, taming harsh guitars). dynamic pushes the upper mids and tightens the lows (snare, guitar amps, toms). small_diaphragm is a neutral small condenser with fast transients (acoustic guitar, hats, strings).",
+  "studio_mic:polar": "Which directions are picked up. cardioid hears the front only (less room, thicker lows up close). omni hears everything (no low boost up close, plenty of room; in xy both mics become identical, so it is nearly mono). figure8 hears front and back and rejects the sides (the strongest low boost up close).",
+  "studio_mic:distance_m": "Distance from the instrument to the mics. 0.1-0.25 is intimate with thick lows, 0.4-0.8 captures the whole instrument naturally, 1.5+ brings the room forward and moves the sound back. The level barely changes; closeness and room balance do.",
+  "studio_mic:angle_deg": "Where the instrument sits as seen from the mics. + is to the right, - to the left. Moving off-axis softens the highs (20-45 tames boom and pick noise). At 90 cardioid is at half level and figure8 loses the direct sound, leaving only the room.",
+  "studio_mic:room_mic": "Blend of a wide pair of room mics about 1.8 m further back. 0.1-0.25 adds depth and glue, 0.4+ gives drums the power of a big room. Keep it low on bass instruments. No effect in dry_close.",
+  "studio_mic:width": "Stereo width. 0 is center only, 1 as recorded, 1.3-1.6 wide. In ms it is the level of the sideways mic. In mono_close it only changes the room mics.",
+  "studio_mic:preamp": "Colour of the mic preamp (slight transformer / tube saturation). 0.1-0.3 adds sheen and density, 0.5-0.8 is thick and forward with rounded peaks, 0 is clean. It works harder on louder input.",
+  "studio_mic:mix": "Blend of the original and the recorded sound. Normally 1 (replace it with the recording); 0.4-0.7 keeps the core of a programmed sound.",
   // resonator
   "resonator:freq_hz": "Pitch of the lowest resonance. 60-180 for heavy steel beams and big plates, 300-800 for pipes and tools, 1000+ for small metal pieces. Tune it to the song's key for pitched hits.",
   "resonator:inharmonic": "How the resonances are spaced. 0 is whole multiples (clear pitch, like a string or pipe), 0.3-0.8 is uneven like steel plates and bars, 1 is the most dissonant.",

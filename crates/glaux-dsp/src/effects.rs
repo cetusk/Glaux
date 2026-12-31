@@ -1,6 +1,7 @@
 //! 内蔵エフェクト: `eq` / `compressor` / `reverb` / `distortion` / `amp` / `sidechain` /
 //! `delay` / `chorus` / `tape` ほか。変調系は [`crate::modfx`]、スタジオ系(eq8・saturation・
-//! deesser・gate)は [`crate::studio`]、音程を動かすものは [`crate::pitch`] にある。
+//! deesser・gate)は [`crate::studio`]、音程を動かすものは [`crate::pitch`]、
+//! 録音スタジオとマイクは [`crate::studio_mic`] にある。
 //!
 //! - パラメータはデータ構築時(UI スレッド)に**係数まで焼き込む**([`bake_effect`])。
 //!   オーディオスレッドは焼き込み済みの [`EffectParams`] を読むだけ
@@ -1099,6 +1100,8 @@ pub enum EffectParams {
     Vocoder(crate::vocoder::VocoderParams),
     /// 粒に切って音程を変えながら繰り返すディレイ
     GrainDelay(crate::grain_delay::GrainDelayParams),
+    /// 録音スタジオの部屋とマイク
+    StudioMic(crate::studio_mic::StudioMicParams),
     /// 音程を動かすもの(pitch_shift / harmonizer / pitch_correct)
     Pitch(crate::pitch::PitchParams),
     /// glaux-dsp の外(CLAP プラグイン)で処理するエフェクト。ここでは素通し
@@ -1128,6 +1131,7 @@ enum EffectKind {
     VirtualBass,
     Vocoder,
     GrainDelay,
+    StudioMic,
     Mod(u8),
     Studio(u8),
     Pitch(u8),
@@ -1198,6 +1202,8 @@ pub struct EffectState {
     vocoder: Option<Box<crate::vocoder::VocoderState>>,
     /// 粒・乱数・帰還のフィルタ(遅延線の本体は buf)
     grain_delay: Option<Box<crate::grain_delay::GrainDelayState>>,
+    /// カプセルのフィルタなど(遅延線の本体は buf)
+    studio_mic: Option<Box<crate::studio_mic::StudioMicState>>,
     pitch: Option<Box<crate::pitch::PitchState>>,
     /// つまみの平滑化(ミックス・ゲインなど。種類ごとに使い方が違う)
     sm: [Smoothed; 4],
@@ -1241,6 +1247,7 @@ impl EffectState {
             studio: Some(Default::default()),
             vocoder: Some(Default::default()),
             grain_delay: Some(Default::default()),
+            studio_mic: Some(Default::default()),
             pitch: Some(Default::default()),
             ..Self::empty()
         }
@@ -1264,6 +1271,7 @@ impl EffectState {
             studio: matches!(p, EffectParams::Studio(_)).then(Default::default),
             vocoder: matches!(p, EffectParams::Vocoder(_)).then(Default::default),
             grain_delay: matches!(p, EffectParams::GrainDelay(_)).then(Default::default),
+            studio_mic: matches!(p, EffectParams::StudioMic(_)).then(Default::default),
             pitch: matches!(p, EffectParams::Pitch(_)).then(Default::default),
             ..Self::empty()
         };
@@ -1282,6 +1290,7 @@ impl EffectState {
                 EffectParams::Studio(_) => self.studio.is_some(),
                 EffectParams::Vocoder(_) => self.vocoder.is_some(),
                 EffectParams::GrainDelay(_) => self.grain_delay.is_some(),
+                EffectParams::StudioMic(_) => self.studio_mic.is_some(),
                 EffectParams::Pitch(_) => self.pitch.is_some(),
                 _ => true,
             }
@@ -1307,6 +1316,7 @@ impl EffectState {
             EffectParams::Reverb(_) => crate::reverb::FdnState::new().buf_len(),
             EffectParams::Mod(m) => m.buf_use(),
             EffectParams::Resonator(rp) => rp.buf_len(),
+            EffectParams::StudioMic(sp) => sp.buf_len(),
             _ => 0,
         }
     }
@@ -1342,6 +1352,10 @@ impl EffectState {
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self
                 .grain_delay
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .studio_mic
                 .as_ref()
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self.resonance.as_ref().map_or(0, |v| v.bytes())
@@ -1398,6 +1412,7 @@ impl EffectState {
             studio: None,
             vocoder: None,
             grain_delay: None,
+            studio_mic: None,
             pitch: None,
             sm: Default::default(),
             clock_tps: 0.0,
@@ -1463,6 +1478,7 @@ impl EffectState {
             EffectParams::Studio(s) => EffectKind::Studio(s.kind()),
             EffectParams::Vocoder(_) => EffectKind::Vocoder,
             EffectParams::GrainDelay(_) => EffectKind::GrainDelay,
+            EffectParams::StudioMic(_) => EffectKind::StudioMic,
             EffectParams::Pitch(p) => EffectKind::Pitch(p.kind()),
             EffectParams::External => EffectKind::None,
         }
@@ -1514,6 +1530,9 @@ impl EffectState {
                 **s = Default::default();
             }
             if let (EffectKind::GrainDelay, Some(s)) = (kind, &mut self.grain_delay) {
+                **s = Default::default();
+            }
+            if let (EffectKind::StudioMic, Some(s)) = (kind, &mut self.studio_mic) {
                 **s = Default::default();
             }
             if let (EffectKind::Pitch(_), Some(s)) = (kind, &mut self.pitch) {
@@ -1648,6 +1667,11 @@ impl EffectState {
                     each(l, r, |l, r| s.process(gp, &mut self.buf, l, r));
                 }
             }
+            EffectParams::StudioMic(sp) => {
+                if let Some(s) = &mut self.studio_mic {
+                    s.process_block(sp, &mut self.buf, l, r);
+                }
+            }
             EffectParams::Pitch(pp) => each(l, r, |l, r| self.pitch(pp, l, r)),
             EffectParams::Tape(t) => each(l, r, |l, r| self.tape(t, l, r)),
         }
@@ -1705,6 +1729,10 @@ impl EffectState {
             },
             EffectParams::GrainDelay(gp) => match &mut self.grain_delay {
                 Some(s) => s.process(gp, &mut self.buf, l, r),
+                None => (l, r),
+            },
+            EffectParams::StudioMic(sp) => match &mut self.studio_mic {
+                Some(s) => s.process(sp, &mut self.buf, l, r),
                 None => (l, r),
             },
             EffectParams::Pitch(pp) => self.pitch(pp, l, r),
@@ -3775,6 +3803,7 @@ pub fn effect_params_spec(name: &str) -> Option<&'static [ParamSpec]> {
         "resonator" => Some(crate::resonator::RESONATOR_SPECS),
         "vocoder" => Some(crate::vocoder::VOCODER_SPECS),
         "grain_delay" => Some(crate::grain_delay::GRAIN_DELAY_SPECS),
+        "studio_mic" => Some(crate::studio_mic::STUDIO_MIC_SPECS),
         "virtual_bass" => Some(VIRTUAL_BASS_SPECS),
         other => crate::modfx::specs(other)
             .or_else(|| crate::studio::specs(other))
@@ -3917,6 +3946,7 @@ pub fn effect_catalog() -> Vec<crate::params::InstrumentInfo> {
         crate::resonator::catalog(),
         crate::vocoder::catalog(),
         crate::grain_delay::catalog(),
+        crate::studio_mic::catalog(),
     ]
     .into_iter()
     .chain(crate::modfx::catalog())
@@ -4226,6 +4256,7 @@ impl EffectParams {
             EffectParams::Resonator(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::Vocoder(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::GrainDelay(p) => return p.set_continuous(name, v, sample_rate),
+            EffectParams::StudioMic(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::Convolution(p) => match name {
                 "mix" => p.mix = v.clamp(0.0, 1.0),
                 "wet_db" => p.wet = db(v.clamp(-24.0, 12.0)),
@@ -4626,6 +4657,9 @@ pub fn bake_effect(
         "grain_delay" => Some(EffectParams::GrainDelay(
             crate::grain_delay::GrainDelayParams::from_map(map, sample_rate),
         )),
+        "studio_mic" => Some(EffectParams::StudioMic(
+            crate::studio_mic::StudioMicParams::from_map(map, sample_rate),
+        )),
         "width" => {
             let s = WIDTH_SPECS;
             Some(EffectParams::Width(crate::width::WidthParams::new(
@@ -4729,6 +4763,12 @@ mod tests {
             ("grain_delay", "spray", 0.9),
             ("grain_delay", "spread", 0.1),
             ("grain_delay", "mix", 1.0),
+            ("studio_mic", "distance_m", 0.12),
+            ("studio_mic", "angle_deg", -40.0),
+            ("studio_mic", "room_mic", 0.7),
+            ("studio_mic", "width", 1.6),
+            ("studio_mic", "preamp", 0.9),
+            ("studio_mic", "mix", 0.4),
             ("deesser", "freq", 8000.0),
             ("deesser", "split", 1.0),
             ("ring_mod", "freq_hz", 440.0),

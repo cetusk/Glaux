@@ -5,9 +5,10 @@ import GlauxTheory.TrackPartition
 import GlauxTheory.HomomorphicPitch
 import GlauxTheory.SelfMetricPartition
 import GlauxTheory.OffsetKnee
+import GlauxTheory.StudioAcoustics
 
 /-!
-37 定理と、それを支える 2 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+42 定理と、それを支える 4 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -166,3 +167,31 @@ import GlauxTheory.OffsetKnee
 /-- info: 'GlauxTheory.theorem_7_7_keep_bass_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_7_7_keep_bass_sound
+
+/-- info: 'GlauxTheory.theorem_8_1_wall_reflection_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_8_1_wall_reflection_passive
+
+/-- info: 'GlauxTheory.theorem_8_2_polar_pattern_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_8_2_polar_pattern_exact
+
+/-- info: 'GlauxTheory.theorem_8_3_proximity_monotone' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_8_3_proximity_monotone
+
+/-- info: 'GlauxTheory.theorem_8_4_coincident_mono_compatible' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_8_4_coincident_mono_compatible
+
+/-- info: 'GlauxTheory.theorem_8_5_preamp_saturation_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_8_5_preamp_saturation_bounded
+
+/-- info: 'GlauxTheory.biased_sat_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.biased_sat_bounded
+
+/-- info: 'GlauxTheory.late_field_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.late_field_passive

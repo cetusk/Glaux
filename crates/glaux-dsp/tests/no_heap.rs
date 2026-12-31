@@ -146,6 +146,14 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
             ["delay_ms", "grain_ms", "pitch", "spray"],
         ),
         (
+            bake("studio_mic", &[("miking", choice("ortf"))]),
+            ["distance_m", "angle_deg", "room_mic", "preamp"],
+        ),
+        (
+            bake("studio_mic", &[("room", choice("dry_close"))]),
+            ["distance_m", "width", "preamp", "mix"],
+        ),
+        (
             bake("deesser", &[("split", ParamValue::Bool(true))]),
             ["freq", "threshold_db", "range_db", "split"],
         ),
@@ -210,6 +218,39 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
         assert_eq!(n, 0, "{k} 番目");
         assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{k} 番目");
     }
+}
+
+/// 物理楽器の収音は、録り方・放射点を鳴っている途中で変えてもヒープを使わない
+#[test]
+fn the_studio_stage_never_touches_the_heap() {
+    use glaux_dsp::{Miking, RoomKind, SourcePoint, StudioMicSetup, StudioMicStage};
+    let point = |x: f32| SourcePoint {
+        pos: [x, 0.0, 0.1],
+        directivity_hf: 0.5,
+    };
+    let setup = StudioMicSetup::default();
+    let mut stage = StudioMicStage::new(setup, &[point(-0.3), point(0.3)], 48_000.0);
+    let (a, b) = (noise(300), noise(300));
+    let (mut l, mut r) = ([0.0f32; 300], [0.0f32; 300]);
+    let n = heap_uses(|| {
+        for k in 0..100 {
+            if k % 20 == 7 {
+                stage.set_setup(StudioMicSetup {
+                    room: [RoomKind::DrumRoom, RoomKind::DryClose][k / 20 % 2],
+                    miking: [Miking::Ms, Miking::Ortf][k / 20 % 2],
+                    distance_m: k as f32 * 0.02,
+                    ..setup
+                });
+            }
+            if k % 30 == 11 {
+                stage.set_sources(&[point(-0.1), point(0.2), point(0.5)][..1 + k / 30 % 3]);
+            }
+            stage.process_multi_source(&[&a, &b], &mut l, &mut r);
+        }
+        stage.reset();
+    });
+    assert_eq!(n, 0);
+    assert!(l.iter().chain(&r).all(|v| v.is_finite()));
 }
 
 /// 声ごとのモジュレーターを 2 本とも全部の行き先へ掛け、鳴っている途中でつまみも動かす

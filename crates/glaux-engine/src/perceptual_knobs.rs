@@ -109,6 +109,7 @@ pub fn effect_rows(name: &str) -> &'static Rows {
         "disperser" => FX_DISPERSER,
         "multiband" => FX_MULTIBAND,
         "grain_delay" => FX_GRAIN_DELAY,
+        "studio_mic" => FX_STUDIO_MIC,
         "phaser" => FX_PHASER,
         "flanger" => FX_FLANGER,
         "bitcrush" => FX_BITCRUSH,
@@ -662,6 +663,21 @@ const FX_MULTIBAND: &Rows = &Rows {
         row(Decay, "upward", Add(0.35), true),
     ],
     probe: &[row(Release, "upward", Add(0.35), true)],
+};
+
+const FX_STUDIO_MIC: &Rows = &Rows {
+    classic: &[],
+    extra: &[
+        row(Space, "room_mic", Add(0.3), true),
+        row(Width, "width", Add(0.5), true),
+    ],
+    probe: &[
+        row(Space, "distance_m", Ratio(1.5), true),
+        row(Body, "distance_m", Ratio(1.5), false),
+        row(Release, "room_mic", Add(0.3), true),
+        row(Width, "room_mic", Add(0.3), true),
+        row(Grit, "preamp", Add(0.4), true),
+    ],
 };
 
 const FX_GRAIN_DELAY: &Rows = &Rows {

@@ -452,6 +452,10 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - grain_delay(グラニュラーディレイ): 少し前の音を粒にして重ね直す。pitch 12・feedback 0.5〜0.7 → reverb で昇っていくシマー、\n\
   pitch −12 で沈む残像、grain_ms 15〜40・spray 0.7 以上でグリッチ、pitch 0・spray 0.3 で輪郭のにじんだディレイ。低域は先に eq の hp_freq で切る。\n\
   手本はプリセット「グラニュラー・シネマティックパッド」「グラニュラーグリッチ・プラック」。\n\
+- 生楽器を「録った音」に: studio_mic(スタジオの部屋とマイク)。直接つないだだけの乾いたピアノ・アコギ・弦・管・ドラムの、エフェクトの初めの方に挿す。\n\
+  アコギ = wood_room・ortf・small_diaphragm・distance_m 0.4〜0.6、ピアノ = wood_room・ab_spaced・condenser・0.6〜1、声・ソロ = dead_booth・mono_close・condenser・0.15〜0.3、\n\
+  弦・管 = wood_room・xy・ribbon・1〜1.5、ドラム = drum_room・xy・dynamic・room_mic 0.3〜0.6。同じ曲の生楽器は room をそろえると同じ部屋で録ったようにまとまる。\n\
+  部屋は短い(0.5 秒まで)。ホールの長い響きは reverb を後ろに。ベースとキックは mono_close・room_mic 0〜0.05 で芯を残す。\n\
 - 残響を凍らせる: reverb の freeze を、和音が鳴っている所の直後にオートメーション(fx/<id>/freeze、0.5 以上でオン)で入れると、\n\
   響きが止まったままのドローンになる(初めからオンだと残響は無音)。手本はプリセット「フリーズシネマティックパッド」。\n\
 - 歪み・コンプ・リミッタを掛けたら check_distortion で確かめる(読み方は topic mix)。潰しすぎると打楽器は芯が無くなり、\n\
@@ -554,7 +558,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   0 dBFS への張り付き・3〜5 kHz の刺さりを見る。dubstep / trap / industrial = 厚い低域(0.55〜0.65)はよく、左右の位相とサブの割れを見る。\n\
   jazz / classical / ambient = PLR 12 以上の自然な強弱を残す。目安に合わせること自体を目的にせず、狙いと違うときに使う。\n\
 - エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
-  clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct / vocoder / grain_delay)→\n\
+  clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct / vocoder / grain_delay / studio_mic)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
   歌のサ行の刺さりは deesser(split: true で freq のまわりの帯域だけを下げ、その上の空気感を残す。freq は刺さりの真ん中に)、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\

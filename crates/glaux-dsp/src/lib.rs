@@ -49,6 +49,7 @@ pub mod stretch;
 pub mod stretch_hq;
 pub mod string_pool;
 mod studio;
+mod studio_mic;
 mod subtractive;
 pub mod tone;
 pub mod varispeed;
@@ -82,6 +83,10 @@ pub use params::{
 };
 pub use pluck::PluckParams;
 pub use sampler::{detect_slices, hermite, Mips, SampleData, SamplerParams, SamplerVoice};
+pub use studio_mic::{
+    MicKind, Miking, Polar, RoomKind, SourcePoint, StudioMicParams, StudioMicSetup, StudioMicStage,
+    StudioMicState, MAX_SOURCES,
+};
 pub use subtractive::{NoiseColor, SubtractiveParams, Waveform};
 pub use voice::{InstrumentKind, InstrumentParams, Rendered, VoiceState};
 pub use wave::Wave;

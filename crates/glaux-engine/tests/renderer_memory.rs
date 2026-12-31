@@ -1,6 +1,6 @@
 //! レンダラの置き場: 書き出し・解析用(曲が使う分だけ)が再生用(上限まで)と同じ音を出し、ずっと小さいこと。
 //! 再生用は、金属のレゾネーター・リングモジュレーター・ディスパーサー・周波数シフター・上向きのマルチバンド・
-//! 母音とコムのフィルタ・2 倍の速さの歪み・凍らせたリバーブ・アンプのキャビネットも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
+//! 母音とコムのフィルタ・2 倍の速さの歪み・凍らせたリバーブ・アンプのキャビネット・録音スタジオとマイクも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
 
 use glaux_core::{
     Clip, ClipId, Device, Effect, FxId, NoteId, Project, Tick, Track, TrackId, TrackKind,
@@ -86,7 +86,7 @@ fn playing(name: &str, device: &str, pitches: &[u8], fx: &[&str]) -> Track {
 fn song() -> Project {
     let mut p = Project::new("t");
     let bus = track("Bus", TrackKind::Bus, &["compressor", "eq", "limiter"]);
-    let space = track("Space", TrackKind::Bus, &["reverb", "width"]);
+    let space = track("Space", TrackKind::Bus, &["reverb", "width", "studio_mic"]);
     let mut lead = playing("Lead", "subtractive", &[60, 64, 67], &["chorus", "delay"]);
     // 2 本目のオシレータ(ハードシンク)・PWM・lfsr・音程のエンベロープと、遅延線を置き場から借りるコムのフィルタ
     set_device(
@@ -210,6 +210,7 @@ fn grown() -> Project {
             "vocoder",
             "grain_delay",
             "deesser",
+            "studio_mic",
         ],
     );
     set_device(
@@ -226,15 +227,25 @@ fn grown() -> Project {
         (4, "mix", json!(0.6)),
         (6, "split", json!(true)),
         (6, "threshold_db", json!(-50.0)),
+        (7, "room", json!("drum_room")),
+        (7, "miking", json!("ortf")),
     ] {
         let v = serde_json::from_value(v).unwrap();
         extra.effects[fx].params.insert(key.into(), v);
     }
-    extra.automation = vec![serde_json::from_value(json!({
-        "target": format!("fx/{}/pitch", extra.effects[5].id),
-        "points": [ { "tick": 0, "value": -12.0 }, { "tick": 3840, "value": 19.0 } ]
-    }))
-    .unwrap()];
+    // 粒の音程と、マイクの距離(鏡像の計算をオーディオスレッドでやり直す)
+    extra.automation = vec![
+        serde_json::from_value(json!({
+            "target": format!("fx/{}/pitch", extra.effects[5].id),
+            "points": [ { "tick": 0, "value": -12.0 }, { "tick": 3840, "value": 19.0 } ]
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "target": format!("fx/{}/distance_m", extra.effects[7].id),
+            "points": [ { "tick": 0, "value": 0.1 }, { "tick": 3840, "value": 2.0 } ]
+        }))
+        .unwrap(),
+    ];
     p.tracks.push(extra);
     // CC の割り当てを持つ SFZ の層(本体のシンセは割り当てを持たない)
     let sfz: Device =

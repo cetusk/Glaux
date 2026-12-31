@@ -43,6 +43,7 @@ export const FX_COLORS: Record<string, string> = Object.fromEntries(
     "pitch_correct",
     "vocoder",
     "grain_delay",
+    "studio_mic",
     "sidechain",
     "clap",
   ].map((k) => [k, `var(--fx-${k})`]),
@@ -87,6 +88,7 @@ export const FX_KIND_JA: Record<string, string> = {
   pitch_correct: "ピッチ補正",
   vocoder: "ボコーダー",
   grain_delay: "グラニュラーディレイ",
+  studio_mic: "スタジオとマイク",
   sidechain: "サイドチェイン",
 };
 
@@ -129,6 +131,7 @@ export const FX_KIND_EN: Record<string, string> = {
   pitch_correct: "Pitch correct",
   vocoder: "Vocoder",
   grain_delay: "Granular delay",
+  studio_mic: "Studio & mics",
   sidechain: "Sidechain",
 };
 
@@ -171,6 +174,7 @@ export const FX_DESC_EN: Record<string, string> = {
   pitch_correct: "Pitch correction. Pulls a monophonic voice toward the nearest note of the key and scale.",
   vocoder: "Vocoder. Shapes this synth with another track's voice or drums, band by band, for robot voices and talking pads. Silent until you choose a source track.",
   grain_delay: "Granular delay. Repeats the recent sound as tiny pitch-shifted grains scattered left and right: shimmer, glitches, cinematic haze.",
+  studio_mic: "Recording studio and microphones. Makes a dry sound feel tracked in a real studio room: room, mic placement, mic type, distance, room mics and preamp colour.",
   sidechain: "Sidechain compressor. Ducks this track when another track (usually the kick) hits.",
 };
 

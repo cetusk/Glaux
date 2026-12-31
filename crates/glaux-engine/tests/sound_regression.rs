@@ -97,6 +97,7 @@ fn cases() -> Vec<(String, Project)> {
         "pitch_shift",
         "harmonizer",
         "pitch_correct",
+        "studio_mic",
     ];
     for fx in effects {
         let mut p = Project::new(fx);
