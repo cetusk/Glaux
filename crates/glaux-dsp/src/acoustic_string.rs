@@ -54,7 +54,9 @@ pub static ACOUSTIC_STRING_SPECS: &[ParamSpec] = &[
     e("room", "部屋", &["auto", "dead_booth", "wood_room", "drum_room", "dry_close"], "auto", "録る部屋。auto は楽器に合った部屋(ピアノは wood_room、ギターとベースは dead_booth)。dead_booth は響きの短いブース、wood_room は木の部屋の自然な空気、drum_room は天井の高い部屋、dry_close は響き無し。"),
     e("miking", "立て方", &["auto", "mono_close", "xy", "ortf", "ab_spaced", "ms"], "auto", "マイクの立て方。auto は楽器に合った立て方(ピアノとナイロンは ortf で低音が左・高音が右に広がる、鉄弦は xy、ベースは mono_close でまんなかに)。xy はモノラルにしても痩せない、ortf は自然な広がり、ab_spaced は広く包む、ms は正面が芯、mono_close は 1 本。"),
     e("mic", "マイク", &["auto", "condenser", "ribbon", "dynamic", "small_diaphragm"], "auto", "マイクの種類。auto は楽器に合ったもの(グランドとベースは condenser、アップライトは ribbon、ギターは small_diaphragm)。condenser は艶、ribbon は高域が丸く温かい、dynamic は中高域が前に、small_diaphragm は細部と立ち上がり。"),
+    e("polar", "指向性", &["auto", "cardioid", "omni", "figure8", "supercardioid"], "auto", "マイクの拾う向き。auto は cardioid(前だけ。近づくと低音が太る)。omni は全方向(近づいても低音が増えず、部屋の空気が入る。xy ではモノラルに近い)、figure8 は前と後ろ(横は拾わず、近接の低音が最も太い)、supercardioid は cardioid より狭く、隣の音や部屋を避けて芯だけ狙う。"),
     fs("distance_m", "距離", Some("m"), 0.0, 2.5, 0.0, 0.5, "楽器からマイクまでの距離。0 は楽器に合った距離(ピアノ 0.7〜0.8、ギター 0.4、ベース 0.3)。近いほど細部と低音が太く、左右にも広い。1.5 以上で部屋の響きが前に出て奥に引っ込む。"),
+    f("angle_deg", "角度", Some("°"), -90.0, 90.0, 0.0, "マイクの正面から見た楽器の向き。0 は真正面、+ で楽器が右寄り、- で左寄り。外すほど高域が落ちて丸くなる(ピックの耳障りな音・ピアノのハンマーの硬さを避けるのに 20〜45)。figure8 の 90 は直接の音がほぼ消える。"),
     f("room_mic", "部屋のマイク", None, 0.0, 1.0, 0.12, "後ろに立てた部屋のマイクを混ぜる量。0.1〜0.2 で奥行き、0.4 以上でホールの客席寄り。ベースや、混みあった曲の伴奏では 0〜0.1。"),
     f("preamp", "プリアンプ", None, 0.0, 1.0, 0.15, "マイクプリの色(わずかな歪み)。0.1〜0.3 で艶と密度、0.5 以上で太く押し出す。0 で色付け無し。"),
     f("gain_db", "音量", Some("dB"), -24.0, 12.0, 0.0, "楽器の大きさ(マイクの手前)。大きくするほど preamp も深く掛かる。"),
@@ -510,8 +512,12 @@ pub struct AcousticStringParams {
     pub room: Option<RoomKind>,
     pub miking: Option<Miking>,
     pub mic: Option<MicKind>,
+    /// None = `auto`(単一指向)
+    pub polar: Option<Polar>,
     /// 0 = 楽器に合った距離
     pub distance_m: f32,
+    /// マイクの正面から見た楽器の向き(度、+ で右)
+    pub angle_deg: f32,
     pub room_mic: f32,
     pub preamp: f32,
     /// リニアゲイン(dB から変換済み)
@@ -559,7 +565,9 @@ impl AcousticStringParams {
                 "small_diaphragm" => Some(MicKind::SmallDiaphragm),
                 _ => None,
             },
+            polar: Polar::parse(choice(map, s, "polar")),
             distance_m: 0.0,
+            angle_deg: 0.0,
             room_mic: 0.0,
             preamp: 0.0,
             gain: 1.0,
@@ -586,6 +594,7 @@ impl AcousticStringParams {
             "noise_detail" => self.noise_detail = unit,
             "pedal" => self.pedal = unit,
             "distance_m" => self.distance_m = v.clamp(0.0, 2.5),
+            "angle_deg" => self.angle_deg = v.clamp(-90.0, 90.0),
             "room_mic" => self.room_mic = unit,
             "preamp" => self.preamp = unit,
             "gain_db" => self.gain = db_to_amp(v.clamp(-24.0, 12.0)),
@@ -607,13 +616,13 @@ impl AcousticStringParams {
             room: self.room.unwrap_or(room),
             miking: self.miking.unwrap_or(miking),
             mic: self.mic.unwrap_or(mic),
-            polar: Polar::Cardioid,
+            polar: self.polar.unwrap_or(Polar::Cardioid),
             distance_m: if self.distance_m > 0.0 {
                 self.distance_m
             } else {
                 distance
             },
-            angle_deg: 0.0,
+            angle_deg: self.angle_deg,
             room_mic: self.room_mic,
             width: 1.0,
             preamp: self.preamp,
@@ -1628,6 +1637,7 @@ mod tests {
             "noise_detail",
             "pedal",
             "distance_m",
+            "angle_deg",
             "room_mic",
             "preamp",
         ];

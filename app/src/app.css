@@ -251,6 +251,42 @@
   --kit-pad-face: #4a4a4a;
   /* 明るい面の上の文字 */
   --kit-text-dark: #2e2818;
+  /* 3D のスタジオ(アコースティック楽器の音色エディタ・スタジオマイクの配置)。
+     材の色は光の当たっていない素の色で、陰・照り返しは描くときに light / rim / shadow を重ねて作る */
+  --a3d-bg: #10161b; /* 部屋の外(下) */
+  --a3d-bg-top: #1c262e; /* 部屋の外(上) */
+  --a3d-spruce: #dcb377; /* 響板・表板 */
+  --a3d-wood: #9c5a31; /* 胴・木の物 */
+  --a3d-ebony: #2c2826; /* 指板・黒塗り */
+  --a3d-brass: #c9973a; /* 金管・シンバル */
+  --a3d-steel: #a9b3bd; /* 弦・金具 */
+  --a3d-membrane: #ece5d6; /* 太鼓の膜 */
+  --a3d-felt: #a34a43; /* フェルト */
+  --a3d-glass: #86b9c9; /* 窓 */
+  --a3d-stone: #8d9093; /* 石 */
+  --a3d-panel: #4a5560; /* 吸音パネル */
+  --a3d-mic-body: #59636d; /* マイクの筐体 */
+  --a3d-mic-grille: #c9d1d8; /* マイクの網 */
+  --a3d-stand: #515a62; /* スタンド */
+  --a3d-wall-booth: #333c45; /* 壁: ブース */
+  --a3d-wall-wood: #7b5638; /* 壁: 木の部屋 */
+  --a3d-wall-stone: #5c646b; /* 壁: 硬い壁の部屋 */
+  --a3d-floor-booth: #2b3238; /* 床: ブース */
+  --a3d-floor-wood: #6a4a31; /* 床: 木の部屋 */
+  --a3d-floor-stone: #4b5157; /* 床: 石 */
+  --a3d-light: #fff1d8; /* 主光(暖色)の照り返し */
+  --a3d-rim: #9cc9ec; /* 縁に回る補助光(寒色) */
+  --a3d-shadow: #04070a; /* 陰・床の影・札の下地 */
+  --a3d-edge: #0b0e11; /* 材の角の線 */
+  --a3d-grid: #cdd9e2; /* 床の目盛り */
+  --a3d-polar: #35cdbf; /* 指向性(正相)・演奏位置 */
+  --a3d-polar-neg: #ff7a6b; /* 指向性(逆相) */
+  --a3d-ray: #f3c766; /* 壁の反射 */
+  --a3d-emitter: #ffae4d; /* 音の出る点 */
+  --a3d-handle: #6fb4f5; /* つまむ所 */
+  --a3d-handle-hot: #ffffff; /* つかんでいる所 */
+  --a3d-text: #e9eef2; /* 絵の上の字 */
+  --a3d-muted: #9aa8b3; /* 絵の上の補助の字 */
   font-family: "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
   font-size: 14px;
   color-scheme: dark;

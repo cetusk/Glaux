@@ -13,6 +13,7 @@
   import EasySoundPanel from "./EasySoundPanel.svelte";
   import FxDynamicsGraph from "./FxDynamicsGraph.svelte";
   import FxEqGraph from "./FxEqGraph.svelte";
+  import FxStudioMicView from "./FxStudioMicView.svelte";
   import { GraphEdit } from "./graphEdit.svelte";
   import Icon from "./Icon.svelte";
   import { flip } from "svelte/animate";
@@ -253,6 +254,8 @@
   const hasGraph = (fx: EffectView) => fx.name === "eq" || fx.name === "eq8" || isDynKind(fx.name);
   /** 絵の下のつまみの一覧を開いているか(エフェクト ID → 開閉)。eq8 は 67 個あるので、初めは畳む */
   let fxDetail = $state<Record<string, boolean>>({});
+  /** studio_mic の 3D 配置を開いているか(エフェクト ID → 開閉)。初めは閉じている */
+  let studioOpen = $state<Record<string, boolean>>({});
   const detailOpen = (fx: EffectView) => !hasGraph(fx) || (fxDetail[fx.id] ?? fx.name !== "eq8");
 
   // ---- つまみの自動化(レーンが描いてあるつまみは印を点ける) ----
@@ -270,7 +273,7 @@
     ["弾き方", "Playing", ["hammer_hardness", "pluck_pos", "noise_detail", "pedal", "bow_pressure", "bow_speed", "bow_position", "rosin_noise", "breath", "embouchure", "breath_noise", "growl", "mute", "vibrato", "vibrato_rate"]],
     ["叩く物", "Struck object", ["material", "mallet_hardness", "strike_pos", "tension_drop", "snare_buzz", "shimmer", "size"]],
     ["弦・管と胴", "Strings, bore & body", ["inharmonicity", "detune_2pol", "sympathetic", "bell_flare", "body_size"]],
-    ["スタジオとマイク", "Studio & mics", ["room", "miking", "mic", "distance_m", "room_mic", "preamp"]],
+    ["スタジオとマイク", "Studio & mics", ["room", "miking", "mic", "polar", "distance_m", "angle_deg", "room_mic", "preamp"]],
     ["粒", "Grains", ["grain_ms", "density", "spray_ms", "pitch_rand", "window", "scan"]],
     ["倍音", "Harmonics", ["tilt", "odd_even", "formant_hz", "formant_db", "formant_width", "damping", "inharmonic"]],
     ["再生(ループ・スライス)", "Playback (loop/slice)", ["loop", "loop_start", "loop_end", "loop_xfade_ms", "slices", "orig_bpm", "stereo"]],
@@ -1133,6 +1136,18 @@
                           <FxEqGraph {fx} target={targetName} edit={graphEdit} valueOf={shownValue} onSet={(p, v) => commitParam(p, v, fx.name)} />
                         {:else if isDynKind(fx.name)}
                           <FxDynamicsGraph {fx} kind={fx.name} target={targetName} edit={graphEdit} valueOf={shownValue} reduction={reductions?.[fx.id] ?? null} />
+                        {:else if fx.name === "studio_mic"}
+                          <button
+                            class="detail-t"
+                            title={tr("部屋の中のマイクの位置を 3D の絵で見て、つかんで動かす", "See the mic in the room in 3D and drag it into place")}
+                            onclick={() => (studioOpen[fx.id] = !studioOpen[fx.id])}
+                            aria-expanded={!!studioOpen[fx.id]}
+                          >
+                            <span class="chev" class:shut={!studioOpen[fx.id]}><Icon name="chevron-down" size={12} /></span>{tr("3D 配置", "3D Studio")}
+                          </button>
+                          {#if studioOpen[fx.id]}
+                            <FxStudioMicView {fx} target={targetName} edit={graphEdit} valueOf={shownValue} />
+                          {/if}
                         {/if}
                         {#if hasGraph(fx)}
                           <button class="detail-t" onclick={() => (fxDetail[fx.id] = !detailOpen(fx))} aria-expanded={detailOpen(fx)}>

@@ -1,8 +1,8 @@
-import { actionParamFromRay, add, cameraFrame, clamp, distance, dot, finite, firstOrderReflections, micDragHandle, micParamsFromRay, normalize, projectPoint, raySphere, scale, sub, worldToView } from './math3d';
-import type { OrbitCamera, Ray3, ReflectionPath, Vec3 } from './math3d';
+import { actionParamFromRay, add, cameraFrame, clamp, distance, dot, finite, firstOrderReflections, lerp3, micDragHandle, micParamsFromRay, normalize, projectPoint, raySphere, scale, sub } from './math3d';
+import type { OrbitCamera, Ray3, ReflectionPath, Vec3, WallId } from './math3d';
 import { actionFromDsp, actionToDsp, INSTRUMENTS, instrumentOrigin, microphoneRig, MIKINGS, pointOnActionPath, proximityDb, ROOMS, ROOM_MIC_DEFAULTS, roomBounds, roomMicrophones, sourceWorldPosition } from './specs';
 import type { CapsulePlacement, InstrumentId, MicId, MikingId, ModelId, PolarId, RoomId, SourcePoint } from './specs';
-import { buildInstrumentMeshes, buildPolarMeshes, buildRigMeshes, buildRoomMeshes, lineMesh } from './models';
+import { buildInstrumentMeshes, buildPolarMeshes, buildRigMeshes, buildRoomMeshes, buildSourceMeshes, lineMesh } from './models';
 import type { Face3D, MaterialTag, Mesh3D } from './models';
 
 export interface AcousticSceneState {
@@ -12,6 +12,8 @@ export interface AcousticSceneState {
   distance_m?: number; angle_deg?: number; room_mic?: number;
   /** 表示上の正規化位置。DSP へ渡すときは actionToDsp を使う。 */
   action_pos?: number; size?: number; material?: number; lid_open?: number;
+  /** 'center' は楽器の代わりに中心の 1 点を録る(studio_mic エフェクト。DSP の SourcePoint::CENTER)。 */
+  source?: 'instrument' | 'center';
 }
 export interface ResolvedSceneState {
   instrument: InstrumentId; model: ModelId; room: RoomId; miking: MikingId; mic: MicId; polar: PolarId;
@@ -33,18 +35,27 @@ export function resolveSceneState(s:AcousticSceneState):ResolvedSceneState {
   const unit=(v:number|undefined,f:number)=>clamp(finite(v??f,f),0,1),a=spec.action;
   return {instrument:spec.instrument,model:s.model,room:!s.room||s.room==='auto'?spec.studio.room:s.room,miking:!s.miking||s.miking==='auto'?spec.studio.miking:s.miking,mic:!s.mic||s.mic==='auto'?spec.studio.mic:s.mic,polar:s.polar??'cardioid',distance_m:s.distance_m!==undefined&&s.distance_m>0?clamp(finite(s.distance_m,spec.studio.distance_m),.08,2.5):spec.studio.distance_m,angle_deg:clamp(finite(s.angle_deg??0),-90,90),room_mic:unit(s.room_mic,ROOM_MIC_DEFAULTS[spec.instrument]),action_pos:unit(s.action_pos,a?actionFromDsp(s.model,a.defaultValue):0),size:unit(s.size,.5),material:unit(s.material,0),lid_open:unit(s.lid_open,.75)};
 }
+/** 直前と同じ形なら作り直さない(マイクのドラッグ中に、動かない楽器・部屋の数千面を毎回組み立てない)。 */
+function memoMeshes(size:number){
+  const cache=new Map<string,Mesh3D[]>();
+  return (key:string,build:()=>Mesh3D[])=>{const hit=cache.get(key);if(hit)return hit;const made=build();cache.set(key,made);if(cache.size>size)cache.delete(cache.keys().next().value!);return made;};
+}
+const roomMemo=memoMeshes(4),instrumentMemo=memoMeshes(4);
 export function buildAcousticScene(input:AcousticSceneState):AcousticScene {
-  const state=resolveSceneState(input),{model,room,miking,mic,polar,distance_m,angle_deg}=state,origin=instrumentOrigin(room),spec=INSTRUMENTS[model];
+  const state=resolveSceneState(input),{model,room,miking,mic,polar,distance_m,angle_deg}=state,origin=instrumentOrigin(room),spec=INSTRUMENTS[model],center1=input.source==='center';
+  const points:readonly SourcePoint[]=center1?[{name:'音源',pos:[0,0,0],directivity_hf:.5}]:spec.sources;
+  // 形が変わるのは、擦弦は弓の位置、打楽器は材質、グランドピアノは蓋だけ
+  const shape=[model,room,center1,spec.instrument==='acoustic_bow'&&state.action_pos,spec.instrument==='acoustic_perc'&&state.material,model==='grand_piano'&&state.lid_open].join('|');
   const close=microphoneRig(room,miking,polar,distance_m,angle_deg),far=roomMicrophones(room,distance_m),capsules=[...close,...far];
   const drawn=[...(miking==='mono_close'?close.slice(0,1):close),...far];
-  const meshes=[...buildRoomMeshes(room),...buildInstrumentMeshes(model,origin,state),...buildRigMeshes(drawn,mic),...drawn.flatMap(c=>buildPolarMeshes(c))];
-  const emitters=spec.sources.map((s,i)=>({...s,id:`source-${i}`,world:sourceWorldPosition(s,room)}));
+  const meshes=[...roomMemo(room,()=>buildRoomMeshes(room)),...instrumentMemo(shape,()=>center1?buildSourceMeshes(origin):buildInstrumentMeshes(model,origin,state)),...buildRigMeshes(drawn,mic),...drawn.flatMap(c=>buildPolarMeshes(c))];
+  const emitters=points.map((s,i)=>({...s,id:`source-${i}`,world:sourceWorldPosition(s,room)}));
   const reflections:SceneReflection[]=[];
   for(const source of emitters)for(const c of drawn)for(const path of firstOrderReflections(source.world,c.pos,roomBounds(room))){
     const active=ROOMS[room].reflections&&(!c.room||state.room_mic>0);reflections.push({...path,sourceId:source.id,capsuleId:c.id,active});
     if(active){const ray=lineMesh(`reflection/${source.id}/${c.id}/${path.wall}`,'ray',path.points);ray.opacity=c.room?.13*state.room_mic:.18;meshes.push(ray);}
   }
-  const actionPath=spec.action?(t:number)=>add(origin,pointOnActionPath(model,t)):null;
+  const actionPath=spec.action&&!center1?(t:number)=>add(origin,pointOnActionPath(model,t)):null;
   const center=add(origin,[0,-distance_m,0]),combined=micDragHandle(origin,distance_m,angle_deg);
   const handles:SceneHandle[]=[{id:'mic-distance',point:center,radius:.035,label:'距離'},{id:'mic-angle',point:combined,radius:.035,label:'角度'}];
   meshes.push(lineMesh('rig/aim','handle',[center,combined]),lineMesh('rig/distance','ray',[origin,center]));
@@ -69,60 +80,168 @@ export function actionDspPatch(scene:AcousticScene):Record<string,number> {
 }
 
 export interface Acoustic3dTheme {
-  background:string; text:string; mutedText:string; edge:string; shadow:string; grid:string; emitter:string; handle:string; negativePolar:string;
+  background:string|CanvasGradient; text:string; mutedText:string; edge:string; shadow:string; grid:string; emitter:string; handle:string; negativePolar:string;
   materials:Record<MaterialTag,string>; font?:string;
 }
-export interface FaceShaderContext { mesh:Mesh3D; face:Face3D; center:Vec3; light:number; depth:number; theme:Acoustic3dTheme }
-export interface FaceStyle { fill?:string; stroke?:string; opacity?:number; shade?:number; lineWidth?:number }
+export interface FaceShaderContext {
+  mesh:Mesh3D; face:Face3D; center:Vec3; light:number; depth:number; theme:Acoustic3dTheme;
+  /** 見る側へ向けた単位法線・面から視点への単位ベクトル・主光の向き。 */
+  normal:Vec3; view:Vec3; lightDirection:Vec3;
+  /** 描く多角形の頂点(ワールド座標)。メッシュが同じ間は同じ配列なので、覚える鍵にも使える。 */
+  points:readonly Vec3[];
+}
+export interface FaceStyle {
+  fill?:string; stroke?:string; opacity?:number; shade?:number; lineWidth?:number;
+  /** 塗りの上に重ねる色(ハイライト・リム光)。 */
+  overlays?:readonly {color:string;opacity:number}[];
+  /** 面の上の細い線(木目・板の継ぎ目・網)。折れ目の線より先に引く。 */
+  lines?:{segments:readonly (readonly [Vec3,Vec3])[];color:string;opacity:number;width?:number};
+  /** 折れ目(材の角)の線。 */
+  crease?:{color:string;opacity:number;width?:number};
+}
+export interface LineStyle { stroke?:string; opacity?:number; width?:number; dash?:readonly number[] }
 export type MaterialShader=(input:FaceShaderContext)=>FaceStyle|void;
 export interface RenderOptions {
   showRoom?:boolean; showPolar?:boolean; showReflections?:boolean; showMarkers?:boolean; showMetrics?:boolean; showLabels?:boolean;
   cutaway?:boolean; wireframe?:boolean; lightDirection?:Vec3; ambient?:number; markerRadius?:number;
   shaders?:Partial<Record<MaterialTag,MaterialShader>>;
   beforeMesh?:(mesh:Mesh3D)=>boolean|void;
+  /** 線のメッシュの見た目。 */
+  lineStyle?:(mesh:Mesh3D)=>LineStyle|void;
+  /** 半径(m)を返した細い棒(弦・フレット)は、面ではなく 1 本の線で描く。 */
+  thinRod?:(mesh:Mesh3D)=>number|void;
+  /** 手前へ寄せて並べる量(m)。胴に貼り付いた部品が、奥の大きな面に隠れないように。 */
+  depthBias?:(mesh:Mesh3D)=>number;
+  /** 部屋を描いた後・物を描く前(床の影・目盛り)。 */
+  afterRoom?:(ctx:CanvasRenderingContext2D,scene:AcousticScene,project:(p:Vec3)=>ReturnType<typeof projectPoint>)=>void;
   afterRender?:(ctx:CanvasRenderingContext2D,scene:AcousticScene,project:(p:Vec3)=>ReturnType<typeof projectPoint>)=>void;
 }
-/** 近・遠クリップ面をまたぐポリゴンも描画できる Sutherland–Hodgman 法。 */
-function clipPolygon(points:Vec3[],camera:OrbitCamera):Vec3[]{
-  let out=points;for(const [plane,sign]of [[camera.near,1],[camera.far,-1]]){
-    const src=out;out=[];for(let i=0;i<src.length;i++){const a=src[i],b=src[(i+1)%src.length],az=worldToView(a,camera)[2],bz=worldToView(b,camera)[2],insideA=(az-plane)*sign>=0,insideB=(bz-plane)*sign>=0;
-      if(insideA)out.push(a);if(insideA!==insideB)out.push(add(a,scale(sub(b,a),(plane-az)/(bz-az))));}
+
+// ---- 描く単位 ----
+/** 三角形の組を四角形へまとめ、大きな面を割った物。割ると平均深度の並べ替えが正しくなる。 */
+export interface FacePiece { face:Face3D; points:Vec3[]; center:Vec3; /** 辺 i→i+1 が材の角か */ crease:boolean[] }
+const MAX_EDGE=.16,CREASE_COS=.6;
+/** 輪郭を押し出した広い板。細長い三角形が多く、細かく割ると数千枚になるので粗く割る */
+const WIDE=/^instrument\/(rim|soundboard|lid|body|top)$/;
+const pieceCache=new WeakMap<Mesh3D,FacePiece[]>();
+const centerOf=(points:readonly Vec3[]):Vec3=>scale(points.reduce(add,[0,0,0] as Vec3),1/points.length);
+export function facePieces(m:Mesh3D):FacePiece[]{
+  const hit=pieceCache.get(m);if(hit)return hit;
+  const limit=m.part.startsWith('room/')?Infinity:WIDE.test(m.part)?.4:MAX_EDGE,out:FacePiece[]=[],edges=new Map<string,Vec3[]>(),key=(a:number,b:number)=>a<b?`${a}_${b}`:`${b}_${a}`;
+  for(const f of m.faces)f.indices.forEach((a,i)=>{const k=key(a,f.indices[(i+1)%3]),list=edges.get(k);if(list)list.push(f.normal);else edges.set(k,[f.normal]);});
+  const crease=(a:number,b:number)=>{const n=edges.get(key(a,b));return !n||n.length!==2||dot(n[0],n[1])<CREASE_COS;};
+  const push=(face:Face3D,points:Vec3[],marks:boolean[])=>out.push({face,points,center:centerOf(points),crease:marks});
+  const split=(face:Face3D,p:Vec3[],marks:boolean[])=>{
+    const len=p.map((a,i)=>distance(a,p[(i+1)%3])),i=len.indexOf(Math.max(...len));if(len[i]<=limit)return void push(face,p,marks);
+    const a=p[i],b=p[(i+1)%3],c=p[(i+2)%3],mid=lerp3(a,b,.5);
+    split(face,[a,mid,c],[marks[i],false,marks[(i+2)%3]]);split(face,[mid,b,c],[marks[i],marks[(i+1)%3],false]);
+  };
+  for(let i=0;i<m.faces.length;i++){
+    const f=m.faces[i],g=m.faces[i+1],spare=g&&dot(f.normal,g.normal)>.9999?f.indices.findIndex(v=>!g.indices.includes(v)):-1,far=spare>=0?g.indices.filter(v=>!f.indices.includes(v)):[];
+    if(far.length===1){
+      const ids=[f.indices[spare],f.indices[(spare+1)%3],far[0],f.indices[(spare+2)%3]],q=ids.map(v=>m.vertices[v]);
+      const convex=q.every((p,j)=>{const b=q[(j+1)%4],c=q[(j+2)%4],e=sub(b,p),h=sub(c,b);return (e[1]*h[2]-e[2]*h[1])*f.normal[0]+(e[2]*h[0]-e[0]*h[2])*f.normal[1]+(e[0]*h[1]-e[1]*h[0])*f.normal[2]>1e-12;});
+      if(convex){
+        const marks=ids.map((v,j)=>crease(v,ids[(j+1)%4])),steps=(a:number,b:number)=>Math.max(1,Math.ceil(Math.max(a,b)/limit)),nu=steps(distance(q[0],q[1]),distance(q[3],q[2])),nv=steps(distance(q[1],q[2]),distance(q[0],q[3]));
+        const at=(u:number,v:number)=>lerp3(lerp3(q[0],q[1],u/nu),lerp3(q[3],q[2],u/nu),v/nv);
+        for(let v=0;v<nv;v++)for(let u=0;u<nu;u++)push(f,[at(u,v),at(u+1,v),at(u+1,v+1),at(u,v+1)],[marks[0]&&v===0,marks[1]&&u===nu-1,marks[2]&&v===nv-1,marks[3]&&u===0]);
+        i++;continue;
+      }
+    }
+    split(f,f.indices.map(v=>m.vertices[v]),f.indices.map((v,j)=>crease(v,f.indices[(j+1)%3])));
+  }
+  pieceCache.set(m,out);return out;
+}
+/** 外から見るときに外す手前の壁(視点がその壁の外にある)。 */
+export function cutawayWalls(scene:AcousticScene,camera:OrbitCamera):Set<WallId>{
+  const eye=cameraFrame(camera).eye,dims=ROOMS[scene.state.room].dims,out=new Set<WallId>();
+  if(eye[0]<0)out.add('left');if(eye[0]>dims[0])out.add('right');if(eye[1]<0)out.add('front');if(eye[1]>dims[1])out.add('back');if(eye[2]<0)out.add('floor');if(eye[2]>dims[2])out.add('ceiling');
+  return out;
+}
+/** 壁・その壁に付いた吸音パネルや窓が、どの面の物か。 */
+function wallOf(m:Mesh3D,dims:Vec3):WallId|null{
+  const id=m.part.slice(5);if(['left','right','front','back','ceiling','floor'].includes(id))return id as WallId;
+  if(!m.faces.length)return null;const c=centerOf(m.vertices);
+  return c[0]<.1?'left':c[0]>dims[0]-.1?'right':c[1]>dims[1]-.1?'back':null;
+}
+/** ビュー空間(前方 +Z)の多角形を近・遠クリップ面で切る。Sutherland–Hodgman 法。 */
+function clipPolygon(points:Vec3[],near:number,far:number):Vec3[]{
+  let out=points;for(const [plane,sign]of [[near,1],[far,-1]]){
+    const src=out;out=[];for(let i=0;i<src.length;i++){const a=src[i],b=src[(i+1)%src.length],insideA=(a[2]-plane)*sign>=0,insideB=(b[2]-plane)*sign>=0;
+      if(insideA)out.push(a);if(insideA!==insideB)out.push(lerp3(a,b,(plane-a[2])/(b[2]-a[2])));}
   }return out;
 }
-function clipLine(a:Vec3,b:Vec3,camera:OrbitCamera):Vec3[] {
-  const az=worldToView(a,camera)[2],bz=worldToView(b,camera)[2];let lo=0,hi=1;
-  if(Math.abs(bz-az)<1e-12)return az>=camera.near&&az<=camera.far?[a,b]:[];
-  const t1=(camera.near-az)/(bz-az),t2=(camera.far-az)/(bz-az);lo=Math.max(lo,Math.min(t1,t2));hi=Math.min(hi,Math.max(t1,t2));return lo<=hi?[add(a,scale(sub(b,a),lo)),add(a,scale(sub(b,a),hi))]:[];
+function clipLine(a:Vec3,b:Vec3,near:number,far:number):[Vec3,Vec3]|null {
+  const dz=b[2]-a[2];let lo=0,hi=1;
+  if(Math.abs(dz)<1e-12)return a[2]>=near&&a[2]<=far?[a,b]:null;
+  const t1=(near-a[2])/dz,t2=(far-a[2])/dz;lo=Math.max(lo,Math.min(t1,t2));hi=Math.min(hi,Math.max(t1,t2));return lo<=hi?[lerp3(a,b,lo),lerp3(a,b,hi)]:null;
+}
+/** 絵の上の多角形を px だけ外へ太らせる。隣の面との継ぎ目に下地が透けないように(線でなぞると、陰や照り返しの色が継ぎ目だけ変わる)。 */
+function inflate(pts:readonly {x:number;y:number}[],px:number){
+  const n=pts.length,area=pts.reduce((s,p,i)=>{const q=pts[(i+1)%n];return s+p.x*q.y-q.x*p.y;},0),turn=area<0?-1:1;
+  const normals=pts.map((p,i)=>{const q=pts[(i+1)%n],dx=q.x-p.x,dy=q.y-p.y,l=Math.hypot(dx,dy)||1;return {x:turn*dy/l,y:-turn*dx/l};});
+  return pts.map((p,i)=>{const a=normals[(i+n-1)%n],b=normals[i],k=px/Math.max(.35,1+a.x*b.x+a.y*b.y);return {x:p.x+(a.x+b.x)*k,y:p.y+(a.y+b.y)*k};});
 }
 /** Canvas の CSS 色は必ず呼び出し側で解決したテーマ値を渡す。状態は save/restore で保全。 */
 export function renderAcousticScene(ctx:CanvasRenderingContext2D,width:number,height:number,scene:AcousticScene,camera:OrbitCamera,theme:Acoustic3dTheme,opts:RenderOptions={}):void {
   if(width<=0||height<=0)return;
-  const frame=cameraFrame(camera),light=normalize(opts.lightDirection??[-.5,-.7,1]),ambient=clamp(opts.ambient??.35,0,1),project=(p:Vec3)=>projectPoint(p,camera,width,height);
-  type Draw={mesh:Mesh3D;points:Vec3[];depth:number;face?:Face3D;center:Vec3};const queue:Draw[]=[];
+  const {eye,right,up,forward}=cameraFrame(camera),{near,far}=camera,k=height/(2*Math.tan(camera.fov/2)),light=normalize(opts.lightDirection??[-.5,-.7,1]),ambient=clamp(opts.ambient??.35,0,1);
+  const project=(p:Vec3)=>projectPoint(p,camera,width,height);
+  const view=(p:Vec3):Vec3=>{const x=p[0]-eye[0],y=p[1]-eye[1],z=p[2]-eye[2];return [x*right[0]+y*right[1]+z*right[2],x*up[0]+y*up[1]+z*up[2],x*forward[0]+y*forward[1]+z*forward[2]];};
+  type P2={x:number;y:number};const flat=(v:Vec3):P2=>({x:width/2+v[0]*k/v[2],y:height/2-v[1]*k/v[2]});
+  const outside=(p:readonly P2[])=>p.every(q=>q.x<0)||p.every(q=>q.x>width)||p.every(q=>q.y<0)||p.every(q=>q.y>height);
+  /** layer: 0 = 部屋(必ず奥)、1 = 物、2 = 反射の線。rank は部屋の中の順(床・壁 → 目盛り → 壁の部品)。 */
+  type Draw={mesh:Mesh3D;pts:P2[];layer:number;rank:number;depth:number;light?:number;style?:FaceStyle|void;crease?:boolean[];width?:number};const queue:Draw[]=[];
+  const cut=opts.cutaway===false?new Set<WallId>():cutawayWalls(scene,camera),dims=ROOMS[scene.state.room].dims;
   for(const m of scene.meshes){
-    if(opts.beforeMesh?.(m)===false||opts.showRoom===false&&m.part.startsWith('room/')||opts.showPolar===false&&m.material==='polar'||opts.showReflections===false&&m.part.startsWith('reflection/'))continue;
-    if(opts.cutaway!==false && m.material==='wall'){
-      const [w,d,h]=ROOMS[scene.state.room].dims;
-      if(m.part==='room/ceiling'&&frame.eye[2]>h||m.part==='room/front'&&frame.eye[1]<0||m.part==='room/back'&&frame.eye[1]>d||m.part==='room/left'&&frame.eye[0]<0||m.part==='room/right'&&frame.eye[0]>w)continue;
+    const inRoom=m.part.startsWith('room/'),ray=m.part.startsWith('reflection/');
+    if(opts.beforeMesh?.(m)===false||opts.showRoom===false&&inRoom||opts.showPolar===false&&m.material==='polar'||opts.showReflections===false&&ray)continue;
+    if(inRoom&&cut.size&&m.part!=='room/floor'){const wall=wallOf(m,dims);if(wall&&cut.has(wall))continue;}
+    const layer=inRoom?0:ray?2:1,rank=!inRoom?0:m.edges.length?1:m.material==='wall'||m.material==='floor'?0:2,bias=opts.depthBias?.(m)??0;
+    const pushLine=(from:Vec3,to:Vec3,width?:number)=>{const c=clipLine(view(from),view(to),near,far);if(!c)return;const pts=c.map(flat);if(!outside(pts))queue.push({mesh:m,pts,layer,rank,depth:(c[0][2]+c[1][2])/2-bias,width});};
+    const rod=opts.thinRod?.(m);
+    if(rod&&m.vertices.length>2){
+      const a=m.vertices[m.vertices.length-2],b=m.vertices[m.vertices.length-1],n=Math.max(1,Math.ceil(distance(a,b)/MAX_EDGE));
+      for(let i=0;i<n;i++)pushLine(lerp3(a,b,i/n),lerp3(a,b,(i+1)/n),Math.max(.7,2*rod*k/Math.max(near,view(lerp3(a,b,(i+.5)/n))[2])));
+      continue;
     }
-    for(const f of m.faces){const points=f.indices.map(i=>m.vertices[i]),center=scale(add(add(points[0],points[1]),points[2]),1/3);
-      if(!m.doubleSided&&dot(f.normal,sub(frame.eye,center))<=0)continue;const clipped=clipPolygon(points,camera);if(clipped.length<3)continue;
-      queue.push({mesh:m,points:clipped,depth:clipped.reduce((s,p)=>s+worldToView(p,camera)[2],0)/clipped.length,face:f,center});
+    for(const piece of facePieces(m)){
+      const n=piece.face.normal,away=sub(eye,piece.points[0]),toward=dot(n,away);if(!m.doubleSided&&toward<=0)continue;
+      let v=piece.points.map(view),crease:boolean[]|undefined=piece.crease;const min=Math.min(...v.map(p=>p[2]));
+      if(min<near||Math.max(...v.map(p=>p[2]))>far){v=clipPolygon(v,near,far);crease=undefined;if(v.length<3)continue;}
+      const pts=v.map(flat);if(outside(pts))continue;
+      const lambert=ambient+(1-ambient)*Math.max(0,m.doubleSided?Math.abs(dot(n,light)):dot(n,light)),depth=v.reduce((s,p)=>s+p[2],0)/v.length;
+      const style=opts.shaders?.[m.material]?.({mesh:m,face:piece.face,center:piece.center,depth,light:lambert,theme,normal:toward<0?scale(n,-1):n,view:normalize(sub(eye,piece.center)),lightDirection:light,points:piece.points});
+      if(style?.opacity===0)continue;
+      queue.push({mesh:m,pts,layer,rank,depth:depth-bias,light:lambert,style,crease});
     }
-    for(const [a,b]of m.edges){const points=clipLine(m.vertices[a],m.vertices[b],camera);if(points.length<2)continue;const center=scale(add(points[0],points[1]),.5);queue.push({mesh:m,points,center,depth:worldToView(center,camera)[2]});}
+    for(const [a,b]of m.edges)pushLine(m.vertices[a],m.vertices[b]);
   }
-  queue.sort((a,b)=>b.depth-a.depth);
+  queue.sort((a,b)=>a.layer-b.layer||a.rank-b.rank||b.depth-a.depth);
+  const trace=(pts:readonly P2[])=>{ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i].x,pts[i].y);};
   ctx.save();try{
     ctx.fillStyle=theme.background;ctx.fillRect(0,0,width,height);ctx.lineJoin='round';ctx.lineCap='round';
-    for(const item of queue){const {mesh:m,face,center,depth}=item,pts=item.points.map(project);
-      const lambert=face?ambient+(1-ambient)*Math.max(0,m.doubleSided?Math.abs(dot(face.normal,light)):dot(face.normal,light)):1;
-      const custom=face?opts.shaders?.[m.material]?.({mesh:m,face,center,depth,light:lambert,theme}):undefined;
-      const opacity=clamp(custom?.opacity??m.opacity,0,1);ctx.globalAlpha=opacity;ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(const p of pts.slice(1))ctx.lineTo(p.x,p.y);
-      if(face){ctx.closePath();ctx.fillStyle=custom?.fill??(m.polarity===-1?theme.negativePolar:theme.materials[m.material]);ctx.fill();
-        const shade=clamp(custom?.shade??1-lambert,0,1);if(shade>0){ctx.globalAlpha=opacity*shade;ctx.fillStyle=theme.shadow;ctx.fill();ctx.globalAlpha=opacity;}
+    let roomDone=false;const endRoom=()=>{if(!roomDone){roomDone=true;opts.afterRoom?.(ctx,scene,project);ctx.globalAlpha=1;}};
+    for(const item of queue){const {mesh:m,pts,style}=item;if(item.layer>0)endRoom();
+      if(item.light===undefined){
+        const s=opts.lineStyle?.(m);ctx.globalAlpha=clamp(s?.opacity??m.opacity,0,1);ctx.strokeStyle=s?.stroke??(m.material==='floor'?theme.grid:theme.materials[m.material]);ctx.lineWidth=item.width??s?.width??1;
+        if(s?.dash)ctx.setLineDash([...s.dash]);trace(pts);ctx.stroke();if(s?.dash)ctx.setLineDash([]);continue;
       }
-      if(!face||opts.wireframe||custom?.stroke){ctx.strokeStyle=custom?.stroke??(m.material==='floor'?theme.grid:face?theme.edge:theme.materials[m.material]);ctx.lineWidth=custom?.lineWidth??(face?.6:1);ctx.stroke();}
+      const opacity=clamp(style?.opacity??m.opacity,0,1),fill=style?.fill??(m.polarity===-1?theme.negativePolar:theme.materials[m.material]);
+      trace(opacity===1&&!style?.stroke&&!opts.wireframe?inflate(pts,.55):pts);ctx.closePath();ctx.globalAlpha=opacity;ctx.fillStyle=fill;ctx.fill();
+      const shade=clamp(style?.shade??1-item.light,0,1);if(shade>0){ctx.globalAlpha=opacity*shade;ctx.fillStyle=theme.shadow;ctx.fill();}
+      for(const o of style?.overlays??[])if(o.opacity>.01){ctx.globalAlpha=opacity*clamp(o.opacity,0,1);ctx.fillStyle=o.color;ctx.fill();}
+      if(opts.wireframe||style?.stroke){ctx.globalAlpha=opacity;ctx.strokeStyle=style?.stroke??theme.edge;ctx.lineWidth=style?.lineWidth??.6;ctx.stroke();}
+      if(style?.lines?.segments.length){
+        ctx.beginPath();for(const [a,b]of style.lines.segments){const c=clipLine(view(a),view(b),near,far);if(!c)continue;const p=flat(c[0]),q=flat(c[1]);ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);}
+        ctx.globalAlpha=opacity*style.lines.opacity;ctx.strokeStyle=style.lines.color;ctx.lineWidth=style.lines.width??.7;ctx.stroke();
+      }
+      if(style?.crease&&item.crease?.includes(true)){
+        ctx.beginPath();item.crease.forEach((on,i)=>{if(!on)return;const a=pts[i],b=pts[(i+1)%pts.length];ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);});
+        ctx.globalAlpha=opacity*style.crease.opacity;ctx.strokeStyle=style.crease.color;ctx.lineWidth=style.crease.width??.7;ctx.stroke();
+      }
     }
+    endRoom();
     ctx.globalAlpha=1;ctx.font=theme.font??'12px sans-serif';
     if(opts.showMarkers!==false){
       const markers=[...scene.emitters.map(e=>({point:e.world,label:e.name,color:theme.emitter})),...scene.handles.map(h=>({point:h.point,label:h.label,color:theme.handle}))];

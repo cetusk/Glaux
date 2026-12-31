@@ -132,15 +132,30 @@ pub enum Polar {
     Omni,
     Cardioid,
     Figure8,
+    /// 単一指向より狭く、後ろを逆の極性でわずかに拾う(物理楽器のつまみだけにある)
+    Supercardioid,
 }
 
 impl Polar {
+    /// つまみの選択肢から。`auto`・知らない名前は None
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "omni" => Some(Polar::Omni),
+            "cardioid" => Some(Polar::Cardioid),
+            "figure8" => Some(Polar::Figure8),
+            "supercardioid" => Some(Polar::Supercardioid),
+            _ => None,
+        }
+    }
+
     /// 指向性の係数 α(定理 8.2)
     fn alpha(self) -> f32 {
         match self {
             Polar::Omni => 0.0,
             Polar::Cardioid => 0.5,
             Polar::Figure8 => 1.0,
+            // 前後の比がいちばん大きい、1 - α = (√3 - 1) / 2
+            Polar::Supercardioid => 0.634,
         }
     }
 }

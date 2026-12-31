@@ -6,7 +6,7 @@ export const HEIGHT = 1.1, BACK = 0.9, ROOM_BACK = 1.8, ROOM_HALF = 0.6, PROX = 
 export const ROOM_IDS = ['dead_booth', 'wood_room', 'drum_room', 'dry_close'] as const;
 export const MIKING_IDS = ['mono_close', 'xy', 'ortf', 'ab_spaced', 'ms'] as const;
 export const MIC_IDS = ['condenser', 'ribbon', 'dynamic', 'small_diaphragm'] as const;
-export const POLAR_IDS = ['omni', 'cardioid', 'figure8'] as const;
+export const POLAR_IDS = ['omni', 'cardioid', 'figure8', 'supercardioid'] as const;
 export type RoomId = typeof ROOM_IDS[number];
 export type MikingId = typeof MIKING_IDS[number];
 export type MicId = typeof MIC_IDS[number];
@@ -107,7 +107,9 @@ export function pointOnActionPath(model: ModelId, t: number): Vec3 {
   const a = INSTRUMENTS[model].action; if (!a) throw new RangeError('管楽器には位置操作パラメータがありません');
   return lerp3(a.bridge,a.end,actionPhysicalFraction(model,t));
 }
-export const polarAlpha = (polar: PolarId) => polar === 'omni' ? 0 : polar === 'cardioid' ? .5 : 1;
+/** studio_mic.rs の Polar::alpha と同じ係数。supercardioid は前後の比がいちばん大きい 1 次の指向性。 */
+const POLAR_ALPHA: Readonly<Record<PolarId,number>> = { omni: 0, cardioid: .5, figure8: 1, supercardioid: .634 };
+export const polarAlpha = (polar: PolarId) => POLAR_ALPHA[polar];
 export const polarGain = (polar: PolarId, cosTheta: number) => 1 - polarAlpha(polar) + polarAlpha(polar) * cosTheta;
 /** DSP の direct 経路と同様、近接効果に |cosθ| を掛ける。 */
 export const proximityDb = (polar: PolarId, distance_m: number, cosTheta = 1) => 20 * Math.log10(1 + PROX * polarAlpha(polar) * Math.abs(cosTheta) / (distance_m + PROX_R0));

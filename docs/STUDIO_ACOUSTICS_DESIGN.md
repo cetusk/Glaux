@@ -52,6 +52,10 @@
 数のつまみはオートメーションで動かせ、距離・大きさは約 30ms かけてなめらかに動く。選ぶつまみ(部屋・立て方など)を鳴っている途中で
 変えると、壊れはしないが、小さな段差が出ることがある。
 
+物理の楽器(`acoustic_string` / `acoustic_bow` / `acoustic_wind` / `acoustic_perc`)にも、同じ `polar` と `angle_deg` がある。
+既定は `auto`(= `cardioid`)と 0 度で、このときの音はつまみが無かった版と 1 ビットも違わない。楽器の側だけ `supercardioid`(α = 0.634)も選べる。
+画面では、音色エディタの 3D のスタジオと、`studio_mic` の「3D 配置」で、マイクの距離と角度をつまんで決められる。
+
 ## 3. 証明との対応
 
 数は有理数、使う公理は Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけ。`sorry` は無い。

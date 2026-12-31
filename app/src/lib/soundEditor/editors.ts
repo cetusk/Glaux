@@ -5,3 +5,4 @@ import "./wavetable";
 import "./sampler";
 import "./sfz";
 import "./additive";
+import "./acoustic";

@@ -51,14 +51,18 @@ pub struct StudioKnobs {
     pub room: Option<RoomKind>,
     pub miking: Option<Miking>,
     pub mic: Option<MicKind>,
+    /// None = `auto`(単一指向)
+    pub polar: Option<Polar>,
     /// 0 = 楽器に合った距離
     pub distance_m: f32,
+    /// マイクの正面から見た楽器の向き(度、+ で右)
+    pub angle_deg: f32,
     pub room_mic: f32,
     pub preamp: f32,
 }
 
 impl StudioKnobs {
-    /// 選ぶつまみ(部屋・立て方・マイク)を読む。数のつまみは [`Self::set`] で入れる
+    /// 選ぶつまみ(部屋・立て方・マイク・指向性)を読む。数のつまみは [`Self::set`] で入れる
     pub(crate) fn from_map(map: &ParamMap, specs: &'static [ParamSpec]) -> Self {
         StudioKnobs {
             room: match choice(map, specs, "room") {
@@ -83,7 +87,9 @@ impl StudioKnobs {
                 "small_diaphragm" => Some(MicKind::SmallDiaphragm),
                 _ => None,
             },
+            polar: Polar::parse(choice(map, specs, "polar")),
             distance_m: 0.0,
+            angle_deg: 0.0,
             room_mic: 0.0,
             preamp: 0.0,
         }
@@ -93,6 +99,7 @@ impl StudioKnobs {
     pub(crate) fn set(&mut self, name: &str, v: f32) -> bool {
         match name {
             "distance_m" => self.distance_m = v.clamp(0.0, 2.5),
+            "angle_deg" => self.angle_deg = v.clamp(-90.0, 90.0),
             "room_mic" => self.room_mic = v.clamp(0.0, 1.0),
             "preamp" => self.preamp = v.clamp(0.0, 1.0),
             _ => return false,
@@ -109,13 +116,13 @@ impl StudioKnobs {
             room: self.room.unwrap_or(room),
             miking: self.miking.unwrap_or(miking),
             mic: self.mic.unwrap_or(mic),
-            polar: Polar::Cardioid,
+            polar: self.polar.unwrap_or(Polar::Cardioid),
             distance_m: if self.distance_m > 0.0 {
                 self.distance_m
             } else {
                 distance
             },
-            angle_deg: 0.0,
+            angle_deg: self.angle_deg,
             room_mic: self.room_mic,
             width: 1.0,
             preamp: self.preamp,
@@ -584,5 +591,123 @@ impl AcousticStage {
             *o += y;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acoustic_trial::{params, rms, Play};
+    use crate::{bake_instrument, InstrumentParams};
+    use glaux_core::{Device, ParamValue};
+
+    /// 楽器(音源・種類・弾く高さ)
+    const CASES: [(&str, &str, u8); 8] = [
+        ("acoustic_string", "grand_piano", 60),
+        ("acoustic_string", "steel_guitar", 52),
+        ("acoustic_bow", "violin", 67),
+        ("acoustic_bow", "contrabass", 36),
+        ("acoustic_wind", "trumpet", 65),
+        ("acoustic_wind", "saxophone", 60),
+        ("acoustic_perc", "snare_drum", 38),
+        ("acoustic_perc", "kick_tom", 36),
+    ];
+
+    fn aimed(inst: &str, model: &str, polar: Option<&str>, angle: Option<f64>) -> InstrumentParams {
+        let mut d = Device::builtin(inst);
+        let mut set = |k: &str, v| d.params.insert(k.into(), v);
+        set("model", ParamValue::Enum(model.into()));
+        if let Some(p) = polar {
+            set("polar", ParamValue::Enum(p.into()));
+        }
+        if let Some(a) = angle {
+            set("angle_deg", ParamValue::Float(a));
+        }
+        bake_instrument(Some(&d)).1
+    }
+
+    fn studio(p: &InstrumentParams) -> StudioMicSetup {
+        AcousticPatch::of(p).unwrap().studio()
+    }
+
+    fn record(p: &InstrumentParams, key: u8) -> (Vec<f32>, Vec<f32>) {
+        Play {
+            secs: 0.4,
+            ..Play::new(p, key, 0.8)
+        }
+        .wet()
+    }
+
+    /// 元の音に対する、差の大きさの割合
+    fn differs(a: &(Vec<f32>, Vec<f32>), b: &(Vec<f32>, Vec<f32>)) -> f32 {
+        let d: Vec<f32> = (a.0.iter().zip(&b.0))
+            .chain(a.1.iter().zip(&b.1))
+            .map(|(a, b)| a - b)
+            .collect();
+        rms(&d) / rms(&a.0).max(rms(&a.1)).max(1e-9)
+    }
+
+    /// 既定(`auto`・0°)は、つまみを足す前の録り方(単一指向・正面)と 1 ビットも変わらない
+    #[test]
+    fn default_polar_and_angle_keep_the_old_recording_bit_for_bit() {
+        for (inst, model, key) in CASES {
+            let old = params(inst, model, &[]);
+            let s = studio(&old);
+            assert_eq!(s.polar, Polar::Cardioid, "{model}");
+            assert_eq!(s.angle_deg.to_bits(), 0.0f32.to_bits(), "{model}");
+            let base = record(&old, key);
+            for (polar, angle) in [("auto", 0.0), ("cardioid", 0.0)] {
+                let p = aimed(inst, model, Some(polar), Some(angle));
+                assert_eq!(studio(&p), s, "{model} {polar}");
+                assert!(record(&p, key) == base, "{model} {polar}");
+            }
+        }
+    }
+
+    /// 指向性と角度は、4 つの音源の録り方に届いて音を変える
+    #[test]
+    fn polar_and_angle_change_the_recording() {
+        for (inst, model, key) in CASES {
+            let base = record(&params(inst, model, &[]), key);
+            for (name, polar) in [
+                ("omni", Polar::Omni),
+                ("figure8", Polar::Figure8),
+                ("supercardioid", Polar::Supercardioid),
+            ] {
+                let p = aimed(inst, model, Some(name), None);
+                assert_eq!(studio(&p).polar, polar, "{model}");
+                let d = differs(&base, &record(&p, key));
+                assert!(d > 0.01, "{model} {name}: {d}");
+            }
+            let turned = [-60.0, 60.0].map(|a| {
+                let p = aimed(inst, model, None, Some(a));
+                assert_eq!(studio(&p).angle_deg, a as f32, "{model}");
+                let x = record(&p, key);
+                let d = differs(&base, &x);
+                assert!(d > 0.02, "{model} {a}°: {d}");
+                x
+            });
+            let d = differs(&turned[0], &turned[1]);
+            assert!(d > 0.01, "{model} 左右の向き: {d}");
+        }
+    }
+
+    /// 角度は鳴らしている途中(オートメーション・ドラッグ中の試聴)でも動かせて、範囲に収まる
+    #[test]
+    fn angle_is_continuous_and_clamped() {
+        for (inst, model, _) in CASES {
+            let mut p = params(inst, model, &[]);
+            for (v, want) in [
+                (33.0, 33.0),
+                (400.0, 90.0),
+                (-400.0, -90.0),
+                (f32::NAN, 0.0),
+            ] {
+                assert!(p.set_continuous("angle_deg", v), "{model}");
+                assert_eq!(studio(&p).angle_deg, want, "{model} {v}");
+            }
+            // 選ぶつまみは連続の値では動かない
+            assert!(!p.set_continuous("polar", 1.0), "{model}");
+        }
     }
 }

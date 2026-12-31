@@ -107,13 +107,19 @@ export function buildRoomMeshes(room:RoomId):Mesh3D[]{
     const side=i%2,n=Math.floor(i/2),count=Math.ceil(panelCount/2),y=(n+1)*d/(count+1);
     out.push(boxMesh(`room/panel-${i}`,'panel',[side?w-.05:.05,y,h*.58],[.08,Math.min(.7,d/(count+1)*.7),Math.min(1.2,h*.48)]));
   }
+  // 調整室の窓(見た目だけ。計算用の仮想室には置かない)
+  if(panelCount){const ww=Math.min(1.4,w*.3),x=w*.77;out.push(boxMesh('room/window-frame','wood',[x,d-.02,1.55],[ww+.12,.025,.92]),boxMesh('room/window','glass',[x,d-.038,1.55],[ww,.01,.8]));}
   out.push(lineMesh('room/reference-height','stand',[[.15,d-.15,0],[.15,d-.15,HEIGHT],[.3,d-.15,HEIGHT]]));return out;
 }
 function piano(model:ModelId,opts:ModelOptions):Mesh3D[]{
   const grand=model==='grand_piano',out:Mesh3D[]=[];
   if(grand){
     const outline=smoothOutline([[-.72,-.65],[.72,-.65],[.68,-.2],[.35,.3],[.18,.78],[-.4,.82],[-.7,.55]],5);
-    out.push(extrudeMesh('instrument/rim','ebony',outline,-.23,-.02),extrudeMesh('instrument/soundboard','spruce',outline,-.025,0));
+    // 響板に隠れる側板の上面は作らず、縁だけを輪にする(ほぼ同じ高さの面が重なると、描く順が決まらない)
+    const inner=outline.map(([x,y]):V2=>[x*.93,.05+(y-.05)*.93]),rim=extrudeMesh('instrument/rim','ebony',outline,-.23,0),cap=mesh('instrument/rim-top','ebony'),n=outline.length;
+    rim.faces=rim.faces.filter(f=>f.normal[2]<.9);
+    cap.vertices=[...outline,...inner].map(([x,y]):Vec3=>[x,y,0]);for(let i=0;i<n;i++)quad(cap,i,(i+1)%n,(i+1)%n+n,i+n,[0,0,1]);
+    out.push(rim,cap,extrudeMesh('instrument/soundboard','spruce',inner,-.02,0),boxMesh('instrument/plate','brass',[0,-.53,.007],[1.28,.07,.006]));
     const lid=extrudeMesh('instrument/lid','ebony',outline,0,.025),a=opts.lid_open*.65;
     out.push(transformMesh(lid,([x,y,z])=>[-.72+(x+.72)*Math.cos(a),y,.03+z+(x+.72)*Math.sin(a)]));
     out.push(rod('instrument/lid-prop','wood',[.45,.05,0],[.45,.05,.03+1.17*Math.sin(a)],.012));
@@ -131,14 +137,20 @@ function strings(model:ModelId,opts:ModelOptions):Mesh3D[]{
   const outline=smoothOutline([[-.28,-.48],[-.48,-.28],[-.34,-.02],[-.28,.1],[-.39,.3],[-.2,.5],[.2,.5],[.39,.3],[.28,.1],[.34,-.02],[.48,-.28],[.28,-.48]],4);
   const bodyLength=guitar?.48:h*.58,bodyWidth=guitar?h:w;
   const body=extrudeMesh('instrument/body','wood',outline.map(([x,z])=>[x*bodyWidth,z*bodyLength]),-d/2,d/2);
+  body.faces=body.faces.filter(f=>f.normal[2]>-.9); // 表は表板が覆う
   const orient=(p:Vec3):Vec3=>guitar?[.06-p[1],p[2],p[0]]:[p[0],p[2],p[1]-.04];
   out.push(transformMesh(body,orient));
-  const face=extrudeMesh('instrument/top','spruce',outline.map(([x,z])=>[x*bodyWidth*.98,z*bodyLength*.98]),-d/2-.005,-d/2-.001);out.push(transformMesh(face,orient));
+  const face=extrudeMesh('instrument/top','spruce',outline.map(([x,z])=>[x*bodyWidth,z*bodyLength]),-d/2-.004,-d/2);out.push(transformMesh(face,orient));
   const a=s.action!,bridge=a.bridge,end=a.end;
-  const neckStart:Vec3=guitar?[-.15,-.01,.04]:[0,0,bodyLength*.42];
-  const neckEnd:Vec3=guitar?[-.52,-.01,.13]:[0,0,h*.63];
-  out.push(tubeMesh('instrument/neck','wood',[neckStart,neckEnd],[guitar?.025:w*.09,guitar?.02:w*.07],8));
-  out.push(rod('instrument/fingerboard','ebony',add(neckStart,[0,-d*.55,0]),add(neckEnd,[0,-d*.55,0]),guitar?.025:w*.07));
+  // 指板は弦のすぐ裏、ネックはその裏に付く
+  const flat=.35,boardR=guitar?.026:w*.07,neckR=guitar?.022:w*.08,boardY=bridge[1]+.002+boardR*flat,neckY=boardY+boardR*flat+neckR*.7;
+  const neckStart:Vec3=guitar?[-.15,neckY,.043]:[0,neckY,bodyLength*.42];
+  const neckEnd:Vec3=guitar?[-.52,neckY,.15]:[0,neckY,h*.63];
+  out.push(tubeMesh('instrument/neck','wood',[neckStart,neckEnd],[neckR*1.1,neckR*.9],8));
+  const thin=(m:Mesh3D,y:number)=>transformMesh(m,p=>[p[0],y+(p[1]-y)*flat,p[2]]),along=normalize(sub(neckEnd,neckStart)),across:Vec3=guitar?normalize([-along[2],0,along[0]]):[1,0,0];
+  out.push(thin(rod('instrument/fingerboard','ebony',[neckStart[0],boardY,neckStart[2]],[neckEnd[0],boardY,neckEnd[2]],boardR),boardY));
+  const headLength=guitar?.17:h*.1,headEnd=add(neckEnd,scale(along,headLength));
+  out.push(guitar?thin(tubeMesh('instrument/headstock','wood',[neckEnd,headEnd],[.034,.042],4),neckY):tubeMesh('instrument/headstock','wood',[neckEnd,headEnd,add(headEnd,[0,neckR*.9,-neckR*.3])],[neckR*.9,neckR*.7,neckR*.9],10));
   out.push(boxMesh('instrument/bridge','wood',bridge,guitar?[.035,.028,.12]:[w*.3,.035,.035]));
   const n=guitar?6:4;for(let i=0;i<n;i++){const off=(i-(n-1)/2)*(guitar?.012:w*.025),v:Vec3=guitar?[0,-.002,off]:[off,-.002,0];out.push(rod(`instrument/string-${i}`,'steel',add(bridge,v),add(end,v),.0007));}
   if(guitar){out.push(tubeMesh('instrument/soundhole','ebony',[[0,-d/2-.008,0],[0,-d/2-.01,0]],.047,24));
@@ -147,7 +159,7 @@ function strings(model:ModelId,opts:ModelOptions):Mesh3D[]{
     for(const side of [-1,1]){const points=Array.from({length:18},(_,i):Vec3=>{const t=i/17;return [side*(w*.22+Math.sin(t*2*Math.PI)*w*.04),-d/2-.008,(t-.5)*bodyLength*.42-.03];});out.push(tubeMesh(`instrument/f-hole-${side}`,'ebony',points,w*.012,6));}
     if(h>1)out.push(rod('instrument/endpin','steel',[0,0,-bodyLength*.5],[0,0,-HEIGHT],.006));
   }
-  for(let i=0;i<n;i++){const p=lerp3(neckStart,neckEnd,.75+i*.06);out.push(rod(`instrument/tuner-${i}`,'ebony',add(p,[-.04,0,0]),add(p,[.04,0,0]),.006));}
+  for(let i=0;i<n;i++){const side=i%2*2-1,reach=guitar?.05:w*.17,p=add(neckEnd,scale(along,headLength*(.2+.3*Math.floor(i/2))));out.push(rod(`instrument/tuner-${i}`,guitar?'steel':'ebony',p,add(p,scale(across,side*reach)),guitar?.005:w*.02));}
   if(bow){const p=pointOnActionPath(model,opts.action_pos),len=model==='contrabass'?.65:model==='cello'?.72:.74;
     out.push(rod('instrument/bow-stick','wood',add(p,[-len/2,-.025,.012]),add(p,[len/2,-.025,.012]),.004),rod('instrument/bow-hair','membrane',add(p,[-len/2,0,0]),add(p,[len/2,0,0]),.0025),boxMesh('instrument/bow-frog','ebony',add(p,[-len*.42,-.014,.005]),[.045,.028,.02]));
   }return out;
@@ -209,7 +221,8 @@ function percussion(model:ModelId,opts:ModelOptions):Mesh3D[]{
     out.push(rod('instrument/axle','steel',[0,-.1,0],[0,.12,0],.012),rod('instrument/pawl','steel',[.075,-.07,.01],[.13,-.07,.07],.012));
   }
   // 録音基準高さを維持する台。足音の放射点も DSP では床そのものではなく HEIGHT 基準。
-  const at:Vec3=[0,model==='kick_tom'?.18:0,model==='cymbal'?0:-.35];
+  const under:Partial<Record<ModelId,number>>={snare_drum:-.11,kick_tom:-.26,cymbal:0,wood_metal_hit:-.21,footstep_scrape:-.26,mechanical_foley:-.12};
+  const at:Vec3=[0,model==='kick_tom'?.18:0,under[model]??-.35];
   out.push(...stand('instrument/support',add(at,[0,0,HEIGHT])).map(m=>transformMesh(m,p=>add(p,[0,0,-HEIGHT]))));return out;
 }
 /** size は DSP で共鳴周波数のみを変えるため、放射点も外形も勝手に拡縮しない。 */
@@ -217,6 +230,12 @@ export function buildInstrumentMeshes(model:ModelId,origin:Vec3,opts:ModelOption
   const s=INSTRUMENTS[model];let out:Mesh3D[];
   if(model.includes('piano'))out=piano(model,opts);else if(s.instrument==='acoustic_string'||s.instrument==='acoustic_bow')out=strings(model,opts);else if(s.instrument==='acoustic_wind')out=wind(model);else out=percussion(model,opts);
   return out.map(m=>transformMesh(m,p=>add(p,origin)));
+}
+/** エフェクト(studio_mic)の音源。左右の和を 1 点から鳴らして録るので、楽器ではなくモニタースピーカーで表す。 */
+export function buildSourceMeshes(origin:Vec3):Mesh3D[]{
+  const out=[boxMesh('instrument/cabinet','ebony',[0,.1,-.02],[.24,.2,.38]),boxMesh('instrument/baffle','wood',[0,-.004,-.02],[.226,.01,.366])];
+  for(const [id,z,r]of [['woofer',-.08,.082],['tweeter',.1,.03]] as const)out.push(tubeMesh(`instrument/${id}-ring`,'steel',[[0,-.008,z],[0,-.016,z]],r,24),tubeMesh(`instrument/${id}`,'membrane',[[0,-.015,z],[0,-.019,z]],[r*.86,r*.3],24));
+  return [...out,...stand('instrument/support',[0,.1,HEIGHT-.21]).map(m=>transformMesh(m,p=>add(p,[0,0,-HEIGHT])))].map(m=>transformMesh(m,p=>add(p,origin)));
 }
 export function buildMicrophoneMeshes(capsule:CapsulePlacement,kind:MicId):Mesh3D[]{
   const {pos,axis,id}=capsule,s=CAPSULES[kind],back=add(pos,scale(axis,-s.bodyLength)),out:Mesh3D[]=[];

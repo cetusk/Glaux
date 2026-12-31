@@ -84,7 +84,9 @@ try {
   assert.equal(api.raySphere({origin:[0,0,0],direction:[0,0,-1]},[0,0,2],.5),null);
   near(api.raySphere({origin:[0,0,0],direction:[0,0,1]},[0,0,2],.5),1.5);
   const closest=api.closestRaySegment({origin:[.4,-1,1],direction:[0,1,-1]},[0,0,0],[1,0,0]);near(closest.t,.4);near(closest.distance,0);
-  for(const polar of api.POLAR_IDS)for(const cos of [-1,-.5,0,.5,1]){const alpha=polar==='omni'?0:polar==='cardioid'?.5:1;near(api.polarGain(polar,cos),1-alpha+alpha*cos);near(api.proximityDb(polar,.5,cos),20*Math.log10(1+.4*alpha*Math.abs(cos)/(.5+.05)));}
+  // 指向性の係数も Rust の Polar::alpha から直接読む(選択肢を足しても、ここで食い違いが分かる)。
+  const polarNames={omni:'Omni',cardioid:'Cardioid',figure8:'Figure8',supercardioid:'Supercardioid'};
+  for(const polar of api.POLAR_IDS)for(const cos of [-1,-.5,0,.5,1]){const alpha=number(rust.studio_mic.match(new RegExp(`Polar::${polarNames[polar]} => ([\\d.]+),`))[1]);near(api.polarGain(polar,cos),1-alpha+alpha*cos);near(api.proximityDb(polar,.5,cos),20*Math.log10(1+.4*alpha*Math.abs(cos)/(.5+.05)));}
   // 全カプセル・極性・端値を別に通す。弓の幾何が操作値で移動することも検証。
   for(const mic of api.MIC_IDS)for(const polar of api.POLAR_IDS)for(const action_pos of [0,1]){const scene=api.buildAcousticScene({model:'violin',mic,polar,action_pos,lid_open:0,room_mic:0,distance_m:NaN,angle_deg:Infinity});assert.ok(scene.meshes.every(m=>m.vertices.every(p=>p.every(Number.isFinite))));}
   const violin0=api.buildAcousticScene({model:'violin',action_pos:0}),violin1=api.buildAcousticScene({model:'violin',action_pos:1});

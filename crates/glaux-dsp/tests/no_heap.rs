@@ -111,7 +111,13 @@ fn acoustic_strings_never_touch_the_heap_after_the_stage_is_built() {
                         }
                     }
                     let x = block as f32 / 60.0;
-                    for name in ["pedal", "body_size", "distance_m", "sympathetic"] {
+                    for name in [
+                        "pedal",
+                        "body_size",
+                        "distance_m",
+                        "angle_deg",
+                        "sympathetic",
+                    ] {
                         assert!(p.set_continuous(name, x));
                     }
                     if let InstrumentParams::AcousticString(p) = &p {
@@ -173,7 +179,14 @@ fn bowed_and_blown_instruments_never_touch_the_heap() {
                         }
                     }
                     let x = block as f32 / 60.0;
-                    for name in ["body_size", "distance_m", "attack", "vibrato", "brightness"] {
+                    for name in [
+                        "body_size",
+                        "distance_m",
+                        "angle_deg",
+                        "attack",
+                        "vibrato",
+                        "brightness",
+                    ] {
                         assert!(p.set_continuous(name, x));
                     }
                     for name in ["bow_pressure", "bow_position", "breath", "growl", "mute"] {

@@ -11,7 +11,7 @@ import * as api from "../api";
 import { tr } from "../i18n.svelte";
 import { soundEditorStore } from "../selection.svelte";
 import { showToast } from "../toast.svelte";
-import type { EntrySummary, Project, Track } from "../types";
+import type { EntrySummary, ParamView, Project, Track } from "../types";
 import { clone } from "./dom";
 
 export type Data = Record<string, any>;
@@ -21,6 +21,8 @@ export type Params = Record<string, any>;
 
 export interface Loaded {
   params: Params;
+  /** つまみの定義(範囲・選択肢・説明)。画面を定義から組み立てる楽器で使う */
+  specs: ParamView[];
   track: Track;
   project: Project;
 }
@@ -63,7 +65,7 @@ export function register(e: Editor) {
 }
 
 /** 画面だけの設定: 音色を変えず、見え方や「どれを調整するか」だけを変える。取り消しの対象にせず、A / B を切り替えても今のまま */
-export const UI_KEYS = ["sel", "selSlice", "selCut", "playing", "hit", "specT", "previewNote", "previewHi", "onlyLo", "showShelf", "tool", "selOp", "selKey", "preset"];
+export const UI_KEYS = ["sel", "selSlice", "selCut", "playing", "hit", "specT", "previewNote", "previewHi", "onlyLo", "showShelf", "tool", "selOp", "selKey", "preset", "cam3d", "show3d"];
 export const soundOf = (d: Data): Data => {
   const o = { ...d };
   UI_KEYS.forEach((k) => delete o[k]);
@@ -581,7 +583,7 @@ async function loadTrack(): Promise<Data | null> {
   const tp = await api.getTrackParams(tid);
   if (state.track !== tid || state.inst !== inst) return null;
   const params: Params = Object.fromEntries(tp.params.map((x) => [x.name, x.current]));
-  const d = await e.load({ params, track: t, project: p });
+  const d = await e.load({ params, specs: tp.params, track: t, project: p });
   // 待っている間に別のトラック・楽器へ切り替えた(この結果を入れると、別のトラックに前の値が書き込まれる)
   return state.track === tid && state.inst === inst ? d : null;
 }

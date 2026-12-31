@@ -1742,13 +1742,13 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
             "モデリング・ソロバイオリン",
             "acoustic_bow のバイオリンの独奏。強弱で倍音が変わる、歌う旋律に。2 音目以降に奏法 legato を付けると弓を返さずにつながる。\
              palm_mute でピチカート、harmonic で笛のような高音。音域は G3〜E7",
-            bow("violin", &[("vibrato", 0.45)]),
+            bow("violin", &[("vibrato", 0.45), ("gain_db", -2.0)]),
             vec![fx("reverb", &[("mix", 0.1), ("size", 0.55)])],
         ),
         preset(
             "モデリング・ソロビオラ",
             "acoustic_bow のビオラの独奏。くすんだ、内にこもる中域。静かな旋律・チェロとの対話に。音域は C3〜E6",
-            bow("viola", &[("vibrato", 0.4)]),
+            bow("viola", &[("vibrato", 0.4), ("gain_db", -2.0)]),
             vec![fx("reverb", &[("mix", 0.1), ("size", 0.55)])],
         ),
         preset(
@@ -1775,7 +1775,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                     ("rosin_noise", 0.8),
                     ("vibrato", 0.05),
                     ("room_mic", 0.35),
-                    ("gain_db", -5.0),
+                    ("gain_db", -6.5),
                 ],
             ),
             vec![],
@@ -1868,7 +1868,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
             "モデリング・クラッシュシンバル",
             "acoustic_perc のシンバル。叩いた少し後に高い音が開く。奏法 staccato でノートの終わりに手で掴む(チョーク)。\
              C#3 が普通のクラッシュ、低い音ほど大きいライド寄り",
-            perc("cymbal", &[("shimmer", 0.6), ("gain_db", 5.0)]),
+            perc("cymbal", &[("shimmer", 0.6), ("gain_db", 4.0)]),
             vec![],
         ),
         preset(
@@ -1915,6 +1915,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                     ("snare_buzz", 0.9),
                     ("mallet_hardness", 0.9),
                     ("size", 0.35),
+                    ("gain_db", 4.0),
                 ],
             ),
             vec![],
