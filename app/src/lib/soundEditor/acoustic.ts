@@ -6,7 +6,7 @@ import { paramDesc, paramLabel } from "../paramText";
 import type { ParamView } from "../types";
 import { actionDspPatch, actionFromDsp, buildAcousticScene, INSTRUMENTS, type AcousticScene, type CameraPreset, type InstrumentId, type ModelId } from "./acoustic3d";
 import { actionName, type ShowFlags } from "./acoustic3d/look";
-import { StudioView, type CameraState, type StudioPatch } from "./acoustic3d/view";
+import { StudioView, type CameraState, type InputActivity, type StudioPatch } from "./acoustic3d/view";
 import { canEdit, cur, draw as drawAll, pushHist, register, rerender, setSel, state, ui, type Data, type Editor } from "./core.svelte";
 import { el } from "./dom";
 import { knob, toolSeg, type ToolItem } from "./parts";
@@ -98,6 +98,49 @@ const sceneOf = (d: Data): AcousticScene => {
     material: d.material,
   });
 };
+
+/** 視覚的なマウス操作アイコン(左ボタン・右ボタン・ホイール・平行移動のどこを使うか一目で示す) */
+function mouseIcon(part: "left" | "right" | "wheel" | "pan"): HTMLElement {
+  const wrap = document.createElement("span");
+  wrap.className = "a3d-mouse-ico";
+  wrap.setAttribute("aria-hidden", "true");
+  const hi =
+    part === "left"
+      ? '<path class="hi" d="M3 8V6a4.5 4.5 0 0 1 4.5-4.5H8V8Z"/>'
+      : part === "right"
+        ? '<path class="hi" d="M8 1.5h.5A4.5 4.5 0 0 1 13 6v2H8Z"/>'
+        : part === "wheel"
+          ? '<rect class="hi" x="6.7" y="3.1" width="2.6" height="4.4" rx="1.2"/>'
+          : '<rect class="hi" x="6.7" y="3.1" width="2.6" height="4.4" rx="1.2"/>';
+  wrap.innerHTML = `<svg viewBox="0 0 16 20" width="13" height="16"><rect class="body" x="2.5" y="1.5" width="11" height="17" rx="5.5"/>${hi}<line class="sep" x1="2.5" y1="8.2" x2="13.5" y2="8.2"/><line class="sep" x1="8" y1="1.5" x2="8" y2="8.2"/>${part === "wheel" ? "" : '<rect class="whl" x="7" y="3.5" width="2" height="3.6" rx="1"/>'}</svg>`;
+  return wrap;
+}
+
+function mouseGuide(): { root: HTMLElement; setActivity: (a: InputActivity) => void } {
+  const items: [InputActivity, "left" | "right" | "wheel" | "pan", string, string][] = [
+    ["move", "left", tr("左ドラッグ", "Left-drag"), tr("機材を選択・移動", "Select & move")],
+    ["orbit", "right", tr("右ドラッグ", "Right-drag"), tr("視点回転", "Orbit")],
+    ["zoom", "wheel", tr("ホイール", "Wheel"), tr("拡大縮小", "Zoom")],
+    ["pan", "pan", tr("Shift+右 / 中", "Shift+R / Mid"), tr("平行移動", "Pan")],
+  ];
+  const chips = new Map<InputActivity, HTMLElement>();
+  const root = el(
+    "div",
+    { class: "a3d-controls", role: "note", "aria-label": tr("マウス操作ガイド", "Mouse controls") },
+    ...items.map(([act, part, key, desc]) => {
+      const node = el("span", { class: "a3d-ctl", "data-act": act }, mouseIcon(part), el("b", {}, key), el("span", {}, desc));
+      chips.set(act, node);
+      return node;
+    }),
+    el("span", { class: "a3d-ctl-note" }, tr("右上 XYZ クリックで視点切替", "Click XYZ axes to snap view")),
+  );
+  return {
+    root,
+    setActivity(a) {
+      chips.forEach((node, k) => node.classList.toggle("active", k === a));
+    },
+  };
+}
 
 function acousticEditor(kind: InstrumentId, title: () => string): Editor {
   /** つまみの定義(範囲・選択肢・説明)。値は d にある */
@@ -236,13 +279,8 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
         reset.disabled = !cam3d.cam;
       };
       const bar = el("div", { class: "a3d-bar" }, el("div", { class: "seg", role: "group", "aria-label": tr("視点", "View") }, ...cams), el("div", { class: "seg", role: "group", "aria-label": tr("見せる物", "Show") }, ...shows), el("span", { class: "spacer" }), reset);
-      const center = el(
-        "div",
-        { class: "col center a3d-col" },
-        bar,
-        el("div", { class: "a3d-stage" }, canvas),
-        el("div", { class: "hint" }, tr("左クリック＆ドラッグ = マイク・向き・演奏位置を直接選択して移動 / 右ドラッグ = 視点回転(Shift+右で平行移動) / ホイール = 拡大縮小。動かした内容は試聴のみで、上の「適用」で確定します", "Left-click & drag = directly pick and move mic, aim, or playing point / Right-drag = orbit (Shift+right = pan) / Wheel = zoom. Edits preview only until you click Apply")),
-      );
+      const guide = mouseGuide();
+      const center = el("div", { class: "col center a3d-col" }, bar, el("div", { class: "a3d-stage" }, canvas), guide.root);
 
       // ---- 右: 録り方と、楽器 ----
       const model = specs.find((p) => p.name === "model");
@@ -263,6 +301,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
         camera: () => cur().cam3d,
         overlay: () => ({ locked: state.ab === "before", distanceAuto: !(cur().distance_m > 0), actionAuto: cur().pluck_pos === 0 }),
         viewChanged: () => refreshBar(),
+        activityChanged: (a) => guide.setActivity(a),
         grab: (id) => {
           const p = paramOf(id);
           if (!p || !canEdit()) return false;

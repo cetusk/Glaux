@@ -308,6 +308,18 @@
 .sound-editor .a3d-stage { position: relative; flex: 1 1 0; min-height: 120px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .sound-editor .a3d-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .sound-editor .a3d-col > .hint { flex: none; }
+.sound-editor .a3d-controls { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; padding: 3px 2px 0; font-size: 11px; color: var(--dim); }
+.sound-editor .a3d-ctl { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px 2px 5px; border: 1px solid var(--border); border-radius: 5px; background: var(--head); transition: border-color 0.12s, background 0.12s, color 0.12s; white-space: nowrap; }
+.sound-editor .a3d-ctl b { font-weight: 600; color: var(--text); }
+.sound-editor .a3d-ctl.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.sound-editor .a3d-ctl.active b { color: var(--accent); }
+.sound-editor .a3d-mouse-ico { display: inline-flex; align-items: center; flex: none; }
+.sound-editor .a3d-mouse-ico .body { fill: var(--inset); stroke: var(--border-strong); stroke-width: 1.3; }
+.sound-editor .a3d-mouse-ico .sep { stroke: var(--border-strong); stroke-width: 1; }
+.sound-editor .a3d-mouse-ico .whl { fill: var(--dim); }
+.sound-editor .a3d-mouse-ico .hi { fill: var(--accent); }
+.sound-editor .a3d-ctl.active .a3d-mouse-ico .body { stroke: var(--accent); }
+.sound-editor .a3d-ctl-note { margin-left: auto; font-size: 10.5px; color: var(--dim); white-space: nowrap; }
 .sound-editor .a3d-choice { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: center; gap: 6px; font-size: 12px; }
 .sound-editor .a3d-choice > span { color: var(--dim); }
 .sound-editor .a3d-pick { width: 100%; background: var(--inset); color: var(--text); border: 1px solid var(--border-strong); border-radius: 5px; font: inherit; font-size: 12px; padding: 2px 4px; }

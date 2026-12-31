@@ -20,6 +20,9 @@ interface StudioTheme extends Acoustic3dTheme {
   rim: string;
   ray: string;
   handleHot: string;
+  axisX: string;
+  axisY: string;
+  axisZ: string;
   font: string;
   /** 透明度を付けた色(グラデーションの端に使う)。名前は app.css の変数 */
   fade: (name: string, alpha: number) => string;
@@ -45,6 +48,9 @@ function studioTheme(room: RoomId, scope?: Element | null): StudioTheme {
     light: c("light"),
     rim: c("rim"),
     ray: c("ray"),
+    axisX: c("axis-x"),
+    axisY: c("axis-y"),
+    axisZ: c("axis-z"),
     font: "11px 'Segoe UI', 'Hiragino Sans', 'Noto Sans JP', system-ui, sans-serif",
     fade: (n, a) => color(n, a, scope),
     materials: {
@@ -438,11 +444,61 @@ function drawGround(g: Ctx, scene: AcousticScene, project: Project, camera: Orbi
   g.globalAlpha = 1;
 }
 
+export type AxisId = "+x" | "-x" | "+y" | "-y" | "+z" | "-z";
+
+export interface AxisNode {
+  id: AxisId;
+  label: string;
+  positive: boolean;
+  x: number;
+  y: number;
+  depth: number;
+  r: number;
+  axis: "x" | "y" | "z";
+}
+
+/** 右上の XYZ 軸ギズモの配置と各軸端の 2D 座標(描画とクリック判定で共通利用) */
+export function axisGizmoLayout(camera: OrbitCamera, w: number, h: number, compact = false): { cx: number; cy: number; radius: number; nodes: AxisNode[] } {
+  const radius = compact || h < 240 ? 20 : 27;
+  const pad = compact || h < 240 ? 12 : 16;
+  const cx = w - radius - pad;
+  const cy = radius + pad;
+  const f = cameraFrame(camera);
+  const dirs: readonly [AxisId, "x" | "y" | "z", string, boolean, Vec3][] = [
+    ["+x", "x", "X", true, [1, 0, 0]],
+    ["-x", "x", "-X", false, [-1, 0, 0]],
+    ["+y", "y", "Y", true, [0, 1, 0]],
+    ["-y", "y", "-Y", false, [0, -1, 0]],
+    ["+z", "z", "Z", true, [0, 0, 1]],
+    ["-z", "z", "-Z", false, [0, 0, -1]],
+  ];
+  const nodes: AxisNode[] = dirs.map(([id, axis, label, positive, v]) => {
+    const sx = dot(v, f.right);
+    const sy = -dot(v, f.up);
+    const depth = dot(v, f.forward);
+    return {
+      id,
+      axis,
+      label,
+      positive,
+      x: cx + sx * radius,
+      y: cy + sy * radius,
+      depth,
+      r: positive ? (compact ? 6.5 : 8) : compact ? 3.5 : 4.5,
+    };
+  });
+  // 奥(depth が大きい)から手前へ並べて描く
+  nodes.sort((a, b) => b.depth - a.depth);
+  return { cx, cy, radius, nodes };
+}
+
 export interface OverlayState {
   /** マウスの下・つかんでいる操作点・選択中の機材 */
   hover: SceneHandle["id"] | null;
   drag: SceneHandle["id"] | null;
   selected?: SceneHandle["id"] | null;
+  /** 右上 XYZ 軸ギズモのマウスの下 */
+  axisHover?: AxisId | null;
   /** 狭い絵(エフェクトの枠)では、札と数字を絞る */
   compact?: boolean;
   /** 聴き比べ中などで、つかめない */
@@ -623,6 +679,73 @@ function drawHud(g: Ctx, scene: AcousticScene, t: StudioTheme, w: number, h: num
   });
 }
 
+/** 右上の XYZ 軸ギズモ(カメラの向きに連動し、クリックで上面・横面・正面へ切り替えられる) */
+function drawAxisGizmo(g: Ctx, camera: OrbitCamera, t: StudioTheme, w: number, h: number, o: OverlayState) {
+  if (w < 120 || h < 100) return;
+  const { cx, cy, radius, nodes } = axisGizmoLayout(camera, w, h, !!o.compact);
+  const axisColor = (a: "x" | "y" | "z") => (a === "x" ? t.axisX : a === "y" ? t.axisY : t.axisZ);
+  g.save();
+  // どの壁・背景の上でも見やすい半透明の台座リング
+  g.globalAlpha = 0.54;
+  g.fillStyle = t.shadow;
+  g.beginPath();
+  g.arc(cx, cy, radius + 11, 0, Math.PI * 2);
+  g.fill();
+  g.globalAlpha = 0.22;
+  g.strokeStyle = t.grid;
+  g.lineWidth = 1;
+  g.stroke();
+
+  for (const n of nodes) {
+    const col = axisColor(n.axis);
+    const hot = o.axisHover === n.id;
+    const front = n.depth <= 0.15;
+    if (n.positive) {
+      g.globalAlpha = hot ? 1 : front ? 0.92 : 0.45;
+      g.strokeStyle = hot ? t.handleHot : col;
+      g.lineWidth = hot ? 2.6 : 1.9;
+      g.beginPath();
+      g.moveTo(cx, cy);
+      g.lineTo(n.x, n.y);
+      g.stroke();
+    }
+    g.beginPath();
+    g.arc(n.x, n.y, hot ? n.r + 1.5 : n.r, 0, Math.PI * 2);
+    if (n.positive || hot) {
+      g.globalAlpha = hot ? 1 : front ? 0.96 : 0.52;
+      g.fillStyle = hot ? t.handleHot : col;
+      g.fill();
+    } else {
+      g.globalAlpha = front ? 0.55 : 0.28;
+      g.fillStyle = t.shadow;
+      g.fill();
+      g.strokeStyle = col;
+      g.lineWidth = 1.2;
+      g.stroke();
+    }
+    if (n.positive || hot) {
+      g.globalAlpha = hot ? 1 : front ? 1 : 0.72;
+      g.fillStyle = t.shadow;
+      g.font = `700 ${o.compact ? 8.5 : 9.5}px 'Segoe UI', system-ui, sans-serif`;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(n.label, n.x, n.y + 0.5);
+    }
+  }
+  g.restore();
+  if (o.axisHover && !o.compact) {
+    const tip =
+      o.axisHover === "+z" || o.axisHover === "-z"
+        ? tr("上面へ", "Top view")
+        : o.axisHover === "+x" || o.axisHover === "-x"
+          ? tr("横面へ", "Side view")
+          : o.axisHover === "+y"
+            ? tr("演奏者視点へ", "Player view")
+            : tr("斜め 3D へ", "3D view");
+    chip(g, t, tip, cx, cy + radius + 22, w, { center: true });
+  }
+}
+
 function drawRoomMics(g: Ctx, scene: AcousticScene, project: Project, t: StudioTheme, w: number, h: number) {
   if (!(scene.state.room_mic > 0)) return;
   const [a, b] = scene.capsules.filter((x) => x.room);
@@ -700,6 +823,7 @@ export function renderStudio(g: Ctx, w: number, h: number, scene: AcousticScene,
       if (!overlay.compact) drawRoomMics(ctx, sc, project, t, w, h);
       drawHandles(ctx, sc, project, t, w, overlay);
       drawHud(ctx, sc, t, w, h, overlay);
+      drawAxisGizmo(ctx, camera, t, w, h, overlay);
     },
   });
 }

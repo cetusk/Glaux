@@ -285,6 +285,9 @@
   --a3d-emitter: #ffae4d; /* 音の出る点 */
   --a3d-handle: #6fb4f5; /* つまむ所 */
   --a3d-handle-hot: #ffffff; /* つかんでいる所 */
+  --a3d-axis-x: #e56b6f; /* 3D 軸 X(右) */
+  --a3d-axis-y: #5cc98f; /* 3D 軸 Y(奥) */
+  --a3d-axis-z: #63a4f5; /* 3D 軸 Z(上) */
   --a3d-text: #e9eef2; /* 絵の上の字 */
   --a3d-muted: #9aa8b3; /* 絵の上の補助の字 */
   font-family: "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;

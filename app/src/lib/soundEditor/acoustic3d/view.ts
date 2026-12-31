@@ -1,11 +1,12 @@
 // 3D のスタジオを canvas 1 枚で動かす: 視点(回す・寄る・平行に動かす・戻す)と、マイク・演奏位置のつまみ。
 // 音の値は持たない。つまんだ値は host へ渡し、描くたびに host から今の場面を受け取る。
 import { ctx2d } from "../dom";
-import { renderStudio, type OverlayState, type ShowFlags } from "./look";
+import { axisGizmoLayout, renderStudio, type AxisId, type OverlayState, type ShowFlags } from "./look";
 import { add, cameraFrame, cameraPreset, clamp, closestRaySegment, dot, micDragHandle, orbitCamera, panCamera, projectPoint, scale, screenToRay, sub, zoomCamera, type CameraPreset, type OrbitCamera, type Ray3, type Vec3 } from "./math3d";
 import { dragSceneHandle, pickScreenHandle, type AcousticScene, type SceneHandle } from "./scene";
 
 type HandleId = SceneHandle["id"];
+export type InputActivity = "idle" | "move" | "orbit" | "pan" | "zoom";
 /** つまんで変わった値。触っていない値は入れない(楽器の既定に任せている値を、勝手に書き込まないため) */
 export interface StudioPatch {
   distance_m?: number;
@@ -38,6 +39,8 @@ export interface StudioHost {
   cancel?(): void;
   /** 視点を動かした・既定に戻した */
   viewChanged?(): void;
+  /** いま操作中のマウス動作(下のマウス操作ガイドの点灯に使う) */
+  activityChanged?(a: InputActivity): void;
   /** 回転をいつ寄り引きに使うか。スクロールする枠の中では "focus"(絵を押した後か Ctrl を押しながら) */
   wheel?: "always" | "focus";
   scope?: Element | null;
@@ -128,10 +131,13 @@ interface Drag {
 export class StudioView {
   private raf = 0;
   private hover: HandleId | null = null;
+  private axisHover: AxisId | null = null;
   private selected: HandleId | null = null;
   private dragging: Drag | null = null;
   private shownCam: OrbitCamera | null = null;
   private anim: { from: OrbitCamera; t0: number } | null = null;
+  private zoomTimer: ReturnType<typeof setTimeout> | null = null;
+  private activity: InputActivity = "idle";
 
   constructor(
     readonly canvas: HTMLCanvasElement,
@@ -146,7 +152,9 @@ export class StudioView {
     // 途中で終わらせる合成のイベントは pointerId が違うことがあるので、番号は見ない
     c.addEventListener("pointerup", () => this.up());
     c.addEventListener("pointercancel", () => this.cancel());
-    c.addEventListener("pointerleave", () => this.setHover(null));
+    c.addEventListener("pointerleave", () => {
+      this.setHover(null, null);
+    });
     c.addEventListener("dblclick", () => this.reset());
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
@@ -162,7 +170,13 @@ export class StudioView {
   }
   destroy() {
     cancelAnimationFrame(this.raf);
+    if (this.zoomTimer) clearTimeout(this.zoomTimer);
     this.raf = -1;
+  }
+  private setActivity(a: InputActivity) {
+    if (this.activity === a) return;
+    this.activity = a;
+    this.host.activityChanged?.(a);
   }
   get isDragging() {
     return !!this.dragging && this.dragging.mode !== "orbit" && this.dragging.mode !== "pan";
@@ -236,9 +250,29 @@ export class StudioView {
       scene,
       cam,
       this.host.show(),
-      { ...this.host.overlay?.(), hover: this.hover, selected: this.selected, drag: !mode || mode === "orbit" || mode === "pan" ? null : mode },
+      { ...this.host.overlay?.(), hover: this.hover, axisHover: this.axisHover, selected: this.selected, drag: !mode || mode === "orbit" || mode === "pan" ? null : mode },
       this.host.scope,
     );
+  }
+
+  /** 右上の XYZ 軸ギズモへのヒット判定(手前の軸を優先) */
+  private pickAxis(x: number, y: number): AxisId | null {
+    const cam = this.shownCam;
+    if (!cam) return null;
+    const { width, height } = this.canvas.getBoundingClientRect();
+    const compact = !!this.host.overlay?.()?.compact;
+    const { nodes } = axisGizmoLayout(cam, width, height, compact);
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      if (Math.hypot(x - n.x, y - n.y) <= n.r + 4) return n.id;
+    }
+    return null;
+  }
+  private jumpAxis(id: AxisId) {
+    if (id === "+z" || id === "-z") this.setPreset("top");
+    else if (id === "+x" || id === "-x") this.setPreset("side");
+    else if (id === "+y") this.setPreset("player");
+    else this.setPreset("perspective");
   }
 
   // ---- 操作 ----
@@ -320,10 +354,11 @@ export class StudioView {
     }
     return nearId ? byId(nearId) : null;
   }
-  private setHover(id: HandleId | null) {
-    if (this.dragging || this.hover === id) return;
+  private setHover(id: HandleId | null, axis: AxisId | null = null) {
+    if (this.dragging || (this.hover === id && this.axisHover === axis)) return;
     this.hover = id;
-    this.canvas.style.cursor = id ? "pointer" : "default";
+    this.axisHover = axis;
+    this.canvas.style.cursor = id || axis ? "pointer" : "default";
     this.draw();
   }
 
@@ -336,12 +371,19 @@ export class StudioView {
       const mode = e.button === 1 || e.shiftKey ? "pan" : "orbit";
       this.dragging = { mode, offset: [0, 0], start: p, last: p, moved: false, from: this.host.scene() };
       this.canvas.style.cursor = "grabbing";
+      this.setActivity(mode);
       try {
         this.canvas.setPointerCapture(e.pointerId);
       } catch {
         // 合成したイベント
       }
       this.draw();
+      return;
+    }
+    // 右上の XYZ 軸ギズモをクリック → 対応する視点へ切り替え
+    const ax = this.pickAxis(...p);
+    if (ax) {
+      this.jumpAxis(ax);
       return;
     }
     // 左クリック = 機材・ハンドルを直接選択してそのままドラッグ移動(余白クリックで選択解除)
@@ -364,6 +406,7 @@ export class StudioView {
     this.dragging = { mode: h.id, offset, start: p, last: p, moved: false, from: this.host.scene() };
     this.hover = h.id;
     this.canvas.style.cursor = "grabbing";
+    this.setActivity("move");
     try {
       this.canvas.setPointerCapture(e.pointerId);
     } catch {
@@ -375,7 +418,10 @@ export class StudioView {
   private move(e: PointerEvent) {
     const p = this.at(e),
       d = this.dragging;
-    if (!d) return this.setHover(this.pick(...p)?.id ?? null);
+    if (!d) {
+      const ax = this.pickAxis(...p);
+      return this.setHover(ax ? null : this.pick(...p)?.id ?? null, ax);
+    }
     // 押しただけ(クリック・ダブルクリック)では動かさない
     if (!d.moved && Math.hypot(p[0] - d.start[0], p[1] - d.start[1]) < MOVE_PX) return;
     d.moved = true;
@@ -431,7 +477,8 @@ export class StudioView {
     const d = this.dragging;
     if (!d) return;
     this.dragging = null;
-    this.canvas.style.cursor = this.hover ? "pointer" : "default";
+    this.canvas.style.cursor = this.hover || this.axisHover ? "pointer" : "default";
+    this.setActivity("idle");
     if (d.moved && d.mode !== "orbit" && d.mode !== "pan") this.host.drop(d.mode);
     this.draw();
   }
@@ -441,6 +488,7 @@ export class StudioView {
     if (!d) return;
     this.dragging = null;
     this.canvas.style.cursor = "default";
+    this.setActivity("idle");
     if (d.moved && d.mode !== "orbit" && d.mode !== "pan") this.host.cancel?.();
     this.draw();
   }
@@ -450,6 +498,14 @@ export class StudioView {
     e.preventDefault();
     // 右ドラッグ回転中・機材選択中でもそのままシームレスに拡大縮小できる
     this.zoom(clamp(e.deltaY * (e.deltaMode ? 30 : 1), -240, 240) * 0.0012);
+    if (!this.dragging) {
+      this.setActivity("zoom");
+      if (this.zoomTimer) clearTimeout(this.zoomTimer);
+      this.zoomTimer = setTimeout(() => {
+        this.zoomTimer = null;
+        if (!this.dragging) this.setActivity("idle");
+      }, 240);
+    }
   }
 
   private key(e: KeyboardEvent) {

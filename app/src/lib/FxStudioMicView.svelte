@@ -6,7 +6,7 @@
   import { tr } from "./i18n.svelte";
   import { buildAcousticScene, type MicId, type MikingId, type PolarId, type RoomId } from "./soundEditor/acoustic3d";
   import type { ShowFlags } from "./soundEditor/acoustic3d/look";
-  import { StudioView, type CameraState, type StudioPatch } from "./soundEditor/acoustic3d/view";
+  import { StudioView, type CameraState, type InputActivity, type StudioPatch } from "./soundEditor/acoustic3d/view";
   import type { GraphEdit, ParamChange } from "./graphEdit.svelte";
   import type { EffectView, ParamView } from "./types";
 
@@ -60,6 +60,7 @@
   let draft = $state<Map<string, ParamChange>>(new Map());
   /** 1 回のドラッグを始める前の試作(ドラッグ中の Esc でその操作だけ戻す) */
   let dragSnap: Map<string, ParamChange> | null = null;
+  let activity = $state<InputActivity>("idle");
   const draftCount = $derived(draft.size);
 
   function syncDraftPreview(next: Map<string, ParamChange>) {
@@ -114,6 +115,7 @@
       show: () => show,
       camera: () => camera,
       overlay: () => ({ compact: true }),
+      activityChanged: (a) => (activity = a),
       grab: () => true,
       drag: (_, patch) => onDrag(patch),
       drop: onDrop,
@@ -204,6 +206,20 @@
     )}
     aria-label={tr("マイクの配置の 3D の絵(同じ値は下のつまみでも変えられる)", "3D view of the mic placement (the knobs below change the same values)")}
   ></canvas>
+  <div class="mouse-bar" aria-label={tr("マウス操作ガイド", "Mouse controls")}>
+    <span class="m-chip" class:on={activity === "move"}>
+      <svg viewBox="0 0 16 20" width="11" height="14" aria-hidden="true"><rect class="mb" x="2.5" y="1.5" width="11" height="17" rx="5.5"/><path class="mh" d="M3 8V6a4.5 4.5 0 0 1 4.5-4.5H8V8Z"/><line class="ms" x1="2.5" y1="8.2" x2="13.5" y2="8.2"/><line class="ms" x1="8" y1="1.5" x2="8" y2="8.2"/></svg>
+      {tr("左: 移動", "L: Move")}
+    </span>
+    <span class="m-chip" class:on={activity === "orbit"}>
+      <svg viewBox="0 0 16 20" width="11" height="14" aria-hidden="true"><rect class="mb" x="2.5" y="1.5" width="11" height="17" rx="5.5"/><path class="mh" d="M8 1.5h.5A4.5 4.5 0 0 1 13 6v2H8Z"/><line class="ms" x1="2.5" y1="8.2" x2="13.5" y2="8.2"/><line class="ms" x1="8" y1="1.5" x2="8" y2="8.2"/></svg>
+      {tr("右: 回転", "R: Orbit")}
+    </span>
+    <span class="m-chip" class:on={activity === "zoom"}>
+      <svg viewBox="0 0 16 20" width="11" height="14" aria-hidden="true"><rect class="mb" x="2.5" y="1.5" width="11" height="17" rx="5.5"/><rect class="mh" x="6.7" y="3.1" width="2.6" height="4.4" rx="1.2"/><line class="ms" x1="2.5" y1="8.2" x2="13.5" y2="8.2"/><line class="ms" x1="8" y1="1.5" x2="8" y2="8.2"/></svg>
+      {tr("輪: 拡縮", "Wheel: Zoom")}
+    </span>
+  </div>
 </div>
 
 <style>
@@ -266,5 +282,42 @@
     height: 220px;
     border: 1px solid var(--border);
     border-radius: 6px;
+  }
+
+  .mouse-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .m-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px 1px 4px;
+    font-size: 10px;
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+  }
+
+  .m-chip.on {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .m-chip .mb {
+    fill: var(--bg);
+    stroke: var(--border);
+    stroke-width: 1.4;
+  }
+
+  .m-chip .ms {
+    stroke: var(--border);
+    stroke-width: 1;
+  }
+
+  .m-chip .mh {
+    fill: var(--accent);
   }
 </style>
