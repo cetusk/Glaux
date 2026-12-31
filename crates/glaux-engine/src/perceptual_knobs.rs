@@ -80,6 +80,8 @@ pub fn instrument_rows(name: &str) -> &'static Rows {
         "fm4" => FM4,
         "pluck" => PLUCK,
         "acoustic_string" => ACOUSTIC_STRING,
+        "acoustic_bow" => ACOUSTIC_BOW,
+        "acoustic_wind" => ACOUSTIC_WIND,
         "drum" => DRUM,
         "additive" => ADDITIVE,
         "granular" => GRANULAR,
@@ -352,6 +354,68 @@ const ACOUSTIC_STRING: &Rows = &Rows {
         row(Width, "room_mic", Add(0.3), true),
         row(Punch, "decay", Ratio(1.0), false),
         row(Punch, "hammer_hardness", Add(0.35), true),
+    ],
+};
+
+/// `distance_m` は 0 が「楽器の普通の値」で、つながって動かないので入れない
+const ACOUSTIC_BOW: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "brightness", Add(0.35), true),
+        row(Body, "body_size", Add(0.35), true),
+        row(Attack, "attack", Add(0.35), true),
+        row(Motion, "vibrato", Add(0.35), true),
+        row(Space, "room_mic", Add(0.3), true),
+    ],
+    extra: &[
+        row(Presence, "bow_position", Add(0.3), true),
+        row(Air, "bow_position", Add(0.3), true),
+        row(Noise, "rosin_noise", Add(0.4), true),
+        row(Grit, "bow_pressure", Add(0.35), true),
+        row(Release, "sympathetic", Add(0.4), true),
+    ],
+    probe: &[
+        row(Brightness, "bow_position", Add(0.3), true),
+        row(Brightness, "bow_pressure", Add(0.3), true),
+        row(Body, "bow_position", Add(0.3), false),
+        row(Presence, "brightness", Add(0.35), true),
+        row(Presence, "bow_pressure", Add(0.3), true),
+        row(Air, "rosin_noise", Add(0.4), true),
+        row(Grit, "preamp", Add(0.4), true),
+        row(Resonance, "body_size", Add(0.35), true),
+        row(Release, "room_mic", Add(0.3), true),
+        row(Width, "room_mic", Add(0.3), true),
+        row(Punch, "attack", Add(0.35), true),
+    ],
+};
+
+/// `distance_m` は 0 が「楽器の普通の値」で、つながって動かないので入れない
+const ACOUSTIC_WIND: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "brightness", Add(0.35), true),
+        row(Body, "body_size", Add(0.35), true),
+        row(Attack, "attack", Add(0.35), true),
+        row(Motion, "vibrato", Add(0.35), true),
+        row(Space, "room_mic", Add(0.3), true),
+    ],
+    extra: &[
+        row(Presence, "breath", Add(0.3), true),
+        row(Air, "breath_noise", Add(0.4), true),
+        row(Noise, "breath_noise", Add(0.4), true),
+        row(Grit, "growl", Add(0.35), true),
+    ],
+    probe: &[
+        row(Brightness, "breath", Add(0.3), true),
+        row(Brightness, "bell_flare", Add(0.35), true),
+        row(Brightness, "mute", Add(0.4), false),
+        row(Body, "mute", Add(0.4), false),
+        row(Presence, "bell_flare", Add(0.35), true),
+        row(Presence, "brightness", Add(0.35), true),
+        row(Air, "brightness", Add(0.35), true),
+        row(Grit, "breath", Add(0.3), true),
+        row(Grit, "preamp", Add(0.4), true),
+        row(Resonance, "body_size", Add(0.35), true),
+        row(Width, "room_mic", Add(0.3), true),
+        row(Punch, "attack", Add(0.35), true),
     ],
 };
 

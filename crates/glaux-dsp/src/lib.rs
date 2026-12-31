@@ -21,8 +21,15 @@
 //! - `granular`: グラニュラー(音声素材から粒を切り出して重ねる。パッド・きらめき・時間を止めた声)
 //! - `additive`: 加算合成(正弦波の部分音を最大 64 本。傾き・奇数偶数・フォルマント・部分音ごとの減衰)
 //! - `acoustic_string`: 生の弦楽器の物理モデル(ピアノ・アコギ・ウッドベース。ハンマーとピック・共鳴弦・胴・マイクまで)
+//! - `acoustic_bow`: 擦弦楽器の物理モデル(ヴァイオリン・ヴィオラ・チェロ・コントラバス。弓と弦の摩擦・胴・マイクまで)
+//! - `acoustic_wind`: 管楽器の物理モデル(フルート・クラリネット・サックス・トランペット・ホルン。息と管・ベル・マイクまで)
 
+mod acoustic_bow;
+mod acoustic_stage;
 mod acoustic_string;
+#[cfg(test)]
+mod acoustic_trial;
+mod acoustic_wind;
 mod additive;
 pub mod convolver;
 mod drum;
@@ -39,6 +46,7 @@ mod multi;
 mod oversample;
 mod params;
 mod pitch;
+mod player;
 mod pluck;
 pub mod resonance;
 mod resonator;
@@ -58,15 +66,22 @@ pub mod varispeed;
 mod vocoder;
 mod voice;
 mod wave;
+mod waveguide;
 mod wavetable;
 mod width;
 pub mod wtedit;
 mod wtexpr;
 pub mod zerobuf;
 
+pub use acoustic_bow::{
+    AcousticBowParams, AcousticBowVoice, BowModel, MODEL_NAMES as ACOUSTIC_BOW_MODELS,
+};
+pub use acoustic_stage::{AcousticPatch, AcousticStage, StudioKnobs};
 pub use acoustic_string::{
-    AcousticStringParams, AcousticStringStage, AcousticStringVoice, StringModel,
-    MODEL_NAMES as ACOUSTIC_STRING_MODELS,
+    AcousticStringParams, AcousticStringVoice, StringModel, MODEL_NAMES as ACOUSTIC_STRING_MODELS,
+};
+pub use acoustic_wind::{
+    AcousticWindParams, AcousticWindVoice, WindModel, MODEL_NAMES as ACOUSTIC_WIND_MODELS,
 };
 pub use additive::{AdditiveParams, AdditiveVoice};
 pub use drum::{DrumKit, DrumParams};

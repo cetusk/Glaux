@@ -33,7 +33,7 @@ pub enum Articulation {
     /// (ストリングスのポルタメント、シンセリードのグライド、ギターのスライド)
     Portamento,
     /// ハーモニクス: 弦の節に軽く触れて弾く、倍音の少ない澄んだ音(書かれた音程で鳴る)。
-    /// 物理モデルの弦楽器(acoustic_string)で効く
+    /// 物理モデルの弦楽器(acoustic_string・acoustic_bow)で効く
     Harmonic,
 }
 

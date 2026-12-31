@@ -836,17 +836,18 @@ const BRANCH_RINGS: usize = 16;
 /// 分岐の揃えを使わない印
 const NO_RING: u8 = u8::MAX;
 
-/// 生の弦楽器(acoustic_string)の、共鳴弦・胴・録音の段の数(トラックか層に 1 つ)。
+/// 生楽器(acoustic_string・acoustic_bow・acoustic_wind)の、共鳴弦・胴・録音の段の数(トラックか層に 1 つ。
+/// 3 つの音源で同じ段を使い回す)。
 /// 越えた分は、段を通さない乾いた音で鳴る
 pub const MAX_STRING_STAGES: usize = 16;
 /// 再生用の段の遅延線が足りる、最低限のサンプルレート(曲のデータより先にレンダラを作るときのため)
 const STRING_STAGE_RATE: f32 = 48_000.0;
 
-/// 生の弦楽器の段と、声の合算を受けるバッファ。声ごとではなく、トラック(か層)に 1 つ
+/// 生楽器の段と、声の合算を受けるバッファ。声ごとではなく、トラック(か層)に 1 つ
 struct StringSlot {
     /// 受け持つトラックの識別子(`TrackMix::ident`)と添字、層(0 = 本体)
     owner: Option<(u64, u32, u8)>,
-    stage: glaux_dsp::AcousticStringStage,
+    stage: glaux_dsp::AcousticStage,
     /// 声の合算(使った後は 0 に戻しておく)
     mono: ZeroBuf,
     side: ZeroBuf,
@@ -860,7 +861,7 @@ impl StringSlot {
     /// 声の合算を録った音にする。`mix(中央, 左右の差)` で足し込んだ後、合算を 0 に戻す
     fn render(
         &mut self,
-        p: &glaux_dsp::AcousticStringParams,
+        p: glaux_dsp::AcousticPatch,
         pedal: f32,
         held: u128,
         frames: usize,
@@ -884,16 +885,13 @@ impl StringSlot {
 /// 試聴の音の段と、最後に試聴した音源・音量(声が終わっても、部屋の響きが残る間使う)
 struct StringPreview {
     slot: StringSlot,
-    inst: Option<glaux_dsp::AcousticStringParams>,
+    inst: Option<glaux_dsp::AcousticPatch>,
     gains: (f32, f32),
 }
 
-/// 生の弦楽器のつまみ(ほかの音源なら None)
-fn acoustic(inst: &glaux_dsp::InstrumentParams) -> Option<&glaux_dsp::AcousticStringParams> {
-    match inst {
-        glaux_dsp::InstrumentParams::AcousticString(p) => Some(p),
-        _ => None,
-    }
+/// 生楽器のつまみ(ほかの音源なら None)
+fn acoustic(inst: &glaux_dsp::InstrumentParams) -> Option<glaux_dsp::AcousticPatch> {
+    glaux_dsp::AcousticPatch::of(inst)
 }
 
 /// トラックの本体(`layer` = 0)か層の音源
@@ -907,7 +905,7 @@ fn layer_instrument(
     }
 }
 
-/// 生の弦楽器を鳴らすトラックと層(トラックの添字・層の番号)
+/// 生楽器を鳴らすトラックと層(トラックの添字・層の番号)
 pub(crate) fn string_owners(data: &PlaybackData) -> impl Iterator<Item = (usize, u8)> + '_ {
     let tracks = data.tracks.iter().enumerate().take(MAX_TRACKS);
     tracks.flat_map(|(ti, mix)| {
@@ -1008,7 +1006,7 @@ struct Segment<'a> {
     mono: &'a mut [ZeroBuf],
     side: &'a mut [ZeroBuf],
     direct: &'a mut [Vec<f32>; 2],
-    /// 生の弦楽器の段(トラック・層ごと)と、試聴用
+    /// 生楽器の段(トラック・層ごと)と、試聴用
     strings: &'a mut [StringSlot],
     string_preview: Option<&'a mut StringPreview>,
     samples: &'a mut [u32; MAX_TRACKS],
@@ -1067,7 +1065,7 @@ impl Segment<'_> {
         }
     }
 
-    /// この音源の声を受ける段の番号(生の弦楽器だけ。段が足りなければ None で、乾いたまま鳴らす)
+    /// この音源の声を受ける段の番号(生楽器だけ。段が足りなければ None で、乾いたまま鳴らす)
     fn string_slot(
         &self,
         track: u32,
@@ -1126,7 +1124,7 @@ impl Segment<'_> {
             v.state.set_mod_wheel(self.wheel[ti]);
         }
         let expr = expr_for(self.expr, ti, mix, inst);
-        // 生の弦楽器は、トラックに 1 つの段(共鳴弦・胴・録音)へ集める
+        // 生楽器は、トラックに 1 つの段(共鳴弦・胴・録音)へ集める
         let string = self.string_slot(v.track, v.layer, inst);
         let mut at = a;
         while at < b {
@@ -1744,7 +1742,7 @@ pub struct Renderer {
     /// レーンのあるトラックだけブロック頭でベースからコピーして値を上書きする。
     /// 起動時に確保し、以後アロケーションしない(clone は Arc 参照カウントのみ)
     inst_scratch: Vec<glaux_dsp::InstrumentParams>,
-    /// 生の弦楽器の、トラック・層に 1 つの段(再生用は上限まで、オフラインは曲が使う数)と、試聴用(再生用だけ)
+    /// 生楽器の、トラック・層に 1 つの段(再生用は上限まで、オフラインは曲が使う数)と、試聴用(再生用だけ)
     strings: Vec<StringSlot>,
     string_preview: Option<Box<StringPreview>>,
     /// 出力のサンプルレート(曲のデータがまだ無いうちに作るとき。0 = 知らない)
@@ -1898,7 +1896,7 @@ struct Needs {
     plugins: usize,
     /// CC11 の音量を声ごとに掛けるための曲線の数
     expr: usize,
-    /// 生の弦楽器の段の数と、試聴用の段が要るか
+    /// 生楽器の段の数と、試聴用の段が要るか
     strings: usize,
     preview: bool,
     /// スロットごと
@@ -2068,7 +2066,7 @@ impl Renderer {
     }
 
     /// [`Self::new`] と同じ。曲のデータがまだ無くても出力のサンプルレートが分かっているときに使う
-    /// (48kHz より高いとき、生の弦楽器の段の遅延線をその長さで用意する)
+    /// (48kHz より高いとき、生楽器の段の遅延線をその長さで用意する)
     pub fn new_at(shared: Arc<Shared>, sample_rate: f64) -> Self {
         let mut r = Self::build(shared, false);
         r.string_rate = sample_rate as f32;
@@ -2191,14 +2189,14 @@ impl Renderer {
                     .then(|| (st, need, EffectState::buf_needed(p, *automated))),
             })
             .collect();
-        // 足りない生の弦楽器の段(試聴用を含む)と、その遅延線の長さ
+        // 足りない生楽器の段(試聴用を含む)と、その遅延線の長さ
         let rate = self.shared.data.load().sample_rate as f32;
         let rate = if self.slim {
             rate
         } else {
             rate.max(self.string_rate).max(STRING_STAGE_RATE)
         };
-        let line = glaux_dsp::AcousticStringStage::buf_len(rate);
+        let line = glaux_dsp::AcousticStage::buf_len(rate);
         let string_slots = n.strings.saturating_sub(self.strings.len())
             + (n.preview && self.string_preview.is_none()) as usize;
         let total = bufs.iter().map(|(_, len)| *len);
@@ -2218,7 +2216,7 @@ impl Renderer {
         }
         let mut slot = || StringSlot {
             owner: None,
-            stage: glaux_dsp::AcousticStringStage::with_buf(rate, pool.take(line)),
+            stage: glaux_dsp::AcousticStage::with_buf(rate, pool.take(line)),
             mono: pool.take(MAX_FRAMES),
             side: pool.take(MAX_FRAMES),
             fed: false,
@@ -2761,7 +2759,7 @@ impl Renderer {
                 if let (Some(p), Some(inst)) =
                     (self.string_preview.as_deref_mut(), acoustic(&instrument))
                 {
-                    p.inst = Some(*inst);
+                    p.inst = Some(inst);
                     p.gains = (gain_l, gain_r);
                 }
                 self.preview_voices.push(PreviewVoice {
@@ -3492,7 +3490,7 @@ impl Renderer {
             }
         }
 
-        // 生の弦楽器: トラックごとに集めた声を、共鳴弦・胴・録音に通してトラックの合算へ
+        // 生楽器: トラックごとに集めた声を、共鳴弦・胴・録音に通してトラックの合算へ
         self.render_strings(data, frames);
 
         // 2. トラックごとに エフェクトチェーン → 音量/パン(ブロック単位。CLAP エフェクトもここで通す)
@@ -3535,7 +3533,7 @@ impl Renderer {
 
     // ---- エフェクトチェーン(ブロック単位) ----
 
-    /// 生の弦楽器の段を、いまの曲のトラック・層に割り当てる(確保しない)。
+    /// 生楽器の段を、いまの曲のトラック・層に割り当てる(確保しない)。
     /// 同じトラックには同じ段を使い続ける(編集しても響きが途切れない)
     fn assign_strings(&mut self, data: &PlaybackData) {
         let sr = data.sample_rate as f32;
@@ -3631,7 +3629,7 @@ impl Renderer {
             if let Some(inst) = p.inst.filter(|_| p.slot.is_live()) {
                 let (gl, gr) = p.gains;
                 let [l, r] = &mut self.blk_direct;
-                p.slot.render(&inst, 0.0, 0, frames, |m, s| {
+                p.slot.render(inst, 0.0, 0, frames, |m, s| {
                     let out = l[..frames].iter_mut().zip(&mut r[..frames]);
                     for ((l, r), (m, s)) in out.zip(m.iter().zip(s)) {
                         *l += (m + s) * gl;
@@ -6082,6 +6080,8 @@ mod tests {
             "pluck",
             "drum",
             "acoustic_string",
+            "acoustic_bow",
+            "acoustic_wind",
         ];
         for (k, name) in names.into_iter().enumerate() {
             let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);

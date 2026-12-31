@@ -162,6 +162,26 @@ fn an_acoustic_piano_uses_the_best_material_available() {
     }
 }
 
+/// 弓の弦・管の独奏は、内蔵だけなら物理モデル
+#[test]
+fn a_solo_string_or_wind_falls_back_to_the_modeled_instrument() {
+    for (text, name) in [
+        ("バイオリンのソロ", "バイオリン"),
+        ("ビオラの旋律", "ビオラ"),
+        ("温かいチェロ", "チェロ"),
+        ("やわらかいフルート", "フルート"),
+        ("クラリネット", "クラリネット"),
+        ("アルトサックスのソロ", "サックス"),
+        ("明るいトランペット", "トランペット"),
+        ("温かいホルン", "ホルン"),
+        ("solo violin", "バイオリン"),
+        ("alto saxophone", "サックス"),
+    ] {
+        let list = ask(text, &Inventory::builtin_only());
+        assert!(list[0].title.contains(name), "{text}\n{}", show(&list));
+    }
+}
+
 #[test]
 fn a_wobble_bass_uses_the_installed_synth() {
     for text in [

@@ -8,7 +8,7 @@
 //! 2. **弾き方**: ピアノはフェルトのハンマーが弦に当たって離れるまでを計算する(力は食い込みの 2 乗。定理 9.3)。
 //!    強く弾くほど接触が短く、鋭い倍音が立つ。ギターとベースは、指・ピックが弦を引いて放すまで。どちらも弾く位置の
 //!    櫛形と、打鍵・指の擦れの雑音が付く
-//! 3. **共鳴弦**([`AcousticStringStage`]、ここからはトラックに 1 つ): 鳴っていない弦 64 個の共鳴(定理 9.4)。
+//! 3. **共鳴弦**([`AcousticStage`](crate::AcousticStage)、ここからはトラックに 1 つ): 鳴っていない弦 64 個の共鳴(定理 9.4)。
 //!    ダンパーペダルを踏むと全部の弦が、踏まなければ押さえている鍵の弦(ギター・ベースは開放弦)が響く
 //! 4. **胴・響板**: 16 個の固有の鳴り(定理 9.5)。3 個の放射点へ、点ごとに違う割合で出す
 //! 5. **録音**: 放射点の音を [`StudioMicStage`](crate::StudioMicStage) で 1 回だけ録る(部屋・立て方・マイクは楽器ごとの既定がある)
@@ -17,15 +17,16 @@
 //! 「左 = 1 か所目、右 = 2 か所目」のステレオとして出す。3 以降を通さなくても、胴の無い乾いたステレオの音になる。
 //!
 //! 式の性質は `proofs/GlauxTheory/AcousticString.lean` の定理 9.1〜9.5 に対応する。
-//! 弦の遅延線は [`crate::string_pool`] から借りる。[`AcousticStringStage::new`] のほかは、オーディオスレッドで確保しない。
+//! 弦の遅延線は [`crate::string_pool`] から借りる。[`AcousticStage::new`](crate::AcousticStage::new) のほかは、オーディオスレッドで確保しない。
 
+use crate::acoustic_stage::{pt, Radiator};
 use crate::expr::PitchExpr;
 use crate::modfx::{choice, e, f, fs, get};
-use crate::string_pool::{StringBuf, STRING_LEN};
-use crate::studio_mic::{
-    MicKind, Miking, Polar, RoomKind, SourcePoint, StudioMicSetup, StudioMicStage,
+use crate::string_pool::STRING_LEN;
+use crate::studio_mic::{MicKind, Miking, Polar, RoomKind, StudioMicSetup};
+use crate::waveguide::{
+    allpass, allpass_delay, decay_gain, lagrange, one_pole, one_pole_delay, Line, Span, LINE_MAX,
 };
-use crate::zerobuf::ZeroBuf;
 use glaux_core::{Articulation, ParamMap, ParamSpec};
 use std::f32::consts::{PI, TAU};
 
@@ -71,10 +72,6 @@ pub enum StringModel {
     UprightBass,
 }
 
-/// 胴の固有の鳴り 1 つ: 周波数・鋭さ・放射点ごとの強さ(符号は向き)
-type Mode = (f32, f32, [f32; 3]);
-const MODES: usize = 16;
-
 /// 楽器の物理の値
 struct Spec {
     /// 打弦(ピアノ)か、撥弦か
@@ -110,27 +107,12 @@ struct Spec {
     level: f32,
     level_down: f32,
     level_up: f32,
-    /// 固有の鳴りのほかに、板全体から出る割合(放射点 × 胴の 2 か所)
-    direct: [[f32; 2]; 3],
-    /// 高い音ほどよく放射する分: 効き始める周波数(Hz)と、それより上に足す倍率
-    air: (f32, f32),
-    /// 放射の低域の切れ目(Hz)と、放射点ごとの高域の切れ目(Hz)
-    low_cut: f32,
-    high_cut: [f32; 3],
-    modes: [Mode; MODES],
-    /// 放射点
-    points: [SourcePoint; 3],
+    /// 胴・響板からの出方
+    body: Radiator,
     /// 録り方の既定
     studio: (RoomKind, Miking, MicKind, f32),
     /// 雑音の大きさ
     noise: f32,
-}
-
-const fn pt(x: f32, y: f32, z: f32, hf: f32) -> SourcePoint {
-    SourcePoint {
-        pos: [x, y, z],
-        directivity_hf: hf,
-    }
 }
 
 static GRAND: Spec = Spec {
@@ -156,33 +138,36 @@ static GRAND: Spec = Spec {
     level: 0.12,
     level_down: 1.5,
     level_up: -2.5,
-    direct: [[0.95, 0.1], [0.1, 0.95], [0.25, 0.25]],
-    air: (4000.0, 16.0),
-    low_cut: 45.0,
-    high_cut: [8000.0, 12_000.0, 16_000.0],
-    modes: [
-        (49.0, 14.0, [2.1, 0.6, 0.3]),
-        (67.0, 16.0, [2.4, -0.6, 0.6]),
-        (92.0, 18.0, [2.4, 1.2, 0.3]),
-        (118.0, 18.0, [1.68, -1.2, 0.48]),
-        (147.0, 20.0, [1.44, 1.2, -0.48]),
-        (184.0, 20.0, [-1.44, 1.44, 0.48]),
-        (232.0, 20.0, [0.3, 0.3, 0.12]),
-        (291.0, 20.0, [0.3, -0.36, 0.12]),
-        (368.0, 18.0, [-0.24, 0.36, 0.18]),
-        (463.0, 18.0, [0.18, 0.22, -0.14]),
-        (587.0, 16.0, [0.14, -0.22, 0.14]),
-        (742.0, 16.0, [-0.24, 0.4, 0.24]),
-        (985.0, 14.0, [0.24, 0.32, -0.24]),
-        (1370.0, 12.0, [0.16, -0.32, 0.32]),
-        (1980.0, 10.0, [-0.16, 0.24, 0.32]),
-        (2900.0, 8.0, [0.08, 0.24, 0.32]),
-    ],
-    points: [
-        pt(-0.45, 0.3, 0.0, 0.3),
-        pt(0.4, 0.0, 0.0, 0.35),
-        pt(0.0, -0.2, 0.2, 0.5),
-    ],
+    body: Radiator {
+        shares: [(1.1, -0.6), (0.5, 0.6)],
+        direct: [[0.95, 0.1], [0.1, 0.95], [0.25, 0.25]],
+        air: (4000.0, 16.0),
+        low_cut: 45.0,
+        high_cut: [8000.0, 12_000.0, 16_000.0],
+        modes: [
+            (49.0, 14.0, [2.1, 0.6, 0.3]),
+            (67.0, 16.0, [2.4, -0.6, 0.6]),
+            (92.0, 18.0, [2.4, 1.2, 0.3]),
+            (118.0, 18.0, [1.68, -1.2, 0.48]),
+            (147.0, 20.0, [1.44, 1.2, -0.48]),
+            (184.0, 20.0, [-1.44, 1.44, 0.48]),
+            (232.0, 20.0, [0.3, 0.3, 0.12]),
+            (291.0, 20.0, [0.3, -0.36, 0.12]),
+            (368.0, 18.0, [-0.24, 0.36, 0.18]),
+            (463.0, 18.0, [0.18, 0.22, -0.14]),
+            (587.0, 16.0, [0.14, -0.22, 0.14]),
+            (742.0, 16.0, [-0.24, 0.4, 0.24]),
+            (985.0, 14.0, [0.24, 0.32, -0.24]),
+            (1370.0, 12.0, [0.16, -0.32, 0.32]),
+            (1980.0, 10.0, [-0.16, 0.24, 0.32]),
+            (2900.0, 8.0, [0.08, 0.24, 0.32]),
+        ],
+        points: [
+            pt(-0.45, 0.3, 0.0, 0.3),
+            pt(0.4, 0.0, 0.0, 0.35),
+            pt(0.0, -0.2, 0.2, 0.5),
+        ],
+    },
     studio: (RoomKind::WoodRoom, Miking::Ortf, MicKind::Condenser, 0.8),
     noise: 1.0,
 };
@@ -210,33 +195,36 @@ static UPRIGHT: Spec = Spec {
     level: 0.082,
     level_down: 1.5,
     level_up: -2.0,
-    direct: [[0.85, 0.15], [0.15, 0.85], [0.2, 0.2]],
-    air: (3600.0, 15.0),
-    low_cut: 70.0,
-    high_cut: [7500.0, 11_000.0, 15_000.0],
-    modes: [
-        (72.0, 12.0, [1.25, 0.5, 0.25]),
-        (98.0, 14.0, [3.15, -0.9, 0.9]),
-        (131.0, 15.0, [2.16, 1.08, 0.27]),
-        (167.0, 16.0, [1.89, -1.35, 0.54]),
-        (208.0, 16.0, [0.36, 0.36, -0.12]),
-        (259.0, 16.0, [-0.36, 0.36, 0.12]),
-        (322.0, 16.0, [0.3, 0.36, 0.18]),
-        (401.0, 15.0, [0.3, -0.42, 0.18]),
-        (503.0, 14.0, [-0.3, 0.42, 0.18]),
-        (634.0, 14.0, [0.32, 0.48, -0.32]),
-        (812.0, 12.0, [0.32, -0.4, 0.32]),
-        (1050.0, 12.0, [-0.24, 0.4, 0.32]),
-        (1390.0, 10.0, [0.24, 0.32, -0.32]),
-        (1850.0, 10.0, [0.16, -0.24, 0.32]),
-        (2500.0, 8.0, [-0.16, 0.16, 0.24]),
-        (3400.0, 8.0, [0.08, 0.16, 0.24]),
-    ],
-    points: [
-        pt(-0.35, 0.1, -0.2, 0.3),
-        pt(0.35, 0.1, 0.1, 0.3),
-        pt(0.0, -0.1, 0.3, 0.5),
-    ],
+    body: Radiator {
+        shares: [(1.1, -0.6), (0.5, 0.6)],
+        direct: [[0.85, 0.15], [0.15, 0.85], [0.2, 0.2]],
+        air: (3600.0, 15.0),
+        low_cut: 70.0,
+        high_cut: [7500.0, 11_000.0, 15_000.0],
+        modes: [
+            (72.0, 12.0, [1.25, 0.5, 0.25]),
+            (98.0, 14.0, [3.15, -0.9, 0.9]),
+            (131.0, 15.0, [2.16, 1.08, 0.27]),
+            (167.0, 16.0, [1.89, -1.35, 0.54]),
+            (208.0, 16.0, [0.36, 0.36, -0.12]),
+            (259.0, 16.0, [-0.36, 0.36, 0.12]),
+            (322.0, 16.0, [0.3, 0.36, 0.18]),
+            (401.0, 15.0, [0.3, -0.42, 0.18]),
+            (503.0, 14.0, [-0.3, 0.42, 0.18]),
+            (634.0, 14.0, [0.32, 0.48, -0.32]),
+            (812.0, 12.0, [0.32, -0.4, 0.32]),
+            (1050.0, 12.0, [-0.24, 0.4, 0.32]),
+            (1390.0, 10.0, [0.24, 0.32, -0.32]),
+            (1850.0, 10.0, [0.16, -0.24, 0.32]),
+            (2500.0, 8.0, [-0.16, 0.16, 0.24]),
+            (3400.0, 8.0, [0.08, 0.16, 0.24]),
+        ],
+        points: [
+            pt(-0.35, 0.1, -0.2, 0.3),
+            pt(0.35, 0.1, 0.1, 0.3),
+            pt(0.0, -0.1, 0.3, 0.5),
+        ],
+    },
     studio: (RoomKind::WoodRoom, Miking::Ortf, MicKind::Ribbon, 0.7),
     noise: 1.4,
 };
@@ -264,33 +252,36 @@ static STEEL: Spec = Spec {
     level: 0.21,
     level_down: 0.0,
     level_up: 0.0,
-    direct: [[0.5, 0.12], [0.08, 0.58], [0.12, 0.17]],
-    air: (2500.0, 2.8),
-    low_cut: 130.0,
-    high_cut: [9000.0, 13_000.0, 4000.0],
-    modes: [
-        (102.0, 14.0, [0.1, 0.25, 0.6]),
-        (196.0, 18.0, [0.4, 1.0, -0.7]),
-        (226.0, 20.0, [0.3, 0.6, 0.3]),
-        (282.0, 22.0, [-0.4, 0.5, 0.2]),
-        (375.0, 24.0, [0.4, 0.7, 0.4]),
-        (437.0, 24.0, [0.4, -0.5, 0.2]),
-        (522.0, 22.0, [-0.3, 0.6, 0.2]),
-        (644.0, 22.0, [0.4, 0.5, -0.2]),
-        (790.0, 20.0, [0.3, -0.5, 0.2]),
-        (978.0, 18.0, [-0.3, 0.5, 0.2]),
-        (1240.0, 16.0, [0.4, 0.5, -0.1]),
-        (1610.0, 14.0, [0.3, -0.4, 0.1]),
-        (2150.0, 12.0, [-0.3, 0.5, 0.1]),
-        (2950.0, 10.0, [0.4, 0.5, 0.0]),
-        (4300.0, 8.0, [0.4, -0.4, 0.0]),
-        (6500.0, 6.0, [0.3, 0.4, 0.0]),
-    ],
-    points: [
-        pt(-0.3, 0.0, 0.1, 0.4),
-        pt(0.2, 0.0, 0.0, 0.3),
-        pt(0.0, 0.0, 0.0, 0.1),
-    ],
+    body: Radiator {
+        shares: [(0.45, 0.0), (1.0, 0.0)],
+        direct: [[0.5, 0.12], [0.08, 0.58], [0.12, 0.17]],
+        air: (2500.0, 2.8),
+        low_cut: 130.0,
+        high_cut: [9000.0, 13_000.0, 4000.0],
+        modes: [
+            (102.0, 14.0, [0.1, 0.25, 0.6]),
+            (196.0, 18.0, [0.4, 1.0, -0.7]),
+            (226.0, 20.0, [0.3, 0.6, 0.3]),
+            (282.0, 22.0, [-0.4, 0.5, 0.2]),
+            (375.0, 24.0, [0.4, 0.7, 0.4]),
+            (437.0, 24.0, [0.4, -0.5, 0.2]),
+            (522.0, 22.0, [-0.3, 0.6, 0.2]),
+            (644.0, 22.0, [0.4, 0.5, -0.2]),
+            (790.0, 20.0, [0.3, -0.5, 0.2]),
+            (978.0, 18.0, [-0.3, 0.5, 0.2]),
+            (1240.0, 16.0, [0.4, 0.5, -0.1]),
+            (1610.0, 14.0, [0.3, -0.4, 0.1]),
+            (2150.0, 12.0, [-0.3, 0.5, 0.1]),
+            (2950.0, 10.0, [0.4, 0.5, 0.0]),
+            (4300.0, 8.0, [0.4, -0.4, 0.0]),
+            (6500.0, 6.0, [0.3, 0.4, 0.0]),
+        ],
+        points: [
+            pt(-0.3, 0.0, 0.1, 0.4),
+            pt(0.2, 0.0, 0.0, 0.3),
+            pt(0.0, 0.0, 0.0, 0.1),
+        ],
+    },
     studio: (
         RoomKind::DeadBooth,
         Miking::Xy,
@@ -323,33 +314,36 @@ static NYLON: Spec = Spec {
     level: 0.22,
     level_down: 0.0,
     level_up: 0.0,
-    direct: [[0.5, 0.15], [0.1, 0.6], [0.15, 0.2]],
-    air: (1500.0, 1.0),
-    low_cut: 120.0,
-    high_cut: [5000.0, 7000.0, 3000.0],
-    modes: [
-        (94.0, 12.0, [0.1, 0.25, 0.65]),
-        (178.0, 16.0, [0.4, 1.1, -0.7]),
-        (212.0, 18.0, [0.3, 0.6, 0.3]),
-        (258.0, 20.0, [-0.4, 0.5, 0.2]),
-        (332.0, 20.0, [0.4, 0.7, 0.4]),
-        (405.0, 20.0, [0.4, -0.5, 0.2]),
-        (478.0, 20.0, [-0.3, 0.6, 0.2]),
-        (590.0, 18.0, [0.4, 0.5, -0.2]),
-        (715.0, 18.0, [0.3, -0.5, 0.2]),
-        (880.0, 16.0, [-0.3, 0.4, 0.2]),
-        (1100.0, 14.0, [0.3, 0.4, -0.1]),
-        (1420.0, 12.0, [0.3, -0.3, 0.1]),
-        (1880.0, 10.0, [-0.2, 0.3, 0.1]),
-        (2500.0, 8.0, [0.2, 0.3, 0.0]),
-        (3400.0, 8.0, [0.2, -0.2, 0.0]),
-        (4800.0, 6.0, [0.1, 0.2, 0.0]),
-    ],
-    points: [
-        pt(-0.3, 0.0, 0.1, 0.4),
-        pt(0.2, 0.0, 0.0, 0.3),
-        pt(0.0, 0.0, 0.0, 0.1),
-    ],
+    body: Radiator {
+        shares: [(0.45, 0.0), (1.0, 0.0)],
+        direct: [[0.5, 0.15], [0.1, 0.6], [0.15, 0.2]],
+        air: (1500.0, 1.0),
+        low_cut: 120.0,
+        high_cut: [5000.0, 7000.0, 3000.0],
+        modes: [
+            (94.0, 12.0, [0.1, 0.25, 0.65]),
+            (178.0, 16.0, [0.4, 1.1, -0.7]),
+            (212.0, 18.0, [0.3, 0.6, 0.3]),
+            (258.0, 20.0, [-0.4, 0.5, 0.2]),
+            (332.0, 20.0, [0.4, 0.7, 0.4]),
+            (405.0, 20.0, [0.4, -0.5, 0.2]),
+            (478.0, 20.0, [-0.3, 0.6, 0.2]),
+            (590.0, 18.0, [0.4, 0.5, -0.2]),
+            (715.0, 18.0, [0.3, -0.5, 0.2]),
+            (880.0, 16.0, [-0.3, 0.4, 0.2]),
+            (1100.0, 14.0, [0.3, 0.4, -0.1]),
+            (1420.0, 12.0, [0.3, -0.3, 0.1]),
+            (1880.0, 10.0, [-0.2, 0.3, 0.1]),
+            (2500.0, 8.0, [0.2, 0.3, 0.0]),
+            (3400.0, 8.0, [0.2, -0.2, 0.0]),
+            (4800.0, 6.0, [0.1, 0.2, 0.0]),
+        ],
+        points: [
+            pt(-0.3, 0.0, 0.1, 0.4),
+            pt(0.2, 0.0, 0.0, 0.3),
+            pt(0.0, 0.0, 0.0, 0.1),
+        ],
+    },
     studio: (
         RoomKind::DeadBooth,
         Miking::Ortf,
@@ -382,33 +376,36 @@ static BASS: Spec = Spec {
     level: 0.55,
     level_down: 0.0,
     level_up: 0.0,
-    direct: [[0.06, 0.35], [0.05, 0.1], [0.3, 0.03]],
-    air: (1500.0, 0.2),
-    low_cut: 45.0,
-    high_cut: [2600.0, 1200.0, 4500.0],
-    modes: [
-        (62.0, 8.0, [0.55, 1.32, 0.11]),
-        (98.0, 12.0, [1.1, -0.44, 0.22]),
-        (113.0, 14.0, [0.77, 0.55, 0.22]),
-        (156.0, 16.0, [0.77, 0.33, -0.22]),
-        (198.0, 16.0, [-0.66, 0.44, 0.22]),
-        (236.0, 16.0, [0.52, 0.22, 0.15]),
-        (291.0, 16.0, [0.38, -0.22, 0.22]),
-        (365.0, 15.0, [-0.38, 0.15, 0.22]),
-        (452.0, 14.0, [0.38, 0.15, -0.22]),
-        (560.0, 12.0, [0.38, -0.08, 0.22]),
-        (705.0, 12.0, [-0.3, 0.08, 0.22]),
-        (890.0, 10.0, [0.3, 0.08, -0.22]),
-        (1130.0, 10.0, [0.22, 0.0, 0.22]),
-        (1480.0, 8.0, [-0.15, 0.0, 0.22]),
-        (1990.0, 8.0, [0.15, 0.0, 0.22]),
-        (2700.0, 6.0, [0.08, 0.0, 0.22]),
-    ],
-    points: [
-        pt(0.0, 0.0, 0.0, 0.2),
-        pt(0.1, 0.0, -0.1, 0.1),
-        pt(0.0, 0.0, 0.5, 0.4),
-    ],
+    body: Radiator {
+        shares: [(0.45, 0.0), (1.0, 0.0)],
+        direct: [[0.06, 0.35], [0.05, 0.1], [0.3, 0.03]],
+        air: (1500.0, 0.2),
+        low_cut: 45.0,
+        high_cut: [2600.0, 1200.0, 4500.0],
+        modes: [
+            (62.0, 8.0, [0.55, 1.32, 0.11]),
+            (98.0, 12.0, [1.1, -0.44, 0.22]),
+            (113.0, 14.0, [0.77, 0.55, 0.22]),
+            (156.0, 16.0, [0.77, 0.33, -0.22]),
+            (198.0, 16.0, [-0.66, 0.44, 0.22]),
+            (236.0, 16.0, [0.52, 0.22, 0.15]),
+            (291.0, 16.0, [0.38, -0.22, 0.22]),
+            (365.0, 15.0, [-0.38, 0.15, 0.22]),
+            (452.0, 14.0, [0.38, 0.15, -0.22]),
+            (560.0, 12.0, [0.38, -0.08, 0.22]),
+            (705.0, 12.0, [-0.3, 0.08, 0.22]),
+            (890.0, 10.0, [0.3, 0.08, -0.22]),
+            (1130.0, 10.0, [0.22, 0.0, 0.22]),
+            (1480.0, 8.0, [-0.15, 0.0, 0.22]),
+            (1990.0, 8.0, [0.15, 0.0, 0.22]),
+            (2700.0, 6.0, [0.08, 0.0, 0.22]),
+        ],
+        points: [
+            pt(0.0, 0.0, 0.0, 0.2),
+            pt(0.1, 0.0, -0.1, 0.1),
+            pt(0.0, 0.0, 0.5, 0.4),
+        ],
+    },
     studio: (
         RoomKind::DeadBooth,
         Miking::MonoClose,
@@ -436,6 +433,50 @@ impl StringModel {
             StringModel::SteelGuitar => &STEEL,
             StringModel::NylonGuitar => &NYLON,
             StringModel::UprightBass => &BASS,
+        }
+    }
+
+    pub(crate) fn radiator(self) -> &'static Radiator {
+        &self.spec().body
+    }
+
+    /// `i` 番目の共鳴弦の高さ(MIDI)と長さ(60dB 減るまでの秒)
+    pub(crate) fn sympathetic_string(self, i: usize, pedal: f32, held: u128) -> (f32, f32) {
+        // 開放弦(MIDI)
+        let open: &[f32] = match self {
+            StringModel::UprightBass => &[28.0, 33.0, 38.0, 43.0],
+            _ => &[40.0, 45.0, 50.0, 55.0, 59.0, 64.0],
+        };
+        match self {
+            StringModel::GrandPiano | StringModel::UprightPiano => {
+                // ほかの鍵も押さえていれば、その弦の上の倍音の高さ(1 つだけなら、響く相手の弦が無い。
+                // 鳴らしている音そのものは弦が受け持つ)
+                let ring = match held.count_ones() {
+                    0 | 1 => 0,
+                    _ => [12, 19, 24, 28, 31, 34, 36]
+                        .iter()
+                        .fold(0u128, |m, k| m | held << k),
+                };
+                let pedal = ((pedal - 0.25) * 2.0).clamp(0.0, 1.0);
+                let key = 33 + i;
+                let long = 9.0 * 2.0_f32.powf(-(i as f32) / 26.0);
+                let free = if key > 89 || ring >> key & 1 == 1 {
+                    1.0
+                } else {
+                    pedal
+                };
+                // ダンパーの当たり具合の間は、長さを比で渡る
+                (key as f32, 0.03 * (long / 0.03).powf(free))
+            }
+            _ => {
+                let n = (i / open.len() + 1) as f32;
+                let long = match self {
+                    StringModel::SteelGuitar => 3.5,
+                    StringModel::NylonGuitar => 1.8,
+                    _ => 1.5,
+                };
+                (open[i % open.len()] + 12.0 * n.log2(), long / n.sqrt())
+            }
         }
     }
 }
@@ -585,77 +626,10 @@ impl AcousticStringParams {
 
 /// 分散のオールパスの段数の上限
 const DISPERSION: usize = 8;
-/// 遅延線 1 本の最も長い長さ(置き場のバッファ 2 本分。96kHz でも最低音まで)
-const LINE_MAX: usize = 2 * STRING_LEN;
 /// 鍵を離してからペダルで伸ばせる長さ(秒。エンジンが声を打ち切る 8 秒より前に、自分で消える)
 const PEDAL_HOLD_SECS: f32 = 6.5;
 /// これより小さくなったら鳴り終わり
 const SILENT: f32 = 1.5e-5;
-
-/// 遅延線 1 本(置き場のバッファ 1〜2 本をつないだもの)
-#[derive(Debug)]
-struct Line {
-    a: StringBuf,
-    b: Option<StringBuf>,
-}
-
-impl Line {
-    fn alloc(two: bool) -> Option<Line> {
-        let a = StringBuf::alloc()?;
-        let b = if two { Some(StringBuf::alloc()?) } else { None };
-        Some(Line { a, b })
-    }
-
-    fn span(&mut self) -> Span<'_> {
-        Span {
-            a: self.a.as_mut_array(),
-            b: match &mut self.b {
-                Some(b) => b.as_mut_slice(),
-                None => &mut [],
-            },
-        }
-    }
-}
-
-/// 借りた遅延線の中身
-struct Span<'a> {
-    a: &'a mut [f32; STRING_LEN],
-    b: &'a mut [f32],
-}
-
-impl Span<'_> {
-    /// `i` は長さ(2 のべき乗)で折り返し済み
-    #[inline(always)]
-    fn get(&self, i: usize) -> f32 {
-        if i < STRING_LEN {
-            self.a[i]
-        } else {
-            self.b.get(i - STRING_LEN).copied().unwrap_or(0.0)
-        }
-    }
-
-    #[inline(always)]
-    fn change(&mut self, i: usize, f: impl Fn(f32) -> f32) {
-        if i < STRING_LEN {
-            self.a[i] = f(self.a[i]);
-        } else if let Some(v) = self.b.get_mut(i - STRING_LEN) {
-            *v = f(*v);
-        }
-    }
-}
-
-/// 1 次オールパスの 1 サンプル(定理 9.2: 出したエネルギー + 状態のエネルギーが変わらない)
-#[inline(always)]
-fn allpass(a: f32, s: &mut f32, x: f32) -> f32 {
-    let y = a * x + *s;
-    *s = x - a * y;
-    y
-}
-
-/// 1 次オールパスの、角周波数 `w` での遅れ(サンプル)。`r = (1 − a) / (1 + a)` は直流での遅れ
-fn allpass_delay(r: f32, w: f32) -> f32 {
-    2.0 * (r * (0.5 * w).tan()).atan() / w
-}
 
 /// 接触の力(定理 9.3)
 #[inline(always)]
@@ -671,11 +645,6 @@ fn contact(k: f32, d: f32) -> f32 {
 #[inline(always)]
 fn turn((c, s): (f32, f32), [v, h]: [f32; 2]) -> [f32; 2] {
     [c * v - s * h, s * v + c * h]
-}
-
-/// `t`(秒)で 60dB 減るときの、`n` サンプルあたりの倍率
-fn decay_gain(n: f32, t: f32, sr: f32) -> f32 {
-    10.0_f32.powf(-3.0 * n / (sr * t.max(1e-3)))
 }
 
 /// 弾いている間の計算
@@ -773,7 +742,7 @@ impl Hiss {
     }
 }
 
-/// 発音中の 1 音。左右は胴の 2 か所に伝わる振動([`AcousticStringStage`] が胴と録音を通す)
+/// 発音中の 1 音。左右は胴の 2 か所に伝わる振動([`AcousticStage`](crate::AcousticStage) が胴と録音を通す)
 #[derive(Debug)]
 pub struct AcousticStringVoice {
     /// 縦・横の遅延線(借りられなければ None で鳴らない)
@@ -1152,33 +1121,6 @@ impl AcousticStringVoice {
     }
 }
 
-/// 小数の遅れの読み出し(前後 4 点の 3 次ラグランジュ。どの高さの音も大きくしない)
-#[inline(always)]
-fn lagrange(l: &Span, w: usize, mask: usize, delay: f32) -> f32 {
-    let d = delay.clamp(2.0, (mask - 4) as f32);
-    let i = d as usize;
-    let t = d - i as f32;
-    let y = |k: usize| l.get(w.wrapping_sub(k) & mask);
-    let (tp, tm, t2) = (t + 1.0, t - 1.0, t - 2.0);
-    y(i) * (0.5 * tp * tm * t2) - y(i - 1) * (t * tm * t2 / 6.0) - y(i + 1) * (0.5 * tp * t * t2)
-        + y(i + 2) * (tp * t * tm / 6.0)
-}
-
-/// 1 次ローパス (1 − c) / (1 − c z⁻¹) の、角周波数 `w` での遅れ(サンプル)
-fn one_pole_delay(c: f32, w: f32) -> f32 {
-    (c * w.sin()).atan2(1.0 - c * w.cos()) / w
-}
-
-/// `w1` に対して `w2` の大きさ(2 乗)が `ratio` 倍になる 1 次ローパスの係数(0 以上 1 未満)
-fn one_pole(w1: f32, w2: f32, ratio: f32) -> f32 {
-    let q = ratio.clamp(1e-6, 0.999_99) as f64;
-    let beta = ((w1 as f64).cos() - q * (w2 as f64).cos()) / (1.0 - q);
-    if beta <= 1.0 {
-        return 0.98;
-    }
-    (beta - (beta * beta - 1.0).sqrt()).clamp(0.0, 0.98) as f32
-}
-
 /// 分散のオールパスの段数と、1 段の直流での遅れ。目安の倍音(4.5kHz までの、10 番目までの最も高いもの)の周波数を
 /// `n f₀ √(1 + B n²) / √(1 + B)` に合わせる(`loss` は減衰のローパスの係数。その遅れの差も数える)
 fn dispersion(period: f32, w1: f32, b: f32, loss: f32) -> (usize, f32) {
@@ -1215,364 +1157,10 @@ fn dispersion(period: f32, w1: f32, b: f32, loss: f32) -> (usize, f32) {
     (stages, 0.5 * (lo + hi))
 }
 
-// ============================== 共鳴弦・胴・録音 =========================
-
-/// 同時に計算する幅
-const LANES: usize = 4;
-type Lane = [f32; LANES];
-
-/// 回りながら減る共鳴の集まり(定理 9.4・9.5)。`N` × 4 個
-#[derive(Clone, Debug)]
-struct Resonators<const N: usize> {
-    re: [Lane; N],
-    im: [Lane; N],
-    /// 1 サンプルの回転 × 減り(実部・虚部)
-    turn: [[Lane; 2]; N],
-}
-
-impl<const N: usize> Resonators<N> {
-    fn new() -> Self {
-        Resonators {
-            re: [[0.0; LANES]; N],
-            im: [[0.0; LANES]; N],
-            turn: [[[0.0; LANES]; 2]; N],
-        }
-    }
-
-    /// `i` 番目の周波数(Hz)と 1 サンプルの倍率 `r`(1 未満)
-    fn set(&mut self, i: usize, hz: f32, r: f32, sr: f32) {
-        let (sin, cos) = (TAU * hz.min(0.45 * sr) / sr).sin_cos();
-        let r = r.clamp(0.0, 0.999_999);
-        self.turn[i / LANES][0][i % LANES] = r * cos;
-        self.turn[i / LANES][1][i % LANES] = r * sin;
-    }
-
-    fn clear(&mut self) {
-        self.re = [[0.0; LANES]; N];
-        self.im = [[0.0; LANES]; N];
-    }
-
-    /// 1 サンプル進める(`input` は組ごとの入力)
-    #[inline(always)]
-    fn step(&mut self, input: impl Fn(usize) -> Lane) {
-        for g in 0..N {
-            let x = input(g);
-            let [c, s] = &self.turn[g];
-            let (re, im) = (&mut self.re[g], &mut self.im[g]);
-            for k in 0..LANES {
-                let a = c[k] * re[k] - s[k] * im[k] + x[k];
-                im[k] = s[k] * re[k] + c[k] * im[k];
-                re[k] = a;
-            }
-        }
-    }
-}
-
-/// 組ごとの値に出口の重みを掛けて足す
-#[inline(always)]
-fn collect<const N: usize, const O: usize>(v: &[Lane; N], out: &[[Lane; O]; N]) -> [f32; O] {
-    let mut sum = [[0.0f32; LANES]; O];
-    for (v, out) in v.iter().zip(out) {
-        for (sum, w) in sum.iter_mut().zip(out) {
-            for k in 0..LANES {
-                sum[k] += v[k] * w[k];
-            }
-        }
-    }
-    sum.map(|s| s[0] + s[1] + s[2] + s[3])
-}
-
-/// 共鳴弦の数(4 個ずつ)
-const BANK: usize = 16;
-/// 胴の固有の鳴りの数(4 個ずつ)
-const BODY: usize = MODES / LANES;
-/// まとめて計算する長さ(サンプル)
-const CHUNK: usize = 64;
-
-/// トラックに 1 つ置く、共鳴弦・胴・録音。声の合算(2 か所の振動)を、録った左右の音に置き換える。
-/// [`Self::new`] だけがメモリを確保する
-pub struct AcousticStringStage {
-    /// 今の係数を作ったときの値(つまみ・ペダル・押さえている鍵)
-    seen: Option<(AcousticStringParams, f32, u128)>,
-    bank: Resonators<BANK>,
-    /// 共鳴弦の、2 か所への出方と、入る強さ
-    bank_out: [[Lane; 2]; BANK],
-    bank_in: f32,
-    body: Resonators<BODY>,
-    /// 固有の鳴りの入り方(2 か所)と、放射点ごとの出方
-    body_in: [[Lane; 2]; BODY],
-    body_out: [[Lane; 3]; BODY],
-    direct: [[f32; 2]; 3],
-    /// 高い音ほどよく放射する分(係数・倍率と、放射点ごとの状態)
-    air: (f32, f32),
-    air_s: [f32; 3],
-    /// 放射の低域・高域の切れ目(係数と、放射点ごとの状態)
-    low: f32,
-    low_s: [f32; 3],
-    high: [f32; 3],
-    high_s: [[f32; 2]; 3],
-    mic: StudioMicStage,
-    sample_rate: f32,
-    awake: bool,
-    quiet: u32,
-}
-
-impl AcousticStringStage {
-    pub fn new(sample_rate: f32) -> Self {
-        Self::with_buf(sample_rate, ZeroBuf::new(Self::buf_len(sample_rate)))
-    }
-
-    /// `sample_rate` で使う遅延線の長さ(サンプル)
-    pub fn buf_len(sample_rate: f32) -> usize {
-        StudioMicStage::buf_len(sample_rate.max(8000.0))
-    }
-
-    /// 0 で埋まった `buf`(長さは [`Self::buf_len`] 以上)を遅延線に使って作る
-    pub fn with_buf(sample_rate: f32, buf: ZeroBuf) -> Self {
-        let sr = sample_rate.max(8000.0);
-        AcousticStringStage {
-            seen: None,
-            bank: Resonators::new(),
-            bank_out: [[[0.0; LANES]; 2]; BANK],
-            bank_in: 0.0,
-            body: Resonators::new(),
-            body_in: [[[0.0; LANES]; 2]; BODY],
-            body_out: [[[0.0; LANES]; 3]; BODY],
-            direct: [[0.0; 2]; 3],
-            air: (0.0, 0.0),
-            air_s: [0.0; 3],
-            low: 0.0,
-            low_s: [0.0; 3],
-            high: [0.0; 3],
-            high_s: [[0.0; 2]; 3],
-            mic: StudioMicStage::with_buf(StudioMicSetup::default(), &GRAND.points, sr, buf),
-            sample_rate: sr,
-            awake: false,
-            quiet: 0,
-        }
-    }
-
-    /// サンプルレートを合わせる(変わらなければ何もしない)。確保しない。遅延線が足りなければ false(使えない)
-    pub fn set_sample_rate(&mut self, sample_rate: f32) -> bool {
-        let sr = sample_rate.max(8000.0);
-        if sr == self.sample_rate {
-            return true;
-        }
-        if !self.mic.set_sample_rate(sr) {
-            return false;
-        }
-        self.awake = true;
-        self.reset();
-        self.sample_rate = sr;
-        self.seen = None;
-        true
-    }
-
-    /// 置き場の大きさ(バイト)
-    pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() - std::mem::size_of::<StudioMicStage>() + self.mic.bytes()
-    }
-
-    /// 鳴っている(響きが残っている)か
-    pub fn is_awake(&self) -> bool {
-        self.awake
-    }
-
-    /// つまみ・ペダル(`pedal` は鍵盤で踏んでいるペダル。つまみの `pedal` と大きい方)・押さえている鍵(MIDI の高さの
-    /// ビット)を反映する。変わったものだけ計算し直す(確保しない)
-    pub fn follow(&mut self, p: &AcousticStringParams, pedal: f32, held: u128) {
-        let pedal = p.pedal.max(pedal.clamp(0.0, 1.0));
-        let now = (*p, pedal, held);
-        if self.seen == Some(now) {
-            return;
-        }
-        let was = self.seen.replace(now).filter(|w| w.0.model == p.model);
-        let s = p.model.spec();
-        let changed = |f: fn(&AcousticStringParams) -> f32| was.map_or(true, |w| f(&w.0) != f(p));
-        if changed(|p| p.body_size) {
-            self.set_body(s, p.body_size);
-        }
-        if changed(|p| p.sympathetic) {
-            self.bank_in = 2.0 * p.sympathetic / self.sample_rate;
-        }
-        if was.map_or(true, |w| (w.1, w.2) != (pedal, held)) {
-            self.set_bank(p.model, pedal, held);
-        }
-        if was.is_none() {
-            self.mic.set_sources(&s.points);
-        }
-        if was.map(|w| w.0.studio()) != Some(p.studio()) {
-            self.mic.set_setup(p.studio());
-        }
-    }
-
-    fn set_body(&mut self, s: &Spec, size: f32) {
-        let sr = self.sample_rate;
-        // 0.5 で 1 倍
-        let amount = 4.0 * size * size;
-        for (i, &(hz, q, out)) in s.modes.iter().enumerate() {
-            // 幅が hz / q になる減り方。山の高さが 1 になるように入れる
-            let r = (-PI * hz / (q * sr)).exp();
-            self.body.set(i, hz, r, sr);
-            let (g, k) = (i / LANES, i % LANES);
-            // ピアノは、低い鳴りほど低音側の駒から、高い鳴りほど高音側の駒からよく入る
-            let x = i as f32 / (MODES - 1) as f32;
-            let shares = if s.piano {
-                [1.1 - 0.6 * x, 0.5 + 0.6 * x]
-            } else {
-                [0.45, 1.0]
-            };
-            for (side, w) in shares.into_iter().enumerate() {
-                self.body_in[g][side][k] = 2.0 * (1.0 - r) * w * amount;
-            }
-            for (o, w) in out.into_iter().enumerate() {
-                self.body_out[g][o][k] = w;
-            }
-        }
-        self.direct = s.direct;
-        let coef = |hz: f32| 1.0 - (-TAU * hz.min(0.45 * sr) / sr).exp();
-        self.air = (coef(s.air.0), s.air.1);
-        self.low = coef(s.low_cut);
-        self.high = s.high_cut.map(coef);
-    }
-
-    /// 共鳴弦の高さと減り方
-    fn set_bank(&mut self, model: StringModel, pedal: f32, held: u128) {
-        let sr = self.sample_rate;
-        // 開放弦(MIDI)
-        let open: &[f32] = match model {
-            StringModel::UprightBass => &[28.0, 33.0, 38.0, 43.0],
-            _ => &[40.0, 45.0, 50.0, 55.0, 59.0, 64.0],
-        };
-        // ほかの鍵も押さえていれば、その弦の上の倍音の高さ(1 つだけなら、響く相手の弦が無い。
-        // 鳴らしている音そのものは弦が受け持つ)
-        let ring = match held.count_ones() {
-            0 | 1 => 0,
-            _ => [12, 19, 24, 28, 31, 34, 36]
-                .iter()
-                .fold(0u128, |m, k| m | held << k),
-        };
-        let pedal = ((pedal - 0.25) * 2.0).clamp(0.0, 1.0);
-        for i in 0..BANK * LANES {
-            let (pitch, t) = match model {
-                StringModel::GrandPiano | StringModel::UprightPiano => {
-                    let key = 33 + i;
-                    let long = 9.0 * 2.0_f32.powf(-(i as f32) / 26.0);
-                    let free = if key > 89 || ring >> key & 1 == 1 {
-                        1.0
-                    } else {
-                        pedal
-                    };
-                    // ダンパーの当たり具合の間は、長さを比で渡る
-                    (key as f32, 0.03 * (long / 0.03).powf(free))
-                }
-                _ => {
-                    let n = (i / open.len() + 1) as f32;
-                    let long = match model {
-                        StringModel::SteelGuitar => 3.5,
-                        StringModel::NylonGuitar => 1.8,
-                        _ => 1.5,
-                    };
-                    (open[i % open.len()] + 12.0 * n.log2(), long / n.sqrt())
-                }
-            };
-            let hz = 440.0 * 2.0_f32.powf((pitch - 69.0) / 12.0);
-            self.bank.set(i, hz, decay_gain(1.0, t, sr), sr);
-            let x = i as f32 / (BANK * LANES - 1) as f32;
-            // 符号はそろえる(鳴らした音と同じ高さの弦が打ち消して、踏むと小さくなる音が出ないように)
-            self.bank_out[i / LANES][0][i % LANES] = 1.0 - 0.7 * x;
-            self.bank_out[i / LANES][1][i % LANES] = 0.3 + 0.7 * x;
-        }
-    }
-
-    /// 響きの残りを消して、最初の状態に戻す(確保しない)
-    pub fn reset(&mut self) {
-        if !self.awake {
-            return;
-        }
-        self.awake = false;
-        self.quiet = 0;
-        self.bank.clear();
-        self.body.clear();
-        self.air_s = [0.0; 3];
-        self.low_s = [0.0; 3];
-        self.high_s = [[0.0; 2]; 3];
-        self.mic.reset();
-    }
-
-    /// 声の合算(`mid`・`side`)を、録った音に置き換える。[`Self::follow`] の後に呼ぶ
-    pub fn process_block(&mut self, mid: &mut [f32], side: &mut [f32]) {
-        for (mid, side) in mid.chunks_mut(CHUNK).zip(side.chunks_mut(CHUNK)) {
-            let silent = mid.iter().chain(side.iter()).all(|v| *v == 0.0);
-            if silent && !self.awake {
-                continue;
-            }
-            self.awake = true;
-            let n = mid.len().min(side.len());
-            let mut src = [[0.0f32; CHUNK]; 3];
-            for (i, (m, s)) in mid.iter().zip(side.iter()).enumerate() {
-                let out = self.radiate(m + s, m - s);
-                for (s, o) in src.iter_mut().zip(out) {
-                    s[i] = o;
-                }
-            }
-            let [a, b, c] = &src;
-            let (mut l, mut r) = ([0.0f32; CHUNK], [0.0f32; CHUNK]);
-            self.mic
-                .process_multi_source(&[&a[..n], &b[..n], &c[..n]], &mut l[..n], &mut r[..n]);
-            let mut peak = 0.0f32;
-            for (((m, s), l), r) in mid.iter_mut().zip(side.iter_mut()).zip(&l).zip(&r) {
-                *m = 0.5 * (l + r);
-                *s = 0.5 * (l - r);
-                peak = peak.max(l.abs()).max(r.abs());
-            }
-            // 入力が無く、響きも消えてしばらくたったら休む
-            if silent && peak < 1e-6 {
-                self.quiet += n as u32;
-                if self.quiet as f32 > 0.5 * self.sample_rate {
-                    self.reset();
-                }
-            } else {
-                self.quiet = 0;
-            }
-        }
-    }
-
-    /// 2 か所の振動 → 共鳴弦 → 胴 → 3 つの放射点
-    #[inline(always)]
-    fn radiate(&mut self, a: f32, b: f32) -> [f32; 3] {
-        let u = (a + b) * self.bank_in;
-        self.bank.step(|_| [u; LANES]);
-        let sung = collect(&self.bank.re, &self.bank_out);
-        let x = [a + sung[0], b + sung[1]];
-        let input = &self.body_in;
-        self.body.step(|g| {
-            let [p, q] = &input[g];
-            std::array::from_fn(|k| x[0] * p[k] + x[1] * q[k])
-        });
-        let mut out = collect(&self.body.im, &self.body_out);
-        for (j, o) in out.iter_mut().enumerate() {
-            let y = self.direct[j][0] * x[0] + self.direct[j][1] * x[1];
-            // 板は小さいので、低い音は放射しにくい。高い音は点ごとに減り方が違う
-            let low = &mut self.low_s[j];
-            *low += self.low * (y - *low);
-            let y = y - *low;
-            let air = &mut self.air_s[j];
-            *air += self.air.0 * (y - *air);
-            let mut y = y + self.air.1 * (y - *air);
-            for s in &mut self.high_s[j] {
-                *s += self.high[j] * (y - *s);
-                y = *s;
-            }
-            *o += y;
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AcousticStage;
     use glaux_core::ParamValue;
 
     const SR: f32 = 48_000.0;
@@ -1634,7 +1222,7 @@ mod tests {
                     AcousticStringVoice::start(&self.p, hz(*k), self.vel, self.art, self.sr, 1)
                 })
                 .collect();
-            let mut stage = AcousticStringStage::new(self.sr);
+            let mut stage = AcousticStage::new(self.sr);
             let held = self.keys.iter().fold(0u128, |m, k| m | 1 << k);
             let mut out = Vec::new();
             let mut on = true;
@@ -1923,7 +1511,7 @@ mod tests {
         // C3 を押さえたまま(弾かずに)C4 の音を入れると、C3 の弦の倍音が残る
         let p = params("grand_piano", &[("sympathetic", 1.0)]);
         let tail = |held: u128| {
-            let mut st = AcousticStringStage::new(SR);
+            let mut st = AcousticStage::new(SR);
             let mut last = 0.0;
             for i in 0..300 {
                 let mut mid: [f32; 128] = std::array::from_fn(|k| {
@@ -2097,7 +1685,7 @@ mod tests {
             })
             .collect();
         let run = |sizes: &[usize]| {
-            let mut st = AcousticStringStage::new(SR);
+            let mut st = AcousticStage::new(SR);
             st.follow(&p, 0.0, 0);
             let (mut m, mut s) = (input.clone(), input.clone());
             let (mut i, mut k) = (0, 0);
@@ -2129,17 +1717,17 @@ mod tests {
     #[test]
     fn stage_follows_the_sample_rate_when_the_buffer_is_long_enough() {
         let p = params("upright_piano", &[]);
-        let ring = |st: &mut AcousticStringStage| {
+        let ring = |st: &mut AcousticStage| {
             st.follow(&p, 1.0, 0);
             let mut mid: [f32; 960] = std::array::from_fn(|i| if i == 0 { 1.0 } else { 0.0 });
             st.process_block(&mut mid, &mut [0.0; 960]);
             mid
         };
-        let mut st = AcousticStringStage::new(SR);
+        let mut st = AcousticStage::new(SR);
         ring(&mut st);
         assert!(st.set_sample_rate(44_100.0));
         assert!(!st.is_awake());
-        assert_eq!(ring(&mut st), ring(&mut AcousticStringStage::new(44_100.0)));
+        assert_eq!(ring(&mut st), ring(&mut AcousticStage::new(44_100.0)));
         assert!(!st.set_sample_rate(192_000.0));
     }
 

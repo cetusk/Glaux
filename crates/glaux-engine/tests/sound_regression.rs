@@ -74,16 +74,25 @@ fn cases() -> Vec<(String, Project)> {
         p.tracks.push(phrase(dev));
         out.push((format!("instrument/{dev}"), p));
     }
-    // 生の弦楽器は、楽器の種類ごとに胴・録り方が違う
-    for model in [
-        "grand_piano",
-        "upright_piano",
-        "steel_guitar",
-        "nylon_guitar",
-        "upright_bass",
+    // 生楽器は、楽器の種類ごとに鳴らし方・胴・録り方が違う
+    for (dev, model) in [
+        ("acoustic_string", "grand_piano"),
+        ("acoustic_string", "upright_piano"),
+        ("acoustic_string", "steel_guitar"),
+        ("acoustic_string", "nylon_guitar"),
+        ("acoustic_string", "upright_bass"),
+        ("acoustic_bow", "violin"),
+        ("acoustic_bow", "viola"),
+        ("acoustic_bow", "cello"),
+        ("acoustic_bow", "contrabass"),
+        ("acoustic_wind", "flute"),
+        ("acoustic_wind", "clarinet"),
+        ("acoustic_wind", "saxophone"),
+        ("acoustic_wind", "trumpet"),
+        ("acoustic_wind", "french_horn"),
     ] {
         let mut p = Project::new(model);
-        let mut t = phrase("acoustic_string");
+        let mut t = phrase(dev);
         if let Some(d) = &mut t.device {
             d.params
                 .insert("model".into(), glaux_core::ParamValue::Enum(model.into()));
@@ -93,7 +102,7 @@ fn cases() -> Vec<(String, Project)> {
             n.id = NoteId::parse(&format!("{}_golden{i}", NoteId::PREFIX)).unwrap();
         }
         p.tracks.push(t);
-        out.push((format!("instrument/acoustic_string/{model}"), p));
+        out.push((format!("instrument/{dev}/{model}"), p));
     }
     let effects = [
         "eq",

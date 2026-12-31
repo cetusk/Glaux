@@ -384,6 +384,8 @@ fn builtin_params_outside_the_range_sound_like_the_edge() {
         "granular",
         "pluck",
         "acoustic_string",
+        "acoustic_bow",
+        "acoustic_wind",
         "sampler",
         "drum",
     ] {

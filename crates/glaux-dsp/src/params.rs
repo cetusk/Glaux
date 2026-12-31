@@ -2,7 +2,9 @@
 //!
 //! description は AI が読む唯一の「つまみの説明書」。聴感上の効果を書くこと。
 
+use crate::acoustic_bow::{AcousticBowParams, ACOUSTIC_BOW_SPECS};
 use crate::acoustic_string::{AcousticStringParams, ACOUSTIC_STRING_SPECS};
+use crate::acoustic_wind::{AcousticWindParams, ACOUSTIC_WIND_SPECS};
 use crate::additive::{FORMANT_HZ_RANGE, TILT_RANGE};
 use crate::drum::DrumParams;
 use crate::fm::FmParams;
@@ -2776,6 +2778,72 @@ pub static ACOUSTIC_STRING_ARTS: &[ArticulationInfo] = &[
         description: "直前の音から弦の上を滑らせて移る。ウッドベースの歌い回し、ギターのスライドに。",
     },
 ];
+/// 擦弦楽器(acoustic_bow)
+pub static ACOUSTIC_BOW_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "palm_mute",
+        key: "M",
+        display_name: "ピチカート",
+        description: "弓を置いて、指で弦をはじく。短く丸い「ポン」という音。伴奏の刻み・ジャズのチェロやコントラバスに。",
+    },
+    ART_STACCATO,
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "その音だけ弓を噛ませて強く入る(大きく、頭が鋭い)。フレーズの頭・リズムの要に。",
+    },
+    ArticulationInfo {
+        name: "harmonic",
+        key: "O",
+        display_name: "ハーモニクス",
+        description: "弦に軽く触れて弾く、口笛のように澄んだ倍音の少ない音。書かれた音程で鳴る。高い音・静かな終わりに。",
+    },
+    ART_VIBRATO,
+    ART_BEND,
+    ArticulationInfo {
+        name: "legato",
+        key: "T",
+        display_name: "スラー",
+        description: "弓を返さずに左手だけで次の音へ移る。旋律は、弓を返す所のほかの 2 音目以降に付けると歌になる。",
+    },
+    ArticulationInfo {
+        name: "portamento",
+        key: "P",
+        display_name: "ポルタメント",
+        description: "弓を返さずに、弦の上で指を滑らせて次の音へ移る。大きな跳躍・泣きの旋律に少しだけ。",
+    },
+];
+/// 管楽器(acoustic_wind)
+pub static ACOUSTIC_WIND_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "palm_mute",
+        key: "M",
+        display_name: "ミュート",
+        description: "その音だけ抑える。トランペットは弱音器、ホルンは手で塞いだ音、木管は息の混じった囁き(サブトーン)。",
+    },
+    ART_STACCATO,
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "その音だけ舌を強く突いて鳴らす(大きく、頭が鋭い)。ホーンの決め・ファンファーレに。",
+    },
+    ART_VIBRATO,
+    ART_BEND,
+    ArticulationInfo {
+        name: "legato",
+        key: "T",
+        display_name: "スラー",
+        description: "舌を突かずに、息を続けたまま指だけで次の音へ移る。旋律の 2 音目以降に付けると歌になる。",
+    },
+    ArticulationInfo {
+        name: "portamento",
+        key: "P",
+        display_name: "グリッサンド",
+        description: "息を続けたまま、直前の音から滑らせて移る。サックスのしゃくり・トランペットの上がり下がりに。",
+    },
+];
 pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
     ART_ACCENT,
@@ -2905,6 +2973,8 @@ pub fn articulations_for(instrument: &str) -> &'static [ArticulationInfo] {
         "additive" => ADDITIVE_ARTS,
         "wavetable" => WAVETABLE_ARTS,
         "acoustic_string" => ACOUSTIC_STRING_ARTS,
+        "acoustic_bow" => ACOUSTIC_BOW_ARTS,
+        "acoustic_wind" => ACOUSTIC_WIND_ARTS,
         "clap" => CLAP_ARTS,
         _ => SUBTRACTIVE_ARTS,
     }
@@ -3031,6 +3101,27 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             params: ACOUSTIC_STRING_SPECS,
             articulations: ACOUSTIC_STRING_ARTS,
         },
+        InstrumentInfo {
+            name: "acoustic_bow",
+            description: "弓で弾く弦楽器の物理モデル。model でヴァイオリン・ヴィオラ・チェロ・コントラバスを選ぶ。弓が弦を引っ掛けては\
+                滑る動きそのものを計算するので、弓圧・弓の速さ・弓の位置(スル・タスト〜スル・ポンティチェロ)で音色が本物と同じ向きに\
+                変わり、伸ばした音が生きて揺れる。胴・部屋・マイクまで入っていて、録音したような音で鳴る。独奏の旋律・内声・低音に。\
+                旋律は 2 音目以降に奏法 legato を付けて弓を続け、強弱(40〜115)を必ず付ける。palm_mute はピチカート。\
+                1 音に 1 人の独奏の音なので、大きな合奏の厚みには SoundFont の Strings を重ねる。部屋の響きは中に入っているので、\
+                リバーブは控えめに。",
+            params: ACOUSTIC_BOW_SPECS,
+            articulations: ACOUSTIC_BOW_ARTS,
+        },
+        InstrumentInfo {
+            name: "acoustic_wind",
+            description: "管楽器の物理モデル。model でフルート・クラリネット・サックス(アルト)・トランペット・ホルンを選ぶ。息とリード・唇・\
+                空気の帯と管のやりとりを計算するので、強く吹くほど倍音が増え(金管は鋭く輝く)、息の音・タンギング・滑らかなスラーが\
+                自然に出る。管の鳴り・部屋・マイクまで入っている。旋律・合いの手・ホーンセクション(声部ごとに 1 トラック)に。\
+                強弱(45〜120)で音色が大きく変わる。旋律は 2 音目以降に奏法 legato。伸ばす音の抑揚は device/breath のオートメーション。\
+                1 人が 1 音ずつ吹く楽器なので、和音は人数分のトラックか声部に分ける。息継ぎの休みを入れると本物らしい。",
+            params: ACOUSTIC_WIND_SPECS,
+            articulations: ACOUSTIC_WIND_ARTS,
+        },
     ]
 }
 
@@ -3048,6 +3139,8 @@ pub fn instrument_params(name: &str) -> Option<&'static [ParamSpec]> {
         "additive" => Some(ADDITIVE_SPECS),
         "wavetable" => Some(WAVETABLE_SPECS),
         "acoustic_string" => Some(ACOUSTIC_STRING_SPECS),
+        "acoustic_bow" => Some(ACOUSTIC_BOW_SPECS),
+        "acoustic_wind" => Some(ACOUSTIC_WIND_SPECS),
         _ => None,
     }
 }
@@ -3314,6 +3407,8 @@ impl crate::InstrumentParams {
                 _ => return false,
             },
             I::AcousticString(p) => return p.set_continuous(name, value),
+            I::AcousticBow(p) => return p.set_continuous(name, value),
+            I::AcousticWind(p) => return p.set_continuous(name, value),
             I::Sampler(p) => match name {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 12.0)),
                 "attack_ms" => p.attack = value.clamp(0.5, 5000.0) * 0.001,
@@ -3527,6 +3622,14 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
         "acoustic_string" => (
             InstrumentKind::AcousticString,
             InstrumentParams::AcousticString(AcousticStringParams::from_map(map)),
+        ),
+        "acoustic_bow" => (
+            InstrumentKind::AcousticBow,
+            InstrumentParams::AcousticBow(AcousticBowParams::from_map(map)),
+        ),
+        "acoustic_wind" => (
+            InstrumentKind::AcousticWind,
+            InstrumentParams::AcousticWind(AcousticWindParams::from_map(map)),
         ),
         "pluck" => {
             let s = PLUCK_SPECS;

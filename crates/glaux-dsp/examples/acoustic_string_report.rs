@@ -6,8 +6,8 @@
 
 use glaux_core::{Articulation, Device, ParamValue};
 use glaux_dsp::{
-    bake_instrument, AcousticStringParams, AcousticStringStage, AcousticStringVoice,
-    InstrumentParams, VoiceState, ACOUSTIC_STRING_MODELS,
+    bake_instrument, AcousticStage, AcousticStringParams, AcousticStringVoice, InstrumentParams,
+    VoiceState, ACOUSTIC_STRING_MODELS,
 };
 use rustfft::{num_complex::Complex, FftPlanner};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
@@ -51,7 +51,7 @@ fn play(
             AcousticStringVoice::start(p, freq(*k), v, Articulation::Normal, SR, i as u32)
         })
         .collect();
-    let mut stage = AcousticStringStage::new(SR);
+    let mut stage = AcousticStage::new(SR);
     let held = keys.iter().fold(0u128, |m, k| m | 1 << k);
     let n = (secs * SR) as usize;
     let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
@@ -456,7 +456,7 @@ fn cost_report() {
         "置き場: 声 {} B(声の共用体 {} B)/ トラックの段 {:.1} KB",
         std::mem::size_of::<AcousticStringVoice>(),
         std::mem::size_of::<VoiceState>(),
-        AcousticStringStage::new(SR).bytes() as f64 / 1024.0
+        AcousticStage::new(SR).bytes() as f64 / 1024.0
     );
 }
 

@@ -3,7 +3,9 @@
 //! すべて `Copy` 可能な小さい値型で、`next` / `note_off` / `finished` は
 //! アロケーションしない(RT セーフ)。
 
+use crate::acoustic_bow::{AcousticBowParams, AcousticBowVoice};
 use crate::acoustic_string::{AcousticStringParams, AcousticStringVoice};
+use crate::acoustic_wind::{AcousticWindParams, AcousticWindVoice};
 use crate::additive::{AdditiveParams, AdditiveVoice};
 use crate::drum::{DrumParams, DrumVoice};
 use crate::fm::{FmParams, FmVoice};
@@ -28,6 +30,8 @@ pub enum InstrumentKind {
     Granular,
     Additive,
     AcousticString,
+    AcousticBow,
+    AcousticWind,
 }
 
 /// トラックごとに焼き込まれたパラメータ。
@@ -48,6 +52,8 @@ pub enum InstrumentParams {
     Granular(GranularParams),
     Additive(AdditiveParams),
     AcousticString(AcousticStringParams),
+    AcousticBow(AcousticBowParams),
+    AcousticWind(AcousticWindParams),
 }
 
 impl InstrumentParams {
@@ -125,6 +131,8 @@ pub enum VoiceState {
     Granular(GranularVoice),
     Additive(AdditiveVoice),
     AcousticString(AcousticStringVoice),
+    AcousticBow(AcousticBowVoice),
+    AcousticWind(AcousticWindVoice),
 }
 
 impl VoiceState {
@@ -196,6 +204,17 @@ impl VoiceState {
             InstrumentParams::AcousticString(p) => VoiceState::AcousticString(
                 AcousticStringVoice::start(p, freq, vel, articulation, sample_rate, 0),
             ),
+            InstrumentParams::AcousticBow(p) => VoiceState::AcousticBow(AcousticBowVoice::start(
+                p,
+                freq,
+                vel,
+                articulation,
+                sample_rate,
+                0,
+            )),
+            InstrumentParams::AcousticWind(p) => VoiceState::AcousticWind(
+                AcousticWindVoice::start(p, freq, vel, articulation, sample_rate, 0),
+            ),
         }
     }
 
@@ -212,6 +231,8 @@ impl VoiceState {
             VoiceState::Sampler(v) => v.expr.set_curve(curve),
             VoiceState::Sf2(v) => v.expr.set_curve(curve),
             VoiceState::AcousticString(v) => v.expr.set_curve(curve),
+            VoiceState::AcousticBow(v) => v.expr.set_curve(curve),
+            VoiceState::AcousticWind(v) => v.expr.set_curve(curve),
             VoiceState::Drum(_) => {}
         }
     }
@@ -229,6 +250,8 @@ impl VoiceState {
             VoiceState::Sampler(v) => v.expr.set_vibrato(spec),
             VoiceState::Sf2(v) => v.expr.set_vibrato(spec),
             VoiceState::AcousticString(v) => v.expr.set_vibrato(spec),
+            VoiceState::AcousticBow(v) => v.expr.set_vibrato(spec),
+            VoiceState::AcousticWind(v) => v.expr.set_vibrato(spec),
             VoiceState::Drum(_) => {}
         }
     }
@@ -247,6 +270,8 @@ impl VoiceState {
             VoiceState::Sampler(v) => v.expr.set_wheel(wheel),
             VoiceState::Sf2(v) => v.expr.set_wheel(wheel),
             VoiceState::AcousticString(v) => v.expr.set_wheel(wheel),
+            VoiceState::AcousticBow(v) => v.expr.set_wheel(wheel),
+            VoiceState::AcousticWind(v) => v.expr.set_wheel(wheel),
             VoiceState::Drum(_) => {}
         }
     }
@@ -268,12 +293,14 @@ impl VoiceState {
             (VoiceState::AcousticString(v), InstrumentParams::AcousticString(p)) => {
                 v.next_stereo(p).0
             }
+            (VoiceState::AcousticBow(v), InstrumentParams::AcousticBow(p)) => v.next_stereo(p).0,
+            (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => v.next_stereo(p).0,
             _ => 0.0,
         }
     }
 
     /// 1 サンプルを (中央, 左右の差) で生成する(L = 中央 + 差、R = 中央 − 差)。
-    /// 左右に広げられる音源(減算・ウェーブテーブル・ステレオのサンプラー・グラニュラー・生の弦)以外は差が 0
+    /// 左右に広げられる音源(減算・ウェーブテーブル・ステレオのサンプラー・グラニュラー・生楽器の物理モデル)以外は差が 0
     pub fn next_stereo(&mut self, params: &InstrumentParams) -> (f32, f32) {
         match (self, params) {
             (VoiceState::Subtractive(v), InstrumentParams::Subtractive(p)) => v.next_stereo(p),
@@ -283,6 +310,8 @@ impl VoiceState {
             (VoiceState::AcousticString(v), InstrumentParams::AcousticString(p)) => {
                 v.next_stereo(p)
             }
+            (VoiceState::AcousticBow(v), InstrumentParams::AcousticBow(p)) => v.next_stereo(p),
+            (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => v.next_stereo(p),
             (v, p) => (v.next(p), 0.0),
         }
     }
@@ -321,6 +350,14 @@ impl VoiceState {
                 frames: v.render_block(p, mid, side, stop),
                 stereo: true,
             },
+            (VoiceState::AcousticBow(v), InstrumentParams::AcousticBow(p)) => Rendered {
+                frames: v.render_block(p, mid, side, stop),
+                stereo: true,
+            },
+            (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => Rendered {
+                frames: v.render_block(p, mid, side, stop),
+                stereo: true,
+            },
             (VoiceState::Drum(v), InstrumentParams::Drum(p)) => mono(v.render_block(p, mid, stop)),
             (VoiceState::Pluck(v), InstrumentParams::Pluck(p)) => {
                 mono(v.render_block(p, mid, stop))
@@ -355,7 +392,8 @@ impl VoiceState {
         }
     }
 
-    /// レガートで、同じ声のまま次の音へ移れる音源か(シンセ系。サンプル・撥弦・ドラムは受け渡しでつなぐ)
+    /// レガートで、同じ声のまま次の音へ移れる音源か(シンセ系と、弓・息で鳴らし続ける物理モデル。
+    /// サンプル・撥弦・ドラムは受け渡しでつなぐ)
     pub fn can_glide(&self) -> bool {
         matches!(
             self,
@@ -364,6 +402,8 @@ impl VoiceState {
                 | VoiceState::Fm(_)
                 | VoiceState::Fm4(_)
                 | VoiceState::Additive(_)
+                | VoiceState::AcousticBow(_)
+                | VoiceState::AcousticWind(_)
         )
     }
 
@@ -380,6 +420,8 @@ impl VoiceState {
             VoiceState::Fm(v) => v.glide_to(freq, articulation, sample_rate),
             VoiceState::Fm4(v) => v.glide_to(freq, articulation, sample_rate),
             VoiceState::Additive(v) => v.glide_to(freq, articulation, sample_rate),
+            VoiceState::AcousticBow(v) => v.glide_to(freq, articulation),
+            VoiceState::AcousticWind(v) => v.glide_to(freq, articulation),
             _ => return false,
         }
         true
@@ -455,6 +497,18 @@ impl VoiceState {
             InstrumentParams::AcousticString(p) => VoiceState::AcousticString(
                 AcousticStringVoice::start(p, freq, vel, articulation, sample_rate, variant),
             ),
+            // 弓・息の揺れと雑音の種
+            InstrumentParams::AcousticBow(p) => VoiceState::AcousticBow(AcousticBowVoice::start(
+                p,
+                freq,
+                vel,
+                articulation,
+                sample_rate,
+                variant,
+            )),
+            InstrumentParams::AcousticWind(p) => VoiceState::AcousticWind(
+                AcousticWindVoice::start(p, freq, vel, articulation, sample_rate, variant),
+            ),
             _ => Self::start(params, freq, pitch, vel, articulation, sample_rate),
         }
     }
@@ -502,6 +556,8 @@ impl VoiceState {
             VoiceState::Sampler(v) => v.note_off(),
             VoiceState::Sf2(v) => v.note_off(),
             VoiceState::AcousticString(v) => v.note_off(),
+            VoiceState::AcousticBow(v) => v.note_off(),
+            VoiceState::AcousticWind(v) => v.note_off(),
         }
     }
 
@@ -519,6 +575,8 @@ impl VoiceState {
             (VoiceState::Sampler(v), _) => v.finished(),
             (VoiceState::Sf2(v), _) => v.finished(),
             (VoiceState::AcousticString(v), _) => v.finished(),
+            (VoiceState::AcousticBow(v), _) => v.finished(),
+            (VoiceState::AcousticWind(v), _) => v.finished(),
         }
     }
 }

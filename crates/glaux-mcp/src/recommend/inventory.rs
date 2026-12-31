@@ -232,7 +232,7 @@ pub fn preset_profile(p: &Preset) -> Profile {
     merge(&mut tags, &texture);
     // 弦の物理モデルとギターのプリセットは、生と電子の間
     let nature = match source {
-        "pluck" | "acoustic_string" => {
+        "pluck" | "acoustic_string" | "acoustic_bow" | "acoustic_wind" => {
             if roles.contains(&Role::Guitar) && !tags.iter().any(|t| t.is_instrument()) {
                 tags.push(if tags.contains(&Tag::Distorted) {
                     Tag::ElGuitar
@@ -533,6 +533,25 @@ pub const BASES: &[Base] = &{
             Params(&[("decay", 3.5), ("brightness", 0.25), ("pick", 0.3), ("gain_db", -4.0)])),
         b("string_harp", ("弦の物理モデル(ハープ)", "Modeled strings (harp)"), "pluck", &[Pluck, Strings], &[Tag::Harp, Tag::Pizzicato, Tag::FolkString], H,
             Params(&[("decay", 4.0), ("brightness", 0.45), ("pick", 0.25), ("gain_db", -6.0)])),
+        // 弓の弦と管の物理モデル(独奏)
+        b("bow_violin", ("バイオリンの物理モデル", "Modeled violin"), "acoustic_bow", &[Strings, Lead], &[Tag::Violin, Tag::Bright], H,
+            Model("violin", &[])),
+        b("bow_viola", ("ビオラの物理モデル", "Modeled viola"), "acoustic_bow", &[Strings], &[Tag::Viola, Tag::Warm], H,
+            Model("viola", &[])),
+        b("bow_cello", ("チェロの物理モデル", "Modeled cello"), "acoustic_bow", &[Strings], &[Tag::Cello, Tag::Warm], H,
+            Model("cello", &[])),
+        b("bow_bass", ("弓のコントラバスの物理モデル", "Modeled bowed double bass"), "acoustic_bow", &[Strings, Bass], &[Tag::UprightBass, Tag::Dark], H,
+            Model("contrabass", &[])),
+        b("wind_flute", ("フルートの物理モデル", "Modeled flute"), "acoustic_wind", &[Woodwind, Lead], &[Tag::Flute, Tag::Soft, Tag::Clean], H,
+            Model("flute", &[])),
+        b("wind_clarinet", ("クラリネットの物理モデル", "Modeled clarinet"), "acoustic_wind", &[Woodwind], &[Tag::Reed, Tag::Warm], H,
+            Model("clarinet", &[])),
+        b("wind_sax", ("アルトサックスの物理モデル", "Modeled alto sax"), "acoustic_wind", &[Woodwind, Brass, Lead], &[Tag::Sax, Tag::Warm], H,
+            Model("saxophone", &[])),
+        b("wind_trumpet", ("トランペットの物理モデル", "Modeled trumpet"), "acoustic_wind", &[Brass, Lead], &[Tag::Trumpet, Tag::Bright], H,
+            Model("trumpet", &[])),
+        b("wind_horn", ("ホルンの物理モデル", "Modeled French horn"), "acoustic_wind", &[Brass], &[Tag::Horn, Tag::Warm, Tag::Soft], H,
+            Model("french_horn", &[])),
         // 笛に近い、倍音の少ない FM
         b("flute", ("FM の笛", "FM flute"), "fm", &[Woodwind, Lead], &[Tag::Flute, Tag::Soft, Tag::Clean], E,
             Params(&[("ratio", 1.0), ("index", 0.6), ("index_decay", 0.2), ("index_sustain", 0.4), ("attack", 0.06), ("decay", 0.5),

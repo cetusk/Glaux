@@ -267,8 +267,8 @@
   const GROUPS: [string, string, string[]][] = [
     ["音の元", "Source", ["model", "waveform", "pulse_width", "osc_level", "unison", "detune", "osc2_level", "osc2_waveform", "osc2_semi", "osc2_detune", "osc2_sync", "sub", "noise", "noise_color", "crackle", "table", "position", "ratio", "feedback", "pick", "root", "tune", "algorithm", "sample", "partials"]],
     ["オペレーター", "Operators", ["op1_ratio", "op1_level", "op1_attack", "op1_decay", "op1_sustain", "op2_ratio", "op2_level", "op2_attack", "op2_decay", "op2_sustain", "op3_ratio", "op3_level", "op3_attack", "op3_decay", "op3_sustain", "op4_ratio", "op4_level", "op4_attack", "op4_decay", "op4_sustain"]],
-    ["弾き方", "Playing", ["hammer_hardness", "pluck_pos", "noise_detail", "pedal"]],
-    ["弦と胴", "Strings & body", ["inharmonicity", "detune_2pol", "sympathetic", "body_size"]],
+    ["弾き方", "Playing", ["hammer_hardness", "pluck_pos", "noise_detail", "pedal", "bow_pressure", "bow_speed", "bow_position", "rosin_noise", "breath", "embouchure", "breath_noise", "growl", "mute", "vibrato", "vibrato_rate"]],
+    ["弦・管と胴", "Strings, bore & body", ["inharmonicity", "detune_2pol", "sympathetic", "bell_flare", "body_size"]],
     ["スタジオとマイク", "Studio & mics", ["room", "miking", "mic", "distance_m", "room_mic", "preamp"]],
     ["粒", "Grains", ["grain_ms", "density", "spray_ms", "pitch_rand", "window", "scan"]],
     ["倍音", "Harmonics", ["tilt", "odd_even", "formant_hz", "formant_db", "formant_width", "damping", "inharmonic"]],

@@ -493,16 +493,25 @@ fn program_for(track: &Track, avg_pitch: f64) -> Option<u8> {
         Some(PluginSource::Sf2 { preset, .. }) => Some((*preset).min(127) as u8),
         Some(PluginSource::Builtin { name }) if name == "drum" => None,
         Some(PluginSource::Builtin { name }) if name == "pluck" => Some(25),
-        Some(PluginSource::Builtin { name }) if name == "acoustic_string" => {
+        Some(PluginSource::Builtin { name }) if name.starts_with("acoustic_") => {
             let device = track.device.as_ref()?;
             let model = match device.params.get("model") {
                 Some(glaux_core::ParamValue::Enum(m)) => m.as_str(),
-                _ => "grand_piano",
+                _ => "",
             };
-            Some(match model {
-                "steel_guitar" => 25,
-                "nylon_guitar" => 24,
-                "upright_bass" => 32,
+            Some(match (name.as_str(), model) {
+                (_, "steel_guitar") => 25,
+                (_, "nylon_guitar") => 24,
+                (_, "upright_bass") => 32,
+                (_, "viola") => 41,
+                (_, "cello") => 42,
+                (_, "contrabass") => 43,
+                (_, "clarinet") => 71,
+                (_, "saxophone") => 65,
+                (_, "trumpet") => 56,
+                (_, "french_horn") => 60,
+                ("acoustic_bow", _) => 40,
+                ("acoustic_wind", _) => 73,
                 _ => 0,
             })
         }

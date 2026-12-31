@@ -19,6 +19,8 @@ export const BUILTIN_INSTRUMENTS: { name: string; icon: IconName; readonly desc:
   builtin("drum", "drum", "ドラムシンセ(GM 配置、キット表示)", "Drum synth (GM layout, kit view)"),
   builtin("pluck", "guitar", "撥弦(ギター・ベース・ハープ)", "Plucked strings (guitar, bass, harp)"),
   builtin("acoustic_string", "piano", "生の弦(グランド / アップライトピアノ・鉄弦 / ナイロンギター・ウッドベース。スタジオで録った音で鳴る)", "Acoustic strings (grand and upright piano, steel and nylon guitar, upright bass; recorded in a studio room)"),
+  builtin("acoustic_bow", "music", "弓で弾く弦(バイオリン・ビオラ・チェロ・コントラバスの独奏。スタジオで録った音で鳴る)", "Bowed strings (solo violin, viola, cello, double bass; recorded in a studio room)"),
+  builtin("acoustic_wind", "wind", "管楽器(フルート・クラリネット・サックス・トランペット・ホルンの独奏。スタジオで録った音で鳴る)", "Winds and brass (solo flute, clarinet, sax, trumpet, French horn; recorded in a studio room)"),
   builtin("fm", "bell", "FM(エレピ・ベル・マレット・FM ベース)", "FM (e-piano, bells, mallets, FM bass)"),
   builtin("wavetable", "waves", "ウェーブテーブル(うねるベース・変化するパッド・母音)", "Wavetable (wobbly basses, evolving pads, vowels)"),
   builtin("fm4", "bell", "4 オペレーター FM(DX のエレピ・ベル・ブラス・オルガン)", "4-operator FM (DX e-piano, bells, brass, organ)"),

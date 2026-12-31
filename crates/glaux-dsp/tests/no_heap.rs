@@ -5,8 +5,8 @@ mod common;
 use glaux_core::{Effect, FxId};
 use glaux_dsp::convolver::ConvEngine;
 use glaux_dsp::{
-    bake_effect, bake_instrument, effect_catalog, AcousticStringStage, EffectState,
-    InstrumentParams, VoiceState, ACOUSTIC_STRING_MODELS,
+    bake_effect, bake_instrument, effect_catalog, AcousticStage, EffectState, InstrumentParams,
+    VoiceState, ACOUSTIC_BOW_MODELS, ACOUSTIC_STRING_MODELS, ACOUSTIC_WIND_MODELS,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -79,7 +79,7 @@ fn convolution_never_touches_the_heap_after_it_is_built() {
 fn acoustic_strings_never_touch_the_heap_after_the_stage_is_built() {
     use glaux_core::{Articulation, Device, ParamValue};
     glaux_dsp::string_pool::init();
-    let mut stage = AcousticStringStage::new(48_000.0);
+    let mut stage = AcousticStage::new(48_000.0);
     let (mut mid, mut side) = (vec![0.0f32; 512], vec![0.0f32; 512]);
     let (mut a, mut b) = (vec![0.0f32; 512], vec![0.0f32; 512]);
     for (i, model) in ACOUSTIC_STRING_MODELS.into_iter().enumerate() {
@@ -121,6 +121,71 @@ fn acoustic_strings_never_touch_the_heap_after_the_stage_is_built() {
                 stage.reset();
             });
             assert_eq!(n, 0, "{model} {sr}");
+        }
+    }
+}
+
+/// 弓の弦と管楽器: 鳴らす・つなぐ・つまみと強さを動かす・離す・楽器を替える(段は同じものを使い回す)
+#[test]
+fn bowed_and_blown_instruments_never_touch_the_heap() {
+    use glaux_core::{Articulation, Device, ParamValue};
+    use glaux_dsp::AcousticPatch;
+    glaux_dsp::string_pool::init();
+    let mut stage = AcousticStage::new(48_000.0);
+    let (mut mid, mut side) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let (mut a, mut b) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let bows = ACOUSTIC_BOW_MODELS.iter().map(|m| ("acoustic_bow", *m));
+    let winds = ACOUSTIC_WIND_MODELS.iter().map(|m| ("acoustic_wind", *m));
+    for (inst, model) in bows.chain(winds) {
+        let mut d = Device::builtin(inst);
+        d.params
+            .insert("model".into(), ParamValue::Enum(model.into()));
+        let mut p = bake_instrument(Some(&d)).1;
+        for sr in [48_000.0, 96_000.0] {
+            let n = heap_uses(|| {
+                let arts = [
+                    Articulation::Accent,
+                    Articulation::PalmMute,
+                    Articulation::Harmonic,
+                    Articulation::Vibrato,
+                ];
+                let mut v = [(40u8, 0), (52, 1), (64, 2), (79, 3)].map(|(key, art)| {
+                    let hz = 440.0 * 2.0f32.powf((key as f32 - 69.0) / 12.0);
+                    VoiceState::start_variant(&p, hz, key, 0.8, arts[art], sr, 3)
+                });
+                for block in 0..60 {
+                    mid.fill(0.0);
+                    side.fill(0.0);
+                    for (i, v) in v.iter_mut().enumerate() {
+                        v.set_mod_wheel(if block > 20 { 0.5 } else { 0.0 });
+                        if block % 13 == 12 && v.can_glide() {
+                            let hz = 110.0 * (1 + i) as f32 * 1.06f32.powi(block);
+                            v.glide_to(hz, Articulation::Legato, sr);
+                        }
+                        if block == 40 {
+                            v.note_off();
+                        }
+                        v.render_block(&p, &mut a, &mut b, true);
+                        for k in 0..512 {
+                            mid[k] += a[k];
+                            side[k] += b[k];
+                        }
+                    }
+                    let x = block as f32 / 60.0;
+                    for name in ["body_size", "distance_m", "attack", "vibrato", "brightness"] {
+                        assert!(p.set_continuous(name, x));
+                    }
+                    for name in ["bow_pressure", "bow_position", "breath", "growl", "mute"] {
+                        p.set_continuous(name, x);
+                    }
+                    if let Some(p) = AcousticPatch::of(&p) {
+                        stage.follow(p, 0.0, 0);
+                    }
+                    stage.process_block(&mut mid, &mut side);
+                }
+                stage.reset();
+            });
+            assert_eq!(n, 0, "{inst} {model} {sr}");
         }
     }
 }

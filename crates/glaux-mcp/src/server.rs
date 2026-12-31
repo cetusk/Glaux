@@ -2110,7 +2110,7 @@ pub struct SetLayerParams {
     /// true でこの層を外す(index が必要)。
     #[serde(default)]
     pub remove: Option<bool>,
-    /// 音源: 内蔵の名前(subtractive / fm / wavetable / pluck / acoustic_string / drum)。preset・sfz・soundfont のどれかでもよい。
+    /// 音源: 内蔵の名前(subtractive / fm / wavetable / pluck / acoustic_string / acoustic_bow / acoustic_wind / drum)。preset・sfz・soundfont のどれかでもよい。
     #[serde(default)]
     pub instrument: Option<String>,
     /// 内蔵の音源のつまみ(list_params の名前 → 値。例 {"waveform": "sine", "cutoff": 800})。
@@ -13961,7 +13961,7 @@ impl GlauxServer {
                     || name == "sampler"
                 {
                     return Err(format!(
-                        "instrument は subtractive / fm / wavetable / pluck / acoustic_string / drum(got: {name})"
+                        "instrument は subtractive / fm / wavetable / pluck / acoustic_string / acoustic_bow / acoustic_wind / drum(got: {name})"
                     ));
                 }
                 let mut d = glaux_core::Device::builtin(name.clone());

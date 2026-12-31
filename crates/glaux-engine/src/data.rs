@@ -3139,12 +3139,14 @@ fn build_inner(
             }
         }
     }
-    // ステレオで鳴らすサンプラー(ステレオ素材)と、左右のマイクで録った音の生の弦楽器も、
+    // ステレオで鳴らすサンプラー(ステレオ素材)と、左右のマイクで録った音の生楽器も、
     // 音声クリップと同じくパンを左右バランスとして掛ける
     for t in tracks.iter_mut() {
         t.stereo |= match &t.instrument {
             InstrumentParams::Sampler(p) => p.stereo && p.data.side.is_some(),
-            InstrumentParams::AcousticString(_) => true,
+            InstrumentParams::AcousticString(_)
+            | InstrumentParams::AcousticBow(_)
+            | InstrumentParams::AcousticWind(_) => true,
             _ => false,
         };
     }
@@ -3194,7 +3196,7 @@ fn build_inner(
     let strings = crate::render::string_owners(&data).count();
     if strings > crate::render::MAX_STRING_STAGES {
         tracing::warn!(
-            "acoustic_string のトラック・層が {strings} 個あります。{} 個を越えた分は、胴とマイクを通さない音で鳴ります",
+            "生楽器(acoustic_string・acoustic_bow・acoustic_wind)のトラック・層が {strings} 個あります。{} 個を越えた分は、胴とマイクを通さない音で鳴ります",
             crate::render::MAX_STRING_STAGES
         );
     }
@@ -3546,6 +3548,8 @@ mod tests {
             "additive",
             "pluck",
             "acoustic_string",
+            "acoustic_bow",
+            "acoustic_wind",
             "drum",
         ] {
             let mut base = project_with_notes(vec![note(0, 3840, 45, 110)]);

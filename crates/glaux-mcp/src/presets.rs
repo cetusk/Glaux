@@ -311,15 +311,18 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
         }
         d
     };
-    // 生の弦の物理モデル(部屋・マイクは楽器ごとの既定)
-    let strings = |model: &str, params: &[(&str, f64)]| {
-        let mut d = device("acoustic_string", params);
+    // 生楽器の物理モデル(部屋・マイクは楽器ごとの既定)
+    let modeled = |name: &str, model: &str, params: &[(&str, f64)]| {
+        let mut d = device(name, params);
         d.params.insert(
             "model".to_owned(),
             glaux_core::ParamValue::Enum(model.to_owned()),
         );
         d
     };
+    let strings = |model: &str, params: &[(&str, f64)]| modeled("acoustic_string", model, params);
+    let bow = |model: &str, params: &[(&str, f64)]| modeled("acoustic_bow", model, params);
+    let wind = |model: &str, params: &[(&str, f64)]| modeled("acoustic_wind", model, params);
     // 層: 名前・移調・音量
     let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
         let mut l = glaux_core::Layer::new(device);
@@ -1734,12 +1737,107 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
             ),
             vec![],
         ),
+        preset(
+            "モデリング・ソロバイオリン",
+            "acoustic_bow のバイオリンの独奏。強弱で倍音が変わる、歌う旋律に。2 音目以降に奏法 legato を付けると弓を返さずにつながる。\
+             palm_mute でピチカート、harmonic で笛のような高音。音域は G3〜E7",
+            bow("violin", &[("vibrato", 0.45)]),
+            vec![fx("reverb", &[("mix", 0.1), ("size", 0.55)])],
+        ),
+        preset(
+            "モデリング・ソロビオラ",
+            "acoustic_bow のビオラの独奏。くすんだ、内にこもる中域。静かな旋律・チェロとの対話に。音域は C3〜E6",
+            bow("viola", &[("vibrato", 0.4)]),
+            vec![fx("reverb", &[("mix", 0.1), ("size", 0.55)])],
+        ),
+        preset(
+            "モデリング・ソロチェロ",
+            "acoustic_bow のチェロの独奏。温かい低中域で歌う。劇伴の主題・バラードの裏の旋律に。奏法 portamento を大きな跳躍に少しだけ。\
+             音域は C2〜C6",
+            bow("cello", &[("vibrato", 0.45), ("body_size", 0.55)]),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.6)])],
+        ),
+        preset(
+            "モデリング・弓のコントラバス",
+            "acoustic_bow のコントラバス(弓)。長く伸びる、うなるような低音。劇伴の不穏な低音・弦の土台に。奏法 palm_mute で指弾き。\
+             音域は E1〜G4",
+            bow("contrabass", &[("rosin_noise", 0.5)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・スルポンティチェロ",
+            "acoustic_bow のバイオリンを駒のすぐそばで弾いた、ガラスのようにざわつく音。ホラー・緊張の場面の長い音・刻みに",
+            bow(
+                "violin",
+                &[
+                    ("bow_position", 1.0),
+                    ("rosin_noise", 0.8),
+                    ("vibrato", 0.05),
+                    ("room_mic", 0.35),
+                    ("gain_db", -5.0),
+                ],
+            ),
+            vec![],
+        ),
+        preset(
+            "モデリング・フルート",
+            "acoustic_wind のフルート。息の混じる澄んだ旋律に。伸ばした音は少し遅れて揺れる。音域は C4〜C7",
+            wind("flute", &[("breath_noise", 0.45)]),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.55)])],
+        ),
+        preset(
+            "モデリング・クラリネット",
+            "acoustic_wind のクラリネット。木の香りのする丸い低音と、澄んだ高音。のどかな旋律・木管の内声に。音域は D3〜G6",
+            wind("clarinet", &[]),
+            vec![fx("reverb", &[("mix", 0.08), ("size", 0.5)])],
+        ),
+        preset(
+            "モデリング・アルトサックス",
+            "acoustic_wind のアルトサックス。ポップス・ジャズの歌うソロに。growl を上げると濁った叫び、奏法 bend でしゃくり上げ。\
+             音域は Db3〜A5",
+            wind(
+                "saxophone",
+                &[("vibrato", 0.45), ("breath_noise", 0.5), ("growl", 0.08)],
+            ),
+            vec![fx("reverb", &[("mix", 0.1), ("size", 0.45)])],
+        ),
+        preset(
+            "モデリング・ファンファーレトランペット",
+            "acoustic_wind のトランペット。強く吹く(強さ 100 以上)ほど鋭く輝く。ファンファーレ・ホーンの決めに。奏法 palm_mute で弱音器。\
+             音域は E3〜C6",
+            wind(
+                "trumpet",
+                &[("attack", 0.7), ("breath", 0.58), ("bell_flare", 0.6)],
+            ),
+            vec![fx("reverb", &[("mix", 0.1), ("size", 0.6)])],
+        ),
+        preset(
+            "モデリング・ミュートトランペット",
+            "acoustic_wind のトランペットに弱音器。鼻に掛かった細い音で、夜のジャズ・ローファイの旋律に。強さ 40〜80 で吹く",
+            wind(
+                "trumpet",
+                &[
+                    ("mute", 1.0),
+                    ("vibrato", 0.45),
+                    ("distance_m", 0.5),
+                    ("gain_db", 6.0),
+                ],
+            ),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.45)])],
+        ),
+        preset(
+            "モデリング・ホルン",
+            "acoustic_wind のフレンチホルン。後ろの壁から包むように届く、丸く遠い音。壮大な場面の主題・和音の内声に。\
+             強く吹くと金属の輝きが出る。音域は B1〜F5",
+            wind("french_horn", &[("room_mic", 0.25)]),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.7)])],
+        ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v15";
+const FACTORY_VERSION: &str = "v16";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {
@@ -2008,20 +2106,25 @@ mod tests {
         }
     }
 
-    /// 生の弦の物理モデルの手本: 5 つの楽器が揃い、弱く弾いても聞こえ、和音を強く弾いても割れない。左右に広がる
+    /// 生楽器の物理モデルの手本: 全部の楽器が揃い、弱く弾いても聞こえ、(弾ける楽器は和音で)強く弾いても割れない
     #[test]
-    fn acoustic_string_presets_cover_every_model_and_never_clip() {
+    fn modeled_instrument_presets_cover_every_model_and_never_clip() {
         use glaux_core::{Clip, ClipId, Project, Tick, TrackId, TrackKind};
         let mut models = std::collections::BTreeSet::new();
         for preset in factory_presets().into_iter().filter(|p| {
-            matches!(&p.device.source, PluginSource::Builtin { name } if name == "acoustic_string")
+            matches!(&p.device.source, PluginSource::Builtin { name } if name.starts_with("acoustic_"))
         }) {
             let Some(glaux_core::ParamValue::Enum(model)) = preset.device.params.get("model")
             else {
                 panic!("{}", preset.name)
             };
             models.insert(model.clone());
-            let root = if model == "upright_bass" { 33 } else { 48 };
+            let root = match model.as_str() {
+                "upright_bass" | "contrabass" => 33,
+                "violin" | "flute" => 62,
+                "trumpet" | "saxophone" => 56,
+                _ => 48,
+            };
             let peak = |pitches: &[u8], vel: u8| {
                 let mut project = Project::new("t");
                 let mut track = Track::new(TrackId::new(), "S", TrackKind::Midi);
@@ -2047,8 +2150,9 @@ mod tests {
             let soft = peak(&[root + 12], 40);
             assert!(soft > 0.004, "{}: 小さすぎる {soft}", preset.name);
             let chord: Vec<u8> = match model.as_str() {
-                "upright_bass" => vec![root],
-                _ => vec![root, root + 7, root + 12, root + 16],
+                m if m.ends_with("_piano") || m.ends_with("_guitar") => vec![root, root + 7, root + 12, root + 16],
+                // 1 本で 1 つの旋律を弾く楽器
+                _ => vec![root + 5],
             };
             let loud = peak(&chord, 110);
             assert!(loud < 0.75, "{}: 大きすぎる {loud}", preset.name);
@@ -2057,6 +2161,8 @@ mod tests {
         }
         let all: std::collections::BTreeSet<String> = glaux_dsp::ACOUSTIC_STRING_MODELS
             .iter()
+            .chain(&glaux_dsp::ACOUSTIC_BOW_MODELS)
+            .chain(&glaux_dsp::ACOUSTIC_WIND_MODELS)
             .map(|m| (*m).to_owned())
             .collect();
         assert_eq!(models, all);

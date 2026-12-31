@@ -7,9 +7,11 @@ import GlauxTheory.SelfMetricPartition
 import GlauxTheory.OffsetKnee
 import GlauxTheory.StudioAcoustics
 import GlauxTheory.AcousticString
+import GlauxTheory.BowedWind
 
 /-!
-47 定理と、それを支える 4 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+52 定理と、それを支える 8 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
+損のある輪の有界性・動く読み出し・リードの弁の受動性・円すい管の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -216,3 +218,39 @@ import GlauxTheory.AcousticString
 /-- info: 'GlauxTheory.theorem_9_5_body_modes_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_9_5_body_modes_bounded
+
+/-- info: 'GlauxTheory.theorem_10_1_bowed_string_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_10_1_bowed_string_bounded
+
+/-- info: 'GlauxTheory.theorem_10_2_reed_valve_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_10_2_reed_valve_bounded
+
+/-- info: 'GlauxTheory.theorem_10_3_air_jet_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_10_3_air_jet_bounded
+
+/-- info: 'GlauxTheory.theorem_10_4_brass_bell_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_10_4_brass_bell_passive
+
+/-- info: 'GlauxTheory.theorem_10_5_legato_glide_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_10_5_legato_glide_bounded
+
+/-- info: 'GlauxTheory.loop_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.loop_bounded
+
+/-- info: 'GlauxTheory.tapLine_returns' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.tapLine_returns
+
+/-- info: 'GlauxTheory.reed_junction' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.reed_junction
+
+/-- info: 'GlauxTheory.cone_bore_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.cone_bore_bounded

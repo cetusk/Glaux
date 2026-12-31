@@ -30,7 +30,7 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   legato(同じトラックの直前の音から弾き直さずにつなぐ。弦・管・歌・リードのフレーズ、ギターのハンマリング。前の音との隙間 0.3 秒まで。\n\
   つなげたい 2 音目以降に付ける)/ portamento(legato でつなぎ、直前の音の高さから約 0.15 秒で滑らせる。直前の音が無い\n\
   (フレーズの頭・0.3 秒より離れた)ときは全音下から滑り込む。ストリングスのポルタメント・シンセのグライド・ギターのスライド)/\n\
-  harmonic(ハーモニクス。acoustic_string だけ。弦の節に触れて弾く、丸く澄んだ鐘のような音。書かれた音程で鳴る)。\n\
+  harmonic(ハーモニクス。acoustic_string と acoustic_bow だけ。弦の節に触れて弾く、丸く澄んだ鐘のような音。書かれた音程で鳴る)。\n\
 - 滑る時間: トラック全体は set_param {track, path: \"track/glide_ms\", value}(10〜2000ms、既定 150)、1 音だけならノートの glide_ms\n\
   (0 で解除してトラックの値へ)。レガートのつなぎ目は track/legato_ms(5〜200ms、既定 30。長いほどふんわり重なる)。どちらも unset_param で既定。\n\
 - 連続ピッチカーブ: ノートの pitch_curve に [{tick, cents, shape?}](tick はノートの頭から、cents は書かれた音からのずれ。100 = 半音、\n\
@@ -379,6 +379,17 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   ギターは strum_chord で弦の順にずらし、弾く位置は pluck_pos(0.08 で駒のそばの硬い音、0.25 で太い音)。\n\
   混みあった曲では body_size 0.25・room_mic 0・sympathetic 0.2 で細く、独奏では room_mic 0.25・sympathetic 0.6 で豊かに。\n\
   マイクの距離は distance_m(近いほど細部、1.5 以上で奥)。手本はプリセットの「モデリング・〜」。\n\
+- acoustic_bow: 弓で弾く弦の独奏。model で violin(G3〜E7)/ viola(C3〜E6)/ cello(C2〜C6)/ contrabass(E1〜G4)を選ぶ。\n\
+  弓が弦を引き続ける物理モデルなので、強弱で倍音が変わり、つながる音は弾き直さない。旋律は、弓を返す所のほかの 2 音目以降に\n\
+  articulation: \"legato\"、大きな跳躍に少しだけ portamento、刻みは staccato と attack 0.8。伴奏のはじく音は palm_mute(ピチカート)。\n\
+  bow_position(0 = 笛のように柔らかい、1 = ガラスのようにざわつく)・bow_pressure(濃さ)を場面で動かす。長い音の抑揚は\n\
+  音量カーブか track/cc11。合奏にするときは、同じ旋律のトラックを 2〜3 本、attack・vibrato_rate・distance_m(1.5〜2)を少しずつ\n\
+  変えて左右に置く(大人数の厚みは SoundFont のストリングスの方が向く)。\n\
+- acoustic_wind: 管楽器の独奏。model で flute(C4〜C7)/ clarinet(D3〜G6)/ saxophone(Db3〜A5)/ trumpet(E3〜C6)/\n\
+  french_horn(B1〜F5)を選ぶ。息で鳴り続ける物理モデルで、金管は強く吹くほど鋭く輝く(vel 110 以上か breath 0.7 以上でファンファーレ、\n\
+  vel 50 前後で柔らかい)。旋律は 2 音目以降を legato(舌を突かない)、決めは accent と attack 0.8。息継ぎの隙間を 2〜4 小節ごとに空ける。\n\
+  サックスの荒々しさは growl 0.2〜0.4、囁く音は mute 0.6、トランペットの弱音器は mute 1(1 音だけなら palm_mute)。\n\
+  1 本で 1 つの旋律を吹く楽器なので、和音は音ごとにトラックを分けると自然(ホーンセクションは trumpet + saxophone 2 本など)。\n\
 - エレキギター: pluck だけでは「アンプに繋いでいない生弦」なので、必ず amp エフェクトを後ろに挿す。amp の gain_db は\n\
   〜10 でクリーン、15〜25 でクランチ、30 前後でオーバードライブ、40 以上でメタル。メタルの刻みはノートに articulation: \"palm_mute\"。\n\
   箱は cab: clean(明るく締まる。カッティング)/ british(1〜3 kHz が粘る。ロック・リード)/ modern(深い低域と引っ込んだ中域。メタル)/\n\
@@ -386,7 +397,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   出荷時プリセット(クリーンエレキ / クランチギター / メタルギター / メタルハイゲインギター /\n\
   シューゲイザー・歪み前リバーブギター〈reverb を amp の前に挿して残響ごと歪ませる〉)を load_preset するのが早い。\n\
 - 生楽器のパートは、内蔵シンセで真似るより、SoundFont・SFZ・CLAP の良い音源があればそれに差し替えることを検討する(実録の SFZ >\n\
-  CLAP の専用音源 > GM の SoundFont > 内蔵シンセの順が目安。ピアノ・アコギ・ウッドベースは acoustic_string も候補に入れて聴き比べる。最後は聴いて決める)。\n\
+  CLAP の専用音源 > GM の SoundFont > 内蔵シンセの順が目安。ピアノ・アコギ・ウッドベースは acoustic_string、弦の独奏は acoustic_bow、\n\
+  管の独奏は acoustic_wind も候補に入れて聴き比べる(つなぎ・強弱・ビブラートの多い旋律ほど物理モデルが有利)。最後は聴いて決める)。\n\
 - 本物っぽい楽器一式(ピアノ・ストリングス・ブラス等): SoundFont。list_soundfonts で .sf2 とプリセットを見て\n\
   set_soundfont_instrument。GM 音源(GeneralUser-GS.sf2)はアプリを初めて起動したときに自動で入る。.sf2 が無ければ\n\
   「アプリの設定 → 一般 →『はじめの確認』の『GM 音源を取得』で入れられる(手持ちの .sf2 の追加も可)」と案内する。\n\

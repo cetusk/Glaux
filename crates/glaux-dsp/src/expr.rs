@@ -363,6 +363,11 @@ impl PitchExpr {
         self.wheel != 0.0 || self.wheel_to != 0.0
     }
 
+    /// ノートに書かれた(奏法・引数の)ビブラートを持つか
+    pub(crate) fn has_vibrato(&self) -> bool {
+        self.vib_cents != 0.0 || self.vib.is_active()
+    }
+
     /// 効果を持つか(持たないボイスは呼び出しを省ける)。
     pub(crate) fn is_active(&self) -> bool {
         self.vib_cents != 0.0
