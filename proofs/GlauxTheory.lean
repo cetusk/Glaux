@@ -3,4 +3,5 @@ import GlauxTheory.PhaseCarrier
 import GlauxTheory.InverseRender
 import GlauxTheory.TrackPartition
 import GlauxTheory.HomomorphicPitch
+import GlauxTheory.SelfMetricPartition
 import GlauxTheory.AxiomCheck

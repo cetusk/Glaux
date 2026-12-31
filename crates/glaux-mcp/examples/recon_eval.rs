@@ -60,6 +60,12 @@
 //!   --unseen         確かめにだけ使う曲(普通の曲の種 2・3 を 24 曲ずつ、ウォブルの種 102 を 16 曲)を足す
 //!   --unseen-sf2 FILE  種 2・3 の半分を鳴らす SoundFont(--sf2 と違い、学習に使う --cases の曲の音は変えない)
 //!   --homomorphic-save FILE  (--homomorphic と)学習用の曲すべてで学んだ重みを書き出す
+//!   --self-metric    振り分けだけを、同じ音符の列(L-4 の既定・--homomorphic の版)から始めて比べる: 折り畳み・学んだ散り方・
+//!                    曲の中の組から決めた重みと合意(`glaux_engine::self_metric`、調査文書 13.31 節)・重ね音の複製。
+//!                    音符を少し揺らしたときの後の F のばらつき、組の正しさ、曲ごとの重み、要素を外した結果も出す
+//!   --groups A,B,…   (--self-metric と)測る曲の組。0 自分の曲(--project)、1 種1、2 種101(ここまでが調整用。既定)、
+//!                    3 種2、4 種3、5 種102、6 種4、7 種5、8 種103(確かめにだけ使う。--unseen-sf2 も渡す)
+//!   --cache DIR      (--self-metric と)曲ごとの音符と手がかりの置き場(既定 target/self-metric)。次からは使い回す
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
@@ -82,6 +88,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "recon_eval/homomorphic.rs"]
 mod homomorphic;
+#[path = "recon_eval/self_metric.rs"]
+mod self_metric;
 #[path = "recon_eval/wobble.rs"]
 mod wobble;
 
@@ -1926,6 +1934,9 @@ fn main() {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1).cloned())
     };
+    if args.iter().any(|a| a == "--self-metric") {
+        return self_metric::run(arg);
+    }
     let n_cases: usize = arg("--cases").and_then(|v| v.parse().ok()).unwrap_or(24);
     let seed: u64 = arg("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     let sf2 = arg("--sf2").map(PathBuf::from);
@@ -3254,6 +3265,30 @@ fn cand_span(n: &glaux_engine::notefit::Note) -> NoteSpan {
         offset: n.end,
         pitch: n.pitch,
     }
+}
+
+/// 音符(始まりの順)ごとの正解のトラック。同じ音符を鳴らすトラックが複数あれば、音符の多い方
+fn truth_labels(
+    truth: &[Vec<NoteSpan>],
+    notes: &[glaux_engine::notefit::Note],
+) -> Vec<Option<usize>> {
+    let mut label: Vec<Option<usize>> = vec![None; notes.len()];
+    let mut order: Vec<usize> = (0..truth.len()).collect();
+    order.sort_by_key(|t| std::cmp::Reverse(truth[*t].len()));
+    for t in order {
+        for n in &truth[t] {
+            let gap = |i: usize| (notes[i].start - n.onset).abs();
+            let from = notes.partition_point(|m| m.start < n.onset - 0.05);
+            let to = notes.partition_point(|m| m.start <= n.onset + 0.05);
+            let best = (from..to)
+                .filter(|i| label[*i].is_none() && notes[*i].pitch == n.pitch)
+                .min_by(|a, b| gap(*a).total_cmp(&gap(*b)));
+            if let Some(i) = best {
+                label[i] = Some(t);
+            }
+        }
+    }
+    label
 }
 
 /// 音符を今の版と同じ声部(旋律・ベース・和音)に分ける
@@ -5921,23 +5956,7 @@ fn eval_partition(cases: &[Case], harmonic: bool, labels: Option<&Path>, save: O
         push("柱3 低音選択なし", spans(&third_tracks));
         let (cues, probability) = tf::sorted_cues(&s.tensor, &third.notes, &third.probability);
         let notes: Vec<Cand> = cues.iter().map(|c| c.note).collect();
-        // 音符ごとの正解のトラック。同じ音符を鳴らすトラックが複数あれば、音符の多い方
-        let mut label: Vec<Option<usize>> = vec![None; notes.len()];
-        let mut order: Vec<usize> = (0..s.truth.len()).collect();
-        order.sort_by_key(|t| std::cmp::Reverse(s.truth[*t].len()));
-        for t in order {
-            for n in &s.truth[t] {
-                let gap = |i: usize| (notes[i].start - n.onset).abs();
-                let from = notes.partition_point(|m| m.start < n.onset - 0.05);
-                let to = notes.partition_point(|m| m.start <= n.onset + 0.05);
-                let best = (from..to)
-                    .filter(|i| label[*i].is_none() && notes[*i].pitch == n.pitch)
-                    .min_by(|a, b| gap(*a).total_cmp(&gap(*b)));
-                if let Some(i) = best {
-                    label[i] = Some(t);
-                }
-            }
-        }
+        let label = truth_labels(&s.truth, &notes);
         kept.push(Kept {
             traits: tp::traits_of(&s.field, &cues),
             notes,

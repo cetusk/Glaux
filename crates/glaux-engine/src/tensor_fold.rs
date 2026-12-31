@@ -960,7 +960,7 @@ impl Default for RefineOptions {
 }
 
 /// 音符 1 つの手がかり
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NoteCue {
     pub note: Note,
     pub pan: f32,

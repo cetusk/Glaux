@@ -16,7 +16,8 @@
 //! 「同じトラックの中での散り方」と「トラックどうしの離れ方」を答えの分かる曲から学び([`PartitionModel`])、
 //! さらに散り方を曲の中で決め直しながら([`alternate`])、割り当てを直す([`Splitter::Learned`])。
 //! 7 曲では折り畳みの振り分けより良かったが、学習に使っていない自動生成の 48 曲では差がばらつきに埋もれたので、
-//! 既定は折り畳みの振り分け([`Splitter::Folded`])のまま。
+//! 既定は折り畳みの振り分け([`Splitter::Folded`])のまま。ほかの曲の答えを使わない振り分け([`Splitter::SelfMetric`])も
+//! 選べるが、普通の曲で良くならなかった(調査文書 13.31 節)。
 //!
 //! 定理 4.4 は、違うトラックを 1 つに潰すと必ず罰則より大きく悪くなる、という仮定の中の性質。同じ音域・同じ位置・
 //! 同じ音色のトラックは、音だけからは分けられない。
@@ -28,6 +29,7 @@ use crate::homomorphic_pitch as hp;
 use crate::inverse_render::{note_spectrum, rescore, RescoreOptions};
 use crate::notefit::Note;
 use crate::phase_carrier::{self as pc, PhaseField, PitchPrior, BINS, LO};
+use crate::self_metric as sm;
 use crate::tensor_fold::{self as tf, BarGrid, NoteCue};
 
 /// 同時に使うスレッドの上限
@@ -400,7 +402,7 @@ fn dist2(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// 番号を、音符の多い順に詰めて付け直す
-fn relabel(z: &mut [usize]) -> usize {
+pub(crate) fn relabel(z: &mut [usize]) -> usize {
     let k = z.iter().max().map_or(0, |m| m + 1);
     let mut count = vec![(0usize, usize::MAX); k];
     for (i, &c) in z.iter().enumerate() {
@@ -713,6 +715,8 @@ pub enum Splitter {
     Folded,
     /// 学んだ散り方を、曲の中で決め直しながらまとめる([`partition`])
     Learned,
+    /// ほかの曲の答えを使わず、曲の中の組から決めた重みと、何通りもの分け方の合意でまとめる([`crate::self_metric`])
+    SelfMetric,
 }
 
 /// 音符を選ぶのに使う手がかり
@@ -778,6 +782,21 @@ pub fn transcribe(mix: &Mix, evidence: Evidence, splitter: Splitter) -> Transcri
             &PartitionModel::builtin(),
             &Default::default(),
         ),
+        Splitter::SelfMetric => {
+            let r = sm::partition_with_self_metric(
+                &sm::SongInput {
+                    cues: &cues,
+                    traits: &traits_of(&field, &cues),
+                    places: &sm::places(&tensor, &cues),
+                },
+                &Default::default(),
+            );
+            Partition {
+                source: r.source,
+                count: r.count,
+                levels: Vec::new(),
+            }
+        }
     };
     Transcription {
         notes,
@@ -1087,6 +1106,7 @@ mod tests {
             (Evidence::Phase, Splitter::Folded),
             (Evidence::Phase, Splitter::Learned),
             (Evidence::Homomorphic, Splitter::Folded),
+            (Evidence::Phase, Splitter::SelfMetric),
         ];
         for (side, how) in [Some(&side[..]), None]
             .into_iter()

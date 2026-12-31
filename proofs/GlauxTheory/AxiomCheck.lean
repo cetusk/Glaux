@@ -3,9 +3,10 @@ import GlauxTheory.PhaseCarrier
 import GlauxTheory.InverseRender
 import GlauxTheory.TrackPartition
 import GlauxTheory.HomomorphicPitch
+import GlauxTheory.SelfMetricPartition
 
 /-!
-25 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+30 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -108,3 +109,23 @@ import GlauxTheory.HomomorphicPitch
 /-- info: 'GlauxTheory.theorem_5_5_multiband_lower_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_5_5_multiband_lower_bound
+
+/-- info: 'GlauxTheory.theorem_6_1_constraint_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_6_1_constraint_soundness
+
+/-- info: 'GlauxTheory.theorem_6_2_invariant_axis_priority' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_6_2_invariant_axis_priority
+
+/-- info: 'GlauxTheory.theorem_6_3_scale_invariance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_6_3_scale_invariance
+
+/-- info: 'GlauxTheory.theorem_6_4_constrained_split_converges' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_6_4_constrained_split_converges
+
+/-- info: 'GlauxTheory.theorem_6_5_multi_membership_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_6_5_multi_membership_bounds

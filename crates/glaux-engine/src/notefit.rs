@@ -26,7 +26,7 @@
 use rustfft::{num_complex::Complex, FftPlanner};
 
 /// 候補の音符・振り分けた音符
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Note {
     pub start: f64,
     pub end: f64,
