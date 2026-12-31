@@ -7,7 +7,7 @@ import GlauxTheory.SelfMetricPartition
 import GlauxTheory.OffsetKnee
 
 /-!
-35 定理と、定理 7.5 の系が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+37 定理と、それを支える 2 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -154,3 +154,15 @@ import GlauxTheory.OffsetKnee
 /-- info: 'GlauxTheory.track_m_after_split_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.track_m_after_split_sound
+
+/-- info: 'GlauxTheory.pure_tone_has_no_spacing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.pure_tone_has_no_spacing
+
+/-- info: 'GlauxTheory.theorem_7_6_pure_tone_floor' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_6_pure_tone_floor
+
+/-- info: 'GlauxTheory.theorem_7_7_keep_bass_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_7_keep_bass_sound

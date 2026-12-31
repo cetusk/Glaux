@@ -65,10 +65,14 @@
 //!                    音符を少し揺らしたときの後の F のばらつき、組の正しさ、曲ごとの重み、要素を外した結果も出す
 //!   --groups A,B,…   (--self-metric と)測る曲の組。0 自分の曲(--project)、1 種1、2 種101(ここまでが調整用。既定)、
 //!                    3 種2、4 種3、5 種102、6 種4、7 種5、8 種103(確かめにだけ使う。--unseen-sf2 も渡す)
-//!   --offsets        音の終わりの決め直し(`glaux_engine::offset_knee`)と、経路全体の最後の比べ(調査文書 13.32 節)。
-//!                    手がかり 3 通り × 終わりの決め方 3 通りと、振り分けの組み合わせを、本番のパートの割り当てまで通す。
-//!                    --groups の番号は 0 自分の曲(--project)、1 種1、2 種101、3 種1 を SoundFont で鳴らしたもの(ここまでが調整用。
-//!                    既定)、4 種2、5 種6、6 種7、7 種104(確かめにだけ使う)。--unseen-sf2・--labels・--cache も渡す
+//!   --offsets        音の終わりの決め直し(`glaux_engine::offset_knee`)と、経路全体の最後の比べ(調査文書 13.32・13.33 節)。
+//!                    手がかり 2 通り(以前の既定 L-4 と、純音にも対応した今の既定)× 終わりの決め方を、本番のパートの割り当てまで通す。
+//!                    --groups の番号は 0 自分の曲(--project)、1 種1、2 種101、3 種1 を SoundFont で鳴らしたもの、
+//!                    8 種1 のベースを正弦波にしたもの(ここまでが調整用)、4 種2、5 種6、6 種7、7 種104、9 種8、10 種9、
+//!                    11 種105(確かめにだけ使う)。--unseen-sf2・--labels・--cache も渡す
+//!   --pure-tone      倍音の無い音(正弦波のベースなど)を拍ごとに鳴らした 10 曲で、手がかり・終わりの決め方ごとに起こした音の数と、
+//!                    手がかりごとの寄与を出す(調査文書 13.33 節)。--pure-dump DIR を付けると、調整用の曲とこの 10 曲の
+//!                    候補ごとの手がかりを書き出す(--offsets と同じ --project・--unseen-sf2・--labels を渡す)
 //!   --offset-save FILE  (--offsets と)調整用の曲すべてで学んだ終わりの重みを書き出す
 //!   --points FILE    (--offsets と)曲・経路ごとの点を JSON で書き出す
 //!   --cache DIR      (--self-metric と)曲ごとの音符と手がかりの置き場(既定 target/self-metric)。次からは使い回す
@@ -96,6 +100,8 @@ use std::path::{Path, PathBuf};
 mod homomorphic;
 #[path = "recon_eval/offset_knee.rs"]
 mod offset_knee;
+#[path = "recon_eval/pure_tone.rs"]
+mod pure_tone;
 #[path = "recon_eval/self_metric.rs"]
 mod self_metric;
 #[path = "recon_eval/wobble.rs"]
@@ -743,6 +749,9 @@ enum Style {
     Plain,
     /// ウォブル・激しい変調の電子音楽([`wobble::make_wobble_song`])
     Wobble,
+    /// `Plain` と同じ曲の、ベース(3 曲に 1 曲は旋律も)を倍音の無い正弦波で鳴らしたもの。
+    /// 重みの学習と調整にだけ使う([`pure_tone`])
+    Sine,
 }
 
 fn synth_case(style: Style, i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case {
@@ -751,8 +760,14 @@ fn synth_case(style: Style, i: usize, seed: u64, sf2: Option<&Path>, with_parts:
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
     let (song, named) = match style {
-        Style::Plain => (
-            make_song(&mut rng, sf2_name.as_deref()),
+        Style::Plain | Style::Sine => (
+            {
+                let mut song = make_song(&mut rng, sf2_name.as_deref());
+                if style == Style::Sine {
+                    pure_tone::use_sines(&mut song.project, i, seed);
+                }
+                song
+            },
             vec![
                 ("Lead", recon::PartKind::Melody),
                 ("Bass", recon::PartKind::Bass),
@@ -867,6 +882,7 @@ fn synth_case(style: Style, i: usize, seed: u64, sf2: Option<&Path>, with_parts:
     Case {
         name: match style {
             Style::Plain => format!("synth-{i:02}"),
+            Style::Sine => format!("sine-{i:02}"),
             Style::Wobble => format!("wobble-{i:02}"),
         },
         tags,
@@ -1944,6 +1960,12 @@ fn main() {
     };
     if args.iter().any(|a| a == "--self-metric") {
         return self_metric::run(arg);
+    }
+    if args.iter().any(|a| a == "--pure-tone") {
+        return match arg("--pure-dump") {
+            Some(dir) => pure_tone::dump(Path::new(&dir), &arg),
+            None => pure_tone::run(),
+        };
     }
     if args.iter().any(|a| a == "--offsets") {
         return offset_knee::run(arg);

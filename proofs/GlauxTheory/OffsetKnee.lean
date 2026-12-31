@@ -1,7 +1,7 @@
 import GlauxTheory.SelfMetricPartition
 
 /-!
-# 音の終わりを決め直す段と、起こす経路全体の 5 定理
+# 音の終わりを決め直す段と、起こす経路全体の 7 定理
 
 余韻まで伸びて聞こえる音符から、鍵を離した時刻(折れ点)を取り出す方法の、代数としての正しさを確かめる。
 `crates/glaux-engine/src/offset_knee.rs` の処理と 1 対 1 で対応する。
@@ -481,5 +481,203 @@ theorem track_m_after_split_sound (keep : NoteEvent → Bool) (minDur : Rat) (hd
     split
     · next h => exact (theorem_7_3_safe_clamp m.start minDur _ _ (raw m) hd h h).2.2.1
     · exact Rat.le_refl
+
+/-! ## 定理 7.6 -/
+
+/-- 倍音の無さ。いちばん強い立っている倍音 `s`(基音からの dB)が `lo` 以下なら 1、`hi` 以上なら 0、間は直線 -/
+def purity (lo hi s : Rat) : Rat :=
+  let g := (hi - s) / (hi - lo)
+  if g ≤ 0 then 0 else if 1 ≤ g then 1 else g
+
+/-- 純音の下支え: 倍音の間隔を見ない重みの対数オッズ `plain` が `full` より高い分だけ、倍音の無さ `g` を掛けて足す -/
+def pureToneFloor (plain full g : Rat) : Rat :=
+  full + g * (if 0 ≤ plain - full then plain - full else 0)
+
+/-- 倍音の無い音(1 つの周波数 `f₀` だけにパワーがある)には、倍音の間隔の証拠がどこにも無い。
+`f₀` が何であっても、0 でないずらし方の自己相関は全部 0 -/
+theorem pure_tone_has_no_spacing (F f₀ : Nat) (e : Rat) {Δ : Nat} (hΔ : 0 < Δ) :
+    acf F (fun f => if f = f₀ then e else 0) Δ = 0 := by
+  unfold acf
+  apply sumTo_eq_zero
+  intro f _
+  show (if f = f₀ then e else 0) * (if f + Δ = f₀ then e else 0) = 0
+  split
+  · have : ¬ f + Δ = f₀ := by omega
+    simp [this]
+  · grind
+
+theorem purity_range {lo hi : Rat} (s : Rat) : 0 ≤ purity lo hi s ∧ purity lo hi s ≤ 1 := by
+  unfold purity
+  simp only
+  split
+  · constructor <;> grind
+  · split <;> constructor <;> grind
+
+theorem purity_pure {lo hi s : Rat} (h : lo < hi) (hs : s ≤ lo) : purity lo hi s = 1 := by
+  have hd : 0 < hi - lo := by grind
+  have h1 : 1 ≤ (hi - s) / (hi - lo) := by
+    have hi1 := Rat.mul_inv_cancel (hi - lo) (by grind)
+    have hw := Rat.le_of_lt (Rat.inv_pos.mpr hd)
+    rw [Rat.div_def]
+    generalize (hi - lo)⁻¹ = w at hi1 hw
+    have := Rat.mul_nonneg (show 0 ≤ lo - s by grind) hw
+    grind
+  unfold purity
+  simp only
+  have h2 : ¬ (hi - s) / (hi - lo) ≤ 0 := by grind
+  simp [h1, h2]
+
+theorem purity_harmonic {lo hi s : Rat} (h : lo < hi) (hs : hi ≤ s) : purity lo hi s = 0 := by
+  have hd : 0 < hi - lo := by grind
+  have h0 : (hi - s) / (hi - lo) ≤ 0 := by
+    have hw := Rat.le_of_lt (Rat.inv_pos.mpr hd)
+    rw [Rat.div_def]
+    generalize (hi - lo)⁻¹ = w at hw
+    have := Rat.mul_nonneg (show 0 ≤ s - hi by grind) hw
+    grind
+  unfold purity
+  simp only
+  simp [h0]
+
+/-- **定理 7.6(純音の下支え)** 倍音の間隔を見る重みの対数オッズ `full` と、見ない重みの `plain` を、それぞれの重みで決めた
+しきい値 `θf`・`θp` からの余裕にして下支えする。いちばん強い立っている倍音が `s` の候補の余裕 `z`(0 以上なら残す)は:
+
+* `full` の余裕より下がらず、2 つの余裕の大きい方を超えない。だから、`full` で残る候補は必ず残る
+* 立っている倍音が `lo` 以下(純音)なら、`plain` で残る候補は必ず残る。`plain` の余裕の方が大きければ、ちょうどその値
+  (倍音の間隔を見る前の判定へ戻る)
+* 立っている倍音が `hi` 以上(倍音のある音)なら、`full` で残る候補だけが残る。`plain` が何であっても変わらない
+
+しきい値は曲ごとに全部の候補から決まり(`select`)、2 つの重みで違ってよい。
+
+言えないこと: 倍音の位置でほかの音が強く鳴っていれば純音とはみなされず、下支えも掛からない。
+`plain` で残る純音の偽の候補も、同じように残る -/
+theorem theorem_7_6_pure_tone_floor (plain full θp θf lo hi s : Rat) (h : lo < hi) :
+    let z := pureToneFloor (plain - θp) (full - θf) (purity lo hi s)
+    full - θf ≤ z ∧ (z ≤ plain - θp ∨ z ≤ full - θf) ∧ (θf ≤ full → 0 ≤ z) ∧
+    (s ≤ lo → (θp ≤ plain → 0 ≤ z) ∧ (full - θf ≤ plain - θp → z = plain - θp)) ∧
+    (hi ≤ s → (0 ≤ z ↔ θf ≤ full)) := by
+  have hr := purity_range (lo := lo) (hi := hi) s
+  have hp := purity_pure (s := s) h
+  have hh := purity_harmonic (s := s) h
+  generalize purity lo hi s = g at hr hp hh
+  generalize ha : plain - θp = a
+  generalize hb : full - θf = b
+  simp only [pureToneFloor]
+  have up : b ≤ b + g * (if 0 ≤ a - b then a - b else 0) := by
+    split
+    · next hd => have := Rat.mul_nonneg hr.1 hd; grind
+    · grind
+  refine ⟨up, ?_, ?_, ?_, ?_⟩
+  · split
+    · next hd =>
+      left
+      have := Rat.mul_nonneg (show 0 ≤ 1 - g by grind) hd
+      grind
+    · right; grind
+  · intro hf
+    exact Rat.le_trans (by grind) up
+  · intro hs
+    rw [hp hs]
+    refine ⟨?_, ?_⟩
+    · intro hθ; split <;> grind
+    · intro hf; split <;> grind
+  · intro hs
+    rw [hh hs]
+    split <;> grind
+
+/-! ## 定理 7.7 -/
+
+/-- 以前の決め方の終わり `plain` にする -/
+def plainEnd (plain : NoteEvent → Rat) (n : NoteEvent) : NoteEvent := { n with fin := plain n }
+
+/-- 分けた後で終わりを決め直すが、ベースのトラック(`bass`)だけは以前の決め方のまま(`Ends::AfterSplitKeepBass`) -/
+def trackMKeepBass (keep : NoteEvent → Bool) (minDur : Rat) (limit raw plain : NoteEvent → Rat)
+    (K : Nat) (z : NoteEvent → Nat) (bass : List NoteEvent → Bool) (l : List NoteEvent) :
+    List (List NoteEvent) :=
+  (toTracks K z (l.filter keep)).map (fun t =>
+    if bass t then t.map (plainEnd plain) else t.map (correctEnd minDur limit raw))
+
+/-- 全部のトラックが以前の決め方 -/
+def trackPlain (keep : NoteEvent → Bool) (plain : NoteEvent → Rat) (K : Nat)
+    (z : NoteEvent → Nat) (l : List NoteEvent) : List (List NoteEvent) :=
+  (toTracks K z (l.filter keep)).map (List.map (plainEnd plain))
+
+/-- **定理 7.7(ベースの終わりだけを保つ決め直し)** 使える候補を渡し、以前の決め方の終わり `plain` が始まりより後なら、
+どのトラックをベースとみなしても(`bass`):
+
+* どのトラックも空でなく、どの音符も始まりが終わりより前で、音の高さが 127 以下(有効な区間)
+* 音符の総数は候補の数を超えず、トラックごとの音符の数は、終わりを決め直す前と同じ
+* `i` 番目のトラックは、ベースなら**全部を以前の決め方で終えたときとまったく同じ**(始まり・高さ・長さの全部が保たれる)、
+  ベースでなければ、全部を決め直したとき(`trackMAfter`)とまったく同じ
+* ベースでないトラックの音符は、上限(同じ高さの次の音符の頭)が始まりより後なら、上限を超えない(重ならない)
+
+ベースのトラックが次の音符と重ならないことは、以前の決め方の側の性質なので、ここでは言わない。
+ベースの選び方が正しいことも言っていない。実装では、ベースの選択と、ベースのパートを組み立てる段も `plain` の長さで決めるので
+(`SongNotes::low`)、ベースのパートは以前の決め方のときと同じになる -/
+theorem theorem_7_7_keep_bass_sound (keep : NoteEvent → Bool) (minDur : Rat) (hd : 0 < minDur)
+    (limit raw plain : NoteEvent → Rat) (K : Nat) (z : NoteEvent → Nat)
+    (bass : List NoteEvent → Bool) (l : List NoteEvent) (hl : ∀ n ∈ l, n.valid)
+    (hp : ∀ n ∈ l, n.start < plain n) :
+    let T := trackMKeepBass keep minDur limit raw plain K z bass l
+    (∀ t ∈ T, t ≠ []) ∧ (∀ t ∈ T, ∀ n ∈ t, n.start < n.fin ∧ n.pitch ≤ 127) ∧
+    (T.map List.length).sum ≤ l.length ∧
+    T.map List.length = (toTracks K z (l.filter keep)).map List.length ∧
+    (∀ (i : Nat) (t : List NoteEvent), (toTracks K z (l.filter keep))[i]? = some t →
+      (bass t = true → T[i]? = (trackPlain keep plain K z l)[i]?) ∧
+      (bass t = false → T[i]? = (trackMAfter keep minDur limit raw K z l)[i]? ∧
+        ∀ u : List NoteEvent, T[i]? = some u → ∀ n ∈ u, ∃ m ∈ l,
+          n.start = m.start ∧ n.pitch = m.pitch ∧ (m.start < limit m → n.fin ≤ limit m))) := by
+  have after := track_m_after_split_sound keep minDur hd limit raw K z l hl
+  -- 分けた後のトラックの音符は候補のどれか
+  have inside : ∀ t ∈ toTracks K z (l.filter keep), t ≠ [] ∧ ∀ n ∈ t, n ∈ l := by
+    intro t ht
+    unfold toTracks at ht
+    obtain ⟨hm, hne⟩ := List.mem_filter.mp ht
+    obtain ⟨k, _, rfl⟩ := List.mem_map.mp hm
+    refine ⟨?_, fun n hn => (List.mem_filter.mp (List.mem_filter.mp hn).1).1⟩
+    intro h
+    rw [h] at hne
+    simp at hne
+  have sizes : (trackMKeepBass keep minDur limit raw plain K z bass l).map List.length =
+      (toTracks K z (l.filter keep)).map List.length := by
+    unfold trackMKeepBass
+    rw [List.map_map]
+    apply List.map_congr_left
+    intro t _
+    show (if bass t then _ else _ : List NoteEvent).length = t.length
+    split <;> exact List.length_map _
+  refine ⟨?_, ?_, ?_, sizes, ?_⟩
+  · intro t ht h
+    obtain ⟨u, hu, rfl⟩ := List.mem_map.mp ht
+    apply (inside u hu).1
+    split at h <;> exact List.map_eq_nil_iff.mp h
+  · intro t ht n hn
+    obtain ⟨u, hu, rfl⟩ := List.mem_map.mp ht
+    split at hn
+    · obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hn
+      have h := (inside u hu).2 m hm
+      exact ⟨hp m h, (hl m h).2⟩
+    · obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hn
+      exact correctEnd_valid hd limit raw (hl m ((inside u hu).2 m hm))
+  · have := after.2.2.1
+    rw [after.2.2.2.2] at this
+    rw [sizes]
+    exact this
+  · intro i t ht
+    refine ⟨?_, ?_⟩
+    · intro hb
+      unfold trackMKeepBass trackPlain
+      rw [List.getElem?_map, List.getElem?_map, ht]
+      simp [hb]
+    · intro hb
+      have e : (trackMKeepBass keep minDur limit raw plain K z bass l)[i]? =
+          (trackMAfter keep minDur limit raw K z l)[i]? := by
+        unfold trackMKeepBass trackMAfter
+        rw [List.getElem?_map, List.getElem?_map, ht]
+        simp [hb]
+      refine ⟨e, ?_⟩
+      intro u hu n hn
+      rw [e] at hu
+      exact after.2.2.2.1 u (List.mem_of_getElem? hu) n hn
 
 end GlauxTheory

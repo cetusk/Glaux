@@ -1,5 +1,5 @@
 //! フィルタと音量が激しく動く音(ウォブルなど)から、フィルタの形を知らずに音の高さを取り出す
-//! (曲から起こす機能。調査文書 13.30・13.32 節。選べるが、本番の既定では使わない)。
+//! (曲から起こす機能。調査文書 13.30・13.32・13.33 節)。
 //!
 //! 入力は曲全体の音(と、左右の差)だけ。
 //!
@@ -18,11 +18,15 @@
 //! 定理 5.4 の手がかり([`describe_carrier`])と、経路から取り出した音符([`carrier_notes`])は、足しても良くならなかったので
 //! 比べるためにだけ残してある。
 //!
+//! 倍音の無い音(正弦波のベースなど)には倍音の間隔の証拠が無い。[`guarded_rescore`] が、この手がかりを足す前の判定へ戻す
+//! (`proofs/GlauxTheory/OffsetKnee.lean` の定理 7.6)。
+//!
 //! オフライン処理(UI・MCP のスレッドで呼ぶ)。
 
 use crate::budget;
+use crate::inverse_render::{rescore, RescoreOptions};
 use crate::notefit::Note;
-use crate::phase_carrier::{hann, EvidenceModel, PhaseField};
+use crate::phase_carrier::{hann, select, EvidenceModel, PhaseField};
 use crate::tensor_fold::left_right;
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::ops::Range;
@@ -642,8 +646,8 @@ pub fn evidence_model(with_prior: bool) -> EvidenceModel {
     }
 }
 
-/// [`evidence_model`] と同じ並びの係数を、GM の SoundFont で鳴らした自動生成の曲も足して学び直したもの
-/// (調査文書 13.32 節。本番の既定にはしていない)。足す前の係数は、SoundFont の混ざる普通の曲で音符がわずかに悪くなった
+/// [`evidence_model`] と同じ並びの係数を、GM の SoundFont で鳴らした自動生成の曲と、ベースを正弦波にした曲も足して
+/// 学び直したもの(調査文書 13.33 節。本番の既定)。足す前の係数は、SoundFont の混ざる普通の曲で音符がわずかに悪くなった
 pub fn combined_model(with_prior: bool) -> EvidenceModel {
     let json = include_str!("../data/combined_evidence.json");
     let [with, without]: [EvidenceModel; 2] = serde_json::from_str(json).unwrap_or_default();
@@ -652,6 +656,63 @@ pub fn combined_model(with_prior: bool) -> EvidenceModel {
     } else {
         without
     }
+}
+
+/// 立っている倍音とみなす、隣の半音からの飛び出し(dB)
+const STANDING_DB: f32 = 3.0;
+/// いちばん強い立っている倍音(基音からの dB)が、下以下なら純音(1)、上以上なら倍音のある音(0)。間は直線
+const PURE_DB: (f32, f32) = (-30.0, -20.0);
+
+/// 倍音の無さ(1 = 基音だけの純音、0 = 倍音のある音)。第 2〜6 倍音のうち、隣の半音より強く立っているものだけを見るので、
+/// ドラムの雑音など、倍音の位置にあるだけの音は数えない
+pub fn purity(field: &PhaseField, n: &Note) -> f32 {
+    let strongest = field
+        .overtones(n)
+        .into_iter()
+        .filter(|(_, stands)| *stands >= STANDING_DB)
+        .fold(f32::MIN, |a, (level, _)| a.max(level));
+    ((PURE_DB.1 - strongest) / (PURE_DB.1 - PURE_DB.0)).clamp(0.0, 1.0)
+}
+
+/// 純音の下支え: 倍音の無い音(`purity` = 1)の対数オッズは、倍音の間隔を見ない重みの `plain` より下げない。
+/// 倍音のある音(`purity` = 0)は `full` のまま(`proofs/GlauxTheory/OffsetKnee.lean` の `pureToneFloor`)
+pub fn pure_tone_floor(plain: f32, full: f32, purity: f32) -> f32 {
+    full + purity * (plain - full).max(0.0)
+}
+
+/// 選び直し([`rescore`])まで終えた、候補ごとの確率と、残すかどうか。`base` は [`crate::phase_carrier::describe`] の
+/// 手がかり、`wide` は [`extend_features`] で足した手がかり、`plain`・`full` はそれぞれの重み。
+///
+/// 選び直しは曲の中で確率の和を保ち、残すしきい値([`select`])も全部の候補から決まるので、確率に下支えを掛けるだけでは
+/// 後の段で薄まる。2 つの重みで別々にしきい値まで決め、しきい値からの余裕(対数オッズの差)どうしに
+/// [`pure_tone_floor`] を掛ける。だから、`plain` で残る純音は必ず残り、倍音のある音の残し方は `full` だけのときと変わらない
+pub fn guarded_rescore(
+    field: &PhaseField,
+    notes: &[Note],
+    (base, plain): (&[Vec<f32>], &EvidenceModel),
+    (wide, full): (&[Vec<f32>], &EvidenceModel),
+) -> (Vec<f32>, Vec<bool>) {
+    let logit = |p: f32| {
+        let p = p.clamp(1e-6, 1.0 - 1e-6);
+        (p / (1.0 - p)).ln()
+    };
+    let score = |x: &[Vec<f32>], model: &EvidenceModel| -> (Vec<f32>, f32) {
+        let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
+        let q = rescore(field, notes, x, &p, &RescoreOptions::default()).probability;
+        let floor = logit(select(&q, 1.0));
+        (q, floor)
+    };
+    let ((plain, low), (full, floor)) = (score(base, plain), score(wide, full));
+    let out = budget::par_map(notes.len(), THREADS, |i| {
+        let (a, b) = (logit(plain[i]) - low, logit(full[i]) - floor);
+        // 下支えの要らない候補は、倍音の無さを測らない
+        if a <= b {
+            return (full[i], b >= 0.0);
+        }
+        let z = pure_tone_floor(a, b, purity(field, &notes[i]));
+        (1.0 / (1.0 + (-(z + floor)).exp()), z >= 0.0)
+    });
+    out.into_iter().unzip()
 }
 
 /// 候補ごとの手がかりを、`x`([`crate::phase_carrier::describe`] の並び)の後ろに足す
@@ -889,6 +950,38 @@ mod tests {
             // 高さの確からしさが上がれば、本物の確率も動く
             x[old] = 0.8;
             assert_ne!(model.probability(&x), p);
+        }
+    }
+
+    /// 正弦波は純音、鋸歯状波は純音でない。打楽器のような短い雑音が重なっても変わらない
+    #[test]
+    fn sines_are_pure_and_saws_are_not() {
+        for (partials, want) in [(1usize, 1.0f32), (8, 0.0)] {
+            let mut x = silence(2.0);
+            for (i, s) in x.iter_mut().enumerate() {
+                let t = i as f64 / SR as f64;
+                let y: f64 = (1..=partials)
+                    .map(|h| (TAU * 110.0 * h as f64 * t).sin() / h as f64)
+                    .sum();
+                // 0.5 秒ごとの、すぐに消える雑音
+                let hiss = ((i * 7919 % 1000) as f64 / 500.0 - 1.0) * (-(t % 0.5) * 60.0).exp();
+                *s = (0.3 * y + 0.1 * hiss) as f32;
+            }
+            let field = PhaseField::new(&x, None, SR, 0.0);
+            assert_eq!(purity(&field, &note(0.5, 1.0, 45)), want, "{partials}");
+        }
+    }
+
+    /// `pure_tone_floor` の 3 つの性質(Lean の定理と同じ)
+    #[test]
+    fn the_floor_only_raises_pure_tones() {
+        for (plain, full) in [(1.0f32, -2.0f32), (-2.0, 1.0), (0.3, 0.3)] {
+            assert_eq!(pure_tone_floor(plain, full, 0.0), full);
+            assert!((pure_tone_floor(plain, full, 1.0) - plain.max(full)).abs() < 1e-6);
+            for k in 0..=10 {
+                let z = pure_tone_floor(plain, full, k as f32 / 10.0);
+                assert!(z >= full - 1e-6 && z <= plain.max(full) + 1e-6);
+            }
         }
     }
 

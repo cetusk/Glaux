@@ -2,9 +2,8 @@
 //!
 //! 入力は曲全体の音(と、左右の差)だけ。[`crate::phase_carrier`]・[`crate::inverse_render`] が残した音符から始める。
 //!
-//! [`transcribe`] が、曲全体の音から音符とトラックまでの本番の経路。既定は、音符を選ぶ手がかりが [`Evidence::Phase`]、
-//! 振り分けが [`Splitter::Folded`]、終わりが [`Ends::Raw`](呼ぶ側で決め直す)。ほかの組み合わせは選べるが、
-//! 悪くなる所が残るので既定にしていない(調査文書 13.32 節)。
+//! [`transcribe`] が、曲全体の音から音符とトラックまでの本番の経路。既定は、音符を選ぶ手がかりが [`Evidence::Combined`]、
+//! 振り分けが [`Splitter::Folded`]、終わりが [`Ends::AfterSplit`]。決め方と、ほかの組み合わせとの比べは調査文書 13.33 節。
 //!
 //! 振り分けの処理は `proofs/GlauxTheory/TrackPartition.lean` で証明した 5 つの定理に対応する:
 //!
@@ -700,7 +699,7 @@ pub struct Mix<'a> {
     /// 譜起こしのモデルの活性(曲全体の音・左右の差)
     pub mid_prior: Option<&'a PitchPrior>,
     pub side_prior: Option<&'a PitchPrior>,
-    /// 譜起こしのモデルが普通の設定で起こした音符([`Ends::Knee`] の手がかりの 1 つ。無ければ空)
+    /// 譜起こしのモデルが普通の設定で起こした音符(終わりを決め直す手がかりの 1 つ。無ければ空)
     pub heard: &'a [Note],
 }
 
@@ -732,13 +731,13 @@ pub enum Splitter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Evidence {
     /// 位相・倍音・譜起こしのモデルの活性([`crate::phase_carrier`])
-    #[default]
     Phase,
     /// それに、フィルタによらない高さの確からしさ([`crate::homomorphic_pitch`])を足し、ウォブルの曲でも学んだ重みを使う。
     /// ウォブルの曲では良くなったが、SoundFont の混ざる普通の曲で悪くなる(調査文書 13.30・13.32 節)
     Homomorphic,
-    /// `Homomorphic` と同じ手がかりで、SoundFont で鳴らした曲も足して学んだ重み。普通の曲でもウォブルの曲でも良くなったが、
-    /// 倍音の無い単純なベースにキックが重なると、正しい音の半分を落とすので、既定にはしない(調査文書 13.32 節)
+    /// `Homomorphic` と同じ手がかりで、SoundFont で鳴らした曲とベースが正弦波の曲も足して学んだ重み。倍音の無い音は、
+    /// `Phase` で残るなら必ず残す([`crate::homomorphic_pitch::guarded_rescore`]、調査文書 13.33 節)
+    #[default]
     Combined,
 }
 
@@ -746,11 +745,13 @@ pub enum Evidence {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ends {
     /// 候補の終わりのまま(余韻まで伸びている)。呼ぶ側で決め直す
-    #[default]
     Raw,
-    /// 振り分けた後に、鍵を離した時刻を探して決め直す([`crate::offset_knee`]、調査文書 13.32 節)。振り分けは変わらない。
-    /// 終わりはほとんどの組で良くなるが、普通の曲のベースの終わりが下がるので、既定にはしない
+    /// 振り分けた後に、鍵を離した時刻を探して決め直す([`crate::offset_knee`]、調査文書 13.32・13.33 節)。振り分けは変わらない
+    #[default]
     AfterSplit,
+    /// [`Ends::AfterSplit`] と同じだが、ベースのトラックだけは以前の決め方(`Raw` のときと同じ)のまま。どのトラックが
+    /// ベースかはパートの割り当ての側で決まるので、戻すのは呼ぶ側(`glaux_mcp::recon::SongNotes::keep_bass`)
+    AfterSplitKeepBass,
     /// 振り分ける前に決め直す(振り分けも、決め直した終わりを見る)
     BeforeSplit,
 }
@@ -770,22 +771,29 @@ pub fn transcribe(mix: &Mix, evidence: Evidence, ends: Ends, splitter: Splitter)
         mid: mix.mid_prior,
         side: mix.side_prior,
     };
-    let mut x = pc::describe(&field, &candidates, &cx);
+    let base = pc::describe(&field, &candidates, &cx);
     let with_prior = mix.mid_prior.is_some();
-    let model = match evidence {
-        Evidence::Phase => pc::EvidenceModel::builtin(with_prior),
-        Evidence::Homomorphic | Evidence::Combined => {
-            let homo = hp::HomomorphicPitchField::new(mix.mid, mix.side, sr, tuning);
-            hp::extend_features(&homo, &candidates, &mut x);
-            match evidence {
-                Evidence::Combined => hp::combined_model(with_prior),
-                _ => hp::evidence_model(with_prior),
-            }
+    let plain = pc::EvidenceModel::builtin(with_prior);
+    let mut x = base.clone();
+    if evidence != Evidence::Phase {
+        let homo = hp::HomomorphicPitchField::new(mix.mid, mix.side, sr, tuning);
+        hp::extend_features(&homo, &candidates, &mut x);
+    }
+    let opts = pc::RefineOptions::default();
+    let score = |model: &pc::EvidenceModel| {
+        let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
+        let q = rescore(&field, &candidates, &x, &p, &RescoreOptions::default()).probability;
+        pc::refine_scored(&field, &candidates, &x, &q, &opts)
+    };
+    let mut kept = match evidence {
+        Evidence::Phase => score(&plain),
+        Evidence::Homomorphic => score(&hp::evidence_model(with_prior)),
+        Evidence::Combined => {
+            let full = hp::combined_model(with_prior);
+            let (q, keep) = hp::guarded_rescore(&field, &candidates, (&base, &plain), (&x, &full));
+            pc::refine_kept(&field, &candidates, &x, &q, &keep, &opts)
         }
     };
-    let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
-    let q = rescore(&field, &candidates, &x, &p, &RescoreOptions::default()).probability;
-    let mut kept = pc::refine_scored(&field, &candidates, &x, &q, &Default::default());
     let release = |notes: &[Note]| -> Vec<Note> {
         let cx = ok::Context {
             prior: mix.mid_prior,
@@ -839,7 +847,7 @@ pub fn transcribe(mix: &Mix, evidence: Evidence, ends: Ends, splitter: Splitter)
             }
         }
     };
-    if ends == Ends::AfterSplit {
+    if matches!(ends, Ends::AfterSplit | Ends::AfterSplitKeepBass) {
         ringing.clone_from(&notes);
         notes = release(&notes);
     }
@@ -1151,6 +1159,11 @@ mod tests {
         let ways = [
             (Evidence::Combined, Ends::AfterSplit, Splitter::Folded),
             (Evidence::Phase, Ends::Raw, Splitter::Learned),
+            (
+                Evidence::Combined,
+                Ends::AfterSplitKeepBass,
+                Splitter::Folded,
+            ),
             (Evidence::Homomorphic, Ends::BeforeSplit, Splitter::Folded),
             (Evidence::Phase, Ends::AfterSplit, Splitter::SelfMetric),
         ];

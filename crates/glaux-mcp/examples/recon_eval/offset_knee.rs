@@ -1,4 +1,4 @@
-//! 音の終わりの決め直し(`glaux_engine::offset_knee`)と、経路全体の最後の比べ(`--offsets`)。調査文書 13.32 節。
+//! 音の終わりの決め直し(`glaux_engine::offset_knee`)と、経路全体の最後の比べ(`--offsets`)。調査文書 13.32・13.33 節。
 //!
 //! 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、音符を選ぶ重みの学習(試す曲は抜く)と採点にだけ使う。
 //!
@@ -10,7 +10,7 @@ use glaux_engine::inverse_render as ir;
 use glaux_engine::offset_knee::{self as ok, OffsetModel, Rule};
 use glaux_engine::phase_carrier::{self as pc, EvidenceModel, PhaseField, PitchPrior};
 use glaux_engine::self_metric as sm;
-use glaux_engine::track_partition::{self as tp, PartitionModel};
+use glaux_engine::track_partition as tp;
 use glaux_engine::{budget::par_map, notefit::Note as Cand, tensor_fold as tf};
 
 /// 曲の骨組みのうち、起こす経路と採点が使う分
@@ -54,9 +54,9 @@ enum Source {
     Synth(Style, usize, u64, u8),
 }
 
-/// 測る曲の組。値を決めるのに使ってよいのは、先頭の 4 つだけ(4 つ目は、種 1 と同じ 12 曲を SoundFont で鳴らしたもの)。
-/// 種 2 は 13.29 節の値と揃うかの確かめ用。種 6・7・104 は、すべてを決めた後に 1 度だけ測る
-const GROUPS: [(&str, Source); 8] = [
+/// 測る曲の組。値を決めるのに使ってよいのは [`TUNING`] だけ(種1SF は、種 1 と同じ 12 曲を SoundFont で鳴らしたもの、
+/// 種1純音 はベースを正弦波で鳴らしたもの)。種 2・6・7・104 はもう見た組。種 8・9・105 は、すべてを決めた後に 1 度だけ測った(13.33 節)
+const GROUPS: [(&str, Source); 12] = [
     ("自分の曲", Source::Own),
     ("種1", Source::Synth(Style::Plain, 12, 1, 0)),
     ("種101", Source::Synth(Style::Wobble, 16, 101, 0)),
@@ -65,16 +65,31 @@ const GROUPS: [(&str, Source); 8] = [
     ("種6", Source::Synth(Style::Plain, 24, 6, 1)),
     ("種7", Source::Synth(Style::Plain, 24, 7, 1)),
     ("種104", Source::Synth(Style::Wobble, 16, 104, 0)),
+    ("種1純音", Source::Synth(Style::Sine, 12, 1, 0)),
+    ("種8", Source::Synth(Style::Plain, 24, 8, 1)),
+    ("種9", Source::Synth(Style::Plain, 24, 9, 1)),
+    ("種105", Source::Synth(Style::Wobble, 16, 105, 0)),
 ];
-const TUNING: usize = 4;
+/// 値を決めるのに使ってよい組([`GROUPS`] の番号)
+pub const TUNING: [usize; 5] = [0, 1, 2, 3, 8];
 
-struct Paths {
-    own: Option<PathBuf>,
-    sf2: Option<PathBuf>,
-    cache: PathBuf,
+pub struct Paths {
+    pub own: Option<PathBuf>,
+    pub sf2: Option<PathBuf>,
+    pub cache: PathBuf,
 }
 
-fn cases_of(g: usize, paths: &Paths) -> Vec<Case> {
+impl Paths {
+    pub fn new(arg: &impl Fn(&str) -> Option<String>) -> Paths {
+        Paths {
+            own: arg("--project").map(PathBuf::from),
+            sf2: arg("--unseen-sf2").map(PathBuf::from),
+            cache: PathBuf::from(arg("--cache").unwrap_or_else(|| "target/offsets".into())),
+        }
+    }
+}
+
+pub fn cases_of(g: usize, paths: &Paths) -> Vec<Case> {
     match GROUPS[g].1 {
         Source::Own => {
             let mut dirs: Vec<PathBuf> = paths
@@ -103,10 +118,11 @@ fn cases_of(g: usize, paths: &Paths) -> Vec<Case> {
     }
 }
 
-/// 音符を選ぶ重みの名前(並びは [`Material::versions`])
-const VERSIONS: [&str; 3] = ["L-4", "M-1", "M-1拡充"];
+/// 音符を選ぶ手がかりの名前(並びは [`Material::versions`])。「純音対応」は `Evidence::Combined` と同じ:
+/// フィルタによらない高さの手がかりを足し、調整用の組すべてで学んだ重み + 純音の下支え
+const VERSIONS: [&str; 2] = ["L-4", "純音対応"];
 
-fn wide(s: &PhaseSong) -> Vec<Vec<f32>> {
+pub fn wide(s: &PhaseSong) -> Vec<Vec<f32>> {
     let c = s.case;
     let homo =
         hp::HomomorphicPitchField::new(&c.frames, c.side.as_deref(), c.sample_rate, s.tuning);
@@ -120,25 +136,26 @@ fn material(
     x: &[Vec<f32>],
     group: &str,
     index: usize,
-    models: [&EvidenceModel; 3],
+    models: [&EvidenceModel; 2],
 ) -> Material {
     let set = &s.sets[3];
-    let versions = VERSIONS
-        .iter()
-        .zip(models)
-        .enumerate()
-        .map(|(k, (name, m))| {
-            let x = if k == 0 { &set.x } else { x };
-            let p: Vec<f32> = x.iter().map(|x| m.probability(x)).collect();
-            let q = ir::rescore(&s.field, &set.notes, x, &p, &Default::default()).probability;
-            let r = pc::refine_scored(&s.field, &set.notes, x, &q, &Default::default());
-            Kept {
-                name: (*name).to_owned(),
-                notes: r.notes,
-                probability: r.probability,
-            }
-        })
-        .collect();
+    let opts = pc::RefineOptions::default();
+    let p: Vec<f32> = set.x.iter().map(|x| models[0].probability(x)).collect();
+    let q = ir::rescore(&s.field, &set.notes, &set.x, &p, &Default::default()).probability;
+    let (wide, keep) =
+        hp::guarded_rescore(&s.field, &set.notes, (&set.x, models[0]), (x, models[1]));
+    let versions = [
+        pc::refine_scored(&s.field, &set.notes, &set.x, &q, &opts),
+        pc::refine_kept(&s.field, &set.notes, x, &wide, &keep, &opts),
+    ]
+    .into_iter()
+    .zip(VERSIONS)
+    .map(|(r, name)| Kept {
+        name: name.to_owned(),
+        notes: r.notes,
+        probability: r.probability,
+    })
+    .collect();
     let sk = &s.skeleton;
     Material {
         group: group.to_owned(),
@@ -176,7 +193,7 @@ fn material(
 
 /// 値を決めるのに使う曲: 音符を選ぶ重みは、試す曲(の組)を抜いて学ぶ
 fn build_tuning(paths: &Paths) -> Vec<Material> {
-    let order = [1usize, 2, 3, 0];
+    let order = [1usize, 2, 3, 8, 0];
     let (mut cases, mut place) = (Vec::new(), Vec::new());
     for g in order {
         let v = cases_of(g, paths);
@@ -186,8 +203,8 @@ fn build_tuning(paths: &Paths) -> Vec<Material> {
     let songs = phase_songs(&cases, false);
     assert_eq!(songs.len(), cases.len(), "解析できない曲があります");
     let wide: Vec<Vec<Vec<f32>>> = songs.iter().map(wide).collect();
-    // 学習に使う組: L-4 は自分の曲と種 1、M-1 はウォブルも、拡充版は種 1 の SoundFont 版も
-    let uses: [&[usize]; 3] = [&[0, 1], &[0, 1, 2], &[0, 1, 2, 3]];
+    // 学習に使う組: L-4 は自分の曲と種 1、純音対応は調整用の組すべて
+    let uses: [&[usize]; 2] = [&[0, 1], &TUNING];
     let fit = |test: Option<usize>, k: usize, without: &[pc::Cue]| -> EvidenceModel {
         let rows: Vec<(&[f32], bool)> = songs
             .iter()
@@ -206,15 +223,15 @@ fn build_tuning(paths: &Paths) -> Vec<Material> {
         ((k > 0 || place[i].0 != 2).then_some(s.fold), k)
     };
     for (i, s) in songs.iter().enumerate() {
-        for k in 0..3 {
+        for k in 0..2 {
             let key = key(i, s, k);
             models.entry(key).or_insert_with(|| fit(key.0, k, &[]));
         }
     }
     // 同梱の `combined_evidence.json`: 譜起こしのモデルの活性がある場合・無い場合
     let all = [
-        fit(None, 2, &[]),
-        fit(None, 2, &[pc::Cue::Prior, pc::Cue::SidePrior]),
+        fit(None, 1, &[]),
+        fit(None, 1, &[pc::Cue::Prior, pc::Cue::SidePrior]),
     ];
     if let Ok(t) = serde_json::to_string(&all) {
         std::fs::write(paths.cache.join("combined_evidence.json"), t + "\n").ok();
@@ -223,30 +240,24 @@ fn build_tuning(paths: &Paths) -> Vec<Material> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let m = [0, 1, 2].map(|k| &models[&key(i, s, k)]);
+            let m = [0, 1].map(|k| &models[&key(i, s, k)]);
             material(s, &wide[i], GROUPS[place[i].0].0, place[i].1, m)
         })
         .collect()
 }
 
-/// 確かめにだけ使う曲: 同梱の重み(拡充版は調整用の曲すべてで学んだもの)をそのまま当てる
+/// 確かめにだけ使う曲: 調整用の曲すべてで学んだ重みをそのまま当てる(L-4 は同梱の重み)
 fn build_unseen(g: usize, paths: &Paths) -> Result<Vec<Material>, String> {
     let text = std::fs::read_to_string(paths.cache.join("combined_evidence.json"))
         .map_err(|e| format!("先に調整用の組を作ってください: {e}"))?;
-    let [extended, _]: [EvidenceModel; 2] =
-        serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let models = [
-        EvidenceModel::builtin(true),
-        hp::evidence_model(true),
-        extended,
-    ];
+    let [full, _]: [EvidenceModel; 2] = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let plain = EvidenceModel::builtin(true);
     let cases = cases_of(g, paths);
     let mut out = Vec::new();
     for part in cases.chunks(8) {
         for s in phase_songs(part, false) {
             let i = out.len();
-            let m = [&models[0], &models[1], &models[2]];
-            out.push(material(&s, &wide(&s), GROUPS[g].0, i, m));
+            out.push(material(&s, &wide(&s), GROUPS[g].0, i, [&plain, &full]));
         }
     }
     assert_eq!(out.len(), cases.len(), "解析できない曲があります");
@@ -254,14 +265,18 @@ fn build_unseen(g: usize, paths: &Paths) -> Result<Vec<Material>, String> {
 }
 
 fn load(g: usize, paths: &Paths) -> Result<Vec<Material>, String> {
-    let name = if g < TUNING { "tuning" } else { GROUPS[g].0 };
+    let name = if TUNING.contains(&g) {
+        "tuning"
+    } else {
+        GROUPS[g].0
+    };
     let path = paths.cache.join(format!("{name}.json"));
     let read =
         || -> Option<Vec<Material>> { serde_json::from_slice(&std::fs::read(&path).ok()?).ok() };
     let all = match read() {
         Some(v) => v,
         None => {
-            let v = if g < TUNING {
+            let v = if TUNING.contains(&g) {
                 build_tuning(paths)
             } else {
                 build_unseen(g, paths)?
@@ -281,11 +296,7 @@ pub fn run(arg: impl Fn(&str) -> Option<String>) {
         .filter_map(|x| x.parse().ok())
         .filter(|g| *g < GROUPS.len())
         .collect();
-    let paths = Paths {
-        own: arg("--project").map(PathBuf::from),
-        sf2: arg("--unseen-sf2").map(PathBuf::from),
-        cache: PathBuf::from(arg("--cache").unwrap_or_else(|| "target/offsets".into())),
-    };
+    let paths = Paths::new(&arg);
     if let Err(e) = std::fs::create_dir_all(&paths.cache) {
         return eprintln!("置き場を作れません: {e}");
     }
@@ -385,7 +396,6 @@ fn sorted(k: &Kept) -> (Vec<Cand>, Vec<f32>) {
 /// 音符の列 1 つ(選び方 × 終わりの決め方)の、振り分けの材料
 struct Line {
     cues: Vec<tf::NoteCue>,
-    probability: Vec<f32>,
     traits: Vec<Vec<f32>>,
     places: Vec<Option<sm::Place>>,
     folded: Vec<usize>,
@@ -396,7 +406,6 @@ struct Line {
 
 struct Ready {
     group: usize,
-    fold: usize,
     truth: Vec<Vec<NoteSpan>>,
     /// [選び方][終わりの決め方(以前・新しい)]
     lines: Vec<[Line; 2]>,
@@ -474,7 +483,7 @@ fn prepare(m: &Material, c: &Case, model: &OffsetModel) -> Ready {
             }
             let new = finish(&knee, Some(&notes[..]));
             let line = |notes: &[Cand], done: recon::SongNotes| {
-                let (cues, probability) = tf::sorted_cues(&tensor, notes, &p);
+                let (cues, _) = tf::sorted_cues(&tensor, notes, &p);
                 let after = tf::RefineOptions {
                     merge: false,
                     ..Default::default()
@@ -486,7 +495,6 @@ fn prepare(m: &Material, c: &Case, model: &OffsetModel) -> Ready {
                     folded: tf::refine_and_cluster_with_tensor(&tensor, &sorted, &after).source,
                     label: truth_labels(&truth, &sorted),
                     cues,
-                    probability,
                     done,
                 }
             };
@@ -503,7 +511,6 @@ fn prepare(m: &Material, c: &Case, model: &OffsetModel) -> Ready {
     let len = mid.len() as f64 / sr as f64;
     Ready {
         group: GROUPS.iter().position(|g| g.0 == m.group).unwrap_or(0),
-        fold: m.fold,
         truth,
         lines,
         ends,
@@ -530,29 +537,16 @@ fn cand(n: &recon::RawNote) -> Cand {
     }
 }
 
-/// 比べる経路: (名前, 選び方, 終わりの決め方, 振り分け)。先頭が今までの既定
-type Way = (&'static str, usize, tp::Ends, tp::Splitter);
-const WAYS: [Way; 12] = {
-    use tp::Ends::{AfterSplit, BeforeSplit, Raw};
-    use tp::Splitter::{Folded, Learned, SelfMetric};
+/// 比べる経路: (名前, 手がかり, 終わりの決め方)。先頭が 13.29 節の既定。振り分けはどれも折り畳み
+type Way = (&'static str, usize, tp::Ends);
+const WAYS: [Way; 5] = {
+    use tp::Ends::{AfterSplit, AfterSplitKeepBass, Raw};
     [
-        ("L-4 の既定", 0, Raw, Folded),
-        ("L-4 + 終わり(後)", 0, AfterSplit, Folded),
-        ("L-4 + 終わり(先)", 0, BeforeSplit, Folded),
-        ("M-1", 1, Raw, Folded),
-        ("M-1 + 終わり(後)", 1, AfterSplit, Folded),
-        ("M-1 + 終わり(先)", 1, BeforeSplit, Folded),
-        ("M-1拡充", 2, Raw, Folded),
-        ("M-1拡充 + 終わり(後)", 2, AfterSplit, Folded),
-        ("M-1拡充 + 終わり(先)", 2, BeforeSplit, Folded),
-        ("L-4 + 終わり(先)・学んだ散り方", 0, BeforeSplit, Learned),
-        ("L-4 + 終わり(先)・曲内の重み", 0, BeforeSplit, SelfMetric),
-        (
-            "M-1拡充 + 終わり(先)・曲内の重み",
-            2,
-            BeforeSplit,
-            SelfMetric,
-        ),
+        ("L-4 の既定", 0, Raw),
+        ("L-4 + 終わり(全パート)", 0, AfterSplit),
+        ("候補 A", 0, AfterSplitKeepBass),
+        ("候補 B1", 1, AfterSplit),
+        ("候補 B2", 1, AfterSplitKeepBass),
     ]
 };
 
@@ -597,49 +591,31 @@ fn long_short(line: &Line, notes: &[recon::RawNote], truth: &[Vec<NoteSpan>]) ->
     out
 }
 
-fn measure(
-    r: &Ready,
-    m: &Material,
-    c: &Case,
-    way: usize,
-    model: &PartitionModel,
-    labels: &serde_json::Value,
-) -> Points {
-    let (_, v, ends, splitter) = WAYS[way];
-    // 振り分けに見せる音符と、振り分けた後の音符(終わりだけが違う)
-    let line = &r.lines[v][usize::from(ends == tp::Ends::BeforeSplit)];
-    let done = &r.lines[v][usize::from(ends != tp::Ends::Raw)].done;
-    let source = match splitter {
-        tp::Splitter::Folded => line.folded.clone(),
-        tp::Splitter::Learned => {
-            let notes: Vec<Cand> = line.cues.iter().map(|c| c.note).collect();
-            tp::partition(
-                &line.traits,
-                &notes,
-                &line.probability,
-                model,
-                &Default::default(),
-            )
-            .source
-        }
-        tp::Splitter::SelfMetric => {
-            let input = sm::SongInput {
-                cues: &line.cues,
-                traits: &line.traits,
-                places: &line.places,
-            };
-            sm::partition_with_self_metric(&input, &Default::default()).source
-        }
-    };
+fn measure(r: &Ready, m: &Material, c: &Case, way: usize, labels: &serde_json::Value) -> Points {
+    let (_, v, ends) = WAYS[way];
+    let source = &r.lines[v][0].folded;
     let k = source.iter().max().map_or(0, |m| m + 1);
-    let mut tracks = vec![Vec::new(); k];
-    for (n, z) in done.tracks[0].iter().zip(&source) {
-        tracks[*z].push(*n);
+    fn split<T: Copy>(k: usize, source: &[usize], v: &[T]) -> Vec<Vec<T>> {
+        let mut out = vec![Vec::new(); k];
+        v.iter().zip(source).for_each(|(x, z)| out[*z].push(*x));
+        out
     }
-    let mut ring = vec![Vec::new(); if done.ring.is_empty() { 0 } else { k }];
-    for (end, z) in done.ring.iter().flatten().zip(&source) {
-        ring[*z].push(*end);
+    // 以前の決め方・決め直した終わり(振り分けは同じ)
+    let [old, new] = [0, 1].map(|e| &r.lines[v][e].done);
+    let done = if ends == tp::Ends::Raw { old } else { new };
+    let mut song = recon::SongNotes {
+        tracks: split(k, source, &done.tracks[0]),
+        held: done.held.clone(),
+        ring: match done.ring.first() {
+            Some(r) => split(k, source, r),
+            None => Vec::new(),
+        },
+        low: Vec::new(),
+    };
+    if ends == tp::Ends::AfterSplitKeepBass {
+        song.keep_bass(&split(k, source, &old.tracks[0]));
     }
+    let tracks = &song.tracks;
     let est: Vec<Vec<NoteSpan>> = tracks
         .iter()
         .map(|t| t.iter().map(raw_span).collect())
@@ -657,11 +633,6 @@ fn measure(
     out.insert("3 比".into(), s.ratio);
     out.insert("4 漏れ".into(), s.leakage);
     out.insert("5 本数".into(), s.k_estimate as f64);
-    let song = recon::SongNotes {
-        tracks,
-        held: done.held.clone(),
-        ring,
-    };
     for (name, f) in assigned_scores(c, &m.skeleton(), &song, labels) {
         if name.contains("和声") {
             out.insert(format!("{name} 和声"), f.1);
@@ -689,11 +660,11 @@ fn evaluate(
     save: Option<&str>,
     out: Option<&str>,
 ) {
-    let tuning = |g: &str| GROUPS[..TUNING].iter().any(|x| x.0 == g);
-    // 1. 終わりの重みの学習の材料(調整用の曲だけ)
+    let tuning = |g: &str| TUNING.iter().any(|x| GROUPS[*x].0 == g);
+    // 1. 終わりの重みの学習の材料(調整用の曲だけ。純音の曲は 13.32 節の後に足したので使わず、同梱の重みを変えない)
     let rows: Vec<Vec<ok::Example>> = par_map(songs.len(), 12, |i| {
         let (m, c) = &songs[i];
-        if !tuning(&m.group) {
+        if !tuning(&m.group) || m.group == "種1純音" {
             return Vec::new();
         }
         let field = PhaseField::new(&c.frames, c.side.as_deref(), c.sample_rate, m.bones.tuning);
@@ -734,35 +705,12 @@ fn evaluate(
         let (m, c) = &songs[i];
         prepare(m, c, &models[&key(m)])
     });
-    // 3. 学んだ散り方: 自分の曲と種 1 から、試す曲の組を抜いて学ぶ(それ以外は同梱の重み)
-    let partition = |way: usize, r: &Ready| -> PartitionModel {
-        if r.group > 1 && r.group != 3 {
-            return PartitionModel::builtin();
-        }
-        let (_, v, ends, _) = WAYS[way];
-        let rows: Vec<tp::Labeled> = ready
-            .iter()
-            .filter(|x| x.group <= 1 && x.fold != r.fold)
-            .map(|x| &x.lines[v][usize::from(ends == tp::Ends::BeforeSplit)])
-            .map(|l| tp::Labeled {
-                traits: &l.traits,
-                label: &l.label,
-            })
-            .collect();
-        PartitionModel::fit(&rows)
-    };
-    // 4. 経路ごとの点
+    // 3. 経路ごとの点
     let points: Vec<Vec<Points>> = par_map(songs.len(), 12, |i| {
         let (m, c) = &songs[i];
         let r = &ready[i];
         (0..WAYS.len())
-            .map(|w| {
-                let model = match WAYS[w].3 {
-                    tp::Splitter::Learned => partition(w, r),
-                    _ => PartitionModel::default(),
-                };
-                measure(r, m, c, w, &model, labels)
-            })
+            .map(|w| measure(r, m, c, w, labels))
             .collect()
     });
     if let Some(path) = out {
@@ -874,7 +822,7 @@ fn evaluate(
     if groups.contains(&0) {
         println!(
             "\n## 自分の曲の曲ごと(前 / 前〈終わりも〉 / 後。{}・{}・{})",
-            WAYS[0].0, WAYS[1].0, WAYS[7].0
+            WAYS[0].0, WAYS[2].0, WAYS[4].0
         );
         for i in of(0) {
             let cell = |w: usize| {
@@ -887,7 +835,7 @@ fn evaluate(
             println!(
                 "| {} | {} |",
                 songs[i].1.name,
-                [0, 1, 7].map(cell).join(" | ")
+                [0, 2, 4].map(cell).join(" | ")
             );
         }
     }

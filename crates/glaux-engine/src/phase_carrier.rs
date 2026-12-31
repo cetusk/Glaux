@@ -432,6 +432,20 @@ impl PhaseField {
         harmonicity(&at(PARTIALS), &at(BETWEEN))
     }
 
+    /// 音符の鳴っている間の、第 2〜6 倍音の (基音からの大きさ, 隣の半音からの飛び出し)。どちらも dB
+    pub fn overtones(&self, n: &Note) -> [(f32, f32); 5] {
+        let s = self.frame(n.start);
+        let body = s + 2..(self.frame(n.end).max(s + 2) + 1).min(s + 41);
+        let p = n.pitch as usize;
+        let at = |m: usize| self.mean_db(&body, m);
+        let level = at(p);
+        std::array::from_fn(|i| {
+            let m = p + PARTIALS[i + 1];
+            let x = at(m);
+            (x - level, x - at(m - 1).max(at(m + 1)))
+        })
+    }
+
     /// 倍音の位置にある下の高さのうち、いちばん強く鳴っているものとの比べ(定理 2.3)
     pub fn ghost(&self, r: &Range<usize>, pitch: usize) -> Option<Ghost> {
         let (parent, h) = GHOSTS
@@ -1192,6 +1206,15 @@ impl EvidenceModel {
         self.values[j][i] * (1.0 - w) + self.values[j][i + 1] * w
     }
 
+    /// 手がかりごとの、対数オッズへの寄与([`FEATURES`] の番号と値)。落ちた理由を調べる用
+    pub fn parts(&self, x: &[f32]) -> Vec<(usize, f32)> {
+        self.used
+            .iter()
+            .enumerate()
+            .map(|(j, f)| (*f, self.part(j, x)))
+            .collect()
+    }
+
     pub fn probability(&self, x: &[f32]) -> f32 {
         1.0 / (1.0 + (-self.score(x)).exp())
     }
@@ -1423,6 +1446,19 @@ pub fn refine_scored(
     opts: &RefineOptions,
 ) -> Refined {
     let floor = select(p, opts.coverage);
+    let keep: Vec<bool> = p.iter().map(|p| *p >= floor).collect();
+    refine_kept(field, candidates, x, p, &keep, opts)
+}
+
+/// 残す候補(`keep`)まで決まっているときの、[`refine_scored`] の残りの段(`opts.coverage` は使わない)
+pub fn refine_kept(
+    field: &PhaseField,
+    candidates: &[Note],
+    x: &[Vec<f32>],
+    p: &[f32],
+    keep: &[bool],
+    opts: &RefineOptions,
+) -> Refined {
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|a, b| candidates[*a].start.total_cmp(&candidates[*b].start));
     let mut out = Refined::default();
@@ -1431,7 +1467,7 @@ pub fn refine_scored(
     for i in order {
         let n = candidates[i];
         let prev = last[n.pitch as usize].map(|k| &mut out.notes[k]);
-        if p[i] >= floor {
+        if keep[i] {
             // 同じ高さの次の音符が始まれば、前の音符はそこで終わる
             if let Some(prev) = prev {
                 prev.end = prev.end.min(n.start).max(prev.start + field.hop);

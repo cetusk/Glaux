@@ -1769,13 +1769,52 @@ pub struct SongNotes {
     pub held: Vec<RawNote>,
     /// 和音のパートに入れるときの終わり(`tracks` と同じ並び。空なら `tracks` の終わりのまま)
     pub ring: Vec<Vec<f64>>,
+    /// ベースのパートを作るときの終わり(`tracks` と同じ並び。空なら `tracks` の終わりのまま)。[`SongNotes::keep_bass`] が入れる
+    pub low: Vec<Vec<f64>>,
+}
+
+impl SongNotes {
+    /// ベースのトラックの終わりだけを、別の決め方のもの `plain` に戻す(ほかのトラックは変えない)。
+    /// `plain` は `tracks` と同じ音符・同じ並びで、終わりだけが違うもの。
+    ///
+    /// どのトラックがベースかも、ベースのパートの組み立ても `plain` の長さで決めるので、[`assign_parts`] の作るベースのパートは、
+    /// 全部のトラックの終わりが `plain` だったときと同じになる
+    pub fn keep_bass(&mut self, plain: &[Vec<RawNote>]) {
+        debug_assert!(plain
+            .iter()
+            .map(Vec::len)
+            .eq(self.tracks.iter().map(Vec::len)));
+        if let Some(b) = bass_track(plain) {
+            self.tracks[b].clone_from(&plain[b]);
+        }
+        let ends = |t: &Vec<RawNote>| t.iter().map(|n| n.end).collect();
+        self.low = plain.iter().map(ends).collect();
+    }
 }
 
 /// 曲全体の音から音符を起こし、トラック(同じ音色のまとまり)に振り分ける。
-/// basic-pitch の緩い候補を、位相・倍音・繰り返しの手がかりと、合成して差し引いた残りで選び直し、
-/// 音色・左右・音域の近さで振り分ける
-/// (`glaux_engine::track_partition::transcribe`、調査文書 13.29・13.32 節)
+/// basic-pitch の緩い候補を、位相・倍音・倍音の間隔・繰り返しの手がかりと、合成して差し引いた残りで選び直し、
+/// 音色・左右・音域の近さで振り分けた後、鍵を離した時刻を探して終わりを決め直す
+/// (`glaux_engine::track_partition::transcribe`、調査文書 13.29・13.33 節)
 pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, String> {
+    use glaux_engine::track_partition::{Ends, Evidence, Splitter};
+    transcribe_song_with(
+        sk,
+        mix,
+        Evidence::default(),
+        Ends::default(),
+        Splitter::default(),
+    )
+}
+
+/// [`transcribe_song`] の、音符を選ぶ手がかり・終わりの決め方・振り分け方を選べる版(評価で比べる用)
+pub fn transcribe_song_with(
+    sk: &Skeleton,
+    mix: &MixAudio,
+    evidence: glaux_engine::track_partition::Evidence,
+    ends: glaux_engine::track_partition::Ends,
+    splitter: glaux_engine::track_partition::Splitter,
+) -> Result<SongNotes, String> {
     use glaux_engine::track_partition as tp;
     let (mut candidates, prior) = candidates_with_prior(mix.mid, mix.sample_rate)?;
     let side_prior = match mix.side {
@@ -1800,7 +1839,6 @@ pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, Strin
         sk.tuning_cents,
     )?;
     let heard_notes: Vec<glaux_engine::notefit::Note> = heard.iter().map(cand).collect();
-    let ends = tp::Ends::default();
     let song = tp::transcribe(
         &tp::Mix {
             mid: mix.mid,
@@ -1815,19 +1853,21 @@ pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, Strin
             side_prior: side_prior.as_ref(),
             heard: &heard_notes,
         },
-        tp::Evidence::default(),
+        evidence,
         ends,
-        tp::Splitter::default(),
+        splitter,
     );
     let tracks = song.partition.tracks(&song.notes);
     let ringing = (ends != tp::Ends::Raw).then_some(&song.ringing[..]);
-    Ok(finish_tracks(
-        &tracks,
-        ringing,
-        &heard,
-        mix,
-        sk.tuning_cents,
-    ))
+    let finish =
+        |tracks: &[Vec<_>], ringing| finish_tracks(tracks, ringing, &heard, mix, sk.tuning_cents);
+    let mut out = finish(&tracks, ringing);
+    if ends == tp::Ends::AfterSplitKeepBass {
+        // 決め直す前の音符を、同じ振り分けのまま以前の決め方で終える
+        let plain = finish(&song.partition.tracks(&song.ringing), None);
+        out.keep_bass(&plain.tracks);
+    }
+    Ok(out)
 }
 
 fn cand(n: &RawNote) -> glaux_engine::notefit::Note {
@@ -1847,7 +1887,7 @@ const HELD_COVER: f64 = 0.5;
 /// 振り分けたトラックの音符の終わりと、選び直しで落ちた長い音をそろえる。
 /// `heard` は、同じ曲全体の音から basic-pitch の普通の設定で起こした音符([`transcribe_part`])。
 ///
-/// `ringing` が Some なら、終わりは鍵を離した時刻に決め直してある([`Ends`](glaux_engine::track_partition::Ends))。
+/// `ringing` が Some なら(既定)、終わりは鍵を離した時刻に決め直してある([`Ends`](glaux_engine::track_partition::Ends))。
 /// 中身は決め直す前の音符(終わりは余韻まで伸びている):
 ///
 /// - [`SongNotes::ring`]: `heard` に同じ音符(立ち上がりの差が 50ms 以内)が無ければ、余韻が 12dB 下がるまで。
@@ -1855,7 +1895,7 @@ const HELD_COVER: f64 = 0.5;
 ///   和音まで切り詰めると和声が合わなくなるため(調査文書 13.32 節)
 /// - [`SongNotes::held`]: `heard` の長い音のうち、同じ音符が無く、同じ高さの起こした音符が半分も覆っていないもの
 ///
-/// `ringing` が None なら(既定): `heard` に同じ音符があればその終わりを使い、無ければ音の減り方で決める。
+/// `ringing` が None なら: `heard` に同じ音符があればその終わりを使い、無ければ音の減り方で決める。
 /// `heard` の長い音は、同じ高さの音符がどのトラックにも重ならないものだけを足す
 pub fn finish_tracks(
     tracks: &[Vec<glaux_engine::notefit::Note>],
@@ -1949,6 +1989,7 @@ pub fn finish_tracks(
             Some(_) => places.iter().map(|r| ring[r.clone()].to_vec()).collect(),
             None => Vec::new(),
         },
+        low: Vec::new(),
     }
 }
 
@@ -1970,6 +2011,44 @@ const BASS_SHARE: f64 = 0.25;
 /// 旋律のトラックとみなすのに要る、音符の数
 const LINE_NOTES: usize = 16;
 
+/// ベースのトラック: 音の高さの中央値が低いトラックのうち、いちばん低いもの。
+/// 鳴っている長さが極端に短いもの(弾き直しの断片が集まったトラックなど)は選ばない
+fn bass_track(tracks: &[Vec<RawNote>]) -> Option<usize> {
+    let median = |t: usize| -> u8 {
+        let mut p: Vec<u8> = tracks[t].iter().map(|n| n.pitch).collect();
+        p.sort_unstable();
+        p.get(p.len() / 2).copied().unwrap_or(127)
+    };
+    let sounding = |t: usize| tracks[t].iter().map(|n| n.end - n.start).sum::<f64>();
+    let low: Vec<usize> = (0..tracks.len())
+        .filter(|t| median(*t) <= BASS_MEDIAN)
+        .collect();
+    let longest_low = low.iter().map(|t| sounding(*t)).fold(0.0, f64::max);
+    low.into_iter()
+        .filter(|t| sounding(*t) >= BASS_SHARE * longest_low)
+        .min_by_key(|t| median(*t))
+}
+
+/// 始まりの順に並んだ音符それぞれが、重なる音のうちいちばん下・いちばん上か
+fn edges(all: &[RawNote]) -> Vec<(bool, bool)> {
+    let longest = all.iter().map(|n| n.end - n.start).fold(0.0, f64::max);
+    all.iter()
+        .map(|n| {
+            let from = all.partition_point(|m| m.start < n.start - longest);
+            let to = all.partition_point(|m| m.start < n.end);
+            let (mut lowest, mut highest) = (true, true);
+            for m in &all[from..to] {
+                let overlap = m.end.min(n.end) - m.start.max(n.start);
+                if overlap > 0.5 * (n.end - n.start).min(0.25) {
+                    lowest &= m.pitch >= n.pitch;
+                    highest &= m.pitch <= n.pitch;
+                }
+            }
+            (lowest, highest)
+        })
+        .collect()
+}
+
 /// 振り分けたトラックを、頼まれたパートへ割り当てる。`parts` の順に音符を返す(割り当てるものが無ければ空):
 ///
 /// - ベース: いちばん低いトラック(単音。断片だけのトラックは除く)。低いトラックが無ければ、重なる音のうちいちばん下の音
@@ -1988,49 +2067,30 @@ pub fn assign_parts(sk: &Skeleton, song: &SongNotes, parts: &[PartSpec]) -> Vec<
             .iter()
             .position(|p| p.role.is_none() && p.kind == kind)
     };
-    let mut all: Vec<(RawNote, usize)> = tracks
-        .iter()
-        .enumerate()
-        .flat_map(|(t, v)| v.iter().map(move |n| (*n, t)))
+    // ベースのパートを作るときの終わり([`SongNotes::low`])
+    let low_end = |t: usize, i: usize| -> Option<f64> { song.low.get(t)?.get(i).copied() };
+    let with_low = |t: usize, i: usize| RawNote {
+        end: low_end(t, i).unwrap_or(tracks[t][i].end),
+        ..tracks[t][i]
+    };
+    let place = |t: usize| (0..tracks[t].len()).map(move |i| (t, i));
+    // (音符, トラック, ベースのパートに入れるときの音符)
+    let mut all: Vec<(RawNote, usize, RawNote)> = (0..tracks.len())
+        .flat_map(place)
+        .map(|(t, i)| (tracks[t][i], t, with_low(t, i)))
         .collect();
     all.sort_by(|a, b| {
         a.0.start
             .total_cmp(&b.0.start)
             .then(a.0.pitch.cmp(&b.0.pitch))
     });
-    // 重なる音のうち、いちばん下・いちばん上か
-    let longest = all.iter().map(|n| n.0.end - n.0.start).fold(0.0, f64::max);
-    let edge: Vec<(bool, bool)> = all
-        .iter()
-        .map(|(n, _)| {
-            let from = all.partition_point(|m| m.0.start < n.start - longest);
-            let to = all.partition_point(|m| m.0.start < n.end);
-            let (mut lowest, mut highest) = (true, true);
-            for (m, _) in &all[from..to] {
-                let overlap = m.end.min(n.end) - m.start.max(n.start);
-                if overlap > 0.5 * (n.end - n.start).min(0.25) {
-                    lowest &= m.pitch >= n.pitch;
-                    highest &= m.pitch <= n.pitch;
-                }
-            }
-            (lowest, highest)
-        })
-        .collect();
-    let median = |t: usize| -> u8 {
-        let mut p: Vec<u8> = tracks[t].iter().map(|n| n.pitch).collect();
-        p.sort_unstable();
-        p.get(p.len() / 2).copied().unwrap_or(127)
-    };
-    // 低いトラックのうち、鳴っている長さが極端に短いもの(弾き直しの断片が集まったトラックなど)は選ばない
-    let sounding = |t: usize| tracks[t].iter().map(|n| n.end - n.start).sum::<f64>();
-    let low: Vec<usize> = (0..tracks.len())
-        .filter(|t| median(*t) <= BASS_MEDIAN)
-        .collect();
-    let longest_low = low.iter().map(|t| sounding(*t)).fold(0.0, f64::max);
-    let bass = low
-        .into_iter()
-        .filter(|t| sounding(*t) >= BASS_SHARE * longest_low)
-        .min_by_key(|t| median(*t));
+    let edge = edges(&all.iter().map(|n| n.0).collect::<Vec<_>>());
+    let low_edge = edges(&all.iter().map(|n| n.2).collect::<Vec<_>>());
+    let bass = bass_track(
+        &(0..tracks.len())
+            .map(|t| place(t).map(|(t, i)| with_low(t, i)).collect())
+            .collect::<Vec<_>>(),
+    );
     let mut rest: Vec<Option<usize>> = all.iter().map(|n| Some(n.1)).collect();
     // `line` のうち `mono`(単音にまとめたもの)に残った音符を、残りから除く。落とした音は和音の側へ残す
     let take = |rest: &mut Vec<Option<usize>>, line: &[usize], mono: &[RawNote]| {
@@ -2047,11 +2107,11 @@ pub fn assign_parts(sk: &Skeleton, song: &SongNotes, parts: &[PartSpec]) -> Vec<
     if bass_part.is_some() || parts.iter().any(|p| p.role.is_some()) {
         let low: Vec<usize> = (0..all.len())
             .filter(|i| {
-                let (n, t) = &all[*i];
-                n.pitch <= 60 && bass.map_or(edge[*i].0, |b| b == *t)
+                let (_, t, n) = &all[*i];
+                n.pitch <= 60 && bass.map_or(low_edge[*i].0, |b| b == *t)
             })
             .collect();
-        let mono = to_mono(low.iter().map(|i| all[*i].0).collect(), true);
+        let mono = to_mono(low.iter().map(|i| all[*i].2).collect(), true);
         take(&mut rest, &low, &mono);
         if let Some(i) = bass_part {
             out[i] = mono;
@@ -2986,6 +3046,47 @@ mod tests {
         };
         assert_eq!(ends(PartKind::Poly), [0.2, 1.0, 2.0]);
         assert_eq!(ends(PartKind::Melody), [0.2, 0.7, 1.2]);
+    }
+
+    /// 終わりを決め直しても、ベースのパートは以前の決め方のときと同じ。ほかのパートは決め直した終わりになる
+    #[test]
+    fn the_bass_keeps_its_plain_ends() {
+        let sk = four_bars();
+        let plain = SongNotes {
+            tracks: four_tracks(),
+            ..Default::default()
+        };
+        // ベースは半分より短く、ほかは少し短く決め直した
+        let mut new = plain.clone();
+        for (t, v) in new.tracks.iter_mut().enumerate() {
+            v.iter_mut()
+                .for_each(|n| n.end = n.start + (n.end - n.start) * if t == 2 { 0.1 } else { 0.7 });
+        }
+        let cut = new.clone();
+        new.keep_bass(&plain.tracks);
+        assert_eq!(new.tracks[2], plain.tracks[2]);
+        for t in [0, 1, 3] {
+            assert_eq!(new.tracks[t], cut.tracks[t]);
+        }
+        let kinds = [
+            part(PartKind::Bass, None),
+            part(PartKind::Melody, None),
+            part(PartKind::Poly, None),
+        ];
+        let [a, b, c] = [&plain, &new, &cut].map(|s| assign_parts(&sk, s, &kinds));
+        assert_eq!(a[0], b[0]);
+        assert_ne!(a[0], c[0]);
+        assert_eq!(b[1..], c[1..]);
+        // 低いトラックが無く、いちばん下の音からベースを作るときも同じ
+        let only = |s: &SongNotes| SongNotes {
+            tracks: vec![s.tracks[0].clone(), s.tracks[3].clone()],
+            ..Default::default()
+        };
+        let (high, mut mixed) = (only(&plain), only(&cut));
+        mixed.keep_bass(&high.tracks);
+        let [a, b] = [&high, &mixed].map(|s| assign_parts(&sk, s, &kinds)[0].clone());
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
     }
 
     #[test]
