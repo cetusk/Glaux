@@ -199,8 +199,8 @@
   <canvas
     bind:this={canvas}
     title={tr(
-      "青い点をつかんでマイクの距離と角度を試聴。「適用」でまとめて曲へ確定、「破棄」で元に戻す。余白ドラッグで回す、クリック後のホイールで寄り引き",
-      "Drag blue dots to preview mic distance and angle. Click Apply to commit together or Discard to reset. Drag empty space to orbit; click, then wheel to zoom",
+      "左ドラッグでマイク本体や向きを直接選択して試聴。「適用」でまとめて曲へ確定、「破棄」で元に戻す。右ドラッグで回転、クリック後のホイールで拡大縮小",
+      "Left-drag the mic or aim directly to preview. Click Apply to commit together or Discard to reset. Right-drag to orbit; click, then wheel to zoom",
     )}
     aria-label={tr("マイクの配置の 3D の絵(同じ値は下のつまみでも変えられる)", "3D view of the mic placement (the knobs below change the same values)")}
   ></canvas>

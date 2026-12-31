@@ -439,9 +439,10 @@ function drawGround(g: Ctx, scene: AcousticScene, project: Project, camera: Orbi
 }
 
 export interface OverlayState {
-  /** マウスの下・つかんでいる操作点 */
+  /** マウスの下・つかんでいる操作点・選択中の機材 */
   hover: SceneHandle["id"] | null;
   drag: SceneHandle["id"] | null;
+  selected?: SceneHandle["id"] | null;
   /** 狭い絵(エフェクトの枠)では、札と数字を絞る */
   compact?: boolean;
   /** 聴き比べ中などで、つかめない */
@@ -504,7 +505,7 @@ function drawPoints(g: Ctx, scene: AcousticScene, project: Project, t: StudioThe
 function drawHandles(g: Ctx, scene: AcousticScene, project: Project, t: StudioTheme, w: number, o: OverlayState) {
   const { distance_m, angle_deg } = scene.state,
     center = add(scene.origin, [0, -distance_m, 0]),
-    act = o.drag ?? o.hover;
+    act = o.drag ?? o.hover ?? o.selected ?? null;
   const line = (pts: readonly ScreenPoint[], on: boolean, base: string, dash: number[] = []) => {
     if (!path(g, pts)) return;
     g.setLineDash(dash);
@@ -548,10 +549,19 @@ function drawHandles(g: Ctx, scene: AcousticScene, project: Project, t: StudioTh
     const p = project(h.point);
     if (!p.visible) continue;
     const on = act === h.id,
+      sel = o.selected === h.id && o.drag !== h.id,
       base = h.id === "action" ? t.materials.polar : t.handle,
       r = o.drag === h.id ? 8.5 : on ? 7.5 : 5.5,
       a = o.locked ? 0.45 : 1;
     if (on) dotAt(g, p, r + 8, base, 0.28);
+    if (sel) {
+      g.globalAlpha = 0.85 * a;
+      g.strokeStyle = base;
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.arc(p.x, p.y, r + 5.5, 0, Math.PI * 2);
+      g.stroke();
+    }
     dotAt(g, p, r + 2, t.shadow, a);
     dotAt(g, p, r, on ? t.handleHot : base, a);
     dotAt(g, p, r * 0.42, on ? base : t.shadow, a);
@@ -574,7 +584,7 @@ const signed = (deg: number) => `${deg > 0 ? "+" : ""}${deg.toFixed(0)}°`;
 /** 左下の角の数字 */
 function drawHud(g: Ctx, scene: AcousticScene, t: StudioTheme, w: number, h: number, o: OverlayState) {
   const m = scene.metrics,
-    act = o.drag ?? o.hover,
+    act = o.drag ?? o.hover ?? o.selected ?? null,
     auto = ` (${tr("自動", "auto")})`,
     name = actionName(scene);
   const rows: [string, string, SceneHandle["id"]?][] = [

@@ -241,7 +241,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
         { class: "col center a3d-col" },
         bar,
         el("div", { class: "a3d-stage" }, canvas),
-        el("div", { class: "hint" }, tr("動かした内容は試聴のみ。上の「適用」でまとめて 1 件の編集として曲へ反映、「破棄」で元に戻す。青い点 = マイク、緑の点 = 演奏位置、余白ドラッグ = 回転", "Edits preview only. Click Apply above to commit changes together as one edit, or Discard to reset. Blue = mic, teal = playing point, drag space = orbit")),
+        el("div", { class: "hint" }, tr("左クリック＆ドラッグ = マイク・向き・演奏位置を直接選択して移動 / 右ドラッグ = 視点回転(Shift+右で平行移動) / ホイール = 拡大縮小。動かした内容は試聴のみで、上の「適用」で確定します", "Left-click & drag = directly pick and move mic, aim, or playing point / Right-drag = orbit (Shift+right = pan) / Wheel = zoom. Edits preview only until you click Apply")),
       );
 
       // ---- 右: 録り方と、楽器 ----
@@ -294,7 +294,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
           ? tr("管楽器には無い(右の「楽器の物理」で息と口を決める)", "Not for winds (set breath and embouchure under Instrument physics)")
           : tr("緑の線の上の点をつまんで、弾く所・弓の当たる所・打つ所を決める。弾く位置は、動かすまでは楽器に合わせた「自動」", "Drag the dot along the teal line to set where the string is plucked, bowed or the head is struck. The plucking position stays on “auto” until you move it"),
       ],
-      [tr("視点", "View"), tr("何も無い所をドラッグで回す、Shift + ドラッグで平行移動、ホイールで寄り引き、ダブルクリックで戻す。絵を選んでいれば矢印・+ / -・Home でも", "Drag empty space to orbit, Shift-drag to pan, wheel to zoom, double-click to reset. With the picture focused: arrow keys, + / -, Home")],
+      [tr("視点", "View"), tr("右ドラッグで回転、Shift + 右ドラッグ(または中ドラッグ)で平行移動、ホイールで拡大縮小、ダブルクリックでリセット。絵を選んでいれば矢印・+ / -・Home でも操作できます", "Right-drag to orbit, Shift+right (or middle) drag to pan, wheel to zoom, double-click to reset. With the view focused: arrows, + / -, Home")],
       [tr("指向性", "Polar"), tr("マイクが音を拾う向きの形。双指向性の赤い側は、音の向き(位相)が逆になる", "The shape of what the mic hears. The red side of a figure-8 is picked up with inverted phase")],
       [tr("反射線", "Reflections"), tr("壁・床・天井に 1 回当たって届く音の道。明るい点が当たる所(部屋なしでは出ない)", "Sound paths with one bounce. The bright dots are where they hit (none without a room)")],
       [tr("確定と破棄", "Apply / discard"), tr("ここでの操作は試聴のみで、すぐには曲へ反映されない。上の「適用」(Ctrl+Enter)でここまでの変更を 1 件の編集にまとめて確定、「破棄」で元に戻す。確定前も Ctrl+Z で 1 手ずつ戻せる", "Edits here only preview and don't touch the song until you click Apply (Ctrl+Enter), bundling them into one history entry. Click Discard to reset, or Ctrl+Z to step back")],
