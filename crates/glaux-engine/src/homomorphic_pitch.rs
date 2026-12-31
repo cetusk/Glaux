@@ -1,5 +1,5 @@
 //! フィルタと音量が激しく動く音(ウォブルなど)から、フィルタの形を知らずに音の高さを取り出す
-//! (曲から起こす機能の試作。調査文書 13.30 節)。
+//! (曲から起こす機能。調査文書 13.30・13.32 節。選べるが、本番の既定では使わない)。
 //!
 //! 入力は曲全体の音(と、左右の差)だけ。
 //!
@@ -642,6 +642,18 @@ pub fn evidence_model(with_prior: bool) -> EvidenceModel {
     }
 }
 
+/// [`evidence_model`] と同じ並びの係数を、GM の SoundFont で鳴らした自動生成の曲も足して学び直したもの
+/// (調査文書 13.32 節。本番の既定にはしていない)。足す前の係数は、SoundFont の混ざる普通の曲で音符がわずかに悪くなった
+pub fn combined_model(with_prior: bool) -> EvidenceModel {
+    let json = include_str!("../data/combined_evidence.json");
+    let [with, without]: [EvidenceModel; 2] = serde_json::from_str(json).unwrap_or_default();
+    if with_prior {
+        with
+    } else {
+        without
+    }
+}
+
 /// 候補ごとの手がかりを、`x`([`crate::phase_carrier::describe`] の並び)の後ろに足す
 pub fn extend_features(field: &HomomorphicPitchField, notes: &[Note], x: &mut [Vec<f32>]) {
     let more = budget::par_map(notes.len(), THREADS, |i| describe(field, &notes[i]));
@@ -865,7 +877,12 @@ mod tests {
     #[test]
     fn builtin_weights_use_the_new_features() {
         let old = crate::phase_carrier::FEATURES.len();
-        for model in [evidence_model(true), evidence_model(false)] {
+        for model in [
+            evidence_model(true),
+            evidence_model(false),
+            combined_model(true),
+            combined_model(false),
+        ] {
             let mut x = vec![0.0; old + FEATURES.len()];
             let p = model.probability(&x);
             assert!(p > 0.0 && p < 1.0);

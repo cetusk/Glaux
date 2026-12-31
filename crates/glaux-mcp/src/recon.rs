@@ -1767,11 +1767,14 @@ pub struct SongNotes {
     /// 選び直しでは残らなかった、長く伸びる音。立ち上がりがはっきりしないので音符としては当てにならないが、
     /// 和声の支えになるので、和音のパートにだけ入れる
     pub held: Vec<RawNote>,
+    /// 和音のパートに入れるときの終わり(`tracks` と同じ並び。空なら `tracks` の終わりのまま)
+    pub ring: Vec<Vec<f64>>,
 }
 
 /// 曲全体の音から音符を起こし、トラック(同じ音色のまとまり)に振り分ける。
 /// basic-pitch の緩い候補を、位相・倍音・繰り返しの手がかりと、合成して差し引いた残りで選び直し、
-/// 音色・左右・音域の近さで振り分ける(`glaux_engine::track_partition::transcribe`、調査文書 13.29 節)
+/// 音色・左右・音域の近さで振り分ける
+/// (`glaux_engine::track_partition::transcribe`、調査文書 13.29・13.32 節)
 pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, String> {
     use glaux_engine::track_partition as tp;
     let (mut candidates, prior) = candidates_with_prior(mix.mid, mix.sample_rate)?;
@@ -1789,6 +1792,15 @@ pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, Strin
         }
         None => None,
     };
+    let heard = transcribe_part(
+        mix.mid,
+        mix.sample_rate,
+        PartKind::Poly,
+        NoteMethod::BasicPitch,
+        sk.tuning_cents,
+    )?;
+    let heard_notes: Vec<glaux_engine::notefit::Note> = heard.iter().map(cand).collect();
+    let ends = tp::Ends::default();
     let song = tp::transcribe(
         &tp::Mix {
             mid: mix.mid,
@@ -1801,81 +1813,153 @@ pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, Strin
             candidates: &candidates,
             mid_prior: Some(&prior),
             side_prior: side_prior.as_ref(),
+            heard: &heard_notes,
         },
         tp::Evidence::default(),
+        ends,
         tp::Splitter::default(),
     );
-    let heard = transcribe_part(
-        mix.mid,
-        mix.sample_rate,
-        PartKind::Poly,
-        NoteMethod::BasicPitch,
-        sk.tuning_cents,
-    )?;
     let tracks = song.partition.tracks(&song.notes);
-    Ok(finish_tracks(&tracks, &heard, mix, sk.tuning_cents))
+    let ringing = (ends != tp::Ends::Raw).then_some(&song.ringing[..]);
+    Ok(finish_tracks(
+        &tracks,
+        ringing,
+        &heard,
+        mix,
+        sk.tuning_cents,
+    ))
+}
+
+fn cand(n: &RawNote) -> glaux_engine::notefit::Note {
+    glaux_engine::notefit::Note {
+        start: n.start,
+        end: n.end,
+        pitch: n.pitch,
+        vel: n.vel,
+    }
 }
 
 /// 和音のパートに足す、長く伸びる音の最短の長さ(秒)
 const HELD_SECS: f64 = 0.25;
+/// 長く伸びる音のうち、同じ高さの起こした音符が覆っていてよい割合
+const HELD_COVER: f64 = 0.5;
 
-/// 振り分けたトラックの音符の終わりを決め直し、選び直しで落ちた長い音を集める。
-/// `heard` は、同じ曲全体の音から basic-pitch の普通の設定で起こした音符([`transcribe_part`]):
+/// 振り分けたトラックの音符の終わりと、選び直しで落ちた長い音をそろえる。
+/// `heard` は、同じ曲全体の音から basic-pitch の普通の設定で起こした音符([`transcribe_part`])。
 ///
-/// - 候補の終わりは余韻まで伸びているので、`heard` に同じ音符(立ち上がりの差が 50ms 以内)があればその終わりを使い、
-///   無ければ音の減り方で決める
-/// - `heard` の長い音のうち、同じ高さの音符がどのトラックにも重ならないものを [`SongNotes::held`] にする
+/// `ringing` が Some なら、終わりは鍵を離した時刻に決め直してある([`Ends`](glaux_engine::track_partition::Ends))。
+/// 中身は決め直す前の音符(終わりは余韻まで伸びている):
+///
+/// - [`SongNotes::ring`]: `heard` に同じ音符(立ち上がりの差が 50ms 以内)が無ければ、余韻が 12dB 下がるまで。
+///   あって、決め直した長さの倍より長ければ、その終わり。起こせていない伸ばす音を余韻が補っていて、
+///   和音まで切り詰めると和声が合わなくなるため(調査文書 13.32 節)
+/// - [`SongNotes::held`]: `heard` の長い音のうち、同じ音符が無く、同じ高さの起こした音符が半分も覆っていないもの
+///
+/// `ringing` が None なら(既定): `heard` に同じ音符があればその終わりを使い、無ければ音の減り方で決める。
+/// `heard` の長い音は、同じ高さの音符がどのトラックにも重ならないものだけを足す
 pub fn finish_tracks(
     tracks: &[Vec<glaux_engine::notefit::Note>],
+    ringing: Option<&[glaux_engine::notefit::Note]>,
     heard: &[RawNote],
     mix: &MixAudio,
     tuning_cents: f64,
 ) -> SongNotes {
-    let flat: Vec<RawNote> = tracks
-        .iter()
-        .flatten()
-        .map(|n| RawNote {
-            start: n.start,
-            end: n.end,
-            pitch: n.pitch,
-            vel: n.vel,
-        })
-        .collect();
+    let key = |start: f64, pitch: u8| (start.to_bits(), pitch);
+    let raw = |n: &glaux_engine::notefit::Note| RawNote {
+        start: n.start,
+        end: n.end,
+        pitch: n.pitch,
+        vel: n.vel,
+    };
+    let flat: Vec<RawNote> = tracks.iter().flatten().map(raw).collect();
     let mut by_pitch: Vec<Vec<RawNote>> = vec![Vec::new(); 128];
     for n in heard {
         by_pitch[n.pitch.min(127) as usize].push(*n);
     }
-    let mut notes = refine_note_ends(flat, mix.mid, mix.sample_rate, tuning_cents);
-    for n in &mut notes {
+    // 余韻が減るまでの終わりと、`heard` の同じ音符の終わり
+    let decayed = |notes| refine_note_ends(notes, mix.mid, mix.sample_rate, tuning_cents);
+    let heard_end = |n: &RawNote| -> Option<f64> {
         let gap = |m: &RawNote| (m.start - n.start).abs();
-        let same = by_pitch[n.pitch.min(127) as usize]
+        by_pitch[n.pitch.min(127) as usize]
             .iter()
             .filter(|m| gap(m) <= 0.05)
-            .min_by(|a, b| gap(a).total_cmp(&gap(b)));
-        if let Some(m) = same {
-            n.end = m.end.max(n.start + 0.03);
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+            .map(|m| m.end.max(n.start + 0.03))
+    };
+    let (notes, ring) = match ringing {
+        Some(ringing) => {
+            let long: std::collections::BTreeMap<(u64, u8), f64> =
+                decayed(ringing.iter().map(raw).collect())
+                    .iter()
+                    .map(|n| (key(n.start, n.pitch), n.end))
+                    .collect();
+            let end = |n: &RawNote| match (heard_end(n), long.get(&key(n.start, n.pitch))) {
+                (None, Some(end)) => end.max(n.end),
+                (Some(end), _)
+                    if end - n.start >= HELD_SECS
+                        && n.end - n.start < HELD_COVER * (end - n.start) =>
+                {
+                    end
+                }
+                _ => n.end,
+            };
+            let ring = flat.iter().map(end).collect();
+            (flat, ring)
         }
-    }
+        None => {
+            let mut notes = decayed(flat);
+            for n in &mut notes {
+                n.end = heard_end(n).unwrap_or(n.end);
+            }
+            (notes, Vec::new())
+        }
+    };
     let mut kept: Vec<Vec<(f64, f64)>> = vec![Vec::new(); 128];
     for n in &notes {
         kept[n.pitch.min(127) as usize].push((n.start, n.end));
     }
+    let cover = if ringing.is_some() { HELD_COVER } else { 0.0 };
     let held = heard
         .iter()
         .filter(|n| n.end - n.start >= HELD_SECS)
         .filter(|n| {
-            let same = &kept[n.pitch.min(127) as usize];
-            !same.iter().any(|(a, b)| *a < n.end && n.start < *b)
+            let covered: f64 = kept[n.pitch.min(127) as usize]
+                .iter()
+                .map(|(a, b)| (b.min(n.end) - a.max(n.start)).max(0.0))
+                .sum();
+            // 同じ音符の終わりは `ring` で伸ばしてある
+            let same = ringing.is_some()
+                && kept[n.pitch.min(127) as usize]
+                    .iter()
+                    .any(|(a, _)| (a - n.start).abs() <= 0.05);
+            covered <= cover * (n.end - n.start) && !same
         })
         .copied()
         .collect();
-    let mut notes = notes.into_iter();
+    let split = |i: &mut usize, len: usize| {
+        *i += len;
+        *i - len..*i
+    };
+    let mut at = 0;
+    let places: Vec<_> = tracks.iter().map(|t| split(&mut at, t.len())).collect();
     SongNotes {
-        tracks: tracks
-            .iter()
-            .map(|t| notes.by_ref().take(t.len()).collect())
-            .collect(),
+        tracks: places.iter().map(|r| notes[r.clone()].to_vec()).collect(),
         held,
+        ring: match ringing {
+            Some(_) => places.iter().map(|r| ring[r.clone()].to_vec()).collect(),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// 同じ高さの音符を、次の音符の頭で切る
+fn no_overlap(notes: &mut [RawNote]) {
+    notes.sort_by(|a, b| a.pitch.cmp(&b.pitch).then(a.start.total_cmp(&b.start)));
+    for i in 1..notes.len() {
+        let (a, b) = (notes[i - 1], notes[i]);
+        if a.pitch == b.pitch && a.start < b.start {
+            notes[i - 1].end = a.end.min(b.start);
+        }
     }
 }
 
@@ -2028,9 +2112,25 @@ pub fn assign_parts(sk: &Skeleton, song: &SongNotes, parts: &[PartSpec]) -> Vec<
     if !poly.is_empty() {
         let mut order: Vec<usize> = (0..remaining.len()).collect();
         order.sort_by_key(|t| std::cmp::Reverse(remaining[*t].len()));
+        let ring: std::collections::BTreeMap<(u64, u8), f64> = tracks
+            .iter()
+            .zip(&song.ring)
+            .flat_map(|(t, r)| t.iter().zip(r))
+            .map(|(n, end)| ((n.start.to_bits(), n.pitch), *end))
+            .collect();
         for (k, t) in order.into_iter().enumerate() {
             let p = poly.get(k).copied().unwrap_or(poly[0]);
-            out[p].extend(remaining[t].iter().copied());
+            out[p].extend(remaining[t].iter().map(|n| {
+                RawNote {
+                    end: ring
+                        .get(&(n.start.to_bits(), n.pitch))
+                        .map_or(n.end, |r| r.max(n.end)),
+                    ..*n
+                }
+            }));
+        }
+        if !ring.is_empty() {
+            poly.iter().for_each(|p| no_overlap(&mut out[*p]));
         }
         out[poly[0]].extend(song.held.iter().copied());
     }
@@ -2760,7 +2860,7 @@ mod tests {
         let sk = four_bars();
         let mut song = SongNotes {
             tracks: four_tracks(),
-            held: Vec::new(),
+            ..Default::default()
         };
         let total: usize = song.tracks.iter().map(Vec::len).sum();
         // 楽器ごと: 和音の 2 つ目のパートには、次に音符の多いトラックが入る
@@ -2826,14 +2926,66 @@ mod tests {
             raw(1.0, 1.0, 64),
             raw(1.0, 0.1, 67),
         ];
-        let got = finish_tracks(&tracks, &heard, &mix, 0.0);
+        let got = finish_tracks(&tracks, None, &heard, &mix, 0.0);
         assert_eq!(got.tracks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
         // 同じ音符があれば、その終わり
         assert!((got.tracks[0][0].end - 0.5).abs() < 1e-9);
         assert_eq!(got.tracks[1][0].start, 0.5);
         // 重なる音符(40)・短い音(67)は足さない
         assert_eq!(got.held.iter().map(|n| n.pitch).collect::<Vec<_>>(), [64]);
-        assert!(finish_tracks(&[], &[], &mix, 0.0).held.is_empty());
+        assert!(finish_tracks(&[], None, &[], &mix, 0.0).held.is_empty());
+    }
+
+    #[test]
+    fn chords_ring_on_where_the_plain_transcription_heard_nothing() {
+        let note = |start: f64, end: f64, pitch: u8| glaux_engine::notefit::Note {
+            start,
+            end,
+            pitch,
+            vel: 90,
+        };
+        let mix = MixAudio {
+            mid: &vec![0f32; 8 * 22_050],
+            side: None,
+            sample_rate: 22_050.0,
+        };
+        // 決め直した終わりと、決め直す前(余韻まで)の終わり
+        let tracks = vec![vec![
+            note(0.0, 0.2, 60),
+            note(0.5, 0.7, 64),
+            note(1.0, 1.2, 64),
+        ]];
+        let ringing = [note(0.0, 1.5, 60), note(0.5, 2.0, 64), note(1.0, 3.0, 64)];
+        // raw は (始まり, 長さ, 高さ)
+        let heard = [
+            raw(0.01, 0.3, 60),
+            raw(1.0, 1.0, 64),
+            raw(4.0, 1.0, 64),
+            raw(0.6, 0.2, 64),
+        ];
+        let song = finish_tracks(&tracks, Some(&ringing), &heard, &mix, 0.0);
+        // 音符の終わりは、決め直したまま
+        let ends: Vec<f64> = song.tracks[0].iter().map(|n| n.end).collect();
+        assert_eq!(ends, [0.2, 0.7, 1.2]);
+        // 普通の設定で同じくらいの長さに聞こえた音は伸ばさず、倍より長く聞こえた音はそこまで、
+        // 聞こえなかった音は余韻まで伸ばす
+        assert_eq!(song.ring, [[0.2, 2.0, 2.0]]);
+        // 長い音は、同じ音符が無く、起こした音符が半分も覆っていなければ足す
+        let held: Vec<f64> = song.held.iter().map(|n| n.start).collect();
+        assert_eq!(held, [4.0]);
+
+        // 和音のパートだけが余韻まで伸び、同じ高さの次の音符で切れる。旋律は決め直した終わりのまま
+        let song = SongNotes {
+            held: Vec::new(),
+            ..song
+        };
+        let sk = four_bars();
+        let ends = |kind| -> Vec<f64> {
+            let got = assign_parts(&sk, &song, &[part(kind, None)]);
+            got[0].iter().map(|n| n.end).collect()
+        };
+        assert_eq!(ends(PartKind::Poly), [0.2, 1.0, 2.0]);
+        assert_eq!(ends(PartKind::Melody), [0.2, 0.7, 1.2]);
     }
 
     #[test]
@@ -2847,7 +2999,7 @@ mod tests {
         ];
         let song = |tracks| SongNotes {
             tracks,
-            held: Vec::new(),
+            ..Default::default()
         };
         let got = assign_parts(&sk, &song(four_tracks()), &roles);
         assert!(got[1].iter().all(|n| [60, 64, 67].contains(&n.pitch)) && got[1].len() == 48);

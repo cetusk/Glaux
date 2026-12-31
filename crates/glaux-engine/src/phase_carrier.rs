@@ -347,6 +347,57 @@ impl PhaseField {
         1.0 - self.phase_coherence(t, pitch)
     }
 
+    /// 6 つの部分音を合わせた大きさ(曲の中の最大からの dB)
+    pub(crate) fn harmonic_db(&self, t: usize, pitch: usize) -> f32 {
+        let sum: f32 = PARTIALS
+            .iter()
+            .map(|h| power(&self.cell(t, pitch + h)))
+            .sum();
+        10.0 * (sum / self.top + 1e-8).log10()
+    }
+
+    /// 前後 2 フレームずつの、1 フレームの進みの向きの揃い具合(1 = 同じ速さで回り続けている、0 = でたらめ)。
+    /// 部分音ごとに測り、大きさで重み付けして平均する
+    pub(crate) fn local_coherence(&self, t: usize, pitch: usize) -> f32 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for h in PARTIALS {
+            let (mut sum, mut size) = (C::new(0.0, 0.0), 0.0);
+            for k in t.saturating_sub(2)..t + 3 {
+                let a = self.advance(k, pitch + h);
+                sum += a;
+                size += a.norm();
+            }
+            num += sum.norm();
+            den += size;
+        }
+        if den > 0.0 {
+            num / den
+        } else {
+            0.0
+        }
+    }
+
+    /// 前後 2 フレームずつの、左右の揃い具合(1 = 1 つの方向から来ている、0 = ばらばら)
+    pub(crate) fn spatial_coherence(&self, t: usize, pitch: usize) -> f32 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for h in PARTIALS {
+            let (mut x, mut l, mut r) = (C::new(0.0, 0.0), 0.0, 0.0);
+            for k in t.saturating_sub(2)..t + 3 {
+                let c = self.cell(k, pitch + h);
+                x += c[0] * c[1].conj();
+                l += c[0].norm_sqr();
+                r += c[1].norm_sqr();
+            }
+            num += x.norm();
+            den += (l * r).sqrt();
+        }
+        if den > 0.0 {
+            num / den
+        } else {
+            0.0
+        }
+    }
+
     // ---- 定理 2.2・2.3・2.5 ----
 
     /// 低い音 `base` の進みの `h` 乗と、高さ `upper` の進みの揃い具合(定理 2.2。1 = 倍音どうし)
@@ -832,6 +883,12 @@ impl PitchPrior {
             return 0.0;
         }
         v.get((t * n + p) as usize).copied().unwrap_or(0.0)
+    }
+
+    /// 時刻 `secs` の、高さ `pitch` の続いている音の活性
+    pub(crate) fn sustain(&self, secs: f64, pitch: u8) -> f32 {
+        let t = self.times.partition_point(|x| *x < secs);
+        self.at(&self.note, t as isize, pitch as isize)
     }
 
     /// 候補の手がかり 5 つ: 立ち上がり・続き・続きの増え方・下の倍音の位置との差・隣の半音との差

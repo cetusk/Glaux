@@ -4,9 +4,10 @@ import GlauxTheory.InverseRender
 import GlauxTheory.TrackPartition
 import GlauxTheory.HomomorphicPitch
 import GlauxTheory.SelfMetricPartition
+import GlauxTheory.OffsetKnee
 
 /-!
-30 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+35 定理と、定理 7.5 の系が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -129,3 +130,27 @@ import GlauxTheory.SelfMetricPartition
 /-- info: 'GlauxTheory.theorem_6_5_multi_membership_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_6_5_multi_membership_bounds
+
+/-- info: 'GlauxTheory.theorem_7_1_release_knee_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_1_release_knee_unique
+
+/-- info: 'GlauxTheory.theorem_7_2_coherence_step_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_2_coherence_step_unique
+
+/-- info: 'GlauxTheory.theorem_7_3_safe_clamp' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_3_safe_clamp
+
+/-- info: 'GlauxTheory.theorem_7_4_tail_removal' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_4_tail_removal
+
+/-- info: 'GlauxTheory.theorem_7_5_track_m_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_7_5_track_m_sound
+
+/-- info: 'GlauxTheory.track_m_after_split_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.track_m_after_split_sound

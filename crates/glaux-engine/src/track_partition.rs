@@ -2,7 +2,11 @@
 //!
 //! 入力は曲全体の音(と、左右の差)だけ。[`crate::phase_carrier`]・[`crate::inverse_render`] が残した音符から始める。
 //!
-//! 処理は `proofs/GlauxTheory/TrackPartition.lean` で証明した 5 つの定理に対応する:
+//! [`transcribe`] が、曲全体の音から音符とトラックまでの本番の経路。既定は、音符を選ぶ手がかりが [`Evidence::Phase`]、
+//! 振り分けが [`Splitter::Folded`]、終わりが [`Ends::Raw`](呼ぶ側で決め直す)。ほかの組み合わせは選べるが、
+//! 悪くなる所が残るので既定にしていない(調査文書 13.32 節)。
+//!
+//! 振り分けの処理は `proofs/GlauxTheory/TrackPartition.lean` で証明した 5 つの定理に対応する:
 //!
 //! | 定理 | 中身 | 対応する処理 |
 //! |---|---|---|
@@ -28,6 +32,7 @@ use crate::budget;
 use crate::homomorphic_pitch as hp;
 use crate::inverse_render::{note_spectrum, rescore, RescoreOptions};
 use crate::notefit::Note;
+use crate::offset_knee as ok;
 use crate::phase_carrier::{self as pc, PhaseField, PitchPrior, BINS, LO};
 use crate::self_metric as sm;
 use crate::tensor_fold::{self as tf, BarGrid, NoteCue};
@@ -695,6 +700,8 @@ pub struct Mix<'a> {
     /// 譜起こしのモデルの活性(曲全体の音・左右の差)
     pub mid_prior: Option<&'a PitchPrior>,
     pub side_prior: Option<&'a PitchPrior>,
+    /// 譜起こしのモデルが普通の設定で起こした音符([`Ends::Knee`] の手がかりの 1 つ。無ければ空)
+    pub heard: &'a [Note],
 }
 
 /// 曲全体の音から起こした音符と、その振り分け
@@ -702,6 +709,8 @@ pub struct Mix<'a> {
 pub struct Transcription {
     /// 残した音符(始まりの順)
     pub notes: Vec<Note>,
+    /// 終わりを決め直す前の音符(余韻まで伸びている)。[`Ends::Raw`] なら空。順は問わない
+    pub ringing: Vec<Note>,
     /// 音符ごとの確からしさ
     pub probability: Vec<f32>,
     pub partition: Partition,
@@ -726,13 +735,29 @@ pub enum Evidence {
     #[default]
     Phase,
     /// それに、フィルタによらない高さの確からしさ([`crate::homomorphic_pitch`])を足し、ウォブルの曲でも学んだ重みを使う。
-    /// ウォブルの曲では良くなったが、普通の曲では良くならなかったので、既定にはしない(調査文書 13.30 節)
+    /// ウォブルの曲では良くなったが、SoundFont の混ざる普通の曲で悪くなる(調査文書 13.30・13.32 節)
     Homomorphic,
+    /// `Homomorphic` と同じ手がかりで、SoundFont で鳴らした曲も足して学んだ重み。普通の曲でもウォブルの曲でも良くなったが、
+    /// 倍音の無い単純なベースにキックが重なると、正しい音の半分を落とすので、既定にはしない(調査文書 13.32 節)
+    Combined,
+}
+
+/// 音符の終わりの決め方
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ends {
+    /// 候補の終わりのまま(余韻まで伸びている)。呼ぶ側で決め直す
+    #[default]
+    Raw,
+    /// 振り分けた後に、鍵を離した時刻を探して決め直す([`crate::offset_knee`]、調査文書 13.32 節)。振り分けは変わらない。
+    /// 終わりはほとんどの組で良くなるが、普通の曲のベースの終わりが下がるので、既定にはしない
+    AfterSplit,
+    /// 振り分ける前に決め直す(振り分けも、決め直した終わりを見る)
+    BeforeSplit,
 }
 
 /// 候補を選び直し([`crate::phase_carrier`]・[`crate::inverse_render`])、トラックへ振り分ける。
 /// 低い音を鳴らして選ぶ段(`inverse_render::choose_low_voice`)は、効き目を 1 曲でしか確かめられていないので通さない
-pub fn transcribe(mix: &Mix, evidence: Evidence, splitter: Splitter) -> Transcription {
+pub fn transcribe(mix: &Mix, evidence: Evidence, ends: Ends, splitter: Splitter) -> Transcription {
     let grid = BarGrid::new(mix.beats, mix.downbeats, mix.beats_per_bar.max(1));
     let (sr, tuning) = (mix.sample_rate, mix.tuning_cents);
     if mix.mid.is_empty() || mix.candidates.is_empty() {
@@ -749,18 +774,34 @@ pub fn transcribe(mix: &Mix, evidence: Evidence, splitter: Splitter) -> Transcri
     let with_prior = mix.mid_prior.is_some();
     let model = match evidence {
         Evidence::Phase => pc::EvidenceModel::builtin(with_prior),
-        Evidence::Homomorphic => {
+        Evidence::Homomorphic | Evidence::Combined => {
             let homo = hp::HomomorphicPitchField::new(mix.mid, mix.side, sr, tuning);
             hp::extend_features(&homo, &candidates, &mut x);
-            hp::evidence_model(with_prior)
+            match evidence {
+                Evidence::Combined => hp::combined_model(with_prior),
+                _ => hp::evidence_model(with_prior),
+            }
         }
     };
     let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
     let q = rescore(&field, &candidates, &x, &p, &RescoreOptions::default()).probability;
-    let kept = pc::refine_scored(&field, &candidates, &x, &q, &Default::default());
+    let mut kept = pc::refine_scored(&field, &candidates, &x, &q, &Default::default());
+    let release = |notes: &[Note]| -> Vec<Note> {
+        let cx = ok::Context {
+            prior: mix.mid_prior,
+            heard: mix.heard,
+        };
+        let model = ok::OffsetModel::builtin(with_prior);
+        ok::refine_offsets(&field, notes, &cx, &model, ok::Rule::default())
+    };
+    let mut ringing = Vec::new();
+    if ends == Ends::BeforeSplit {
+        ringing.clone_from(&kept.notes);
+        kept.notes = release(&kept.notes);
+    }
     let tensor = tf::analyze(mix.mid, mix.side, sr, tuning, grid, &Default::default());
     let (cues, probability) = tf::sorted_cues(&tensor, &kept.notes, &kept.probability);
-    let notes: Vec<Note> = cues.iter().map(|c| c.note).collect();
+    let mut notes: Vec<Note> = cues.iter().map(|c| c.note).collect();
     let partition = match splitter {
         Splitter::Folded => {
             // 弾き直しは選び直しの段でつないであるので、ここではつながない(音符の数と順は変わらない)
@@ -798,8 +839,13 @@ pub fn transcribe(mix: &Mix, evidence: Evidence, splitter: Splitter) -> Transcri
             }
         }
     };
+    if ends == Ends::AfterSplit {
+        ringing.clone_from(&notes);
+        notes = release(&notes);
+    }
     Transcription {
         notes,
+        ringing,
         probability,
         partition,
     }
@@ -1103,10 +1149,10 @@ mod tests {
         let (beats, downbeats) = grid(24.0);
         let candidates: Vec<Note> = truth.iter().map(|t| t.0).collect();
         let ways = [
-            (Evidence::Phase, Splitter::Folded),
-            (Evidence::Phase, Splitter::Learned),
-            (Evidence::Homomorphic, Splitter::Folded),
-            (Evidence::Phase, Splitter::SelfMetric),
+            (Evidence::Combined, Ends::AfterSplit, Splitter::Folded),
+            (Evidence::Phase, Ends::Raw, Splitter::Learned),
+            (Evidence::Homomorphic, Ends::BeforeSplit, Splitter::Folded),
+            (Evidence::Phase, Ends::AfterSplit, Splitter::SelfMetric),
         ];
         for (side, how) in [Some(&side[..]), None]
             .into_iter()
@@ -1123,8 +1169,9 @@ mod tests {
                 candidates: &candidates,
                 mid_prior: None,
                 side_prior: None,
+                heard: &[],
             };
-            let r = transcribe(&mix, how.0, how.1);
+            let r = transcribe(&mix, how.0, how.1, how.2);
             assert!(!r.notes.is_empty());
             assert_eq!(r.notes.len(), r.partition.source.len());
             assert_eq!(r.notes.len(), r.probability.len());
@@ -1134,7 +1181,7 @@ mod tests {
                 candidates: &[],
                 ..mix
             };
-            assert!(transcribe(&empty, how.0, how.1).notes.is_empty());
+            assert!(transcribe(&empty, how.0, how.1, how.2).notes.is_empty());
         }
     }
 }

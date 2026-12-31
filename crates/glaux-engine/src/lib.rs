@@ -50,6 +50,7 @@ mod note_key;
 pub mod note_probe;
 pub mod notefit;
 pub mod notestream;
+pub mod offset_knee;
 pub mod output;
 mod parallel;
 pub mod perceptual;

@@ -65,6 +65,12 @@
 //!                    音符を少し揺らしたときの後の F のばらつき、組の正しさ、曲ごとの重み、要素を外した結果も出す
 //!   --groups A,B,…   (--self-metric と)測る曲の組。0 自分の曲(--project)、1 種1、2 種101(ここまでが調整用。既定)、
 //!                    3 種2、4 種3、5 種102、6 種4、7 種5、8 種103(確かめにだけ使う。--unseen-sf2 も渡す)
+//!   --offsets        音の終わりの決め直し(`glaux_engine::offset_knee`)と、経路全体の最後の比べ(調査文書 13.32 節)。
+//!                    手がかり 3 通り × 終わりの決め方 3 通りと、振り分けの組み合わせを、本番のパートの割り当てまで通す。
+//!                    --groups の番号は 0 自分の曲(--project)、1 種1、2 種101、3 種1 を SoundFont で鳴らしたもの(ここまでが調整用。
+//!                    既定)、4 種2、5 種6、6 種7、7 種104(確かめにだけ使う)。--unseen-sf2・--labels・--cache も渡す
+//!   --offset-save FILE  (--offsets と)調整用の曲すべてで学んだ終わりの重みを書き出す
+//!   --points FILE    (--offsets と)曲・経路ごとの点を JSON で書き出す
 //!   --cache DIR      (--self-metric と)曲ごとの音符と手がかりの置き場(既定 target/self-metric)。次からは使い回す
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
@@ -88,6 +94,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "recon_eval/homomorphic.rs"]
 mod homomorphic;
+#[path = "recon_eval/offset_knee.rs"]
+mod offset_knee;
 #[path = "recon_eval/self_metric.rs"]
 mod self_metric;
 #[path = "recon_eval/wobble.rs"]
@@ -1936,6 +1944,9 @@ fn main() {
     };
     if args.iter().any(|a| a == "--self-metric") {
         return self_metric::run(arg);
+    }
+    if args.iter().any(|a| a == "--offsets") {
+        return offset_knee::run(arg);
     }
     let n_cases: usize = arg("--cases").and_then(|v| v.parse().ok()).unwrap_or(24);
     let seed: u64 = arg("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -6045,7 +6056,7 @@ fn eval_partition(cases: &[Case], harmonic: bool, labels: Option<&Path>, save: O
                     }
                 };
                 for (method, tracks) in [("柱3", &k.third), ("柱4", &r.tracks(&k.notes))] {
-                    let song = recon::finish_tracks(tracks, &s.base, &mix, s.tuning);
+                    let song = recon::finish_tracks(tracks, None, &s.base, &mix, s.tuning);
                     add(method, assigned_scores(s.case, &s.skeleton, &song, &labels));
                 }
                 let mut kinds: Vec<recon::PartKind> = Vec::new();

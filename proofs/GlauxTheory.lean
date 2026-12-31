@@ -4,4 +4,5 @@ import GlauxTheory.InverseRender
 import GlauxTheory.TrackPartition
 import GlauxTheory.HomomorphicPitch
 import GlauxTheory.SelfMetricPartition
+import GlauxTheory.OffsetKnee
 import GlauxTheory.AxiomCheck
