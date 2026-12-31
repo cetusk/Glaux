@@ -5,7 +5,8 @@
 //! (SoundFont を省略すると `SoundFonts/FluidR3_GM.sf2`。無ければその節だけ飛ばす)
 //!
 //! WAV を書くフォルダを渡すと、8 つの楽器の試聴用のフレーズ(`demo_<楽器>.wav`)と、実録と比べた単音の組を書く。
-//! `GLAUX_REPORT_DETAIL=<楽器の名前>` で、その楽器の実録との帯域・時間ごとの差だけを細かく出す(調整用)
+//! `GLAUX_REPORT_DETAIL=<楽器の名前>` で、その楽器の実録との帯域・時間ごとの差だけを細かく出す(調整用)。
+//! `GLAUX_REPORT_LISTEN=1` で、試聴で指摘された 4 点の確かめ(⑧)と試聴用の WAV だけを出す
 
 use glaux_core::{Articulation, Device, ParamValue};
 use glaux_dsp::{
@@ -852,6 +853,192 @@ fn cost_report() {
     );
 }
 
+/// `from` Hz より上の成分だけを、1ms ごとの大きさ(dB)にする(4 次の高域通過)
+fn quiet_steps(x: &[f32], from: f32) -> Vec<f64> {
+    let k = 1.0 - (-std::f32::consts::TAU * from / SR).exp();
+    let mut s = [0.0f32; 4];
+    let y: Vec<f32> = x
+        .iter()
+        .map(|v| {
+            s.iter_mut().fold(*v, |y, s| {
+                *s += k * (y - *s);
+                y - *s
+            })
+        })
+        .collect();
+    y.chunks((0.001 * SR) as usize)
+        .map(|c| db(energy(c) / c.len() as f64))
+        .collect()
+}
+
+/// いちばん強い 1 つの山(前後 1.5%)が全体に占める割合(dB)と、その高さ(Hz)。`lo`〜`hi` Hz の中で探す
+fn lone_peak(x: &[f32], lo: f64, hi: f64) -> (f64, f64) {
+    const SIZE: usize = 65_536;
+    let s = spectrum(x, SIZE);
+    let hz = SR as f64 / SIZE as f64;
+    let i = ((lo / hz) as usize..(hi / hz) as usize)
+        .max_by(|i, j| s[*i].total_cmp(&s[*j]))
+        .unwrap_or(1);
+    let near = s[(i as f64 * 0.985) as usize..=(i as f64 * 1.015) as usize + 1]
+        .iter()
+        .sum::<f64>();
+    (db(near / s.iter().sum::<f64>()), i as f64 * hz)
+}
+
+/// 針のような折れ(2 階差分の最大 ÷ 頂)と、頂と実効値の差(dB。鳴っている頭の 50ms)
+fn spikes(x: &[f32]) -> (f32, f64) {
+    let bend = x
+        .windows(3)
+        .fold(0.0f32, |m, w| m.max((w[0] - 2.0 * w[1] + w[2]).abs()));
+    let top = peak(x);
+    let at = x.iter().position(|v| v.abs() == top).unwrap_or(0);
+    let near = &x[at.saturating_sub(480)..(at + 1920).min(x.len())];
+    let crest = 2.0 * db(top as f64) - db(energy(near) / near.len() as f64);
+    (bend / top, crest)
+}
+
+/// 試聴で指摘された 4 点: シンバルの鐘のような音・ティンパニの弦のような倍音・音割れに聞こえる針・機械の「シャー」
+fn listening_report(font: Option<&Arc<SoundFont>>) {
+    println!("\n⑧ 試聴で指摘された 4 点の確かめ(録った音、強さ 100)");
+    println!("シンバル | 1.2kHz より下の割合 dB(0〜0.5 秒 / 0.5〜1.5 秒)| 1.5kHz より下でいちばん強い 1 つの山 dB(Hz)| 全体でいちばん強い山 dB(Hz)、0.2〜1.5 秒");
+    let row = |name: &str, x: &[f32]| {
+        let x = from_onset(x);
+        let late = cut(&x, 0.2, 1.5);
+        let (low, low_hz) = lone_peak(late, 60.0, 1500.0);
+        let (any, any_hz) = lone_peak(late, 60.0, 18_000.0);
+        println!(
+            "{name} | {:.1} / {:.1} | {low:.1}({low_hz:.0})| {any:.1}({any_hz:.0})",
+            share(cut(&x, 0.0, 0.5), 0.0, 1200.0),
+            share(cut(&x, 0.5, 1.5), 0.0, 1200.0),
+        );
+    };
+    for key in [49u8, 57] {
+        row(
+            &format!("Glaux {key}"),
+            &wet("cymbal", &[], key, 100, 2.0, 2.0),
+        );
+        if let Some(font) = font {
+            row(
+                &format!("実録 {key}"),
+                &mono(&sampled(font, -1, key, 100, 2.0)),
+            );
+        }
+    }
+    println!("ティンパニ | 基音の 2.4 倍より上の割合 dB(0〜50ms / 50〜150ms / 150〜500ms / 0.5〜1 秒)| 重心 Hz(0〜50ms / 150〜500ms)");
+    let row = |name: &str, x: &[f32], f: f64| {
+        let x = from_onset(x);
+        let part = |a, b| share(cut(&x, a, b), 2.4 * f, 24_000.0);
+        println!(
+            "{name} | {:.1} / {:.1} / {:.1} / {:.1} | {:.0} / {:.0}",
+            part(0.0, 0.07),
+            part(0.07, 0.17),
+            part(0.17, 0.52),
+            part(0.52, 1.02),
+            centroid(cut(&x, 0.0, 0.07)),
+            centroid(cut(&x, 0.17, 0.52)),
+        );
+    };
+    for key in [38u8, 43, 48, 53] {
+        let f = freq(key) as f64;
+        row(
+            &format!("Glaux {key}"),
+            &wet("timpani", &[], key, 100, 2.0, 2.0),
+            f,
+        );
+        if let Some(font) = font {
+            row(
+                &format!("実録 {key}"),
+                &mono(&sampled(font, 47, key, 100, 2.0)),
+                f,
+            );
+        }
+    }
+    println!("打撃・足音 | 折れ(2 階差分の最大 ÷ 頂)| 頂と実効値の差 dB(頂の前後 50ms)| 頂 | 8kHz より上の割合 dB");
+    let list: [(&str, &str, Knobs, u8, f32); 11] = [
+        ("木", "wood_metal_hit", &[], 60, 0.4),
+        ("石", "wood_metal_hit", &[("material", 0.33)], 60, 0.4),
+        (
+            "ガラス(破片無し)",
+            "wood_metal_hit",
+            &[("material", 0.66), ("snare_buzz", 0.0)],
+            60,
+            0.4,
+        ),
+        (
+            "ガラス(割る)",
+            "wood_metal_hit",
+            &[("material", 0.66), ("snare_buzz", 0.9)],
+            60,
+            1.0,
+        ),
+        (
+            "金属",
+            "wood_metal_hit",
+            &[("material", 1.0), ("snare_buzz", 0.0)],
+            60,
+            1.0,
+        ),
+        ("足音", "footstep_scrape", &[], 48, 0.12),
+        (
+            "砂利",
+            "footstep_scrape",
+            &[("material", 0.33), ("snare_buzz", 0.9)],
+            48,
+            0.8,
+        ),
+        (
+            "きしみ",
+            "footstep_scrape",
+            &[("tension_drop", 1.0), ("snare_buzz", 0.15)],
+            48,
+            1.0,
+        ),
+        ("機械", "mechanical_foley", &[("material", 0.6)], 60, 1.0),
+        ("機械(樹脂)", "mechanical_foley", &[], 60, 1.0),
+        (
+            "機械(厚い鋼)",
+            "mechanical_foley",
+            &[("material", 1.0)],
+            52,
+            1.0,
+        ),
+    ];
+    for (name, model, knobs, key, hold) in list {
+        let x = wet(model, knobs, key, 100, hold, hold + 0.5);
+        let (bend, crest) = spikes(&x);
+        println!(
+            "{name} | {bend:.2} | {crest:.1} | {:.2} | {:.1}",
+            peak(&x),
+            share(cut(&x, 0.0, 0.3), 8000.0, 24_000.0)
+        );
+    }
+    println!("機械のクリックの間(0.4〜1.4 秒、1kHz より上を 1ms ごとに。いちばん大きい 1ms を 0 dB)| 静かな 1 割 | 静かな 5 割 | 山の数");
+    for (name, knobs, key) in [
+        ("普通(樹脂)", &[][..], 60u8),
+        ("金属 0.6", &[("material", 0.6)][..], 60),
+        ("厚い鋼 1.0", &[("material", 1.0)][..], 52),
+    ] {
+        let x = wet("mechanical_foley", knobs, key, 90, 1.5, 1.5);
+        let steps = quiet_steps(cut(&x, 0.4, 1.4), 1000.0);
+        let mut sorted = steps.clone();
+        sorted.sort_by(f64::total_cmp);
+        let top = sorted[sorted.len() - 1];
+        let mut last = -99isize;
+        let mut clicks = 0;
+        for (i, v) in steps.iter().enumerate() {
+            if *v > top - 12.0 && i as isize - last > 8 {
+                clicks += 1;
+                last = i as isize;
+            }
+        }
+        println!(
+            "{name} | {:.1} | {:.1} | {clicks}",
+            sorted[sorted.len() / 10] - top,
+            sorted[sorted.len() / 2] - top
+        );
+    }
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
     let path = args
@@ -870,6 +1057,13 @@ fn main() {
         }
         return;
     }
+    if std::env::var_os("GLAUX_REPORT_LISTEN").is_some() {
+        listening_report(font.as_ref());
+        if let Some(dir) = &wavs {
+            demos(dir);
+        }
+        return;
+    }
     drop_report();
     snare_report();
     shimmer_report();
@@ -880,6 +1074,7 @@ fn main() {
         None => println!("\n⑥ {} が無いので飛ばす", path.display()),
     }
     cost_report();
+    listening_report(font.as_ref());
     if let Some(dir) = &wavs {
         println!("\n試聴用の WAV({})", dir.display());
         demos(dir);

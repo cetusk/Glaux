@@ -42,14 +42,14 @@ pub static ACOUSTIC_PERC_SPECS: &[ParamSpec] = &[
     f("strike_pos", "打つ位置", None, 0.0, 1.0, 0.35, "どこを叩くか。0 はまんなか(太く短い)、0.35 がその楽器の普通の位置、1 は縁(基音が引っ込み、倍音と胴・枠の響きが前に出る。スネアはリムショット)。シンバルは 0 がカップ(鐘のような芯)、1 が縁(大きく広がる)。ティンパニは普通の位置が縁寄り。"),
     f("tension_drop", "音程の下がり", None, 0.0, 1.0, 0.4, "強く叩いたとき、膜の張りで高く始まってから下りてくる量。0 は最初から同じ高さ、0.4 が自然、1 は大きくうなる(昔の太いキック・劇伴の大太鼓)。弱い音ではほとんど下がらない。footstep_scrape と mechanical_foley では、伸ばしている間のきしみの量(0.5 から上で聞こえ始める)。"),
     f("snare_buzz", "響き線・ざらつき", None, 0.0, 1.0, 0.5, "触れ合ってざらつく音の量。snare_drum は裏の響き線(0 = 響き線を外した太鼓、0.5 が普通、1 = 緩めてジャラジャラ長い)。wood_metal_hit は割れて散る破片、footstep_scrape は砂利の粒と擦れ、mechanical_foley は歯車のかみ合う音。ほかの楽器では効かない。"),
-    f("shimmer", "金属のきらめき", None, 0.0, 1.0, 0.5, "叩いた後、低い鳴りから高い鳴りへエネルギーが移っていく量。cymbal では、上げると叩いた直後よりも少し後にシャーッと高い音が開く。0 は鐘に近い、動かない響き。wood_metal_hit と mechanical_foley は金属に近いほど効く。太鼓・ティンパニ・音板では効かない。"),
+    f("shimmer", "金属のきらめき", None, 0.0, 1.0, 0.5, "叩いた後、低い鳴りから高い鳴りへエネルギーが移っていく量。cymbal では、上げると叩いた直後よりも少し後にシャーッと高い音が開く。0 は動かない響き。wood_metal_hit と mechanical_foley は金属に近いほど効く。太鼓・ティンパニ・音板では効かない。"),
     f("damping", "響きの止め方", None, 0.0, 1.0, 0.2, "響きの短さ。0 で長く伸び、0.2 が普通、0.5 で布やテープを貼った締まった音、1 で手で押さえた詰まった音。上げるほど、ノートを離したときに手で止める動き(シンバルのチョーク)も強くなる。"),
     f("size", "大きさ", None, 0.0, 1.0, 0.5, "物の大きさ。snare_drum・cymbal・効果音は、上げると低く長く、下げると高く短い。音の高さがノートで決まる kick_tom・timpani・marimba_vibe では、胴と共鳴管の大きさ(響きの低さと長さ)だけが変わる。"),
     f("noise_detail", "触れる音", None, 0.0, 1.0, 0.4, "叩いた瞬間の、皮や表面とこすれ合う細かい音の量。0.3〜0.5 で近くで録った感じ、0 で無し、0.8 以上はブラシ・ざらざらした表面。"),
     e("room", "部屋", &["auto", "dead_booth", "wood_room", "drum_room", "dry_close"], "auto", "録る部屋。auto は楽器に合った部屋(太鼓・シンバル・ティンパニは天井の高い drum_room、marimba_vibe は wood_room、効果音は響きの短い dead_booth)。dry_close は響き無し(後から場面に合わせた響きを付ける効果音に)。"),
     e("miking", "立て方", &["auto", "mono_close", "xy", "ortf", "ab_spaced", "ms"], "auto", "マイクの立て方。auto は楽器に合った立て方(シンバル・ティンパニ・マリンバは広い ortf、スネアは xy、キックと効果音は mono_close)。ms は正面が芯、ab_spaced はいちばん広い。"),
     e("mic", "マイク", &["auto", "condenser", "ribbon", "dynamic", "small_diaphragm"], "auto", "マイクの種類。auto は楽器に合ったもの(スネアとキックは dynamic、シンバルと足音は small_diaphragm、ほかは condenser)。dynamic は中高域のアタックが前に、condenser は艶と空気、ribbon は高域が丸く、small_diaphragm は細部。"),
-    fs("distance_m", "距離", Some("m"), 0.0, 2.5, 0.0, 0.5, "叩く所からマイクまでの距離。0 は楽器に合った距離(キック 0.35、スネア 0.4、シンバル 0.9、ティンパニ 1.2 など)。0.2 で革や破片の細部まで、1.5 以上で部屋の響きが前に出て大きな空間の音になる。"),
+    fs("distance_m", "距離", Some("m"), 0.0, 2.5, 0.0, 0.5, "叩く所からマイクまでの距離。0 は楽器に合った距離(キック 0.35、スネア 0.4、シンバル 0.9、ティンパニ 0.65 など)。0.2 で革や破片の細部まで、1.5 以上で部屋の響きが前に出て大きな空間の音になる。"),
     f("room_mic", "部屋のマイク", None, 0.0, 1.0, 0.2, "後ろに立てた部屋のマイクを混ぜる量。0.2〜0.4 でドラムに空気と大きさ、0.6 以上で部屋ごと鳴るロックの音。近い効果音は 0〜0.1。"),
     f("preamp", "プリアンプ", None, 0.0, 1.0, 0.15, "マイクプリの色(わずかな歪み)。0.1〜0.3 で密度、0.5 以上は頭が潰れて太い。0 で色付け無し。"),
     f("gain_db", "音量", Some("dB"), -24.0, 12.0, 0.0, "楽器の大きさ(マイクの手前)。大きくするほど preamp も深く掛かる。"),
@@ -184,18 +184,19 @@ static KICK: Spec = Spec {
 
 static CYMBAL: Spec = Spec {
     pitch: (49.0, 236.0, 0.5),
-    touch: (0.0006, 2.6),
+    // スティックの先は小さく硬い。長く触れると、中心になる 2〜10kHz の鳴りが起きない
+    touch: (0.0003, 2.6),
     place: [0.0, 0.6, 1.0],
     drop: (0.0, 1.0),
     scuff: 0.5,
     off: 1.0,
-    level: 0.13,
+    level: 0.095,
     body: Radiator {
         shares: [(0.3, 0.0), (0.2, 0.1)],
         // カップ・縁・全体
         direct: [[0.9, 0.15], [0.15, 0.9], [0.35, 0.45]],
         air: (5000.0, 0.5),
-        low_cut: 230.0,
+        low_cut: 700.0,
         high_cut: [19_000.0, 19_000.0, 14_000.0],
         modes: [REST; 16],
         points: [
@@ -214,23 +215,24 @@ static CYMBAL: Spec = Spec {
 
 static TIMPANI: Spec = Spec {
     pitch: (69.0, 440.0, 1.0),
-    touch: (0.0021, 2.4),
+    // 大きく柔らかいフェルト。短いと、皮の高い鳴りが起きて弦をはじいた音に寄る
+    touch: (0.006, 1.6),
     place: [0.0, 0.72, 0.96],
-    drop: (0.03, 0.6),
+    drop: (0.03, 0.12),
     scuff: 0.9,
     off: 0.45,
-    level: 0.1,
+    level: 0.115,
     body: Radiator {
         shares: [(0.5, 0.0), (0.4, 0.1)],
         // 打つ側の膜・向かいの膜・釜
         direct: [[1.0, 0.2], [0.2, 0.9], [0.25, 0.3]],
         air: (1500.0, 0.3),
-        low_cut: 40.0,
-        high_cut: [6500.0, 5000.0, 1400.0],
+        low_cut: 24.0,
+        high_cut: [3200.0, 2600.0, 900.0],
         modes: [
             (84.0, 5.0, [0.1, 0.1, 0.4]),
-            (128.0, 5.0, [0.1, 0.1, 0.4]),
-            (176.0, 6.0, [0.1, 0.1, 0.35]),
+            (128.0, 5.0, [0.1, 0.1, 0.25]),
+            (176.0, 6.0, [0.1, 0.1, 0.2]),
             (238.0, 7.0, [0.05, 0.1, 0.3]),
             (322.0, 8.0, [0.05, 0.05, 0.25]),
             (437.0, 9.0, [0.05, 0.05, 0.2]),
@@ -251,7 +253,8 @@ static TIMPANI: Spec = Spec {
             pt(0.0, 0.05, -0.25, 0.1),
         ],
     },
-    studio: (RoomKind::DrumRoom, Miking::Ortf, MicKind::Condenser, 1.2),
+    // 遠いと、床と壁の返しが低い基音を音ごとに強めたり消したりする
+    studio: (RoomKind::DrumRoom, Miking::Ortf, MicKind::Condenser, 0.65),
 };
 
 static MARIMBA: Spec = Spec {
@@ -298,10 +301,10 @@ static MARIMBA: Spec = Spec {
 
 static HIT: Spec = Spec {
     pitch: (60.0, 430.0, 1.0),
-    touch: (0.0009, 2.8),
+    touch: (0.0011, 2.0),
     place: [0.0, 0.3, 1.0],
     drop: (0.0, 1.0),
-    scuff: 0.8,
+    scuff: 0.35,
     off: 1.0,
     level: 0.14,
     body: Radiator {
@@ -348,7 +351,7 @@ static FOOTSTEP: Spec = Spec {
     touch: (0.0042, 2.4),
     place: [0.0, 0.35, 1.0],
     drop: (0.0, 1.0),
-    scuff: 1.0,
+    scuff: 0.6,
     off: 1.0,
     level: 0.24,
     body: Radiator {
@@ -466,11 +469,6 @@ impl PercModel {
 
     pub(crate) fn radiator(self) -> &'static Radiator {
         &self.spec().body
-    }
-
-    /// 伸ばしている間、力が加わり続ける物か(ほかは叩いたら鳴るに任せる)
-    fn sustains(self) -> bool {
-        matches!(self, PercModel::FootstepScrape | PercModel::MechanicalFoley)
     }
 }
 
@@ -596,30 +594,34 @@ fn bessel(m: u8, x: f32) -> f32 {
     sum / N as f32
 }
 
-/// ティンパニの釜の空気でそろった鳴り: 高さ(基音 (1,1) に対する比)・60dB 減る長さの比・次数・零点。
-/// (1,1)・(2,1)・(3,1)… が 1 : 1.5 : 2 : 2.5 … に並び、はっきりした音程になる
-const KETTLE: [(f32, f32, u8, f32); 14] = [
-    (0.86, 0.22, 0, 2.40483),
-    (1.0, 1.0, 1, 3.83171),
-    (1.503, 1.15, 2, 5.13562),
-    (1.72, 0.2, 0, 5.52008),
-    (1.997, 0.95, 3, 6.38016),
-    (2.16, 0.25, 1, 7.01559),
-    (2.49, 0.75, 4, 7.58834),
-    (2.70, 0.24, 2, 8.41724),
-    (2.97, 0.6, 5, 8.77148),
-    (3.24, 0.2, 3, 9.76102),
-    (3.46, 0.48, 6, 9.93611),
-    (3.95, 0.38, 7, 11.08637),
-    (4.43, 0.3, 8, 12.22509),
-    (4.91, 0.25, 9, 13.3543),
+/// ティンパニの釜の空気でそろった鳴り: 高さ(基音 (1,1) に対する比)・60dB 減る長さの比・大きさ・次数・零点。
+/// (1,1)・(2,1)・(3,1)… が 1 : 1.5 : 2 : 2.5 … に並び、はっきりした音程になる。
+/// 2.5 から上は、残すと弦の倍音列に聞こえるので、頭の「皮の張り」が分かるだけの大きさと長さにとどめる
+const KETTLE: [(f32, f32, f32, u8, f32); 14] = [
+    (0.84, 0.12, 1.0, 0, 2.40483),
+    (1.0, 1.0, 3.0, 1, 3.83171),
+    (1.503, 0.75, 0.65, 2, 5.13562),
+    (1.72, 0.08, 0.8, 0, 5.52008),
+    (1.997, 0.55, 1.3, 3, 6.38016),
+    (2.16, 0.1, 0.8, 1, 7.01559),
+    (2.49, 0.2, 0.8, 4, 7.58834),
+    (2.70, 0.09, 0.8, 2, 8.41724),
+    (2.97, 0.12, 0.8, 5, 8.77148),
+    (3.24, 0.08, 0.8, 3, 9.76102),
+    (3.46, 0.09, 0.8, 6, 9.93611),
+    (3.95, 0.08, 0.8, 7, 11.08637),
+    (4.43, 0.07, 0.8, 8, 12.22509),
+    (4.91, 0.06, 0.8, 9, 13.3543),
 ];
 
-/// 金属の円板(シンバル)の固有の鳴りの比。`(m + 2n)^p` の並びに、カップと打痕での分かれを入れたもの
-const PLATE: [f32; 24] = [
-    1.0, 1.47, 2.09, 2.56, 3.05, 3.68, 4.21, 4.93, 5.62, 6.41, 7.27, 8.3, 9.31, 10.58, 11.83, 13.4,
-    15.1, 17.2, 19.3, 21.9, 24.7, 28.1, 31.9, 36.2,
+/// 金属の円板(シンバル)の固有の鳴りの比。初めの 4 つは打った瞬間の胴鳴り(すぐ消える)、残りの 24 個が
+/// 1.6〜10.5kHz(普通の大きさで)に詰まった、整数比にならない鳴り。間が狭く、どの 1 つも音の高さには聞こえない
+const PLATE: [f32; 28] = [
+    2.31, 3.17, 4.36, 5.61, 6.83, 7.29, 8.07, 8.61, 9.52, 10.13, 11.24, 12.02, 13.27, 14.11, 15.52,
+    16.49, 17.94, 19.33, 20.71, 22.63, 24.14, 26.05, 28.3, 30.22, 33.1, 35.8, 39.7, 44.3,
 ];
+/// [`PLATE`] のうち、すぐ消える胴鳴りの数
+const BODY_MODES: usize = 4;
 
 /// 物を叩いたときの鳴りの比(低い順。木の塊・石・ガラスの器・金属の棒と板)
 const SOLID: [[f32; 4]; 14] = [
@@ -651,10 +653,14 @@ fn blend(material: f32, t: [f32; 4]) -> f32 {
 /// 鳴りの高さ・やりとり・減り方を計算し直す間隔(サンプル)
 const TICK: u32 = 32;
 /// 鳴りの数(4 個ずつ)
-const GROUPS: usize = 8;
+const GROUPS: usize = 10;
 const MODES: usize = GROUPS * LANES;
+/// シンバルの、混み合った鳴りの帯の組(4 個ずつ。はっきりした鳴りのすぐ後ろに並ぶ)
+const SWELLS: usize = 3;
 /// これより小さくなったら鳴り終わり
 const SILENT: f32 = 4e-5;
+/// 粒 1 つの立ち上がりの速さ(秒。山はこの 1 倍の所、消えるまで約 5 倍)
+const GRAIN: f32 = 0.0008;
 
 /// 触れている間の力。山の形(sin²)で、合計がちょうど `amp`(サンプルレートによらない)
 #[derive(Clone, Copy, Debug, Default)]
@@ -758,10 +764,12 @@ pub struct AcousticPercVoice {
     /// 響き線の揺れ(接触が切れた後もわずかに残る)と減り方、張りの隙間
     wire: f32,
     wire_k: f32,
-    /// 高い鳴りの混み合った所の雑音
-    wash: f32,
-    /// 粒(砂利・破片): 起きる割合(1 サンプルあたり)・今の粒・大きさの減り方
-    grain: f32,
+    /// シンバルの、混み合った鳴りの帯ごとの大きさ(隣のはっきりした鳴りから、少し遅れて受け取る)
+    swell: [Lane; SWELLS],
+    /// 1 つ前の雑音(差を取って、帯の下に漏れる低い音を消す)
+    last: f32,
+    /// 粒(砂利・破片): 今の粒(なめらかに立ち上がって消える山。2 段)・起きる割合(1 サンプルあたり)・大きさの減り方
+    grain: [f32; 2],
     grain_rate: f32,
     grain_amp: f32,
     grain_k: f32,
@@ -817,9 +825,14 @@ impl Draft<'_> {
     /// はっきりした鳴り: 高さ・60dB 減る長さ(秒)・叩いたときの大きさ・2 か所への出方。
     /// 大きさは音ごとにわずかに揺れる
     fn ring(&mut self, hz: f32, t60: f32, hit: f32, out: [f32; 2]) {
+        self.chime(hz, t60, hit, 0.0, out);
+    }
+
+    /// 粒でも起きる、はっきりした鳴り(割れたガラスの破片)
+    fn chime(&mut self, hz: f32, t60: f32, hit: f32, rough: f32, out: [f32; 2]) {
         let sway = 1.0 + 0.1 * self.dice.next();
         let fall = -6.9078 / (t60.max(2e-3) * self.v.sample_rate);
-        self.put(hz, fall, hit * sway, 0.0, out);
+        self.put(hz, fall, hit * sway, rough, out);
     }
 
     /// 幅の広い鳴り(高い鳴りの混み合った所): 高さ・鋭さ・雑音の入り方・2 か所への出方
@@ -884,8 +897,9 @@ impl AcousticPercVoice {
             scuff_k: (-1.0 / (2.5 * touch * sr)).exp(),
             wire: 0.0,
             wire_k: (-1.0 / (0.009 * sr)).exp(),
-            wash: 0.0,
-            grain: 0.0,
+            swell: [[0.0; LANES]; SWELLS],
+            last: 0.0,
+            grain: [0.0; 2],
             grain_rate: 0.0,
             grain_amp: 0.0,
             grain_k: 1.0,
@@ -961,7 +975,19 @@ impl AcousticPercVoice {
         // 緩めるほど隙間が狭く、よく触れる
         let gap = 0.05 * (1.0 - 0.85 * p.snare_buzz);
         let wire_level = if snare { 1.5 * p.snare_buzz } else { 0.0 };
-        let rub_level = self.amp.sqrt() * (0.15 + 0.85 * p.noise_detail);
+        let rub_level = 0.3 * self.amp.sqrt() * (0.15 + 0.85 * p.noise_detail);
+        // 1 粒は 2〜5ms の山(1 サンプルで跳ぶと、割れた音に聞こえる)
+        let soft = if self.grain_rate > 0.0 {
+            1.0 - (-1.0 / (GRAIN * self.sample_rate)).exp()
+        } else {
+            0.0
+        };
+        // シンバルの帯が並ぶ所(ほかの楽器では使わない)
+        let dense = if p.model == PercModel::Cymbal {
+            self.clear as usize / LANES
+        } else {
+            GROUPS
+        };
         for (i, (m, sd)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
             if stop && self.finished() {
                 return i;
@@ -982,7 +1008,7 @@ impl AcousticPercVoice {
             let (force, press) = self.pulse.next();
             let white = self.noise.next();
             self.scuff = (press * self.pulse.amp).max(self.scuff * self.scuff_k);
-            let mut level = scuff_level * self.scuff + self.wash;
+            let mut level = scuff_level * self.scuff;
             if snare {
                 // 裏の膜の振れ(低い 8 つの鳴り)が隙間を越えた間だけ、響き線が触れる
                 let x: f32 = (0..2)
@@ -995,20 +1021,34 @@ impl AcousticPercVoice {
                 level += wire_level * self.wire;
             }
             level += rub_level * self.rub;
-            let mut rough = level * white;
             if self.grain_rate > 0.0 {
                 if self.noise.next().abs() < self.grain_rate {
                     let size = self.noise.next();
-                    self.grain = self.grain_amp * size * size.abs();
+                    self.grain[0] += self.grain_amp * size * size;
                 }
-                rough += self.grain;
-                self.grain *= 0.72;
+                self.grain[1] += soft * (self.grain[0] - self.grain[1]);
+                self.grain[0] -= soft * self.grain[0];
+                level += self.grain[1];
                 self.grain_amp *= self.grain_k;
             }
+            let mut rough = level * white;
+            let airy = white - self.last;
+            if dense < GROUPS {
+                self.last = white;
+                rough = level * airy;
+            }
 
-            let (hit, noisy) = (&self.hit, &self.rough);
+            let (hit, noisy, swell) = (&self.hit, &self.rough, &self.swell);
             self.bank.step_first(groups, |g| {
-                std::array::from_fn(|k| force * hit[g][k] + rough * noisy[g][k])
+                let more = if g < dense {
+                    None
+                } else {
+                    swell.get(g - dense)
+                };
+                match more {
+                    None => std::array::from_fn(|k| force * hit[g][k] + rough * noisy[g][k]),
+                    Some(more) => std::array::from_fn(|k| (rough + airy * more[k]) * noisy[g][k]),
+                }
             });
             let [a, b] = collect(&self.bank.im[..groups], &self.out[..groups]);
             let (a, b) = (a * out_gain, b * out_gain);
@@ -1053,15 +1093,18 @@ impl AcousticPercVoice {
         let mut shift = [0.0f32; MODES];
         let mut moving = metal * p.shimmer > 0.0;
         if p.model == PercModel::Cymbal || moving {
-            let mut a: [f32; MODES] = std::array::from_fn(|i| {
+            // 鳴りごとのエネルギー
+            let mut a = [0.0f32; MODES];
+            for (i, a) in a.iter_mut().enumerate().take(clear) {
                 let (g, k) = (i / LANES, i % LANES);
-                (self.bank.re[g][k].powi(2) + self.bank.im[g][k].powi(2)).sqrt()
-            });
-            let was = a;
-            let e: f32 = was[..clear].iter().map(|a| a * a).sum();
+                *a = self.bank.re[g][k].powi(2) + self.bank.im[g][k].powi(2);
+            }
+            let e: f32 = a[..clear].iter().sum();
             // 小さくなったら、もう移らない
             moving &= e > 2e-4;
             if moving {
+                a[..clear].iter_mut().for_each(|a| *a = a.sqrt());
+                let was = a;
                 exchange(
                     &mut a[..clear],
                     5,
@@ -1073,11 +1116,10 @@ impl AcousticPercVoice {
                         shift[i] = (1.0 - was[i] / a[i]).max(-1.0) / TICK as f32;
                     }
                 }
+                a[..clear].iter_mut().for_each(|a| *a *= *a);
             }
             if p.model == PercModel::Cymbal {
-                // 上の鳴りが鳴っている分だけ、その上の混み合った鳴りも鳴る
-                let high: f32 = a[clear / 2..clear].iter().map(|a| a * a).sum();
-                self.wash = (0.35 + 0.65 * p.shimmer) * high.sqrt();
+                self.swell(&a[..clear], p);
             }
         }
 
@@ -1120,20 +1162,32 @@ impl AcousticPercVoice {
         }
     }
 
-    /// 擦れ・回転の強さを、触れている間は上げ、離したら下げる
+    /// シンバルの混み合った鳴り(数えきれないので雑音の帯で表す)の大きさ。隣のはっきりした鳴り(エネルギー `e`)が鳴っている
+    /// 分だけ鳴り、きらめきを上げるほど、少し遅れて(高い所ほど遅く)開く
+    fn swell(&mut self, e: &[f32], p: &AcousticPercParams) {
+        let secs = TICK as f32 / self.sample_rate;
+        let depth = 0.8 + 1.0 * p.shimmer;
+        for (b, v) in self.swell.iter_mut().flatten().enumerate() {
+            let at = (BODY_MODES + 2 * b).min(e.len().saturating_sub(4));
+            let near: f32 = e[at..].iter().take(4).sum();
+            let to = depth * near.sqrt();
+            let slow = p.shimmer * (0.012 + 0.003 * b as f32);
+            *v += (to - *v) * if to > *v { secs / (secs + slow) } else { 1.0 };
+        }
+    }
+
+    /// 擦れの強さを、触れている間は上げ、離したら下げる
     fn creep(&mut self, p: &AcousticPercParams) {
-        if !p.model.sustains() {
+        // 機械は、歯と掛け金が当たった瞬間にしか音を出さない(間に擦れる雑音は無い)
+        if p.model != PercModel::FootstepScrape {
             return;
         }
         let secs = TICK as f32 / self.sample_rate;
         let (to, speed) = if self.released && self.next != Next::Toe {
             (0.0, 0.035)
         } else {
-            let on = match p.model {
-                PercModel::FootstepScrape => p.snare_buzz,
-                _ => 0.35 * p.snare_buzz,
-            };
-            (on, 0.06)
+            // 着いた瞬間がいちばん強く、そのまま伸ばすと軽く擦り続ける
+            (0.6 * p.snare_buzz, 0.05)
         };
         // 足の運び・回転のゆっくりしたむら
         let sway = 1.0 + 0.35 * self.noise.next();
@@ -1141,9 +1195,7 @@ impl AcousticPercVoice {
         if to == 0.0 && self.rub < 2e-4 {
             self.rub = 0.0;
         }
-        if p.model == PercModel::FootstepScrape {
-            self.grain_amp = 2.6 * self.amp.sqrt() * self.rub;
-        }
+        self.grain_amp = 2.0 * self.amp.sqrt() * self.rub;
     }
 
     /// 次の接触を起こし、その次を決める
@@ -1162,15 +1214,24 @@ impl AcousticPercVoice {
             Next::Rest => {}
             Next::Toe => {
                 self.pulse = Pulse::new(0.8 * self.touch, 0.55 * wobble * self.amp, sr);
+                // 爪先に体重が乗り、もう一度踏みしめる
+                self.rub = self.rub.max(0.8 * p.snare_buzz);
                 self.next = after(self);
                 self.wait = 0.05 * sr;
             }
             Next::Creak => {
                 self.count = self.count.wrapping_add(1);
-                self.pulse = Pulse::new(0.0011, 0.5 * creak * wobble * self.amp, sr);
-                // くっついては滑る速さは、力の掛かり方でゆっくり動く
-                let hz = 46.0 + 22.0 * (self.count as f32 * 0.071).sin();
-                self.wait = sr * wobble / hz;
+                // くっついては滑る速さと力は、体重の掛かり方でゆっくり動く
+                let (slow, lean) = (self.count as f32 * 0.026).sin_cos();
+                let push = 0.45 * creak * (0.7 - 0.3 * lean) * self.amp;
+                // 1 回の滑りは、押されて戻る 1 組。差し引き 0 なので、床の低い鳴りがうなり続けない
+                if self.count % 2 == 1 {
+                    self.pulse = Pulse::new(0.0013, push, sr);
+                    self.wait = 0.0013 * sr;
+                } else {
+                    self.pulse = Pulse::new(0.0013, -push, sr);
+                    self.wait = sr * (0.85 + 0.15 * wobble) / (105.0 + 45.0 * slow);
+                }
                 self.next = after(self);
             }
             Next::Latch => {
@@ -1203,6 +1264,15 @@ impl AcousticPercVoice {
         let (mut m, mut s) = ([0.0], [0.0]);
         self.render_block(p, &mut m, &mut s, false);
         (m[0], s[0])
+    }
+}
+
+/// `i` 番目の鳴りの、出ていく向き(±1)
+fn flip(i: usize) -> f32 {
+    if (2.4 * i as f32).cos() > 0.0 {
+        1.0
+    } else {
+        -1.0
     }
 }
 
@@ -1284,68 +1354,68 @@ impl Draft<'_> {
         }
     }
 
-    /// シンバル: 24 個の板の鳴りと、その上の混み合った 8 つの帯
+    /// シンバル: 28 個の板の鳴りと、その間と上を埋める混み合った 12 の帯
     fn cymbal(&mut self, p: &AcousticPercParams, hz: f32, place: f32) {
         let long = 1.5_f32.powf(2.0 * p.size - 1.0);
         for (i, ratio) in PLATE.into_iter().enumerate() {
-            let x = i as f32 / 23.0;
-            let hz = hz * ratio * (1.0 + 0.004 * self.dice.next());
-            // カップでは中ほどの鳴り(鐘の芯)、縁では全部が起きる
+            let hz = hz * ratio * (1.0 + 0.012 * self.dice.next());
+            let side = (1.7 * i as f32).cos();
+            if i < BODY_MODES {
+                // 薄い板は低い音を放射しにくい(表と裏が打ち消し合う)。打った瞬間の厚みだけを残す
+                let t = long * 0.14;
+                self.ring(hz, t, 0.25 + 0.08 * i as f32, [0.8, 0.5 + 0.3 * side]);
+                continue;
+            }
+            let x = (i - BODY_MODES) as f32 / (PLATE.len() - BODY_MODES - 1) as f32;
+            // カップでは中ほどの鳴り(芯)、縁では全部が起きる
             let cup = (-((x - 0.36) / 0.16).powi(2)).exp();
-            let edge = 0.45 + 0.55 * (1.0 - x);
             let near = (1.0 - place / 0.55).max(0.0);
             // 縁に近いほど、腹と節が鳴りごとに入れ替わる
             let shape = lerp(
-                0.6 + 0.4 * (2.1 * i as f32 + 5.0 * place).cos(),
-                1.8 * cup,
+                0.7 + 0.3 * (2.1 * i as f32 + 5.0 * place).cos(),
+                0.3 + 1.5 * cup,
                 near,
             );
-            let hit = 0.55 * lerp(edge, 1.0, near) * shape;
-            let t = long * 5.2 / (1.0 + hz / lerp(5000.0, 9000.0, p.material));
-            // 薄い板は低い音を放射しにくい(表と裏が打ち消し合う)
-            let far = (hz / 1300.0).min(1.0).powf(1.3) * (0.5 + 0.7 * x);
-            let side = (1.7 * i as f32).cos();
+            // 中心の 3〜8kHz がいちばん長い。下の鳴りを長く残すと、鐘のような高さが聞こえる
+            let core = (hz / 3300.0).min(1.0).powf(1.6);
+            let t = long * 6.6 * core / (1.0 + (hz / lerp(9000.0, 14_000.0, p.material)).powi(2));
+            // 向きは鳴りごとに違う(全部がそろうと、頭が 1 本の針になる)
+            let far = flip(i) * (0.8 + 0.3 * x);
             self.ring(
                 hz,
                 t,
-                hit,
+                0.42 * (0.6 + 0.4 * core) * (1.0 - 0.25 * x) * shape,
                 [far * (0.7 + 0.3 * side), far * (0.7 - 0.45 * side)],
             );
         }
         self.clear();
-        let lift = lerp(0.8, 1.15, p.material);
-        for (i, hz) in [
-            3300.0, 4300.0, 5500.0, 7000.0, 8800.0, 10_900.0, 13_300.0, 16_000.0,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let g = 0.5 * (1.0 - 0.055 * i as f32);
+        let lift = lerp(0.85, 1.15, p.material);
+        for i in 0..SWELLS * LANES {
+            let hz = 1750.0 * 1.232_f32.powi(i as i32);
+            // 差を取った雑音は低いほど小さいので、その分を戻す
+            let tilt = 2.0 * (PI * (hz * lift / self.v.sample_rate).min(0.45)).sin();
+            let g = (0.9 - 0.02 * i as f32) / tilt;
             let side = if i % 2 == 0 { 1.0 } else { 0.6 };
-            self.band(hz * lift, 2.2, g, [side, 1.6 - side]);
+            self.band(hz * lift, 4.0, g, [side, 1.6 - side]);
         }
     }
 
     /// ティンパニ
     fn kettle(&mut self, p: &AcousticPercParams, hz: f32, place: f32) {
-        let t60 = 3.4 * (110.0 / hz).powf(0.4) * 1.4_f32.powf(2.0 * p.size - 1.0);
-        for (ratio, t, m, zero) in KETTLE {
+        let t60 = 2.6 * (110.0 / hz).powf(0.5) * 1.4_f32.powf(2.0 * p.size - 1.0);
+        // 高い(小さく、張りの強い)太鼓ほど、皮がマレットを早くはね返す
+        self.retouch((98.0 / hz).powf(0.45).clamp(0.55, 1.1));
+        for (ratio, t, g, m, zero) in KETTLE {
             let shape = bessel(m, zero * place) * 2.4;
             // 向かい側では、奇数の節の鳴りが逆に振れる
             let back = if m % 2 == 1 { -0.7 } else { 0.7 };
             let t = t60 * t * lerp(0.9, 1.3, p.material);
-            // 音程にならない円い鳴りは、低い音ですぐ空気に逃げる
-            let g = if m == 0 { 0.5 } else { 1.0 };
             self.ring(hz * ratio, t, g * shape, [1.0, back]);
         }
-        // その上の、間の詰まった鳴り(皮の張りのわずかなむらで、少しずつばらける)
-        for i in 0..12 {
-            let ratio = 5.4 * 1.105_f32.powi(i) * (1.0 + 0.006 * self.dice.next());
-            let side = (2.3 * i as f32).cos();
-            self.ring(hz * ratio, 0.24 * t60, 0.75, [0.8, 0.6 * side]);
-        }
         self.clear();
-        for (hz, q, g) in [(600.0, 0.8, 1.2), (1400.0, 0.9, 1.2), (2800.0, 1.0, 0.8)] {
+        // フェルトが皮を押す「ボムッ」と、そのあとの皮の細かい揺れ。高い音は入れない
+        self.v.scuff_k = (-1.0 / (0.07 * self.v.sample_rate)).exp();
+        for (hz, q, g) in [(240.0, 0.8, 1.2), (520.0, 0.8, 1.5), (1100.0, 0.9, 1.4)] {
             self.band(hz, q, g, [1.0, 0.2]);
         }
     }
@@ -1388,34 +1458,45 @@ impl Draft<'_> {
         let m = p.material;
         let t60 = blend(m, [0.13, 0.26, 0.95, 3.6]) * 1.4_f32.powf(2.0 * p.size - 1.0);
         let slope = blend(m, [0.85, 0.7, 0.55, 0.4]);
-        let tilt = blend(m, [0.9, 0.55, 0.4, 0.3]);
+        let tilt = blend(m, [1.15, 0.75, 0.6, 0.55]);
         let hz = hz * blend(m, [1.0, 1.35, 1.9, 1.5]);
-        self.retouch(blend(m, [1.0, 0.6, 0.45, 0.4]));
+        self.retouch(blend(m, [1.15, 0.6, 0.45, 0.45]));
+        // 割れて散る破片。だんだんまばらに弱くなる。ガラスと金属では、破片が高い鳴りも鳴らす
+        let chips = p.snare_buzz * p.snare_buzz;
+        let ringing = (3.0 * m - 1.0).clamp(0.0, 1.0);
         for (i, ratios) in SOLID.into_iter().enumerate() {
             let ratio = blend(m, ratios);
             let x = i as f32;
             // 縁に寄せるほど、低い鳴りより高い鳴りが起きる
             let shape = 0.35 + 0.65 * (0.9 * x * (place + 0.35)).cos().abs();
+            // 手で持つ・置く場所が毎回わずかに違い、高い鳴りほど起き方が変わる
+            let shape = shape * (1.0 + (0.1 + 0.08 * x).min(0.45) * self.dice.next());
+            let hz = hz * (1.0 + 0.004 * self.dice.next());
             let up = (1.0 + x).powf(0.5 * (place - 0.3));
             let side = (2.3 * x).cos();
-            self.ring(
+            // 向きは鳴りごとに違う(全部がそろうと、頭が 1 本の針になる)
+            let far = flip(i);
+            self.chime(
                 hz * ratio,
                 t60 * ratio.powf(-slope),
-                0.8 * shape * up * ratio.powf(-tilt),
-                [0.7 + 0.3 * side, 0.7 - 0.3 * side],
+                0.95 * shape * up * ratio.powf(-tilt),
+                if i > 2 {
+                    0.06 * ringing * ratio.powf(-0.4)
+                } else {
+                    0.0
+                },
+                [far * (0.7 + 0.3 * side), far * (0.7 - 0.3 * side)],
             );
         }
         self.clear();
-        let lift = blend(m, [1.0, 1.4, 2.0, 1.8]);
-        for (hz, g) in [(900.0, 0.5), (2100.0, 0.55), (4200.0, 0.5), (7300.0, 0.35)] {
+        let lift = blend(m, [0.8, 1.2, 1.7, 1.6]);
+        for (hz, g) in [(900.0, 0.5), (2100.0, 0.5), (4200.0, 0.32), (7300.0, 0.15)] {
             self.band(hz * lift, 1.2, g, [1.0, 0.5]);
         }
-        // 割れて散る破片。だんだんまばらに弱くなる
-        let chips = p.snare_buzz * p.snare_buzz;
         let sr = self.v.sample_rate;
         if chips > 0.0 {
-            self.v.grain_rate = 420.0 * chips / sr;
-            self.v.grain_amp = 5.0 * chips * self.v.amp;
+            self.v.grain_rate = 260.0 * chips / sr;
+            self.v.grain_amp = 1.6 * chips * self.v.amp;
             self.v.grain_k = (-1.0 / (blend(m, [0.05, 0.08, 0.16, 0.1]) * sr)).exp();
         }
     }
@@ -1434,8 +1515,8 @@ impl Draft<'_> {
             self.ring(
                 hz * ratio,
                 t60 * ratio.powf(-0.45),
-                1.1 * shape * ratio.powf(-0.7),
-                [0.6 + 0.3 * side, 0.8 - 0.2 * side],
+                1.2 * shape * ratio.powf(-0.8),
+                [flip(i) * (0.6 + 0.3 * side), flip(i) * (0.8 - 0.2 * side)],
             );
         }
         self.clear();
@@ -1445,15 +1526,16 @@ impl Draft<'_> {
             (420.0, 0.3),
             (1050.0, 0.5),
             (2200.0, 0.6),
-            (4000.0, 0.55),
-            (6900.0, 0.4),
-            (10_500.0, 0.25),
+            (4000.0, 0.42),
+            (6900.0, 0.22),
+            (10_500.0, 0.08),
         ] {
             self.band(hz * lift, 1.1, 0.6 * g, [1.0, 0.4]);
         }
         let v = &mut *self.v;
-        v.grain_rate = blend(m, [260.0, 900.0, 420.0, 300.0]) / v.sample_rate;
+        v.grain_rate = blend(m, [160.0, 420.0, 260.0, 200.0]) / v.sample_rate;
         // 踵から爪先まで。強い(速い)足ほど短い
+        v.rub = p.snare_buzz;
         v.next = Next::Toe;
         v.wait = (0.17 - 0.09 * v.amp.min(1.0)) * v.sample_rate * (1.0 + 0.1 * self.dice.next());
     }
@@ -1461,7 +1543,8 @@ impl Draft<'_> {
     /// 機械の筐体
     fn casing(&mut self, p: &AcousticPercParams, hz: f32, place: f32) {
         let m = p.material;
-        let t60 = lerp(0.05, 0.6, m) * 1.5_f32.powf(2.0 * p.size - 1.0);
+        // ねじで留まった筐体は短くしか響かない。次の歯までに静まる長さ
+        let t60 = lerp(0.022, 0.075, m) * 1.5_f32.powf(2.0 * p.size - 1.0);
         for (i, ratios) in SOLID.into_iter().enumerate() {
             let x = i as f32;
             let ratio = lerp(ratios[1], ratios[3], m);
@@ -1470,8 +1553,8 @@ impl Draft<'_> {
             self.ring(
                 hz * ratio,
                 t60 * ratio.powf(-0.45),
-                0.8 * shape * ratio.powf(-0.35),
-                [0.8 + 0.2 * side, 0.6 - 0.4 * side],
+                1.1 * shape * ratio.powf(-0.35),
+                [flip(i) * (0.8 + 0.2 * side), flip(i) * (0.6 - 0.4 * side)],
             );
         }
         self.clear();
@@ -1589,7 +1672,7 @@ mod tests {
             assert!(bessel(m, zero).abs() < 2e-5, "J{m}({zero})");
             assert!((bessel(m + 1, zero).abs() * norm - 1.0).abs() < 2e-3, "{m}");
         }
-        for (_, _, m, zero) in KETTLE {
+        for (_, _, _, m, zero) in KETTLE {
             assert!(bessel(m, zero).abs() < 2e-4, "J{m}({zero})");
         }
         assert!((bessel(0, 0.0) - 1.0).abs() < 1e-6 && bessel(3, 0.0).abs() < 1e-6);
@@ -1896,6 +1979,84 @@ mod tests {
             .count();
         assert!((7..=30).contains(&clicks), "{clicks}");
         assert!(rms(cut(&x, 1.5, 1.8)) < 0.02 * rms(cut(&x, 0.4, 1.0)));
+    }
+
+    /// シンバルに、鐘のような低い音の高さが残らない(録った音で、1.2kHz より下は全体の 8% 未満)
+    #[test]
+    fn the_cymbal_has_no_bell_tone() {
+        for key in [42, 49, 54, 58] {
+            let p = knobs("cymbal", &[]);
+            let (l, r) = Play::new(&p, key, 0.8).wet();
+            let x: Vec<f32> = l.iter().zip(&r).map(|(l, r)| 0.5 * (l + r)).collect();
+            for (a, b) in [(0.02, 0.12), (0.3, 0.5), (0.8, 1.2)] {
+                let low = 1.0 - 10.0_f32.powf(0.1 * above(cut(&x, a, b), 1200.0));
+                assert!(low < 0.08, "{key} {a}〜{b} 秒: {low}");
+            }
+        }
+    }
+
+    /// ティンパニは基音がいちばん強く、弦のような上の倍音はすぐ消える
+    #[test]
+    fn timpani_ring_on_the_fundamental_not_on_string_overtones() {
+        let p = knobs("timpani", &[]);
+        for key in [38, 43, 48, 53, 58] {
+            let x = Play::new(&p, key, 0.8).dry();
+            let f = hz(key);
+            let late = cut(&x, 0.2, 0.8);
+            let base = partial(late, f, 1);
+            for (r, under) in [(1.503, 2.0), (1.997, 6.0), (2.49, 20.0), (2.97, 25.0)] {
+                let gap = db(base / partial(late, f * r, 1));
+                assert!(gap > under, "{key} の {r} 倍: 基音より {gap:.1} dB 下");
+            }
+            let high = above(late, 2.4 * f);
+            assert!(high < -25.0, "{key}: {high:.1} dB");
+        }
+    }
+
+    /// 砂利・破片の粒は、1 サンプルで跳ぶ針ではなく、なめらかに立ち上がって消える
+    #[test]
+    fn grains_are_smooth_bursts_not_spikes() {
+        for (model, key, material) in [
+            ("footstep_scrape", 48, 0.33),
+            ("wood_metal_hit", 60, 0.0),
+            ("wood_metal_hit", 60, 0.66),
+        ] {
+            let p = knobs(model, &[("snare_buzz", 0.9), ("material", material)]);
+            let mut v = voice(&p, key, 0.9, 3);
+            let (mut last, mut top, mut jump) = (0.0f32, 0.0f32, 0.0f32);
+            for _ in 0..24_000 {
+                v.next_stereo(inner(&p));
+                jump = jump.max((v.grain[1] - last).abs());
+                top = top.max(v.grain[1]);
+                last = v.grain[1];
+            }
+            assert!(top > 0.0, "{model}: 粒が無い");
+            assert!(jump < 0.08 * top, "{model} {material}: {jump} / {top}");
+        }
+    }
+
+    /// 機械の歯と歯の間は静か(伸ばしている間に「シャー」と鳴り続ける雑音が無い)
+    #[test]
+    fn a_ratchet_is_quiet_between_the_teeth() {
+        for material in [0.0, 0.6, 1.0] {
+            let p = knobs("mechanical_foley", &[("material", material)]);
+            let x = Play {
+                hold: 1.4,
+                secs: 1.4,
+                ..Play::new(&p, 60, 0.7)
+            }
+            .dry();
+            // 差を取って高い音だけにし、1ms ごとの大きさを並べる
+            let y: Vec<f32> = cut(&x, 0.4, 1.4).windows(2).map(|w| w[1] - w[0]).collect();
+            let mut e: Vec<f32> = y.chunks(48).map(rms).collect();
+            e.sort_by(f32::total_cmp);
+            let top = e[e.len() - 1];
+            let (quiet, half) = (db(e[e.len() / 10] / top), db(e[e.len() / 2] / top));
+            assert!(
+                quiet < -35.0 && half < -20.0,
+                "{material}: {quiet:.1} / {half:.1} dB"
+            );
+        }
     }
 
     /// 定理 11.5: 同じ高さを連打しても前の打の響きは切れず、1 打ごとに波形が違う
