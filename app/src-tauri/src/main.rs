@@ -762,18 +762,18 @@ async fn recon_workspace(
         let (project, _) = state.handle.get_project_shared().await?;
         let dir = state.project_dir();
         tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            let (sk, frames, sr) =
-                glaux_mcp::recon::clip_skeleton(&project, std::path::Path::new(&dir), &cid)?;
-            let (plan, cut) =
-                glaux_mcp::recon::resolve_grid(&sk, &frames, sr, &opts.unwrap_or_default())
-                    .ok_or_else(|| {
-                        t(
-                            "拍が少なすぎて格子を作れません",
-                            "Too few beats to build a grid",
-                        )
-                        .to_owned()
-                    })?;
-            Ok(glaux_mcp::recon::workspace_json(&sk, &plan, cut))
+            let r = glaux_mcp::recon::clip_skeleton(&project, std::path::Path::new(&dir), &cid)?;
+            let sk = &r.skeleton;
+            let opts = opts.unwrap_or_default();
+            let (plan, cut) = glaux_mcp::recon::resolve_grid(sk, &r.frames, r.sample_rate, &opts)
+                .ok_or_else(|| {
+                t(
+                    "拍が少なすぎて格子を作れません",
+                    "Too few beats to build a grid",
+                )
+                .to_owned()
+            })?;
+            Ok(glaux_mcp::recon::workspace_json(sk, &plan, cut))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -795,19 +795,20 @@ async fn recon_apply_grid(
         let dir = state.project_dir();
         let cmds = tokio::task::spawn_blocking(move || -> Result<Vec<Command>, String> {
             let dir = std::path::Path::new(&dir);
-            let (sk, frames, sr) = glaux_mcp::recon::clip_skeleton(&project, dir, &cid)?;
-            let (plan, _) =
-                glaux_mcp::recon::resolve_grid(&sk, &frames, sr, &opts.unwrap_or_default())
-                    .ok_or_else(|| {
-                        t(
-                            "拍が少なすぎて格子を作れません",
-                            "Too few beats to build a grid",
-                        )
-                        .to_owned()
-                    })?;
+            let r = glaux_mcp::recon::clip_skeleton(&project, dir, &cid)?;
+            let (frames, sr) = (&r.frames[..], r.sample_rate);
+            let opts = opts.unwrap_or_default();
+            let (plan, _) = glaux_mcp::recon::resolve_grid(&r.skeleton, frames, sr, &opts)
+                .ok_or_else(|| {
+                    t(
+                        "拍が少なすぎて格子を作れません",
+                        "Too few beats to build a grid",
+                    )
+                    .to_owned()
+                })?;
             let mut cmds = glaux_mcp::recon::grid_commands(&project, &plan)?;
             if sections.unwrap_or(true) {
-                cmds.extend(glaux_mcp::recon::section_commands(&frames, sr, &plan));
+                cmds.extend(glaux_mcp::recon::section_commands(frames, sr, &plan));
             }
             Ok(cmds)
         })

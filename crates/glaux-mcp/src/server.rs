@@ -7116,9 +7116,12 @@ impl GlauxServer {
                     &project, dir, &cid, &opts, &parts, quantize, &timbre,
                 )?;
                 if sections {
-                    let (sk, frames, sr) = crate::recon::clip_skeleton(&project, dir, &cid)?;
-                    if let Some((plan, _)) = crate::recon::resolve_grid(&sk, &frames, sr, &opts) {
-                        cmds.extend(crate::recon::section_commands(&frames, sr, &plan));
+                    let r = crate::recon::clip_skeleton(&project, dir, &cid)?;
+                    let (frames, sr) = (&r.frames[..], r.sample_rate);
+                    if let Some((plan, _)) =
+                        crate::recon::resolve_grid(&r.skeleton, frames, sr, &opts)
+                    {
+                        cmds.extend(crate::recon::section_commands(frames, sr, &plan));
                     }
                 }
                 Ok((cmds, counts, 0))

@@ -1421,6 +1421,29 @@ pub fn analyze(
     }
 }
 
+/// 音符を始まりの順(同時なら低い順)に並べ、手がかりを測る。`probability` も同じ順に並べ替えて返す
+pub fn sorted_cues(
+    x: &TensorAnalysis,
+    notes: &[Note],
+    probability: &[f32],
+) -> (Vec<NoteCue>, Vec<f32>) {
+    if x.spectrum.frames == 0 {
+        return Default::default();
+    }
+    let mut order: Vec<usize> = (0..notes.len()).collect();
+    order.sort_by(|a, b| {
+        let (a, b) = (&notes[*a], &notes[*b]);
+        a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch))
+    });
+    let notes: Vec<Note> = order.iter().map(|i| notes[*i]).collect();
+    let p = order
+        .iter()
+        .map(|i| probability.get(*i).copied().unwrap_or(1.0))
+        .collect();
+    let cues = note_cues(&notes, &x.spectrum, &x.grid, &x.tensor, &x.sections);
+    (cues, p)
+}
+
 /// 曲全体の音から起こした候補の音符を、折り畳んだテンソルの手がかりで決め直し、トラックへ振り分ける。
 ///
 /// 1. 補正した大きさが上がっていない、同じ高さの続きの音符(偽の弾き直し)をつなぐ

@@ -181,7 +181,7 @@ impl Templates {
 
 /// 候補の、立ち上がりの後(約 20〜110ms)のスペクトル(曲の中の最大 = 1 のパワー)。
 /// `rise` なら、立ち上がりの直前からの増えた分だけ
-fn note_spectrum(field: &PhaseField, n: &Note, rise: bool) -> Vec<f32> {
+pub(crate) fn note_spectrum(field: &PhaseField, n: &Note, rise: bool) -> Vec<f32> {
     let s = field.frame(n.start).min(field.frames.saturating_sub(12));
     let at = |r: Range<usize>, m| field.mean(&r, m) / field.top;
     (LO..=HI)

@@ -370,7 +370,7 @@ pub fn transcribe_part(
             })
             .collect())
     };
-    let refine = |v: Vec<RawNote>| refine_note_ends(v, &audio, sr);
+    let refine = |v: Vec<RawNote>| refine_note_ends(v, &audio, sr, 0.0);
     let mono = matches!(kind, PartKind::Melody | PartKind::Bass);
     let mut notes = match method {
         NoteMethod::Auto => {
@@ -494,7 +494,8 @@ pub fn candidates_with_prior(
     Ok((notes, prior))
 }
 
-/// 分けていない曲(ミックス)から、複数のパートをまとめて起こす。basic-pitch で 1 回起こし、声部に分ける:
+/// 分けていない曲(ミックス)から、複数のパートをまとめて起こす**以前の方法**(今の経路は [`transcribe_song`] と
+/// [`assign_parts`]。評価で比べるために残す)。basic-pitch で 1 回起こし、声部に分ける:
 /// 旋律 = 重なっている音のうちいちばん上(G3 以上)、ベース = いちばん下(C4 以下)、和音 = 旋律・ベースに取られなかった残り。
 /// `kinds` の順に音符の並びを返す(同じ種類が 2 つあれば、残りを最初の 1 つに入れ、ほかは空)
 pub fn transcribe_mix_parts(
@@ -695,8 +696,13 @@ fn snap_to_onsets(notes: &mut [RawNote], onsets: &[f64]) {
 /// basic-pitch の音符の終わりを、音の高さごとの大きさの動きから決め直す: 立ち上がりの直後の最大から
 /// END_DROP_DB 下がった所で終える(短くするだけ)。basic-pitch は残響・余韻・ディレイの響きで音符を長く伸ばし、
 /// 短く切った音(スタブ・アルペジオ・ベース)の終わりが合わない
-fn refine_note_ends(mut notes: Vec<RawNote>, audio: &[f32], sr: f32) -> Vec<RawNote> {
-    let pe = glaux_engine::tonal::pitch_energy(audio, sr, 0.0);
+fn refine_note_ends(
+    mut notes: Vec<RawNote>,
+    audio: &[f32],
+    sr: f32,
+    tuning_cents: f64,
+) -> Vec<RawNote> {
+    let pe = glaux_engine::tonal::pitch_energy(audio, sr, tuning_cents);
     if pe.db.is_empty() {
         return notes;
     }
@@ -1282,16 +1288,35 @@ pub fn part_track_commands(
 
 // ---- 作業場(画面と AI の道具が共用) ------------------------------------------
 
-/// 参考曲のクリップの骨組み。素材の頭(0 秒)から最後までを解析する(時刻は素材の頭から。クリップの読み始めに左右されない)。
-/// 同じ素材は解析し直さない。(骨組み, 素材のモノラルの音, サンプルレート)
+/// 参考曲のクリップの素材(頭から最後まで)と骨組み。時刻は素材の頭から(クリップの読み始めに左右されない)
+#[derive(Clone)]
+pub struct Reference {
+    pub skeleton: std::sync::Arc<Skeleton>,
+    /// モノラルにした音((L + R) / 2)
+    pub frames: std::sync::Arc<Vec<f32>>,
+    /// 左右の差((L − R) / 2)。モノラルの素材なら None
+    pub side: Option<std::sync::Arc<Vec<f32>>>,
+    pub sample_rate: f32,
+}
+
+impl Reference {
+    fn mix(&self) -> MixAudio<'_> {
+        MixAudio {
+            mid: &self.frames,
+            side: self.side.as_ref().map(|s| &s[..]),
+            sample_rate: self.sample_rate,
+        }
+    }
+}
+
+/// 参考曲のクリップの骨組みを解析する。同じ素材は解析し直さない
 pub fn clip_skeleton(
     project: &glaux_core::Project,
     dir: &std::path::Path,
     clip_id: &glaux_core::ClipId,
-) -> Result<(std::sync::Arc<Skeleton>, Vec<f32>, f32), String> {
+) -> Result<Reference, String> {
     use std::sync::{Arc, Mutex};
-    type Entry = (String, Arc<Skeleton>, Arc<Vec<f32>>, f32);
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    static CACHE: Mutex<Vec<(String, Reference)>> = Mutex::new(Vec::new());
     let clip = project
         .tracks
         .iter()
@@ -1301,32 +1326,30 @@ pub fn clip_skeleton(
         return Err(format!("{clip_id} は音声クリップではありません"));
     };
     let key = asset.to_string();
-    if let Some((_, sk, frames, sr)) = CACHE
+    if let Some((_, r)) = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|e| e.0 == key)
     {
-        return Ok((sk.clone(), frames.to_vec(), *sr));
+        return Ok(r.clone());
     }
     let meta = project
         .assets
         .get(asset)
         .ok_or_else(|| format!("アセットが見つかりません: {asset}"))?;
-    let data = glaux_engine::load_wav_mono(&dir.join(&meta.path))?;
-    let sk = Arc::new(analyze(&data.frames, data.sample_rate, Default::default())?);
+    let data = glaux_engine::load_wav(&dir.join(&meta.path))?;
+    let sk = analyze(&data.frames, data.sample_rate, Default::default())?;
+    let r = Reference {
+        skeleton: Arc::new(sk),
+        frames: Arc::new(data.frames),
+        side: data.side.map(Arc::new),
+        sample_rate: data.sample_rate,
+    };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(
-        0,
-        (
-            key,
-            sk.clone(),
-            Arc::new(data.frames.clone()),
-            data.sample_rate,
-        ),
-    );
+    cache.insert(0, (key, r.clone()));
     cache.truncate(3);
-    Ok((sk, data.frames, data.sample_rate))
+    Ok(r)
 }
 
 /// 格子の小節頭の音声の時刻(秒)と小節の番号(1 始まり)。弱起の小節(頭が音声の前にある小節)も含む
@@ -1645,12 +1668,17 @@ pub fn transcribe_commands(
     timbre: &crate::recon_timbre::TimbreOptions,
 ) -> Result<TranscribedParts, String> {
     let _job = glaux_engine::budget::heavy();
-    let (sk, mix, sr) = clip_skeleton(project, dir, clip_id)?;
-    let (plan, _) = resolve_grid(&sk, &mix, sr, opts).ok_or("拍が少なすぎて格子を作れません")?;
+    let reference = clip_skeleton(project, dir, clip_id)?;
+    let (sk, mix, sr) = (
+        &reference.skeleton,
+        &reference.frames[..],
+        reference.sample_rate,
+    );
+    let (plan, _) = resolve_grid(sk, mix, sr, opts).ok_or("拍が少なすぎて格子を作れません")?;
     let mut cmds = grid_commands(project, &plan)?;
-    let notes = transcribe_requests(&sk, &mix, sr, parts)?;
+    let notes = transcribe_requests(sk, &reference.mix(), parts)?;
     let stems = separated_files(project, dir, clip_id);
-    let sounds = part_sounds(&sk, &mix, sr, parts, &notes, stems.as_ref(), timbre);
+    let sounds = part_sounds(sk, mix, sr, parts, &notes, stems.as_ref(), timbre);
     let mut counts = Vec::new();
     for ((p, notes), sound) in parts.iter().zip(&notes).zip(&sounds) {
         counts.push(PartReport::new(&p.spec.name, notes.len(), sound.as_ref()));
@@ -1663,60 +1691,352 @@ pub fn transcribe_commands(
     Ok((cmds, counts))
 }
 
-/// 頼まれたパートを起こす(音の素ごとに)。参考曲そのものから起こすパートは、1 回の譜起こしを声部に分ける
-/// (旋律 = 上、ベース = 下、和音 = 残り)。時刻は参考曲の素材の秒
+/// 頼まれたパートを起こす(音の素ごとに)。時刻は参考曲の素材の秒。
+///
+/// 参考曲そのものから起こすパートは、曲全体を 1 回起こしてトラックに振り分け([`transcribe_song`])、パートへ割り当てる
+/// ([`assign_parts`])。ドラムは打楽器の見分けから、伸ばす役割と `from_chords` の和音は推定した和音から組み立てる
+/// (どちらも、音符を起こすより和声が合う)
 pub fn transcribe_requests(
     sk: &Skeleton,
-    mix: &[f32],
-    sr: f32,
+    mix: &MixAudio,
     parts: &[PartRequest],
 ) -> Result<Vec<Vec<RawNote>>, String> {
-    let chords_only = |p: &PartRequest| p.from_chords && p.spec.kind == PartKind::Poly;
-    let by_role = |p: &PartRequest| p.spec.role.is_some();
-    let from_mix: Vec<PartKind> = parts
+    use crate::roles::Role;
+    let (mid, sr) = (mix.mid, mix.sample_rate);
+    let from_song = |p: &PartRequest| {
+        p.source.is_none()
+            && p.spec.kind != PartKind::Drums
+            && p.spec.role != Some(Role::Sustain)
+            && !(p.from_chords && p.spec.kind == PartKind::Poly)
+    };
+    let song: Vec<PartSpec> = parts
         .iter()
-        .filter(|p| {
-            p.source.is_none() && p.spec.kind != PartKind::Drums && !chords_only(p) && !by_role(p)
-        })
-        .map(|p| p.spec.kind)
+        .filter(|p| from_song(p))
+        .map(|p| p.spec.clone())
         .collect();
-    let mut mix_parts = if from_mix.is_empty() {
+    let mut from_mix = if song.is_empty() {
         Vec::new()
     } else {
-        transcribe_mix_parts(mix, sr, &from_mix, sk.tuning_cents)?
+        assign_parts(sk, &transcribe_song(sk, mix)?, &song)
     }
     .into_iter();
     parts
         .iter()
-        .map(|p| match &p.source {
-            _ if chords_only(p) => Ok(chord_part_notes(sk)),
-            _ if by_role(p) => {
-                let role = p.spec.role.unwrap_or(crate::roles::Role::Sustain);
-                match &p.source {
-                    Some(path) => {
-                        let s = crate::sound::load_file(std::path::Path::new(path))?;
-                        crate::roles::transcribe_role(role, &s.frames, s.sample_rate, sk, false)
-                            .map(|x| x.1)
-                    }
-                    None => crate::roles::transcribe_role(role, mix, sr, sk, true).map(|x| x.1),
-                }
+        .map(|p| {
+            if from_song(p) {
+                return Ok(from_mix.next().unwrap_or_default());
             }
-            None if p.spec.kind == PartKind::Drums => {
-                transcribe_part(mix, sr, PartKind::Drums, NoteMethod::DrumsMix, 0.0)
+            if p.from_chords && p.spec.kind == PartKind::Poly {
+                return Ok(chord_part_notes(sk));
             }
-            Some(path) => {
-                let s = crate::sound::load_file(std::path::Path::new(path))?;
-                transcribe_part(
-                    &s.frames,
-                    s.sample_rate,
-                    p.spec.kind,
-                    p.spec.kind.default_method(),
-                    sk.tuning_cents,
-                )
+            let stem = match &p.source {
+                Some(path) => Some(crate::sound::load_file(std::path::Path::new(path))?),
+                None => None,
+            };
+            let (audio, rate) = stem
+                .as_ref()
+                .map_or((mid, sr), |s| (&s.frames[..], s.sample_rate));
+            if let Some(role) = p.spec.role {
+                return crate::roles::transcribe_role(role, audio, rate, sk, stem.is_none())
+                    .map(|x| x.1);
             }
-            None => Ok(mix_parts.next().unwrap_or_default()),
+            let (method, tuning) = match (&stem, p.spec.kind) {
+                (None, PartKind::Drums) => (NoteMethod::DrumsMix, 0.0),
+                _ => (p.spec.kind.default_method(), sk.tuning_cents),
+            };
+            transcribe_part(audio, rate, p.spec.kind, method, tuning)
         })
         .collect()
+}
+
+/// 曲全体の音
+#[derive(Clone, Copy)]
+pub struct MixAudio<'a> {
+    /// モノラルにした音((L + R) / 2)
+    pub mid: &'a [f32],
+    /// 左右の差((L − R) / 2)。モノラルなら None(その分の手がかりを使わないだけで、同じ経路を通る)
+    pub side: Option<&'a [f32]>,
+    pub sample_rate: f32,
+}
+
+/// 曲全体から起こした音符([`transcribe_song`])
+#[derive(Clone, Debug, Default)]
+pub struct SongNotes {
+    /// トラック(同じ音色のまとまり)ごとの音符
+    pub tracks: Vec<Vec<RawNote>>,
+    /// 選び直しでは残らなかった、長く伸びる音。立ち上がりがはっきりしないので音符としては当てにならないが、
+    /// 和声の支えになるので、和音のパートにだけ入れる
+    pub held: Vec<RawNote>,
+}
+
+/// 曲全体の音から音符を起こし、トラック(同じ音色のまとまり)に振り分ける。
+/// basic-pitch の緩い候補を、位相・倍音・繰り返しの手がかりと、合成して差し引いた残りで選び直し、
+/// 音色・左右・音域の近さで振り分ける(`glaux_engine::track_partition::transcribe`、調査文書 13.29 節)
+pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, String> {
+    use glaux_engine::track_partition as tp;
+    let (mut candidates, prior) = candidates_with_prior(mix.mid, mix.sample_rate)?;
+    let side_prior = match mix.side {
+        Some(side) => {
+            // 左右に振った音は、差の音の方がよく聞こえる
+            let (extra, prior) = candidates_with_prior(side, mix.sample_rate)?;
+            let known = candidates.clone();
+            candidates.extend(extra.into_iter().filter(|n| {
+                !known
+                    .iter()
+                    .any(|m| m.pitch == n.pitch && (m.start - n.start).abs() <= 0.05)
+            }));
+            Some(prior)
+        }
+        None => None,
+    };
+    let song = tp::transcribe(
+        &tp::Mix {
+            mid: mix.mid,
+            side: mix.side,
+            sample_rate: mix.sample_rate,
+            tuning_cents: sk.tuning_cents,
+            beats: &sk.beats,
+            downbeats: &sk.downbeats,
+            beats_per_bar: sk.beats_per_bar.unwrap_or(4) as usize,
+            candidates: &candidates,
+            mid_prior: Some(&prior),
+            side_prior: side_prior.as_ref(),
+        },
+        tp::Splitter::default(),
+    );
+    let heard = transcribe_part(
+        mix.mid,
+        mix.sample_rate,
+        PartKind::Poly,
+        NoteMethod::BasicPitch,
+        sk.tuning_cents,
+    )?;
+    let tracks = song.partition.tracks(&song.notes);
+    Ok(finish_tracks(&tracks, &heard, mix, sk.tuning_cents))
+}
+
+/// 和音のパートに足す、長く伸びる音の最短の長さ(秒)
+const HELD_SECS: f64 = 0.25;
+
+/// 振り分けたトラックの音符の終わりを決め直し、選び直しで落ちた長い音を集める。
+/// `heard` は、同じ曲全体の音から basic-pitch の普通の設定で起こした音符([`transcribe_part`]):
+///
+/// - 候補の終わりは余韻まで伸びているので、`heard` に同じ音符(立ち上がりの差が 50ms 以内)があればその終わりを使い、
+///   無ければ音の減り方で決める
+/// - `heard` の長い音のうち、同じ高さの音符がどのトラックにも重ならないものを [`SongNotes::held`] にする
+pub fn finish_tracks(
+    tracks: &[Vec<glaux_engine::notefit::Note>],
+    heard: &[RawNote],
+    mix: &MixAudio,
+    tuning_cents: f64,
+) -> SongNotes {
+    let flat: Vec<RawNote> = tracks
+        .iter()
+        .flatten()
+        .map(|n| RawNote {
+            start: n.start,
+            end: n.end,
+            pitch: n.pitch,
+            vel: n.vel,
+        })
+        .collect();
+    let mut by_pitch: Vec<Vec<RawNote>> = vec![Vec::new(); 128];
+    for n in heard {
+        by_pitch[n.pitch.min(127) as usize].push(*n);
+    }
+    let mut notes = refine_note_ends(flat, mix.mid, mix.sample_rate, tuning_cents);
+    for n in &mut notes {
+        let gap = |m: &RawNote| (m.start - n.start).abs();
+        let same = by_pitch[n.pitch.min(127) as usize]
+            .iter()
+            .filter(|m| gap(m) <= 0.05)
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)));
+        if let Some(m) = same {
+            n.end = m.end.max(n.start + 0.03);
+        }
+    }
+    let mut kept: Vec<Vec<(f64, f64)>> = vec![Vec::new(); 128];
+    for n in &notes {
+        kept[n.pitch.min(127) as usize].push((n.start, n.end));
+    }
+    let held = heard
+        .iter()
+        .filter(|n| n.end - n.start >= HELD_SECS)
+        .filter(|n| {
+            let same = &kept[n.pitch.min(127) as usize];
+            !same.iter().any(|(a, b)| *a < n.end && n.start < *b)
+        })
+        .copied()
+        .collect();
+    let mut notes = notes.into_iter();
+    SongNotes {
+        tracks: tracks
+            .iter()
+            .map(|t| notes.by_ref().take(t.len()).collect())
+            .collect(),
+        held,
+    }
+}
+
+/// ベースのトラックとみなす、音の高さの中央値の上限
+const BASS_MEDIAN: u8 = 54;
+/// ベースのトラックとみなすのに要る、鳴っている長さ(低いトラックのうち最も長いものに対する割合)
+const BASS_SHARE: f64 = 0.25;
+/// 旋律のトラックとみなすのに要る、音符の数
+const LINE_NOTES: usize = 16;
+
+/// 振り分けたトラックを、頼まれたパートへ割り当てる。`parts` の順に音符を返す(割り当てるものが無ければ空):
+///
+/// - ベース: いちばん低いトラック(単音。断片だけのトラックは除く)。低いトラックが無ければ、重なる音のうちいちばん下の音
+/// - 旋律: ベースを除いて、重なる音のいちばん上にいる割合が最も高いトラック(単音)
+/// - 役割の刻む・線: 残りのトラックのうち、同時に鳴る音の割合と長さがその役割のもの
+/// - 和音: 残り全部。和音のパートが複数あれば、音符の多いトラックから 1 つずつ割り当て、余りは最初のパートに入れる。
+///   長く伸びる音([`SongNotes::held`])も最初のパートに足す
+///
+/// 同じ種類のパートが複数あれば、最初の 1 つに入れる(和音を除く)
+pub fn assign_parts(sk: &Skeleton, song: &SongNotes, parts: &[PartSpec]) -> Vec<Vec<RawNote>> {
+    use crate::roles::{track_role, Role};
+    let tracks = &song.tracks;
+    let mut out: Vec<Vec<RawNote>> = vec![Vec::new(); parts.len()];
+    let first = |kind: PartKind| {
+        parts
+            .iter()
+            .position(|p| p.role.is_none() && p.kind == kind)
+    };
+    let mut all: Vec<(RawNote, usize)> = tracks
+        .iter()
+        .enumerate()
+        .flat_map(|(t, v)| v.iter().map(move |n| (*n, t)))
+        .collect();
+    all.sort_by(|a, b| {
+        a.0.start
+            .total_cmp(&b.0.start)
+            .then(a.0.pitch.cmp(&b.0.pitch))
+    });
+    // 重なる音のうち、いちばん下・いちばん上か
+    let longest = all.iter().map(|n| n.0.end - n.0.start).fold(0.0, f64::max);
+    let edge: Vec<(bool, bool)> = all
+        .iter()
+        .map(|(n, _)| {
+            let from = all.partition_point(|m| m.0.start < n.start - longest);
+            let to = all.partition_point(|m| m.0.start < n.end);
+            let (mut lowest, mut highest) = (true, true);
+            for (m, _) in &all[from..to] {
+                let overlap = m.end.min(n.end) - m.start.max(n.start);
+                if overlap > 0.5 * (n.end - n.start).min(0.25) {
+                    lowest &= m.pitch >= n.pitch;
+                    highest &= m.pitch <= n.pitch;
+                }
+            }
+            (lowest, highest)
+        })
+        .collect();
+    let median = |t: usize| -> u8 {
+        let mut p: Vec<u8> = tracks[t].iter().map(|n| n.pitch).collect();
+        p.sort_unstable();
+        p.get(p.len() / 2).copied().unwrap_or(127)
+    };
+    // 低いトラックのうち、鳴っている長さが極端に短いもの(弾き直しの断片が集まったトラックなど)は選ばない
+    let sounding = |t: usize| tracks[t].iter().map(|n| n.end - n.start).sum::<f64>();
+    let low: Vec<usize> = (0..tracks.len())
+        .filter(|t| median(*t) <= BASS_MEDIAN)
+        .collect();
+    let longest_low = low.iter().map(|t| sounding(*t)).fold(0.0, f64::max);
+    let bass = low
+        .into_iter()
+        .filter(|t| sounding(*t) >= BASS_SHARE * longest_low)
+        .min_by_key(|t| median(*t));
+    let mut rest: Vec<Option<usize>> = all.iter().map(|n| Some(n.1)).collect();
+    // `line` のうち `mono`(単音にまとめたもの)に残った音符を、残りから除く。落とした音は和音の側へ残す
+    let take = |rest: &mut Vec<Option<usize>>, line: &[usize], mono: &[RawNote]| {
+        let key = |n: &RawNote| (n.start.to_bits(), n.pitch);
+        let kept: std::collections::BTreeSet<(u64, u8)> = mono.iter().map(key).collect();
+        for &i in line {
+            if kept.contains(&key(&all[i].0)) {
+                rest[i] = None;
+            }
+        }
+    };
+    // ベースも役割も頼まれていなければ、低い音も残りに入れる
+    let bass_part = first(PartKind::Bass);
+    if bass_part.is_some() || parts.iter().any(|p| p.role.is_some()) {
+        let low: Vec<usize> = (0..all.len())
+            .filter(|i| {
+                let (n, t) = &all[*i];
+                n.pitch <= 60 && bass.map_or(edge[*i].0, |b| b == *t)
+            })
+            .collect();
+        let mono = to_mono(low.iter().map(|i| all[*i].0).collect(), true);
+        take(&mut rest, &low, &mono);
+        if let Some(i) = bass_part {
+            out[i] = mono;
+        }
+    }
+    if let Some(p) = first(PartKind::Melody) {
+        let share = |t: usize| -> (f64, usize) {
+            let (mut top, mut n) = (0usize, 0usize);
+            for i in (0..all.len()).filter(|i| rest[*i] == Some(t)) {
+                n += 1;
+                top += usize::from(edge[i].1 && all[i].0.pitch >= 55);
+            }
+            (top as f64 / n.max(1) as f64, n)
+        };
+        let lead = (0..tracks.len())
+            .filter(|t| Some(*t) != bass)
+            .map(|t| (t, share(t)))
+            .filter(|(_, s)| s.1 >= LINE_NOTES)
+            .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+            .map(|x| x.0);
+        let line: Vec<usize> = (0..all.len())
+            .filter(|i| match lead {
+                Some(t) => rest[*i] == Some(t),
+                // まとまった旋律が無ければ、いちばん上の音
+                None => rest[*i].is_some() && edge[*i].1 && all[*i].0.pitch >= 55,
+            })
+            .collect();
+        out[p] = to_mono(line.iter().map(|i| all[*i].0).collect(), false);
+        take(&mut rest, &line, &out[p]);
+    }
+    let left = |t: usize| -> Vec<RawNote> {
+        (0..all.len())
+            .filter(|i| rest[*i] == Some(t))
+            .map(|i| all[i].0)
+            .collect()
+    };
+    let remaining: Vec<Vec<RawNote>> = (0..tracks.len()).map(left).collect();
+    if parts.iter().any(|p| p.role.is_some()) {
+        let beat = 60.0 / sk.bpm.unwrap_or(120.0);
+        for role in [Role::Stab, Role::Line, Role::Sustain] {
+            let Some(p) = parts.iter().position(|p| p.role == Some(role)) else {
+                continue;
+            };
+            out[p] = remaining
+                .iter()
+                .filter(|t| track_role(t, beat) == Some(role))
+                .flatten()
+                .copied()
+                .collect();
+            if crate::roles::bars_with(sk, &out[p]) < crate::roles::MIN_BARS {
+                out[p].clear();
+            }
+        }
+    }
+    let poly: Vec<usize> = (0..parts.len())
+        .filter(|i| parts[*i].role.is_none() && parts[*i].kind == PartKind::Poly)
+        .collect();
+    if !poly.is_empty() {
+        let mut order: Vec<usize> = (0..remaining.len()).collect();
+        order.sort_by_key(|t| std::cmp::Reverse(remaining[*t].len()));
+        for (k, t) in order.into_iter().enumerate() {
+            let p = poly.get(k).copied().unwrap_or(poly[0]);
+            out[p].extend(remaining[t].iter().copied());
+        }
+        out[poly[0]].extend(song.held.iter().copied());
+    }
+    for v in &mut out {
+        v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    }
+    out
 }
 
 // ---- 今の曲に取り込む(段階 3) -------------------------------------------------
@@ -1801,8 +2121,13 @@ pub fn import_commands(
         return Err("置き先のトラックを指定するときは、パートを 1 つにしてください".to_owned());
     }
     let _job = glaux_engine::budget::heavy();
-    let (sk, mix, sr) = clip_skeleton(project, dir, clip_id)?;
-    let (plan, _) = resolve_grid(&sk, &mix, sr, grid).ok_or("拍が少なすぎて格子を作れません")?;
+    let reference = clip_skeleton(project, dir, clip_id)?;
+    let (sk, mix, sr) = (
+        &reference.skeleton,
+        &reference.frames[..],
+        reference.sample_rate,
+    );
+    let (plan, _) = resolve_grid(sk, mix, sr, grid).ok_or("拍が少なすぎて格子を作れません")?;
     let bpb = plan.beats_per_bar as f64;
     let (b0, b1) = (
         (import.from_bar - 1) as f64 * bpb,
@@ -1821,7 +2146,7 @@ pub fn import_commands(
     };
     let transpose = import
         .transpose
-        .unwrap_or_else(|| auto_transpose(&sk, project));
+        .unwrap_or_else(|| auto_transpose(sk, project));
     let length = ((b1 - b0) * ppq).round() as u64;
     let q = quantize.clamp(0.0, 1.0);
     let step = ppq / 4.0;
@@ -1829,7 +2154,7 @@ pub fn import_commands(
         let g = (t / step).round() * step;
         t + (g - t) * q
     };
-    let notes = transcribe_requests(&sk, &mix, sr, parts)?;
+    let notes = transcribe_requests(sk, &reference.mix(), parts)?;
     // 音色は取り込む範囲で鳴っている音から(今あるトラックに置くときは、そのトラックの音色のまま)
     let heard: Vec<Vec<RawNote>> = notes
         .iter()
@@ -1842,7 +2167,7 @@ pub fn import_commands(
         })
         .collect();
     let stems = separated_files(project, dir, clip_id);
-    let sounds = part_sounds(&sk, &mix, sr, parts, &heard, stems.as_ref(), timbre);
+    let sounds = part_sounds(sk, mix, sr, parts, &heard, stems.as_ref(), timbre);
     let mut cmds = Vec::new();
     let mut counts = Vec::new();
     for ((p, raw), sound) in parts.iter().zip(&notes).zip(&sounds) {
@@ -2376,6 +2701,214 @@ pub fn grid_beats(map: &[TempoSegment], count: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::roles::Role;
+
+    /// 120 BPM・4/4 で 4 小節の骨組み
+    fn four_bars() -> Skeleton {
+        Skeleton {
+            duration_sec: 8.0,
+            beats: (0..16).map(|i| i as f64 * 0.5).collect(),
+            downbeats: vec![0.0, 2.0, 4.0, 6.0],
+            bpm: Some(120.0),
+            tempo_map: vec![],
+            beats_per_bar: Some(4),
+            tuning_cents: 0.0,
+            key: None,
+            chords: vec![],
+            groove: None,
+        }
+    }
+
+    fn raw(start: f64, len: f64, pitch: u8) -> RawNote {
+        RawNote {
+            start,
+            end: start + len,
+            pitch,
+            vel: 90,
+        }
+    }
+
+    /// 刻む和音・線・ベース・伸ばす和音の 4 トラック(音符の多い順)
+    fn four_tracks() -> Vec<Vec<RawNote>> {
+        let beats = || (0..16).map(|i| i as f64 * 0.5);
+        vec![
+            beats()
+                .flat_map(|t| [60, 64, 67].map(|p| raw(t, 0.2, p)))
+                .collect(),
+            beats()
+                .flat_map(|t| [raw(t, 0.2, 84), raw(t + 0.25, 0.2, 86)])
+                .collect(),
+            beats().map(|t| raw(t, 0.4, 36)).collect(),
+            (0..4)
+                .flat_map(|b| [72, 76].map(|p| raw(b as f64 * 2.0, 1.9, p)))
+                .collect(),
+        ]
+    }
+
+    fn part(kind: PartKind, role: Option<Role>) -> PartSpec {
+        PartSpec {
+            name: String::new(),
+            kind,
+            program: None,
+            role,
+        }
+    }
+
+    #[test]
+    fn tracks_go_to_the_parts_that_were_asked_for() {
+        let sk = four_bars();
+        let mut song = SongNotes {
+            tracks: four_tracks(),
+            held: Vec::new(),
+        };
+        let total: usize = song.tracks.iter().map(Vec::len).sum();
+        // 楽器ごと: 和音の 2 つ目のパートには、次に音符の多いトラックが入る
+        let got = assign_parts(
+            &sk,
+            &song,
+            &[
+                part(PartKind::Melody, None),
+                part(PartKind::Bass, None),
+                part(PartKind::Poly, None),
+                part(PartKind::Poly, None),
+            ],
+        );
+        assert!(got[0].iter().all(|n| n.pitch >= 84) && got[0].len() == 32);
+        assert!(got[1].iter().all(|n| n.pitch == 36) && got[1].len() == 16);
+        assert!(got[2].iter().all(|n| [60, 64, 67].contains(&n.pitch)));
+        assert!(got[3].iter().all(|n| [72, 76].contains(&n.pitch)));
+        // どの音符も、ちょうど 1 つのパートに入る
+        assert_eq!(got.iter().map(Vec::len).sum::<usize>(), total);
+        // 和音だけを頼めば、低い音も残る
+        let got = assign_parts(&sk, &song, &[part(PartKind::Poly, None)]);
+        assert_eq!(got[0].len(), total);
+        assert!(got[0].windows(2).all(|w| w[0].start <= w[1].start));
+        // 選び直しで落ちた長い音は、和音のパートにだけ入る
+        song.held = vec![raw(1.0, 2.0, 50)];
+        let kinds = [
+            part(PartKind::Bass, None),
+            part(PartKind::Poly, None),
+            part(PartKind::Poly, None),
+        ];
+        let got = assign_parts(&sk, &song, &kinds);
+        let has = |v: &[RawNote]| v.iter().any(|n| n.pitch == 50);
+        assert!(!has(&got[0]) && has(&got[1]) && !has(&got[2]));
+        // 短い断片だけのトラックは、いちばん低くてもベースに選ばない
+        let scraps = (0..18).map(|i| raw(i as f64 * 0.4 + 0.3, 0.05, 33));
+        song.tracks.push(scraps.collect());
+        let got = assign_parts(&sk, &song, &kinds);
+        assert!(got[0].len() == 16 && got[0].iter().all(|n| n.pitch == 36));
+    }
+
+    #[test]
+    fn note_ends_and_held_notes_come_from_the_plain_transcription() {
+        let cand = |start: f64, end: f64, pitch: u8| glaux_engine::notefit::Note {
+            start,
+            end,
+            pitch,
+            vel: 90,
+        };
+        // 無音: 音の減り方からは終わりを決められない
+        let mix = MixAudio {
+            mid: &vec![0f32; 4 * 22_050],
+            side: None,
+            sample_rate: 22_050.0,
+        };
+        let tracks = vec![
+            vec![cand(0.0, 1.5, 60), cand(2.0, 2.5, 60)],
+            vec![cand(0.5, 0.9, 40)],
+        ];
+        // raw は (始まり, 長さ, 高さ)
+        let heard = [
+            raw(0.02, 0.48, 60),
+            raw(0.6, 0.4, 40),
+            raw(1.0, 1.0, 64),
+            raw(1.0, 0.1, 67),
+        ];
+        let got = finish_tracks(&tracks, &heard, &mix, 0.0);
+        assert_eq!(got.tracks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+        // 同じ音符があれば、その終わり
+        assert!((got.tracks[0][0].end - 0.5).abs() < 1e-9);
+        assert_eq!(got.tracks[1][0].start, 0.5);
+        // 重なる音符(40)・短い音(67)は足さない
+        assert_eq!(got.held.iter().map(|n| n.pitch).collect::<Vec<_>>(), [64]);
+        assert!(finish_tracks(&[], &[], &mix, 0.0).held.is_empty());
+    }
+
+    #[test]
+    fn roles_come_from_the_shape_of_each_track() {
+        let sk = four_bars();
+        let roles = [
+            part(PartKind::Bass, None),
+            part(PartKind::Poly, Some(Role::Stab)),
+            part(PartKind::Poly, Some(Role::Line)),
+            part(PartKind::Poly, Some(Role::Sustain)),
+        ];
+        let song = |tracks| SongNotes {
+            tracks,
+            held: Vec::new(),
+        };
+        let got = assign_parts(&sk, &song(four_tracks()), &roles);
+        assert!(got[1].iter().all(|n| [60, 64, 67].contains(&n.pitch)) && got[1].len() == 48);
+        assert!(got[2].iter().all(|n| n.pitch >= 84) && got[2].len() == 32);
+        assert!(got[3].iter().all(|n| [72, 76].contains(&n.pitch)) && got[3].len() == 8);
+        // 1 小節にしか無い役割は、曲に無いとみなす
+        let short = vec![vec![raw(0.0, 0.2, 80), raw(0.5, 0.2, 82)]];
+        assert!(assign_parts(&sk, &song(short), &roles)
+            .iter()
+            .all(Vec::is_empty));
+        assert!(assign_parts(&sk, &song(Vec::new()), &roles)
+            .iter()
+            .all(Vec::is_empty));
+    }
+
+    #[test]
+    fn the_song_is_transcribed_in_stereo_and_in_mono() {
+        // 低い音(中央)と、右に寄った高い和音
+        let sr = 22_050.0f32;
+        let len = (8.0 * sr) as usize;
+        let (mut mid, mut side) = (vec![0f32; len], vec![0f32; len]);
+        for beat in 0..16 {
+            let from = (beat as f32 * 0.5 * sr) as usize;
+            for i in 0..(0.4 * sr) as usize {
+                let t = i as f32 / sr;
+                let env = (t / 0.005).min(1.0) * (-3.0 * t).exp();
+                let tone = |hz: f32| -> f32 {
+                    (1..=4)
+                        .map(|h| (std::f32::consts::TAU * hz * h as f32 * t).sin() / (h * h) as f32)
+                        .sum()
+                };
+                let high = 0.1 * env * (tone(523.25) + tone(659.26) + tone(783.99));
+                mid[from + i] += 0.3 * env * tone(110.0) + high;
+                side[from + i] -= high;
+            }
+        }
+        let sk = four_bars();
+        let parts: Vec<PartRequest> = [PartKind::Bass, PartKind::Poly]
+            .into_iter()
+            .map(|k| PartRequest {
+                spec: part(k, None),
+                source: None,
+                from_chords: false,
+            })
+            .collect();
+        for side in [Some(&side[..]), None] {
+            let mix = MixAudio {
+                mid: &mid,
+                side,
+                sample_rate: sr,
+            };
+            let got = transcribe_requests(&sk, &mix, &parts).unwrap();
+            let low = got[0].iter().filter(|n| n.pitch == 45).count();
+            assert!(
+                low >= 12 && low as f64 >= 0.8 * got[0].len() as f64,
+                "{:?}",
+                got[0]
+            );
+            let high = got[1].iter().filter(|n| [72, 76, 79].contains(&n.pitch));
+            assert!(high.count() >= 30, "{:?}", got[1]);
+        }
+    }
 
     #[test]
     fn melody_comes_from_other_when_there_are_no_vocals() {
@@ -2415,7 +2948,7 @@ mod tests {
                 vel: 100,
             },
         ];
-        let out = refine_note_ends(notes, &x, sr);
+        let out = refine_note_ends(notes, &x, sr, 0.0);
         // 切れた音は鳴り止んだあたりで終わる
         assert!(out[0].end > 0.08 && out[0].end < 0.2, "{:?}", out[0]);
         // 続く音は鳴っている間は短くしない

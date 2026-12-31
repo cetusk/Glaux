@@ -1,9 +1,10 @@
 import GlauxTheory.TensorFold
 import GlauxTheory.PhaseCarrier
 import GlauxTheory.InverseRender
+import GlauxTheory.TrackPartition
 
 /-!
-15 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+20 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -66,3 +67,23 @@ import GlauxTheory.InverseRender
 /-- info: 'GlauxTheory.theorem_3_5_nonneg_projection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_3_5_nonneg_projection
+
+/-- info: 'GlauxTheory.theorem_4_1_percussive_subtraction' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_4_1_percussive_subtraction
+
+/-- info: 'GlauxTheory.theorem_4_2_shared_timbre_octave' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_4_2_shared_timbre_octave
+
+/-- info: 'GlauxTheory.theorem_4_3_alternating_finite' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_4_3_alternating_finite
+
+/-- info: 'GlauxTheory.theorem_4_4_track_count_recovery' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_4_4_track_count_recovery
+
+/-- info: 'GlauxTheory.theorem_4_5_pipeline_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_4_5_pipeline_sound

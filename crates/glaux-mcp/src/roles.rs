@@ -1,15 +1,16 @@
-//! 電子音楽の役割の見分けと、役割ごとのパートの組み立て(曲から起こす機能)。
-//!
-//! **暫定の実装。置き換える前提**(2026-10-15)。固定のしきい値と決め打ちの規則で、曲ごとの違いを吸収できない。
-//! ここに規則を足して直さない。曲ごとに適応する手法で置き換える(調査文書 13.18 節)。
+//! 電子音楽の役割(伸ばす・刻む・線)と、役割ごとのパートの組み立て(曲から起こす機能)。
 //!
 //! 混ざったシンセの音は楽器の名前では見分けられない(調査文書 13.17 節)ので、役割で捉える:
-//! - 伸ばす(パッド・ストリングス・オルガン・ドローン): ある高さの音が 1.5 拍以上続く
+//! - 伸ばす(パッド・ストリングス・オルガン・ドローン)
 //! - 刻む(スタブ・ピアノの刻み): 短い和音(同時に立ち上がる 2 音以上)
 //! - 線(アルペジオ・旋律・ベル): 単音の短い音
 //!
-//! 小節ごとに、どの役割が鳴っているかを決め、鳴っている小節にだけ役割ごとの音符を置く。音符は、伸ばす = 推定した和音を広く積んで伸ばす、
-//! 刻む = 推定した和音を聞こえた刻みの位置で鳴らす、線 = 起こした単音をその時の和音の音へ寄せる。
+//! 曲全体から起こすときの刻む・線は、曲に適応して振り分けたトラック(`glaux_engine::track_partition`)を
+//! [`track_role`] で役割へ対応付ける(`recon::assign_parts`。調査文書 13.29 節)。
+//!
+//! 小節ごとのしきい値で役割を見分ける以前の方法([`detect`]・[`role_notes`])は、次の 2 つにだけ残している。規則を足して直さない:
+//! - 伸ばす役割: 推定した和音を積んで伸ばす方が、音符を起こすより和声が合う
+//! - 分離ツールで分けた音から起こす役割: 振り分けを、分けた音ではまだ確かめていない
 
 use crate::recon::{RawNote, Skeleton};
 use serde::Serialize;
@@ -291,6 +292,41 @@ fn merge_ties(mut v: Vec<RawNote>) -> Vec<RawNote> {
     out
 }
 
+/// 振り分けたトラック 1 つの役割: 同時に鳴り始める音の割合・長さの中央値・音の高さの中央値から
+pub fn track_role(notes: &[RawNote], beat: f64) -> Option<Role> {
+    if notes.is_empty() {
+        return None;
+    }
+    let mut start: Vec<f64> = notes.iter().map(|n| n.start).collect();
+    start.sort_by(f64::total_cmp);
+    let together = start.windows(2).filter(|w| w[1] - w[0] <= 0.03).count();
+    let mut length: Vec<f64> = notes.iter().map(|n| n.end - n.start).collect();
+    length.sort_by(f64::total_cmp);
+    let mut pitch: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+    pitch.sort_unstable();
+    let mid = notes.len() / 2;
+    let long = length[mid] >= 1.5 * beat;
+    Some(if together as f64 > 0.3 * notes.len() as f64 {
+        if long {
+            Role::Sustain
+        } else {
+            Role::Stab
+        }
+    } else if long && pitch[mid] < 60 {
+        Role::Sustain
+    } else {
+        Role::Line
+    })
+}
+
+/// 音符が 1 つでも始まる小節の数
+pub fn bars_with(sk: &Skeleton, notes: &[RawNote]) -> usize {
+    bar_bounds(sk)
+        .iter()
+        .filter(|(a, b)| notes.iter().any(|n| n.start >= *a && n.start < *b))
+        .count()
+}
+
 /// 小節のうち、この数より少なくしか鳴っていない役割は「曲に無い」とみなし、トラックを作らない
 pub const MIN_BARS: usize = 2;
 
@@ -472,6 +508,35 @@ mod tests {
             notes.iter().all(|n| [0, 4, 7].contains(&(n.pitch % 12))),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_track_gets_a_role_from_its_notes() {
+        let track = |len: f64, pitches: &[u8]| -> Vec<RawNote> {
+            (0..8)
+                .flat_map(|i| {
+                    pitches.iter().map(move |p| RawNote {
+                        start: i as f64,
+                        end: i as f64 + len,
+                        pitch: *p,
+                        vel: 90,
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(
+            track_role(&track(0.2, &[60, 64, 67]), 0.5),
+            Some(Role::Stab)
+        );
+        assert_eq!(
+            track_role(&track(0.9, &[60, 64, 67]), 0.5),
+            Some(Role::Sustain)
+        );
+        assert_eq!(track_role(&track(0.2, &[72]), 0.5), Some(Role::Line));
+        // 低く長い単音はドローン、高く長い単音は旋律
+        assert_eq!(track_role(&track(0.9, &[48]), 0.5), Some(Role::Sustain));
+        assert_eq!(track_role(&track(0.9, &[72]), 0.5), Some(Role::Line));
+        assert_eq!(track_role(&[], 0.5), None);
     }
 
     #[test]

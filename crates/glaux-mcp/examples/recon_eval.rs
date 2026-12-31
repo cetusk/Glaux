@@ -44,6 +44,12 @@
 //!                    (`glaux_engine::inverse_render`、調査文書 13.28 節)を、今の版・折り畳み・選び直しと比べる。
 //!                    響きの差が縮む向きと正解に近づく向きが同じかの確かめと、起こした結果を鳴らした音の、元の曲との差も出す。
 //!                    重みの扱いは --phase と同じ
+//!   --partition      選び直した音符を、学んだ散り方と曲の中での決め直しでトラックへ振り分ける経路
+//!                    (`glaux_engine::track_partition`、調査文書 13.29 節)を、今の版・折り畳み・選び直し・
+//!                    足し引きと比べる。手がかりを 1 つずつ外した結果と、本番の割り当て(`recon::assign_parts`)まで
+//!                    通したパートの点も出す(本番の既定は「柱3」の振り分け)。重みの扱いは --phase と同じ
+//!   --harmonic       (--partition と)打楽器の層を先に差し引いた音(`glaux_engine::separate`)から候補と手がかりを作る
+//!   --partition-save FILE  (--partition と)この回のすべての曲で学んだ散り方を書き出す
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
@@ -1533,7 +1539,12 @@ fn eval_timbre(cases: &[Case], labels: Option<&Path>) {
                 req("Piano", PartKind::Poly, 0, None, true),
             ]
         };
-        let Ok(notes) = recon::transcribe_requests(&sk, &c.frames, c.sample_rate, &parts) else {
+        let mix = recon::MixAudio {
+            mid: &c.frames,
+            side: c.side.as_deref(),
+            sample_rate: c.sample_rate,
+        };
+        let Ok(notes) = recon::transcribe_requests(&sk, &mix, &parts) else {
             continue;
         };
         let mut bank = glaux_engine::data::SampleBank::default().with_sf2_dir(&sf_dir);
@@ -1725,11 +1736,10 @@ fn eval_timbre(cases: &[Case], labels: Option<&Path>) {
             }
         }
         // 起こした曲全体を鳴らして、元の曲と比べる
-        let mut v = [0.0; 4];
-        for (k, sounds) in per_mode.iter().enumerate() {
+        let played = |notes: &[Vec<recon::RawNote>], sounds: &[Option<rt::Sound>]| {
             let mut out = Project::new("out");
             out.tempo_map = plan.tempo_map();
-            for ((p, n), s) in parts.iter().zip(&notes).zip(sounds) {
+            for ((p, n), s) in parts.iter().zip(notes).zip(sounds) {
                 let Some(s) = s else { continue };
                 for cmd in recon::part_track_commands(&plan, &p.spec, n, 0.0, s) {
                     match cmd {
@@ -1745,17 +1755,87 @@ fn eval_timbre(cases: &[Case], labels: Option<&Path>) {
             }
             let mut b = glaux_engine::data::SampleBank::default().with_sf2_dir(&sf_dir);
             b.sync(&out, Path::new("."));
-            let Ok(st) = glaux_engine::export::render_project(&out, c.sample_rate as f64, &b)
-            else {
-                continue;
-            };
+            let st = glaux_engine::export::render_project(&out, c.sample_rate as f64, &b).ok()?;
             let mono: Vec<f32> = st.chunks(2).map(|x| (x[0] + x[1]) * 0.5).collect();
             let off = (plan.audio_start_sec * c.sample_rate as f64) as i64;
             let a = &c.frames[((-off).max(0) as usize).min(c.frames.len())..];
             let m = &mono[(off.max(0) as usize).min(mono.len())..];
-            let (l, f) = mix_distance(a, m, c.sample_rate);
-            v[k] = l;
-            v[k + 2] = f;
+            Some(mix_distance(a, m, c.sample_rate))
+        };
+        let mut v = [0.0; 4];
+        for (k, sounds) in per_mode.iter().enumerate() {
+            if let Some((l, f)) = played(&notes, sounds) {
+                v[k] = l;
+                v[k + 2] = f;
+            }
+        }
+        // 物差しの目盛り: 同じ(決まった)音色で、ベースと線・刻む・旋律だけを、以前の方法の音符と正解の音符に替えて鳴らす
+        let same = |want: &dyn Fn(&PartSpec) -> Option<Vec<recon::RawNote>>| {
+            let swapped: Vec<Vec<recon::RawNote>> = parts
+                .iter()
+                .zip(&notes)
+                .map(|(p, n)| want(&p.spec).unwrap_or_else(|| n.clone()))
+                .collect();
+            let opts = TimbreOptions {
+                auto: false,
+                electronic,
+            };
+            let sounds =
+                recon::part_sounds(&sk, &c.frames, c.sample_rate, &parts, &swapped, None, &opts);
+            played(&swapped, &sounds)
+        };
+        let truth_of = role_truth(c, &sk, &labels);
+        let as_raw = |v: &[NoteSpan]| -> Vec<recon::RawNote> {
+            v.iter()
+                .map(|n| recon::RawNote {
+                    start: n.onset,
+                    end: n.offset,
+                    pitch: n.pitch,
+                    vel: 90,
+                })
+                .collect()
+        };
+        let right = same(&|p| match (p.kind, p.role) {
+            (PartKind::Drums, _) | (_, Some(Role::Sustain)) => None,
+            (_, Some(r)) => Some(
+                truth_of
+                    .iter()
+                    .find(|t| t.0 == r)
+                    .map_or(Vec::new(), |t| as_raw(&t.1)),
+            ),
+            (PartKind::Poly, None) => None,
+            (k, None) => Some(as_raw(
+                &c.parts
+                    .iter()
+                    .filter(|x| x.kind == k)
+                    .flat_map(|x| x.truth.iter().copied())
+                    .collect::<Vec<_>>(),
+            )),
+        });
+        let kinds: Vec<PartKind> = if electronic {
+            vec![PartKind::Bass]
+        } else {
+            vec![PartKind::Bass, PartKind::Melody]
+        };
+        let old = recon::transcribe_mix_parts(&c.frames, c.sample_rate, &kinds, sk.tuning_cents)
+            .unwrap_or_default();
+        let before = same(&|p| match (p.kind, p.role) {
+            (PartKind::Drums, _) | (_, Some(Role::Sustain)) | (PartKind::Poly, None) => None,
+            (_, Some(r)) => {
+                glaux_mcp::roles::transcribe_role(r, &c.frames, c.sample_rate, &sk, true)
+                    .ok()
+                    .map(|x| x.1)
+            }
+            (k, None) => kinds
+                .iter()
+                .position(|x| *x == k)
+                .and_then(|i| old.get(i).cloned()),
+        });
+        if let (Some(b), Some(r)) = (before, right) {
+            println!(
+                "  決まった音色で鳴らしたときの時刻ごとの差: 以前の方法の音符 {:.2}  今の経路 {:.2}  正解の音符 {:.2} dB",
+                b.1, v[2], r.1
+            );
         }
         println!(
             "  曲全体: 平均のスペクトルの差 {:.2} → {:.2} dB  時刻ごとの差 {:.2} → {:.2} dB",
@@ -1852,6 +1932,7 @@ fn main() {
     let tensor = args.iter().any(|a| a == "--tensor");
     let phase = args.iter().any(|a| a == "--phase");
     let inverse = args.iter().any(|a| a == "--inverse");
+    let partition = args.iter().any(|a| a == "--partition");
 
     let started = std::time::Instant::now();
     let mut cases: Vec<Case> = Vec::new();
@@ -1862,7 +1943,7 @@ fn main() {
             i,
             seed,
             use_sf2,
-            with_parts || tensor || phase || inverse,
+            with_parts || tensor || phase || inverse || partition,
         ));
     }
     if let Some(d) = arg("--dataset") {
@@ -1881,7 +1962,7 @@ fn main() {
         dirs.retain(|p| p.join("project.json").is_file());
         dirs.sort();
         for p in dirs {
-            match project_case(&p, with_parts) {
+            match project_case(&p, with_parts || partition) {
                 Ok(c) => cases.push(c),
                 Err(e) => eprintln!("{}: 曲を読めません: {e}", p.display()),
             }
@@ -2000,6 +2081,14 @@ fn main() {
     if inverse {
         eval_inverse(&cases);
     }
+    if partition {
+        eval_partition(
+            &cases,
+            args.iter().any(|a| a == "--harmonic"),
+            arg("--labels").as_deref().map(Path::new),
+            arg("--partition-save").as_deref().map(Path::new),
+        );
+    }
     if let (Some(labels), Some(sep), true) = (
         arg("--labels"),
         arg("--separate"),
@@ -2027,6 +2116,7 @@ fn main() {
     if with_parts {
         eval_parts(
             &cases,
+            arg("--labels").as_deref().map(Path::new),
             arg("--separate").as_deref().map(Path::new),
             arg("--notes").as_deref().map(Path::new),
         );
@@ -3452,7 +3542,8 @@ struct PhaseSong<'a> {
     drums: Vec<f64>,
     tensor: glaux_engine::tensor_fold::TensorAnalysis,
     field: glaux_engine::phase_carrier::PhaseField,
-    /// 曲全体の音から推定した、チューニングのずれ(セント)
+    /// 曲全体の音から推定した骨組みと、チューニングのずれ(セント)
+    skeleton: recon::Skeleton,
     tuning: f64,
     /// 候補の集合([`PHASE_SETS`] の並び)
     sets: Vec<PhaseSet>,
@@ -3468,8 +3559,9 @@ struct PhaseSet {
 
 const PHASE_SETS: [&str; 4] = ["緩い", "緩い+Side", "全部(Side なし)", "全部"];
 
-/// 位相の手がかりの評価の材料を曲ごとにそろえる。解析に渡すのは曲全体の音(`frames` と `side`)だけ
-fn phase_songs(cases: &[Case]) -> Vec<PhaseSong<'_>> {
+/// 位相の手がかりの評価の材料を曲ごとにそろえる。解析に渡すのは曲全体の音(`frames` と `side`)だけ。
+/// `harmonic` なら、拍などの骨組みの後で、打楽器の層を差し引いた音に差し替える
+fn phase_songs(cases: &[Case], harmonic: bool) -> Vec<PhaseSong<'_>> {
     use glaux_engine::phase_carrier as pc;
     use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
     use recon::{NoteMethod, PartKind};
@@ -3487,6 +3579,15 @@ fn phase_songs(cases: &[Case]) -> Vec<PhaseSong<'_>> {
             continue;
         };
         let tuning = sk.tuning_cents;
+        let layers = if harmonic {
+            let mut channels = vec![mix];
+            channels.extend(side);
+            glaux_engine::separate::hpss_channels(&channels)
+        } else {
+            Vec::new()
+        };
+        let mix = layers.first().map_or(mix, |l| &l.harmonic[..]);
+        let side = side.map(|s| layers.get(1).map_or(s, |l| &l.harmonic[..]));
         let (Ok(base), Ok((loose, prior))) = (
             recon::transcribe_part(mix, sr, PartKind::Poly, NoteMethod::BasicPitch, tuning),
             recon::candidates_with_prior(mix, sr),
@@ -3569,6 +3670,7 @@ fn phase_songs(cases: &[Case]) -> Vec<PhaseSong<'_>> {
             drums,
             tensor,
             field,
+            skeleton: sk,
             tuning,
             sets,
             base,
@@ -3627,7 +3729,7 @@ fn phase_models(
 fn eval_phase(cases: &[Case], save: Option<&Path>) {
     use glaux_engine::phase_carrier::{self as pc, Cue, EvidenceModel};
     use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
-    let songs = phase_songs(cases);
+    let songs = phase_songs(cases, false);
     let cross = songs.iter().filter(|s| s.real).count() >= 2;
     let models = |set: usize, without: &[Cue], own: bool| phase_models(&songs, set, without, own);
     let to_raw = |n: &Cand| recon::RawNote {
@@ -3824,7 +3926,7 @@ fn eval_inverse(cases: &[Case]) {
     use glaux_engine::inverse_render as ir;
     use glaux_engine::phase_carrier as pc;
     use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
-    let songs = phase_songs(cases);
+    let songs = phase_songs(cases, false);
     let models = phase_models(&songs, 3, &[], false);
     let after = tf::RefineOptions {
         merge: false,
@@ -5025,6 +5127,143 @@ fn kind_label(k: &recon::PartKind) -> String {
     .to_owned()
 }
 
+/// 正解と比べた点の並び: (パート, (立ち上がりの F, 終わりも見た F))。和声の行は (立ち上がりの F か和声の一致, 和声の一致)
+type PartScores = Vec<(String, (f64, f64))>;
+
+/// 本番の割り当て(`recon::assign_parts`)で、振り分けたトラックから作ったパートと役割を採点する。
+/// 正解の音符は採点にだけ使う
+fn assigned_scores(
+    c: &Case,
+    sk: &recon::Skeleton,
+    song: &recon::SongNotes,
+    labels: &serde_json::Value,
+) -> PartScores {
+    use recon::{PartKind, PartSpec};
+    let spec = |kind: PartKind, role| PartSpec {
+        name: String::new(),
+        kind,
+        program: None,
+        role,
+    };
+    let mut kinds: Vec<PartKind> = Vec::new();
+    for p in c.parts.iter().filter(|p| p.kind != PartKind::Drums) {
+        if !kinds.contains(&p.kind) {
+            kinds.push(p.kind);
+        }
+    }
+    let specs: Vec<PartSpec> = kinds.iter().map(|k| spec(*k, None)).collect();
+    let made = recon::assign_parts(sk, song, &specs);
+    let mut out = kind_scores(c, &kinds, &made);
+    let truth = role_truth(c, sk, labels);
+    let mut specs = vec![spec(PartKind::Bass, None)];
+    specs.extend(truth.iter().map(|t| spec(PartKind::Poly, Some(t.0))));
+    let made = recon::assign_parts(sk, song, &specs);
+    for ((role, truth), est) in truth.iter().zip(&made[1..]) {
+        out.push(role_score(*role, truth, est));
+    }
+    out
+}
+
+/// パートの種類ごとと、上の声部(旋律 + 和音)をまとめた点
+fn kind_scores(c: &Case, kinds: &[recon::PartKind], made: &[Vec<recon::RawNote>]) -> PartScores {
+    use recon::PartKind;
+    let mut out = PartScores::new();
+    let (mut upper, mut upper_est) = (Vec::new(), Vec::new());
+    for (k, est) in kinds.iter().zip(made) {
+        let truth: Vec<NoteSpan> = c
+            .parts
+            .iter()
+            .filter(|p| p.kind == *k)
+            .flat_map(|p| p.truth.iter().copied())
+            .collect();
+        let est: Vec<NoteSpan> = est.iter().map(raw_span).collect();
+        let f = |ends| mir_eval::note_f(&truth, &est, ends).f;
+        out.push((kind_label(k), (f(false), f(true))));
+        if *k != PartKind::Bass {
+            upper.extend(truth);
+            upper_est.extend(est);
+        }
+    }
+    if !upper.is_empty() {
+        let f = |ends| mir_eval::note_f(&upper, &upper_est, ends).f;
+        out.push(("Upper".into(), (f(false), f(true))));
+        let h = mir_eval::chroma_f(&upper, &upper_est).f;
+        out.push(("Upper(和声)".into(), (h, h)));
+    }
+    out
+}
+
+fn raw_span(n: &recon::RawNote) -> NoteSpan {
+    NoteSpan {
+        onset: n.start,
+        offset: n.end,
+        pitch: n.pitch,
+    }
+}
+
+/// 役割ごとの正解の音符(曲にある役割だけ)。Glaux の曲は `--labels` の楽器の種類が要る
+fn role_truth(
+    c: &Case,
+    sk: &recon::Skeleton,
+    labels: &serde_json::Value,
+) -> Vec<(glaux_mcp::roles::Role, Vec<NoteSpan>)> {
+    use glaux_mcp::roles::Role;
+    use recon::PartKind;
+    let beat = 60.0 / sk.bpm.unwrap_or(120.0);
+    let named: Vec<(&str, &Vec<NoteSpan>)> = if c.pitched.is_empty() {
+        c.parts
+            .iter()
+            .map(|p| match p.kind {
+                PartKind::Drums => ("drums", &p.truth),
+                PartKind::Bass => ("bass", &p.truth),
+                _ => ("", &p.truth),
+            })
+            .collect()
+    } else {
+        c.tracks
+            .iter()
+            .filter(|t| c.pitched.contains(&t.0))
+            .filter_map(|(n, v)| Some((labels[&c.name][n].as_str()?, v)))
+            .collect()
+    };
+    [Role::Sustain, Role::Stab, Role::Line]
+        .into_iter()
+        .map(|role| {
+            let truth: Vec<NoteSpan> = named
+                .iter()
+                .filter(|(class, v)| track_role(class, v, beat) == Some(role))
+                .flat_map(|x| x.1.iter().copied())
+                .collect();
+            (role, truth)
+        })
+        .filter(|x| !x.1.is_empty())
+        .collect()
+}
+
+fn role_score(
+    role: glaux_mcp::roles::Role,
+    truth: &[NoteSpan],
+    est: &[recon::RawNote],
+) -> (String, (f64, f64)) {
+    let est: Vec<NoteSpan> = est.iter().map(raw_span).collect();
+    let f = mir_eval::note_f(truth, &est, false).f;
+    let h = mir_eval::chroma_f(truth, &est).f;
+    (format!("Role(和声) {role:?}"), (f, h))
+}
+
+/// 小節ごとのしきい値で役割を見分ける以前の方法(`roles::transcribe_role`)の点
+fn old_role_scores(c: &Case, sk: &recon::Skeleton, labels: &serde_json::Value) -> PartScores {
+    role_truth(c, sk, labels)
+        .iter()
+        .map(|(role, truth)| {
+            let est = glaux_mcp::roles::transcribe_role(*role, &c.frames, c.sample_rate, sk, true)
+                .map(|x| x.1)
+                .unwrap_or_default();
+            role_score(*role, truth, &est)
+        })
+        .collect()
+}
+
 /// ドラムの種類と GM の番号
 const DRUM_CLASSES: [(&str, &[u8]); 4] = [
     ("kick", &[35, 36]),
@@ -5035,8 +5274,17 @@ const DRUM_CLASSES: [(&str, &[u8]); 4] = [
 
 /// パートの譜起こしを、曲そのもの(作業場の「参考曲そのまま」)から起こして測る。
 /// トラックごとに書き出した音では測らない(`PartCase` の説明)
-fn eval_parts(cases: &[Case], separate: Option<&Path>, ext_notes: Option<&Path>) {
+fn eval_parts(
+    cases: &[Case],
+    labels: Option<&Path>,
+    separate: Option<&Path>,
+    ext_notes: Option<&Path>,
+) {
     use recon::{NoteMethod, PartKind};
+    let labels: serde_json::Value = labels
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     // (パート, 方式) → (立ち上がりの F 値, 終わりも見た F 値) の並び
     let mut rows: BTreeMap<(String, String), Vec<(f64, f64)>> = BTreeMap::new();
     let to_spans = |v: &[recon::RawNote]| -> Vec<NoteSpan> {
@@ -5151,6 +5399,38 @@ fn eval_parts(cases: &[Case], separate: Option<&Path>, ext_notes: Option<&Path>)
                 rows.entry((key, "FromMix".into()))
                     .or_default()
                     .push((f1, f2));
+            }
+        }
+        // 本番の経路(曲全体を起こしてトラックに振り分け、パートへ割り当てる): 骨組みを解析し、曲全体の音と左右の差を渡す
+        let mix = recon::MixAudio {
+            mid: &c.frames,
+            side: c.side.as_deref(),
+            sample_rate: c.sample_rate,
+        };
+        let song = recon::analyze(&c.frames, c.sample_rate, Default::default())
+            .ok()
+            .and_then(|sk| {
+                let t0 = std::time::Instant::now();
+                let song = recon::transcribe_song(&sk, &mix).ok()?;
+                let took = t0.elapsed().as_secs_f64();
+                let len = c.frames.len() as f64 / c.sample_rate as f64;
+                eprintln!(
+                    "  {}: 曲全体を起こして振り分け {took:.1} 秒(曲 {len:.0} 秒、トラック {})",
+                    c.name,
+                    song.tracks.len()
+                );
+                Some((sk, song))
+            });
+        if let Some((sk, song)) = &song {
+            for (label, f) in assigned_scores(c, sk, song, &labels) {
+                for key in keys(&label) {
+                    rows.entry((key, "Song".into())).or_default().push(f);
+                }
+            }
+            for (label, f) in old_role_scores(c, sk, &labels) {
+                for key in keys(&label) {
+                    rows.entry((key, "FromMix".into())).or_default().push(f);
+                }
             }
         }
         // 上の声部(旋律 + 和音)をまとめて(旋律と和音の分け方に左右されない比べ)
@@ -5466,4 +5746,310 @@ fn eval_parts(cases: &[Case], separate: Option<&Path>, ext_notes: Option<&Path>)
         println!("{part:<22}{m:<12}{:>4}{a:>9.3}{b:>9.3}", v.len());
     }
     println!("譜起こしにかかった時間: {secs:.1} 秒");
+}
+
+/// トラックへの振り分け(`glaux_engine::track_partition`、調査文書 13.29 節)を、今の版・折り畳み・選び直し・足し引きと比べる。
+///
+/// 解析に渡すのは曲全体の音(`frames` と `side`)だけ。正解の音符は、手がかりの重みと散り方の学習(試す曲は抜く)と採点にだけ使う
+fn eval_partition(cases: &[Case], harmonic: bool, labels: Option<&Path>, save: Option<&Path>) {
+    use glaux_engine::inverse_render as ir;
+    use glaux_engine::phase_carrier as pc;
+    use glaux_engine::track_partition::{self as tp, PartitionModel, PartitionOptions};
+    use glaux_engine::{notefit::Note as Cand, tensor_fold as tf};
+    let labels: serde_json::Value = labels
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let songs = phase_songs(cases, harmonic);
+    let models = phase_models(&songs, 3, &[], false);
+    let after = tf::RefineOptions {
+        merge: false,
+        ..Default::default()
+    };
+    let spans = |tracks: &[Vec<Cand>]| -> Vec<Vec<NoteSpan>> {
+        tracks
+            .iter()
+            .map(|t| t.iter().map(cand_span).collect())
+            .collect()
+    };
+
+    /// 振り分ける前の音符(どの振り分けも同じものを使う)
+    struct Kept {
+        notes: Vec<Cand>,
+        probability: Vec<f32>,
+        traits: Vec<Vec<f32>>,
+        label: Vec<Option<usize>>,
+        /// 柱3 までの振り分け(`tensor_fold` の音色のまとまり)
+        third: Vec<Vec<Cand>>,
+    }
+    let mut rows: Vec<ReconRow> = Vec::new();
+    let mut kept: Vec<Kept> = Vec::new();
+    for (s, m) in songs.iter().zip(&models) {
+        let (audio, sr) = (&s.case.frames[..], s.case.sample_rate);
+        let set = &s.sets[3];
+        let p: Vec<f32> = set.x.iter().map(|x| m.probability(x)).collect();
+        let mut push = |name: &str, est: Vec<Vec<NoteSpan>>| {
+            rows.push(ReconRow::new(s.case, name, &s.truth, &est, &s.drums));
+        };
+        push("今・声部", voice_tracks(&s.base));
+        push(
+            "緩い・柱1",
+            spans(
+                &tf::refine_and_cluster_with_tensor(
+                    &s.tensor,
+                    &s.sets[0].notes,
+                    &Default::default(),
+                )
+                .tracks(),
+            ),
+        );
+        let second = pc::refine_described(&s.field, &set.notes, &set.x, m, &Default::default());
+        let fold = |notes: &[Cand]| {
+            spans(&tf::refine_and_cluster_with_tensor(&s.tensor, notes, &after).tracks())
+        };
+        push("全部+柱2", fold(&second.notes));
+        let song = ir::Song {
+            field: &s.field,
+            audio,
+            sample_rate: sr,
+            tuning_cents: s.tuning,
+        };
+        let refine = |low_voice: bool| {
+            let o = ir::InverseOptions {
+                low_voice,
+                ..Default::default()
+            };
+            ir::refine(&song, &set.notes, &set.x, &p, &o)
+        };
+        let low = refine(true);
+        push(
+            "柱3",
+            if low.low_voice.is_some_and(|l| l.use_carriers) {
+                spans(&[low.notes])
+            } else {
+                fold(&low.notes)
+            },
+        );
+        let third = refine(false);
+        let third_tracks =
+            tf::refine_and_cluster_with_tensor(&s.tensor, &third.notes, &after).tracks();
+        push("柱3 低音選択なし", spans(&third_tracks));
+        let (cues, probability) = tf::sorted_cues(&s.tensor, &third.notes, &third.probability);
+        let notes: Vec<Cand> = cues.iter().map(|c| c.note).collect();
+        // 音符ごとの正解のトラック。同じ音符を鳴らすトラックが複数あれば、音符の多い方
+        let mut label: Vec<Option<usize>> = vec![None; notes.len()];
+        let mut order: Vec<usize> = (0..s.truth.len()).collect();
+        order.sort_by_key(|t| std::cmp::Reverse(s.truth[*t].len()));
+        for t in order {
+            for n in &s.truth[t] {
+                let gap = |i: usize| (notes[i].start - n.onset).abs();
+                let from = notes.partition_point(|m| m.start < n.onset - 0.05);
+                let to = notes.partition_point(|m| m.start <= n.onset + 0.05);
+                let best = (from..to)
+                    .filter(|i| label[*i].is_none() && notes[*i].pitch == n.pitch)
+                    .min_by(|a, b| gap(*a).total_cmp(&gap(*b)));
+                if let Some(i) = best {
+                    label[i] = Some(t);
+                }
+            }
+        }
+        kept.push(Kept {
+            traits: tp::traits_of(&s.field, &cues),
+            notes,
+            probability,
+            label,
+            third: third_tracks,
+        });
+    }
+
+    // 外す手がかり(`track_partition::traits_of` の並び)
+    let groups: [(&str, &[(usize, usize)]); 6] = [
+        ("  −音域・長さ", &[(0, 2)]),
+        ("  −左右", &[(2, 5)]),
+        ("  −倍音の並び", &[(5, 6), (11, 31)]),
+        ("  −声部・同時の数", &[(6, 8), (10, 11)]),
+        ("  −繰り返し", &[(8, 9)]),
+        ("  −減り方", &[(31, 37)]),
+    ];
+    let one = PartitionOptions::default();
+    type Run<'a> = (&'a str, &'a [(usize, usize)], PartitionOptions);
+    let mut runs: Vec<Run> = vec![("柱4", &[], one)];
+    for (name, prior_notes, confidence, cohesion) in [
+        ("  曲内の決め直しなし", 0.0, 0.0, 0.0),
+        ("  +確信度の重み", one.prior_notes, 1.0, 0.0),
+        ("  +和音の結束", one.prior_notes, 0.0, 2.0),
+    ] {
+        let o = PartitionOptions {
+            prior_notes,
+            confidence,
+            cohesion,
+            ..one
+        };
+        runs.push((name, &[], o));
+    }
+    runs.extend(groups.iter().map(|(name, off)| (*name, *off, one)));
+    let real = songs.iter().filter(|s| s.real).count();
+    // 本番の割り当てまで通したパートの点(重みは上と同じく、試す曲を抜いたもの): (パート, 自分の曲か, 方法)
+    type PartKey = (String, bool, &'static str);
+    let mut parts: BTreeMap<PartKey, Vec<(f64, f64)>> = BTreeMap::new();
+    for (name, off, o) in &runs {
+        let traits: Vec<Vec<Vec<f32>>> = kept
+            .iter()
+            .map(|k| {
+                let mut x = k.traits.clone();
+                for v in &mut x {
+                    off.iter().for_each(|(a, b)| v[*a..*b].fill(0.0));
+                }
+                x
+            })
+            .collect();
+        let fit = |keep: &dyn Fn(&PhaseSong) -> bool| {
+            let rows: Vec<tp::Labeled> = (0..songs.len())
+                .filter(|i| keep(&songs[*i]))
+                .map(|i| tp::Labeled {
+                    traits: &traits[i],
+                    label: &kept[i].label,
+                })
+                .collect();
+            PartitionModel::fit(&rows)
+        };
+        let mut folds: BTreeMap<usize, PartitionModel> = BTreeMap::new();
+        for (i, s) in songs.iter().enumerate() {
+            let model = folds.entry(s.fold).or_insert_with(|| {
+                if real >= 2 {
+                    fit(&|x| x.fold != s.fold)
+                } else {
+                    PartitionModel::builtin()
+                }
+            });
+            let k = &kept[i];
+            let r = tp::partition(&traits[i], &k.notes, &k.probability, model, o);
+            let mut push = |name: &str, est: Vec<Vec<NoteSpan>>| {
+                rows.push(ReconRow::new(s.case, name, &s.truth, &est, &s.drums));
+            };
+            push(name, spans(&r.tracks(&k.notes)));
+            if *name == "柱4" {
+                let mix = recon::MixAudio {
+                    mid: &s.case.frames,
+                    side: s.case.side.as_deref(),
+                    sample_rate: s.case.sample_rate,
+                };
+                let mut add = |method: &'static str, scores: PartScores| {
+                    for (label, f) in scores {
+                        let key = (label, s.real, method);
+                        parts.entry(key).or_default().push(f);
+                    }
+                };
+                for (method, tracks) in [("柱3", &k.third), ("柱4", &r.tracks(&k.notes))] {
+                    let song = recon::finish_tracks(tracks, &s.base, &mix, s.tuning);
+                    add(method, assigned_scores(s.case, &s.skeleton, &song, &labels));
+                }
+                let mut kinds: Vec<recon::PartKind> = Vec::new();
+                for p in &s.case.parts {
+                    if p.kind != recon::PartKind::Drums && !kinds.contains(&p.kind) {
+                        kinds.push(p.kind);
+                    }
+                }
+                let old = recon::split_voices(&s.base, &kinds);
+                add("以前", kind_scores(s.case, &kinds, &old));
+                add("以前", old_role_scores(s.case, &s.skeleton, &labels));
+                // 数の選び方だけの損を見る(正解を見て選ぶので、上限の目安)
+                let best = r
+                    .levels
+                    .iter()
+                    .map(|l| {
+                        let p = tp::Partition {
+                            source: l.source.clone(),
+                            count: l.k,
+                            levels: Vec::new(),
+                        };
+                        let est = spans(&p.tracks(&k.notes));
+                        (mir_eval::multitrack_f(&s.truth, &est).post.f, est)
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, est)) = best {
+                    push("  (数を正解で選ぶ)", est);
+                }
+            }
+        }
+        if let (Some(path), true) = (save, off.is_empty() && *name == "柱4") {
+            match serde_json::to_string(&fit(&|_| true)).map(|x| std::fs::write(path, x + "\n")) {
+                Ok(Ok(())) => println!("散り方を書き出しました: {}", path.display()),
+                e => eprintln!("散り方を書き出せません: {e:?}"),
+            }
+        }
+    }
+    // 曲ごとにまとめて見られるように並べ直す
+    let place: BTreeMap<&str, usize> = songs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.case.name.as_str(), i))
+        .collect();
+    rows.sort_by_key(|r| place.get(r.song.as_str()).copied());
+    print_recon_rows(&rows, |r| r.real && !r.system.starts_with("  "));
+    println!("\n== 「柱3 低音選択なし」からの変化(曲ごとの差の平均 ± 標準誤差、上がった曲の数)==");
+    for (label, real) in [("自分の曲", true), ("自動生成", false)] {
+        let of = |system: &str| -> Vec<&ReconRow> {
+            rows.iter()
+                .filter(|r| r.real == real && r.system == system)
+                .collect()
+        };
+        let before = of("柱3 低音選択なし");
+        if before.len() < 2 {
+            continue;
+        }
+        for (name, ..) in &runs {
+            let d: Vec<f64> = of(name)
+                .iter()
+                .zip(&before)
+                .map(|(a, b)| a.score.post.f - b.score.post.f)
+                .collect();
+            let n = d.len() as f64;
+            let mean = d.iter().sum::<f64>() / n;
+            let var = d.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            let up = d.iter().filter(|d| **d > 0.0).count();
+            println!(
+                "{label} {name:<20}  後 {mean:+.4} ± {:.4}({up}/{n})",
+                (var / n).sqrt()
+            );
+        }
+    }
+    println!(
+        "\n== パートに割り当てた後(立ち上がりの F / 終わりも〈和声の行は和声の一致〉)==\n\
+         以前の方法 → 候補を選び直して 柱3 の振り分け → 柱4 の振り分け(差は 柱4 − 柱3 の平均 ± 標準誤差)"
+    );
+    for ((label, real, method), new) in &parts {
+        if *method != "柱4" {
+            continue;
+        }
+        let of = |m: &'static str| parts.get(&(label.clone(), *real, m));
+        let show = |v: Option<&Vec<(f64, f64)>>| {
+            let v = v.map(Vec::as_slice).unwrap_or_default();
+            let n = v.len().max(1) as f64;
+            let sum = v.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1));
+            format!("{:.3} / {:.3}", sum.0 / n, sum.1 / n)
+        };
+        let d: Vec<f64> = of("柱3")
+            .into_iter()
+            .flatten()
+            .zip(new)
+            .map(|(a, b)| b.0 - a.0)
+            .collect();
+        let n = d.len().max(1) as f64;
+        let mean = d.iter().sum::<f64>() / n;
+        let var = d.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+        println!(
+            "{} {label:<22}{:>3} 曲  {}  →  {}  →  {}   {mean:+.4} ± {:.4}",
+            if *real {
+                "自分の曲"
+            } else {
+                "自動生成"
+            },
+            new.len(),
+            show(of("以前")),
+            show(of("柱3")),
+            show(Some(new)),
+            (var / n).sqrt()
+        );
+    }
 }
