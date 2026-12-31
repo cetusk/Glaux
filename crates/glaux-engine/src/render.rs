@@ -836,6 +836,87 @@ const BRANCH_RINGS: usize = 16;
 /// 分岐の揃えを使わない印
 const NO_RING: u8 = u8::MAX;
 
+/// 生の弦楽器(acoustic_string)の、共鳴弦・胴・録音の段の数(トラックか層に 1 つ)。
+/// 越えた分は、段を通さない乾いた音で鳴る
+pub const MAX_STRING_STAGES: usize = 16;
+/// 再生用の段の遅延線が足りる、最低限のサンプルレート(曲のデータより先にレンダラを作るときのため)
+const STRING_STAGE_RATE: f32 = 48_000.0;
+
+/// 生の弦楽器の段と、声の合算を受けるバッファ。声ごとではなく、トラック(か層)に 1 つ
+struct StringSlot {
+    /// 受け持つトラックの識別子(`TrackMix::ident`)と添字、層(0 = 本体)
+    owner: Option<(u64, u32, u8)>,
+    stage: glaux_dsp::AcousticStringStage,
+    /// 声の合算(使った後は 0 に戻しておく)
+    mono: ZeroBuf,
+    side: ZeroBuf,
+    /// このブロックで声を足したか
+    fed: bool,
+    /// サンプルレートが合っていて使えるか
+    ready: bool,
+}
+
+impl StringSlot {
+    /// 声の合算を録った音にする。`mix(中央, 左右の差)` で足し込んだ後、合算を 0 に戻す
+    fn render(
+        &mut self,
+        p: &glaux_dsp::AcousticStringParams,
+        pedal: f32,
+        held: u128,
+        frames: usize,
+        mix: impl FnOnce(&[f32], &[f32]),
+    ) {
+        let (m, s) = (&mut self.mono[..frames], &mut self.side[..frames]);
+        self.stage.follow(p, pedal, held);
+        self.stage.process_block(m, s);
+        mix(m, s);
+        m.fill(0.0);
+        s.fill(0.0);
+        self.fed = false;
+    }
+
+    /// 鳴らすもの・残っている響きがあるか
+    fn is_live(&self) -> bool {
+        self.fed || self.stage.is_awake()
+    }
+}
+
+/// 試聴の音の段と、最後に試聴した音源・音量(声が終わっても、部屋の響きが残る間使う)
+struct StringPreview {
+    slot: StringSlot,
+    inst: Option<glaux_dsp::AcousticStringParams>,
+    gains: (f32, f32),
+}
+
+/// 生の弦楽器のつまみ(ほかの音源なら None)
+fn acoustic(inst: &glaux_dsp::InstrumentParams) -> Option<&glaux_dsp::AcousticStringParams> {
+    match inst {
+        glaux_dsp::InstrumentParams::AcousticString(p) => Some(p),
+        _ => None,
+    }
+}
+
+/// トラックの本体(`layer` = 0)か層の音源
+fn layer_instrument(
+    mix: &crate::data::TrackMix,
+    layer: u8,
+) -> Option<&glaux_dsp::InstrumentParams> {
+    match layer {
+        0 => Some(&mix.instrument),
+        n => mix.layers.get(n as usize - 1).map(|l| &l.instrument),
+    }
+}
+
+/// 生の弦楽器を鳴らすトラックと層(トラックの添字・層の番号)
+pub(crate) fn string_owners(data: &PlaybackData) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let tracks = data.tracks.iter().enumerate().take(MAX_TRACKS);
+    tracks.flat_map(|(ti, mix)| {
+        (0..=mix.layers.len().min(u8::MAX as usize) as u8)
+            .filter(|l| layer_instrument(mix, *l).is_some_and(|i| acoustic(i).is_some()))
+            .map(move |l| (ti, l))
+    })
+}
+
 /// 楽器データを手放す([`Renderer::retire`] の中身)
 fn retire_to(
     tx: &Option<std::sync::mpsc::SyncSender<glaux_dsp::InstrumentParams>>,
@@ -927,7 +1008,29 @@ struct Segment<'a> {
     mono: &'a mut [ZeroBuf],
     side: &'a mut [ZeroBuf],
     direct: &'a mut [Vec<f32>; 2],
+    /// 生の弦楽器の段(トラック・層ごと)と、試聴用
+    strings: &'a mut [StringSlot],
+    string_preview: Option<&'a mut StringPreview>,
     samples: &'a mut [u32; MAX_TRACKS],
+}
+
+/// 声 1 つ分の (中央, 左右の差) の先頭 `n` サンプルを、段の `from` から足す
+fn add_to_slot(
+    slot: &mut StringSlot,
+    from: usize,
+    scratch: &([f32; VOICE_SEG], [f32; VOICE_SEG]),
+    n: usize,
+    stereo: bool,
+) {
+    slot.fed = true;
+    for (d, m) in slot.mono[from..from + n].iter_mut().zip(&scratch.0[..n]) {
+        *d += m;
+    }
+    if stereo {
+        for (d, s) in slot.side[from..from + n].iter_mut().zip(&scratch.1[..n]) {
+            *d += s;
+        }
+    }
 }
 
 impl Segment<'_> {
@@ -962,6 +1065,25 @@ impl Segment<'_> {
             *l += (m + s) * gl;
             *r += (m - s) * gr;
         }
+    }
+
+    /// この音源の声を受ける段の番号(生の弦楽器だけ。段が足りなければ None で、乾いたまま鳴らす)
+    fn string_slot(
+        &self,
+        track: u32,
+        layer: u8,
+        inst: &glaux_dsp::InstrumentParams,
+    ) -> Option<usize> {
+        acoustic(inst)?;
+        self.strings
+            .iter()
+            .position(|s| s.ready && s.owner.is_some_and(|(_, t, l)| t == track && l == layer))
+    }
+
+    /// 作業場の先頭 `n` サンプルを、区間の中の `at` から段へ足す
+    fn add_string(&mut self, slot: usize, at: usize, n: usize, stereo: bool) {
+        let from = self.frame + at;
+        add_to_slot(&mut self.strings[slot], from, self.scratch, n, stereo);
     }
 
     fn count(&mut self, track: u32, n: usize) {
@@ -1004,6 +1126,8 @@ impl Segment<'_> {
             v.state.set_mod_wheel(self.wheel[ti]);
         }
         let expr = expr_for(self.expr, ti, mix, inst);
+        // 生の弦楽器は、トラックに 1 つの段(共鳴弦・胴・録音)へ集める
+        let string = self.string_slot(v.track, v.layer, inst);
         let mut at = a;
         while at < b {
             // 「離す・消し始める・消し終わる」の手前までを一気に描く
@@ -1084,7 +1208,8 @@ impl Segment<'_> {
                 }
             }
             // 層は層の音量・パン(中央成分と左右差成分)を掛ける。声の左右の差は層の音量で
-            if let Some(l) = layer {
+            // (段へ集める声には、段の出口で掛ける)
+            if let Some(l) = layer.filter(|_| string.is_none()) {
                 for (m, s) in m.iter_mut().zip(s.iter_mut()) {
                     if stereo {
                         *s = *m * l.side + *s * l.mid;
@@ -1097,7 +1222,10 @@ impl Segment<'_> {
             }
             v.age = v.age.saturating_add(got as u32);
             self.count(v.track, got);
-            self.add(ti, at, got, stereo, (mix.gain_l, mix.gain_r));
+            match string {
+                Some(i) => self.add_string(i, at, got, stereo),
+                None => self.add(ti, at, got, stereo, (mix.gain_l, mix.gain_r)),
+            }
             at += got;
             if got < n {
                 return Some(at);
@@ -1167,6 +1295,7 @@ impl Segment<'_> {
 
     /// MIDI キーボードのライブ発音・時刻指定のノート
     fn live(&mut self, v: &mut LiveVoice, a: usize, b: usize) -> Option<usize> {
+        let string = self.string_slot(v.track, 0, &v.instrument);
         // 鳴らし始めの位置まで飛ばす
         let mut at = a.max(v.start_at.saturating_sub(self.now).min(b as u64) as usize);
         while at < b {
@@ -1199,7 +1328,10 @@ impl Segment<'_> {
                         scale(&e[at..at + got], &mut m[..got], &mut s[..got]);
                     }
                     let gains = (mix.gain_l, mix.gain_r);
-                    self.add(v.track as usize, at, got, stereo, gains);
+                    match string {
+                        Some(i) => self.add_string(i, at, got, stereo),
+                        None => self.add(v.track as usize, at, got, stereo, gains),
+                    }
                 }
                 None => self.add_direct(at, got, stereo, (0.8, 0.8)),
             }
@@ -1226,7 +1358,13 @@ impl Segment<'_> {
             let (m, s) = (&mut self.scratch.0[..n], &mut self.scratch.1[..n]);
             let done = v.state.render_block(&v.instrument, m, s, v.released);
             v.remaining = v.remaining.saturating_sub(done.frames as u32);
-            self.add_direct(at, done.frames, done.stereo, (v.gain_l, v.gain_r));
+            match &mut self.string_preview {
+                Some(p) if p.slot.ready && acoustic(&v.instrument).is_some() => {
+                    let from = self.frame + at;
+                    add_to_slot(&mut p.slot, from, self.scratch, done.frames, done.stereo);
+                }
+                _ => self.add_direct(at, done.frames, done.stereo, (v.gain_l, v.gain_r)),
+            }
             at += done.frames;
             if done.frames < n {
                 return Some(at);
@@ -1606,6 +1744,11 @@ pub struct Renderer {
     /// レーンのあるトラックだけブロック頭でベースからコピーして値を上書きする。
     /// 起動時に確保し、以後アロケーションしない(clone は Arc 参照カウントのみ)
     inst_scratch: Vec<glaux_dsp::InstrumentParams>,
+    /// 生の弦楽器の、トラック・層に 1 つの段(再生用は上限まで、オフラインは曲が使う数)と、試聴用(再生用だけ)
+    strings: Vec<StringSlot>,
+    string_preview: Option<Box<StringPreview>>,
+    /// 出力のサンプルレート(曲のデータがまだ無いうちに作るとき。0 = 知らない)
+    string_rate: f32,
     /// fx オートメーション適用済みのエフェクト定義(状態スロット別)。None なら焼いたまま使う
     fx_scratch: Vec<Option<EffectParams>>,
     /// `data.events` の次に発音するイベントの添字
@@ -1755,6 +1898,9 @@ struct Needs {
     plugins: usize,
     /// CC11 の音量を声ごとに掛けるための曲線の数
     expr: usize,
+    /// 生の弦楽器の段の数と、試聴用の段が要るか
+    strings: usize,
+    preview: bool,
     /// スロットごと
     fx: Vec<FxNeed>,
 }
@@ -1769,6 +1915,8 @@ impl Needs {
             branch: BRANCH_RINGS,
             plugins: MAX_PLUGINS,
             expr: MAX_TRACKS,
+            strings: MAX_STRING_STAGES,
+            preview: true,
             fx: (0..MAX_EFFECT_SLOTS).map(|_| FxNeed::Any).collect(),
         }
     }
@@ -1840,6 +1988,8 @@ impl Needs {
             } else {
                 0
             },
+            strings: string_owners(data).count().min(MAX_STRING_STAGES),
+            preview: false,
             fx,
         }
     }
@@ -1881,6 +2031,9 @@ impl Renderer {
         for c in data.conv.iter() {
             c.clear();
         }
+        for s in self.strings.iter_mut() {
+            s.stage.reset();
+        }
         // 遅れの補正で先の位置へ書いてある合流の音も(止めた直前の音が数 ms 残っている)
         // (書いていない輪は 0 のままなので触らない)
         let live = std::mem::replace(&mut self.route_live, [0; MAX_TRACKS]);
@@ -1911,7 +2064,14 @@ impl Renderer {
     /// 再生用。トラック・エフェクトがどう変わってもオーディオスレッドでアロケーションしないよう、
     /// 上限の数だけ置き場を持つ。ただし 1 つの大きな領域から切り出すので、触った所だけが実メモリになる
     pub fn new(shared: Arc<Shared>) -> Self {
+        Self::new_at(shared, 0.0)
+    }
+
+    /// [`Self::new`] と同じ。曲のデータがまだ無くても出力のサンプルレートが分かっているときに使う
+    /// (48kHz より高いとき、生の弦楽器の段の遅延線をその長さで用意する)
+    pub fn new_at(shared: Arc<Shared>, sample_rate: f64) -> Self {
         let mut r = Self::build(shared, false);
+        r.string_rate = sample_rate as f32;
         r.fit(&Needs::full());
         r
     }
@@ -1955,6 +2115,12 @@ impl Renderer {
             + self.inst_scratch.capacity() * size_of::<glaux_dsp::InstrumentParams>()
             + self.fx_scratch.capacity() * size_of::<Option<EffectParams>>()
             + self.expr_seg.capacity() * size_of::<[f32; VOICE_SEG]>()
+            + self
+                .strings
+                .iter()
+                .chain(self.string_preview.iter().map(|p| &p.slot))
+                .map(|s| s.stage.bytes() + (s.mono.len() + s.side.len()) * size_of::<f32>())
+                .sum::<usize>()
             + self
                 .plugin_notes
                 .iter()
@@ -2025,8 +2191,20 @@ impl Renderer {
                     .then(|| (st, need, EffectState::buf_needed(p, *automated))),
             })
             .collect();
+        // 足りない生の弦楽器の段(試聴用を含む)と、その遅延線の長さ
+        let rate = self.shared.data.load().sample_rate as f32;
+        let rate = if self.slim {
+            rate
+        } else {
+            rate.max(self.string_rate).max(STRING_STAGE_RATE)
+        };
+        let line = glaux_dsp::AcousticStringStage::buf_len(rate);
+        let string_slots = n.strings.saturating_sub(self.strings.len())
+            + (n.preview && self.string_preview.is_none()) as usize;
         let total = bufs.iter().map(|(_, len)| *len);
-        let total = total.chain(states.iter().map(|(_, _, len)| *len));
+        let total = total
+            .chain(states.iter().map(|(_, _, len)| *len))
+            .chain((0..string_slots).flat_map(|_| [line, MAX_FRAMES, MAX_FRAMES]));
         let mut pool = ZeroPool::new(total.map(ZeroPool::size_of).sum());
         for (b, len) in bufs {
             *b = pool.take(len);
@@ -2037,6 +2215,24 @@ impl Renderer {
                 FxNeed::Of(p, automated) => EffectState::for_params_in(p, *automated, buf),
                 FxNeed::Any | FxNeed::None => EffectState::full(buf),
             };
+        }
+        let mut slot = || StringSlot {
+            owner: None,
+            stage: glaux_dsp::AcousticStringStage::with_buf(rate, pool.take(line)),
+            mono: pool.take(MAX_FRAMES),
+            side: pool.take(MAX_FRAMES),
+            fed: false,
+            ready: false,
+        };
+        while self.strings.len() < n.strings {
+            self.strings.push(slot());
+        }
+        if n.preview && self.string_preview.is_none() {
+            self.string_preview = Some(Box::new(StringPreview {
+                slot: slot(),
+                inst: None,
+                gains: (0.0, 0.0),
+            }));
         }
     }
 
@@ -2154,6 +2350,9 @@ impl Renderer {
             voice_samples: [0; MAX_TRACKS],
             monitor: Default::default(),
             inst_scratch: Vec::new(),
+            strings: Vec::new(),
+            string_preview: None,
+            string_rate: 0.0,
             fx_scratch: Vec::new(),
             next_event: 0,
             last_data: 0,
@@ -2433,6 +2632,7 @@ impl Renderer {
                     }
                 }
             }
+            self.assign_strings(data);
             self.prev_len = data.tracks.len().min(MAX_TRACKS);
             for (j, m) in data.tracks.iter().take(MAX_TRACKS).enumerate() {
                 self.prev_tracks[j] = (m.ident, m.content);
@@ -2558,6 +2758,12 @@ impl Renderer {
                     glaux_core::Articulation::Normal,
                     sr,
                 );
+                if let (Some(p), Some(inst)) =
+                    (self.string_preview.as_deref_mut(), acoustic(&instrument))
+                {
+                    p.inst = Some(*inst);
+                    p.gains = (gain_l, gain_r);
+                }
                 self.preview_voices.push(PreviewVoice {
                     remaining: (dur_ms as f32 / 1000.0 * sr) as u32,
                     released: false,
@@ -2602,7 +2808,13 @@ impl Renderer {
             self.voices.clear();
             self.audio_voices.clear();
             self.clicks.len = 0;
+            // 試聴の声が終わっても、部屋の響きが消えるまでは続ける
+            let preview_rings = self
+                .string_preview
+                .as_ref()
+                .is_some_and(|p| p.slot.is_live());
             if self.preview_voices.is_empty()
+                && !preview_rings
                 && self.live_voices.is_empty()
                 && self.timed.is_empty()
                 && self.live_tail == 0
@@ -2799,7 +3011,12 @@ impl Renderer {
             && self.timed.is_empty()
             && self.live_tail == 0
             && self.plugin_pending.is_empty()
-            && !self.click.active;
+            && !self.click.active
+            && !self
+                .strings
+                .iter()
+                .chain(self.string_preview.iter().map(|p| &p.slot))
+                .any(StringSlot::is_live);
         // 音源のプラグインが鳴っているか(プラグインの画面の鍵盤は、止めている間も Glaux を通らずに鳴る)
         let plugin_sound = any_plugin
             && self.track_plugin.iter().flatten().any(|&s| {
@@ -3202,6 +3419,8 @@ impl Renderer {
                 mono: &mut self.blk_mono[..ntracks],
                 side: &mut self.blk_side[..ntracks],
                 direct: &mut self.blk_direct,
+                strings: &mut self.strings,
+                string_preview: self.string_preview.as_deref_mut(),
                 samples: &mut self.voice_samples,
             };
             // 足す順(曲の音 → 音声クリップ → ライブ → 試聴、それぞれ配列の順)は 1 サンプルずつ
@@ -3273,6 +3492,9 @@ impl Renderer {
             }
         }
 
+        // 生の弦楽器: トラックごとに集めた声を、共鳴弦・胴・録音に通してトラックの合算へ
+        self.render_strings(data, frames);
+
         // 2. トラックごとに エフェクトチェーン → 音量/パン(ブロック単位。CLAP エフェクトもここで通す)
         self.apply_expression(data, frames, ntracks, sr);
         self.process_track_chains(data, frames, ntracks, sr);
@@ -3312,6 +3534,113 @@ impl Renderer {
     // ---- CLAP プラグイン ----
 
     // ---- エフェクトチェーン(ブロック単位) ----
+
+    /// 生の弦楽器の段を、いまの曲のトラック・層に割り当てる(確保しない)。
+    /// 同じトラックには同じ段を使い続ける(編集しても響きが途切れない)
+    fn assign_strings(&mut self, data: &PlaybackData) {
+        let sr = data.sample_rate as f32;
+        for s in self
+            .strings
+            .iter_mut()
+            .chain(self.string_preview.iter_mut().map(|p| &mut p.slot))
+        {
+            s.ready = s.stage.set_sample_rate(sr);
+        }
+        for s in self.strings.iter_mut() {
+            s.owner = s.owner.and_then(|(ident, _, layer)| {
+                let ti = data.tracks.iter().take(MAX_TRACKS).position(|m| {
+                    m.ident == ident
+                        && layer_instrument(m, layer).is_some_and(|i| acoustic(i).is_some())
+                })?;
+                Some((ident, ti as u32, layer))
+            });
+        }
+        for (ti, layer) in string_owners(data) {
+            let owner = Some((data.tracks[ti].ident, ti as u32, layer));
+            if self.strings.iter().any(|s| s.owner == owner) {
+                continue;
+            }
+            let Some(s) = self.strings.iter_mut().find(|s| s.owner.is_none()) else {
+                break;
+            };
+            s.stage.reset();
+            s.owner = owner;
+        }
+    }
+
+    /// 声を集めた段を通して、トラックの合算(試聴はマスターへ直行する分)に足す
+    fn render_strings(&mut self, data: &PlaybackData, frames: usize) {
+        // 段の間に声・つまみも読むので、いったん外へ出す(確保しない)
+        let mut strings = std::mem::take(&mut self.strings);
+        for slot in strings.iter_mut().filter(|s| s.is_live()) {
+            let Some((_, track, layer)) = slot.owner else {
+                continue;
+            };
+            let ti = track as usize;
+            let Some(mix) = data.tracks.get(ti) else {
+                continue;
+            };
+            let inst = match layer {
+                0 if mix.moves_instrument() => self.inst_scratch.get(ti),
+                n => layer_instrument(mix, n),
+            };
+            let Some(p) = inst.and_then(acoustic) else {
+                continue;
+            };
+            let t = self.stopwatch();
+            // 押さえている鍵(離していない声)
+            let mut held = 0u128;
+            for v in &self.voices {
+                if v.track == track && v.layer == layer && !v.released && !v.stolen {
+                    held |= 1 << v.pitch.min(127);
+                }
+            }
+            let mut pedal = 0.0;
+            for v in self.live_voices.iter().filter(|_| layer == 0) {
+                if v.track == track {
+                    if !v.released {
+                        held |= 1 << v.pitch.min(127);
+                    }
+                    if self.sustain {
+                        pedal = 1.0;
+                    }
+                }
+            }
+            let gains = match layer {
+                0 => None,
+                n => mix.layers.get(n as usize - 1).map(|l| (l.mid, l.side)),
+            };
+            let (mono, side) = (&mut self.blk_mono[ti], &mut self.blk_side[ti]);
+            slot.render(p, pedal, held, frames, |m, s| {
+                let out = mono[..frames].iter_mut().zip(&mut side[..frames]);
+                for ((dm, ds), (m, s)) in out.zip(m.iter().zip(s)) {
+                    let (m, s) = match gains {
+                        Some((mid, side)) => (m * mid, m * side + s * mid),
+                        None => (*m, *s),
+                    };
+                    *dm += m;
+                    *ds += s;
+                }
+            });
+            if let Some(t) = t {
+                add_elapsed(&self.shared.stats.track_ns[ti], t);
+            }
+        }
+        self.strings = strings;
+        if let Some(p) = self.string_preview.as_deref_mut() {
+            if let Some(inst) = p.inst.filter(|_| p.slot.is_live()) {
+                let (gl, gr) = p.gains;
+                let [l, r] = &mut self.blk_direct;
+                p.slot.render(&inst, 0.0, 0, frames, |m, s| {
+                    let out = l[..frames].iter_mut().zip(&mut r[..frames]);
+                    for ((l, r), (m, s)) in out.zip(m.iter().zip(s)) {
+                        *l += (m + s) * gl;
+                        *r += (m - s) * gr;
+                    }
+                });
+            }
+        }
+    }
 
     /// CC11(エクスプレッション)のオートメーション: 楽器の音(エフェクトの前)に音量として掛ける。
     /// エフェクトの前なので、抑えた所では歪みやコンプの掛かりも浅くなる(演奏の強弱と同じ)。
@@ -5752,6 +6081,7 @@ mod tests {
             "additive",
             "pluck",
             "drum",
+            "acoustic_string",
         ];
         for (k, name) in names.into_iter().enumerate() {
             let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);
@@ -5809,7 +6139,7 @@ mod tests {
                     11 => {
                         for i in 0..6 {
                             shared.live.push(LiveEvent::NoteOn {
-                                track: k as u32 / 100,
+                                track: [0, 1, 2, 7, 4, 5, 6][k / 100],
                                 pitch: 50 + i * 4,
                                 vel: 100,
                                 ch: 0,

@@ -47,6 +47,16 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("legato", "T", "ハンマリング", "Hammer-on"),
     artEntry("portamento", "P", "スライド", "Slide"),
   ],
+  acoustic_string: [
+    artEntry("palm_mute", "M", "ミュート", "Mute"),
+    artEntry("staccato", "S", "スタッカート", "Staccato"),
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("harmonic", "O", "ハーモニクス", "Harmonic"),
+    artEntry("vibrato", "V", "ビブラート", "Vibrato"),
+    artEntry("bend", "B", "チョーキング", "Bend"),
+    artEntry("legato", "T", "ハンマリング", "Hammer-on"),
+    artEntry("portamento", "P", "スライド", "Slide"),
+  ],
   sampler: [
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),
@@ -118,6 +128,9 @@ export const ART_LABELS: Record<Articulation, string> = {
   },
   get portamento() {
     return tr("ポルタメント", "Portamento");
+  },
+  get harmonic() {
+    return tr("ハーモニクス", "Harmonic");
   },
 };
 

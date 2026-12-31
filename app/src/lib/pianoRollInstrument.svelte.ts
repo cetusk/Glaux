@@ -62,12 +62,21 @@ export class RollInstrument {
       (this.deviceRaw?.type === "sf2" && this.deviceRaw?.bank === 128) ||
       (this.deviceRaw?.type === "sfz" && /drum|kit|perc/i.test(String(this.deviceRaw?.instrument ?? ""))),
   );
-  // フレット盤: 撥弦(pluck)と SoundFont(ドラムキット以外)のトラックで使える
+  // 弦の物理モデルの楽器の種類(ピアノは鍵盤、ギターとベースはフレット盤)
+  stringModel = $derived.by(() => {
+    if (this.track?.device?.name !== "acoustic_string") return null;
+    const params = this.deviceRaw?.params as Record<string, unknown> | undefined;
+    return typeof params?.model === "string" ? params.model : "grand_piano";
+  });
+  // フレット盤: 撥弦(pluck・ギターとベースの acoustic_string)と SoundFont(ドラムキット以外)のトラックで使える
   isFrettable = $derived.by(() =>
-    this.track?.device?.name === "pluck" || ((this.deviceRaw?.type === "sf2" || this.deviceRaw?.type === "sfz") && !this.isDrum),
+    this.track?.device?.name === "pluck" ||
+      (this.stringModel !== null && !this.stringModel.endsWith("_piano")) ||
+      ((this.deviceRaw?.type === "sf2" || this.deviceRaw?.type === "sfz") && !this.isDrum),
   );
   // SoundFont のベース系プリセット(GM 32〜39)は既定でベース指板にする
   defaultTuning = $derived.by((): "guitar" | "bass" => {
+    if (this.stringModel === "upright_bass") return "bass";
     const preset = this.deviceRaw?.preset;
     if (this.deviceRaw?.type === "sf2" && typeof preset === "number" && preset >= 32 && preset <= 39) {
       return "bass";

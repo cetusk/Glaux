@@ -74,6 +74,27 @@ fn cases() -> Vec<(String, Project)> {
         p.tracks.push(phrase(dev));
         out.push((format!("instrument/{dev}"), p));
     }
+    // 生の弦楽器は、楽器の種類ごとに胴・録り方が違う
+    for model in [
+        "grand_piano",
+        "upright_piano",
+        "steel_guitar",
+        "nylon_guitar",
+        "upright_bass",
+    ] {
+        let mut p = Project::new(model);
+        let mut t = phrase("acoustic_string");
+        if let Some(d) = &mut t.device {
+            d.params
+                .insert("model".into(), glaux_core::ParamValue::Enum(model.into()));
+        }
+        // 弾く位置・強さの揺れと雑音は音の ID から決まるので、いつも同じ ID で比べる
+        for (i, n) in t.clips[0].notes_mut().into_iter().flatten().enumerate() {
+            n.id = NoteId::parse(&format!("{}_golden{i}", NoteId::PREFIX)).unwrap();
+        }
+        p.tracks.push(t);
+        out.push((format!("instrument/acoustic_string/{model}"), p));
+    }
     let effects = [
         "eq",
         "dynamic_eq",

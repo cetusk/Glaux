@@ -296,6 +296,7 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                             Articulation::Bend,
                             Articulation::Legato,
                             Articulation::Portamento,
+                            Articulation::Harmonic,
                         ]
                         .choose(rng)
                         .unwrap(),
@@ -369,6 +370,7 @@ fn random_command(p: &Project, rng: &mut StdRng, depth: u8) -> Command {
                                     Articulation::Bend,
                                     Articulation::Legato,
                                     Articulation::Portamento,
+                                    Articulation::Harmonic,
                                 ]
                                 .choose(rng)
                                 .unwrap(),

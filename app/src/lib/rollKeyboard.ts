@@ -34,7 +34,7 @@ export interface RollKeyActions {
   escape: () => void;
 }
 
-const ART_KEYS = new Set(["KeyM", "KeyS", "KeyA", "KeyV", "KeyB", "KeyT", "KeyP"]);
+const ART_KEYS = new Set(["KeyM", "KeyS", "KeyA", "KeyV", "KeyB", "KeyT", "KeyP", "KeyO"]);
 
 /// Esc の後の Tab は、ノートを移らずに次の部品へ抜ける(フォーカスが外れたら戻す)
 let tabLeaves = false;

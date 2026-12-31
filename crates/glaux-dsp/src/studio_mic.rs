@@ -1330,13 +1330,47 @@ pub struct StudioMicStage {
 impl StudioMicStage {
     /// `points` は頭から [`MAX_SOURCES`] 個まで使う
     pub fn new(setup: StudioMicSetup, points: &[SourcePoint], sample_rate: f32) -> Self {
+        let buf = ZeroBuf::new(Self::buf_len(sample_rate));
+        Self::with_buf(setup, points, sample_rate, buf)
+    }
+
+    /// `sample_rate` で使う遅延線の長さ(サンプル)
+    pub fn buf_len(sample_rate: f32) -> usize {
+        let center = [SourcePoint::CENTER; MAX_SOURCES];
+        Baked::new(StudioMicSetup::default(), center, 1, sample_rate).buf_len()
+    }
+
+    /// 0 で埋まった `buf`(長さは [`Self::buf_len`] 以上)を遅延線に使って作る。足りなければ確保し直す
+    pub fn with_buf(
+        setup: StudioMicSetup,
+        points: &[SourcePoint],
+        sample_rate: f32,
+        buf: ZeroBuf,
+    ) -> Self {
         let (all, used) = Self::fill(points);
         let baked = Baked::new(StudioMicSetup { mix: 1.0, ..setup }, all, used, sample_rate);
+        let need = baked.buf_len();
         StudioMicStage {
-            buf: ZeroBuf::new(baked.buf_len()),
+            buf: if buf.len() < need {
+                ZeroBuf::new(need)
+            } else {
+                buf
+            },
             baked,
             state: State::default(),
         }
+    }
+
+    /// サンプルレートを変えて、最初の状態に戻す(確保しない)。遅延線が足りなければ何もせず false
+    pub fn set_sample_rate(&mut self, sample_rate: f32) -> bool {
+        let b = &self.baked;
+        let baked = Baked::new(b.setup, b.points, b.used as usize, sample_rate);
+        if baked.buf_len() > self.buf.len() {
+            return false;
+        }
+        self.baked = baked;
+        self.reset();
+        true
     }
 
     fn fill(points: &[SourcePoint]) -> ([SourcePoint; MAX_SOURCES], usize) {
@@ -1378,8 +1412,8 @@ impl StudioMicStage {
             return;
         }
         let p = &self.baked;
-        let (lines, late) = self
-            .buf
+        let used = p.buf_len();
+        let (lines, late) = self.buf[..used]
             .split_at_mut(MAX_SOURCES * Baked::<MAX_SOURCES>::line_len(p.sample_rate));
         self.state.glide.follow(p);
         let total = l.len().min(r.len());

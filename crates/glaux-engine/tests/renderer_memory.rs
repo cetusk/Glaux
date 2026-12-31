@@ -1,6 +1,6 @@
 //! レンダラの置き場: 書き出し・解析用(曲が使う分だけ)が再生用(上限まで)と同じ音を出し、ずっと小さいこと。
 //! 再生用は、金属のレゾネーター・リングモジュレーター・ディスパーサー・周波数シフター・上向きのマルチバンド・
-//! 母音とコムのフィルタ・2 倍の速さの歪み・凍らせたリバーブ・アンプのキャビネット・録音スタジオとマイクも含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
+//! 母音とコムのフィルタ・2 倍の速さの歪み・凍らせたリバーブ・アンプのキャビネット・録音スタジオとマイク・生の弦楽器(胴と録音の段)も含めて、鳴らしている間・曲を差し替えたときにオーディオスレッドで確保も解放もしないこと。
 
 use glaux_core::{
     Clip, ClipId, Device, Effect, FxId, NoteId, Project, Tick, Track, TrackId, TrackKind,
@@ -169,7 +169,24 @@ fn song() -> Project {
         let v = serde_json::from_value(v).unwrap();
         pluck.effects[fx].params.insert(key.into(), v);
     }
-    p.tracks = vec![lead, bass, drums, pluck, bus, space];
+    // 生のピアノ(ペダルを踏み替える。共鳴弦・胴・録音はトラックに 1 つの段)と、重ねたアコギ
+    let mut piano = playing("Piano", "acoustic_string", &[36, 60, 64, 67, 84], &["eq"]);
+    piano.automation = vec![serde_json::from_value(json!({
+        "target": "device/pedal",
+        "points": [
+            { "tick": 0, "value": 1.0, "curve": "hold" },
+            { "tick": 1800, "value": 0.0, "curve": "hold" },
+            { "tick": 2400, "value": 1.0 }
+        ]
+    }))
+    .unwrap()];
+    let mut guitar = Device::builtin("acoustic_string");
+    guitar.params =
+        serde_json::from_value(json!({ "model": "steel_guitar", "room": "drum_room" })).unwrap();
+    let mut guitar = glaux_core::Layer::new(guitar);
+    guitar.pan = 0.5;
+    piano.layers.push(guitar);
+    p.tracks = vec![lead, bass, drums, pluck, bus, space, piano];
     p.master.effects = ["multiband", "limiter"]
         .map(|f| Effect::builtin(FxId::new(), f))
         .to_vec();
@@ -252,8 +269,16 @@ fn grown() -> Project {
         serde_json::from_value(json!({ "type": "sfz", "instrument": "cc.sfz" })).unwrap();
     p.tracks[0].layers.push(glaux_core::Layer::new(sfz));
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));
-    let bus2 = p.tracks[7].id.clone();
-    p.tracks[6].output = Some(bus2);
+    let bus2 = p.tracks[8].id.clone();
+    p.tracks[7].output = Some(bus2);
+    // 楽器と録り方が変わり(同じ段を使い続ける)、2 本目が増える
+    set_device(
+        &mut p.tracks[6],
+        json!({ "model": "upright_piano", "miking": "ms", "pedal": 1.0, "decay": 0.5 }),
+    );
+    let mut wood = playing("Wood", "acoustic_string", &[28, 33, 40], &[]);
+    set_device(&mut wood, json!({ "model": "upright_bass" }));
+    p.tracks.push(wood);
     p
 }
 

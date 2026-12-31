@@ -14,3 +14,5 @@ rustfft.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 hound.workspace = true
+# 実測の例(examples/acoustic_string_report)で、実録の SoundFont の単音と比べる
+rustysynth.workspace = true

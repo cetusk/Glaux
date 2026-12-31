@@ -469,7 +469,7 @@ impl GlauxPlayer {
     }
 
     /// トラックの `[from, to)` 秒に始まるノート(先読み用)。各要素は {time, duration, pitch, velocity,
-    /// articulation(奏法。通常は ""、ほかに palm_mute / staccato / accent / vibrato / bend / legato / portamento),
+    /// articulation(奏法。通常は ""、ほかに palm_mute / staccato / accent / vibrato / bend / legato / portamento / harmonic),
     /// pitch_curve(しゃくり・こぶし・フォールなどの音程の動き。[[ノートの頭からの秒, セント], …]。無ければ空),
     /// glide_ms(ポルタメントで滑る時間。書いてあるときだけ、無ければ null), vibrato(ノートにビブラートがあるか)}
     #[func]
@@ -675,7 +675,7 @@ impl GlauxPlayer {
     }
 
     /// `play_note` に表情を付けて鳴らす。`articulation` は奏法(palm_mute / staccato / accent / vibrato / bend /
-    /// legato / portamento。"" で通常)、`gesture` は音程の表情(shakuri〈しゃくり〉/ scoop / plop / slide_in / bend /
+    /// legato / portamento / harmonic。"" で通常)、`gesture` は音程の表情(shakuri〈しゃくり〉/ scoop / plop / slide_in / bend /
     /// prebend_release / doit / fall / kobushi〈こぶし〉/ shake。"" で無し)、`amount` は深さ(セント、0 で既定)、
     /// `gesture_ms` は表情の長さ(ms、0 で既定)。読めない名前なら false
     #[func]

@@ -64,7 +64,7 @@ export interface OverlayView extends RollView {
   playheadTick: number;
 }
 
-/// 奏法の印(M=ブリッジミュート / S=スタッカート / >=アクセント / ⌒=レガート / /=ポルタメント。ほかは ↑)
+/// 奏法の印(M=ブリッジミュート / S=スタッカート / >=アクセント / ⌒=レガート / /=ポルタメント / ○=ハーモニクス。ほかは ↑)
 const ART_MARKS: Record<string, string> = {
   palm_mute: "M",
   staccato: "S",
@@ -72,6 +72,7 @@ const ART_MARKS: Record<string, string> = {
   vibrato: "~",
   legato: "⌒",
   portamento: "/",
+  harmonic: "○",
 };
 
 /// canvas の大きさを窓に合わせ、コンテンツ座標で描けるようにする

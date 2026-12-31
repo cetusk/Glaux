@@ -10,7 +10,8 @@ export type Articulation =
   | "vibrato"
   | "bend"
   | "legato"
-  | "portamento";
+  | "portamento"
+  | "harmonic";
 
 export interface Note {
   id: string;

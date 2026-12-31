@@ -20,7 +20,9 @@
 //! - `fm4`: 4 オペレーターの FM シンセ(8 アルゴリズム。DX のエレピ・ベル・ブラス・オルガン)
 //! - `granular`: グラニュラー(音声素材から粒を切り出して重ねる。パッド・きらめき・時間を止めた声)
 //! - `additive`: 加算合成(正弦波の部分音を最大 64 本。傾き・奇数偶数・フォルマント・部分音ごとの減衰)
+//! - `acoustic_string`: 生の弦楽器の物理モデル(ピアノ・アコギ・ウッドベース。ハンマーとピック・共鳴弦・胴・マイクまで)
 
+mod acoustic_string;
 mod additive;
 pub mod convolver;
 mod drum;
@@ -62,6 +64,10 @@ pub mod wtedit;
 mod wtexpr;
 pub mod zerobuf;
 
+pub use acoustic_string::{
+    AcousticStringParams, AcousticStringStage, AcousticStringVoice, StringModel,
+    MODEL_NAMES as ACOUSTIC_STRING_MODELS,
+};
 pub use additive::{AdditiveParams, AdditiveVoice};
 pub use drum::{DrumKit, DrumParams};
 pub use effects::{

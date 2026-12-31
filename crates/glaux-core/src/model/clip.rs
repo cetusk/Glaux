@@ -32,6 +32,9 @@ pub enum Articulation {
     /// ポルタメント: レガートでつなぎ、直前の音の高さから書かれた音程へ滑らせる
     /// (ストリングスのポルタメント、シンセリードのグライド、ギターのスライド)
     Portamento,
+    /// ハーモニクス: 弦の節に軽く触れて弾く、倍音の少ない澄んだ音(書かれた音程で鳴る)。
+    /// 物理モデルの弦楽器(acoustic_string)で効く
+    Harmonic,
 }
 
 impl Articulation {
@@ -48,7 +51,7 @@ impl Articulation {
     pub fn from_code(c: u8) -> Articulation {
         use Articulation::*;
         [
-            Normal, PalmMute, Staccato, Accent, Vibrato, Bend, Legato, Portamento,
+            Normal, PalmMute, Staccato, Accent, Vibrato, Bend, Legato, Portamento, Harmonic,
         ]
         .get(c as usize)
         .copied()

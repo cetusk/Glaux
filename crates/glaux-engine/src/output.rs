@@ -1326,7 +1326,8 @@ fn open_stream(
     let stream = match device.build_output_stream(
         stream_config,
         {
-            let mut r = Renderer::new(shared.clone()).with_retire(crate::render::retire_channel());
+            let mut r = Renderer::new_at(shared.clone(), sample_rate)
+                .with_retire(crate::render::retire_channel());
             let mut cb = guarded_callback(move |out| r.process(out, channels), shared);
             move |out: &mut [f32], _: &cpal::OutputCallbackInfo| cb(out)
         },
@@ -1337,7 +1338,8 @@ fn open_stream(
         Err(e) => {
             tracing::warn!("バッファ {want} での起動に失敗({e})。既定バッファで再試行");
             applied = None;
-            let mut r = Renderer::new(shared.clone()).with_retire(crate::render::retire_channel());
+            let mut r = Renderer::new_at(shared.clone(), sample_rate)
+                .with_retire(crate::render::retire_channel());
             device
                 .build_output_stream(
                     config.config(),

@@ -2,6 +2,7 @@
 //!
 //! description は AI が読む唯一の「つまみの説明書」。聴感上の効果を書くこと。
 
+use crate::acoustic_string::{AcousticStringParams, ACOUSTIC_STRING_SPECS};
 use crate::additive::{FORMANT_HZ_RANGE, TILT_RANGE};
 use crate::drum::DrumParams;
 use crate::fm::FmParams;
@@ -2736,6 +2737,45 @@ pub static PLUCK_ARTS: &[ArticulationInfo] = &[
             "直前の音から弦の上を滑らせて移る(グリッサンド)。直前の音が無ければ全音下から滑り込む。",
     },
 ];
+/// 生の弦楽器(acoustic_string)。ピアノでは、ビブラート・チョーキング・スライドは弾けない奏法だが、効きはする
+pub static ACOUSTIC_STRING_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "palm_mute",
+        key: "M",
+        display_name: "ミュート",
+        description:
+            "弦を掌で押さえた、短くこもった音。アコギの刻み、ベースの古い録音のような詰まった音、\
+            ピアノでは弦に手を置いた「コッ」という音。",
+    },
+    ART_STACCATO,
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "その音だけ強く、硬く弾く(大きく、立ち上がりが明るい)。",
+    },
+    ArticulationInfo {
+        name: "harmonic",
+        key: "O",
+        display_name: "ハーモニクス",
+        description: "弦の節に軽く触れて弾く、丸く澄んだ鐘のような音。書かれた音程で鳴る(開放弦の 1 オクターブ上などの\
+            高めの音に付ける)。フレーズの終わり・静かなイントロに。",
+    },
+    ART_VIBRATO,
+    ART_BEND,
+    ArticulationInfo {
+        name: "legato",
+        key: "T",
+        display_name: "ハンマリング / プリング",
+        description: "弾き直さずに左手だけで音を変える(弾く音を消して直前の音からつなぐ)。",
+    },
+    ArticulationInfo {
+        name: "portamento",
+        key: "P",
+        display_name: "スライド",
+        description: "直前の音から弦の上を滑らせて移る。ウッドベースの歌い回し、ギターのスライドに。",
+    },
+];
 pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
     ART_ACCENT,
@@ -2864,6 +2904,7 @@ pub fn articulations_for(instrument: &str) -> &'static [ArticulationInfo] {
         "granular" => GRANULAR_ARTS,
         "additive" => ADDITIVE_ARTS,
         "wavetable" => WAVETABLE_ARTS,
+        "acoustic_string" => ACOUSTIC_STRING_ARTS,
         "clap" => CLAP_ARTS,
         _ => SUBTRACTIVE_ARTS,
     }
@@ -2979,6 +3020,17 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             params: WAVETABLE_SPECS,
             articulations: WAVETABLE_ARTS,
         },
+        InstrumentInfo {
+            name: "acoustic_string",
+            description: "生の弦楽器の物理モデル。model でグランドピアノ・アップライトピアノ・鉄弦アコギ・ナイロンギター・\
+                ウッドベースを選ぶ。強く弾くほど明るくなるハンマー・ピック、弦のうなりと 2 段の減衰、ペダルや開放弦の共鳴、\
+                胴の鳴り、部屋とマイクまでを計算し、録音したような左右の広がりで鳴る。生のピアノ・アコギ・ウッドベースが\
+                欲しいときの第一候補。ベロシティ(30〜120)で音色が大きく変わるので、強弱を必ず付ける。\
+                ピアノのペダルは device/pedal のオートメーション。部屋の響きは中に入っているので、リバーブは控えめに。\
+                エレキギターは pluck + amp、ハープ・軽い撥弦は pluck。",
+            params: ACOUSTIC_STRING_SPECS,
+            articulations: ACOUSTIC_STRING_ARTS,
+        },
     ]
 }
 
@@ -2995,6 +3047,7 @@ pub fn instrument_params(name: &str) -> Option<&'static [ParamSpec]> {
         "granular" => Some(GRANULAR_SPECS),
         "additive" => Some(ADDITIVE_SPECS),
         "wavetable" => Some(WAVETABLE_SPECS),
+        "acoustic_string" => Some(ACOUSTIC_STRING_SPECS),
         _ => None,
     }
 }
@@ -3260,6 +3313,7 @@ impl crate::InstrumentParams {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 6.0)),
                 _ => return false,
             },
+            I::AcousticString(p) => return p.set_continuous(name, value),
             I::Sampler(p) => match name {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 12.0)),
                 "attack_ms" => p.attack = value.clamp(0.5, 5000.0) * 0.001,
@@ -3470,6 +3524,10 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
     };
 
     match name {
+        "acoustic_string" => (
+            InstrumentKind::AcousticString,
+            InstrumentParams::AcousticString(AcousticStringParams::from_map(map)),
+        ),
         "pluck" => {
             let s = PLUCK_SPECS;
             let p = PluckParams {

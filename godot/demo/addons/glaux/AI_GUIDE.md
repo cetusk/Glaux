@@ -71,7 +71,7 @@ signal jumped(from: float, to: float)                # 再生位置が飛んだ�
 | `get_length()` | `float` | 曲の長さ(秒。最後のクリップ・マーカーまで。余韻は含まない) |
 | `get_track_names()` | `PackedStringArray` | トラック名の一覧 |
 | `watch_track(track: String)` / `unwatch_track(track)` | − | `note` シグナルを出すトラック(名前か `trk_...` の ID)。同名が複数なら先頭 |
-| `get_notes(track: String, from: float, to: float)` | `Array` | `[from, to)` に始まる音。要素は `{time, duration, pitch, velocity, articulation, pitch_curve, glide_ms, vibrato}` の Dictionary。`articulation`: `""`(通常)/ `palm_mute` / `staccato` / `accent` / `vibrato` / `bend` / `legato` / `portamento`。`pitch_curve`: しゃくり・こぶし・フォールなどの音程の動き `[[音の頭からの秒, セント], …]`(無ければ空。最初の点が負なら下から入る = しゃくり・スクープ)。`glide_ms`: 滑る時間(無ければ null)。`vibrato`: ノートにビブラートがあるか |
+| `get_notes(track: String, from: float, to: float)` | `Array` | `[from, to)` に始まる音。要素は `{time, duration, pitch, velocity, articulation, pitch_curve, glide_ms, vibrato}` の Dictionary。`articulation`: `""`(通常)/ `palm_mute` / `staccato` / `accent` / `vibrato` / `bend` / `legato` / `portamento` / `harmonic`。`pitch_curve`: しゃくり・こぶし・フォールなどの音程の動き `[[音の頭からの秒, セント], …]`(無ければ空。最初の点が負なら下から入る = しゃくり・スクープ)。`glide_ms`: 滑る時間(無ければ null)。`vibrato`: ノートにビブラートがあるか |
 | `get_beats(from: float, to: float)` | `Array` | `[from, to)` の拍。要素は `{time, bar, beat, beats_in_bar}` |
 | `get_sections()` | `Array` | マーカー全部。要素は `{time, name}` |
 | `get_key()` | `Dictionary` | キー `{name, tonic(C=0..B=11), mode("major"/"minor"), confidence}`。ノートが無ければ空 |

@@ -3139,13 +3139,14 @@ fn build_inner(
             }
         }
     }
-    // ステレオで鳴らすサンプラー(ステレオ素材)も、音声クリップと同じくパンを左右バランスとして掛ける
+    // ステレオで鳴らすサンプラー(ステレオ素材)と、左右のマイクで録った音の生の弦楽器も、
+    // 音声クリップと同じくパンを左右バランスとして掛ける
     for t in tracks.iter_mut() {
-        if let InstrumentParams::Sampler(p) = &t.instrument {
-            if p.stereo && p.data.side.is_some() {
-                t.stereo = true;
-            }
-        }
+        t.stereo |= match &t.instrument {
+            InstrumentParams::Sampler(p) => p.stereo && p.data.side.is_some(),
+            InstrumentParams::AcousticString(_) => true,
+            _ => false,
+        };
     }
     let end_sample = events
         .iter()
@@ -3171,7 +3172,7 @@ fn build_inner(
         .map(|e| (e.tick.0, e.num, e.den))
         .collect();
 
-    PlaybackData {
+    let data = PlaybackData {
         events,
         exprs,
         audio_events,
@@ -3189,7 +3190,15 @@ fn build_inner(
         tracks,
         reference,
         gr_effects,
+    };
+    let strings = crate::render::string_owners(&data).count();
+    if strings > crate::render::MAX_STRING_STAGES {
+        tracing::warn!(
+            "acoustic_string のトラック・層が {strings} 個あります。{} 個を越えた分は、胴とマイクを通さない音で鳴ります",
+            crate::render::MAX_STRING_STAGES
+        );
     }
+    data
 }
 
 /// ゲインリダクションを測れるエフェクトのスロットと ID を控える
@@ -3536,6 +3545,7 @@ mod tests {
             "fm4",
             "additive",
             "pluck",
+            "acoustic_string",
             "drum",
         ] {
             let mut base = project_with_notes(vec![note(0, 3840, 45, 110)]);
@@ -3562,6 +3572,44 @@ mod tests {
                 "{device}"
             );
         }
+    }
+
+    /// 生の弦楽器: 低い音は左・高い音は右に寄り、ペダルのオートメーションで鍵を離した後も鳴り続ける
+    #[test]
+    fn acoustic_strings_spread_across_the_keyboard_and_follow_the_pedal() {
+        use crate::export::render_project;
+        let bank = SampleBank::default();
+        let song = |pitch: u8| {
+            let mut p = project_with_notes(vec![note(0, 960, pitch, 100)]);
+            p.tracks[0].device = Some(glaux_core::Device::builtin("acoustic_string"));
+            p
+        };
+        let side = |out: &[f32], ch: usize| {
+            let one: Vec<f32> = out.iter().skip(ch).step_by(2).copied().collect();
+            rms_of(&one)
+        };
+        let balance = |pitch: u8| {
+            let out = render_project(&song(pitch), 48_000.0, &bank).unwrap();
+            20.0 * (side(&out, 1) / side(&out, 0)).log10()
+        };
+        let (low, high) = (balance(36), balance(84));
+        assert!(high > low + 3.0, "左右: 低 {low} dB / 高 {high} dB");
+        // 1〜1.5 秒(鍵を離したのは 0.5 秒)
+        let tail = |p: &Project| {
+            let out = render_project(p, 48_000.0, &bank).unwrap();
+            rms_of(&out[96_000.min(out.len())..144_000.min(out.len())])
+        };
+        let mut held = song(48);
+        held.tracks[0].automation.push(glaux_core::AutomationLane {
+            target: ParamPath::device("pedal"),
+            points: vec![glaux_core::AutomationPoint {
+                tick: Tick(0),
+                value: 1.0,
+                curve: glaux_core::Curve::Hold,
+            }],
+        });
+        let (on, off) = (tail(&held), tail(&song(48)));
+        assert!(on > off * 10.0, "ペダル: {on} / {off}");
     }
 
     /// 描いた CC11 が、なめらかに・狙いの位置で効く(だんだん大きくなる弦の抑揚)

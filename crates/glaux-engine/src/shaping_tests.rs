@@ -383,6 +383,7 @@ fn builtin_params_outside_the_range_sound_like_the_edge() {
         "additive",
         "granular",
         "pluck",
+        "acoustic_string",
         "sampler",
         "drum",
     ] {

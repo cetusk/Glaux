@@ -232,7 +232,7 @@ pub fn preset_profile(p: &Preset) -> Profile {
     merge(&mut tags, &texture);
     // 弦の物理モデルとギターのプリセットは、生と電子の間
     let nature = match source {
-        "pluck" => {
+        "pluck" | "acoustic_string" => {
             if roles.contains(&Role::Guitar) && !tags.iter().any(|t| t.is_instrument()) {
                 tags.push(if tags.contains(&Tag::Distorted) {
                     Tag::ElGuitar
@@ -492,13 +492,15 @@ pub enum Make {
     Design(crate::design::Role),
     /// 決まったつまみ
     Params(&'static [(&'static str, f64)]),
+    /// 楽器の種類(`model`)と、決まったつまみ
+    Model(&'static str, &'static [(&'static str, f64)]),
 }
 
 /// 内蔵の音源の土台の一覧
 #[rustfmt::skip]
 pub const BASES: &[Base] = &{
     use crate::design::Role as D;
-    use Make::{Design, Params};
+    use Make::{Design, Model, Params};
     use Nature::{Electronic as E, Hybrid as H};
     use Role::*;
     const fn b(key: &'static str, (title, title_en): (&'static str, &'static str), instrument: &'static str, roles: &'static [Role], tags: &'static [Tag],
@@ -519,10 +521,14 @@ pub const BASES: &[Base] = &{
         b("brass", ("シンセブラス", "Synth brass"), "subtractive", &[Brass], &[Tag::Synth, Tag::Analog], E, Design(D::Brass)),
         b("voice", ("母音のシンセ", "Vowel synth"), "wavetable", &[Choir, Pad], &[Tag::Voice, Tag::Vowel, Tag::Synth], E, Design(D::Vocal)),
         // 弦の物理モデル(生の弦に近い)
-        b("string_piano", ("弦の物理モデル(ピアノの代わり)", "Modeled strings (piano stand-in)"), "pluck", &[Keys], &[Tag::Piano, Tag::Soft], H,
-            Params(&[("decay", 5.0), ("brightness", 0.35), ("pick", 0.15), ("gain_db", -6.0)])),
-        b("string_guitar", ("弦の物理モデル(ギター)", "Modeled strings (guitar)"), "pluck", &[Guitar, Pluck], &[Tag::AcGuitar], H,
-            Params(&[("decay", 3.0), ("brightness", 0.5), ("pick", 0.6), ("gain_db", -6.0)])),
+        b("string_piano", ("グランドピアノの物理モデル", "Modeled grand piano"), "acoustic_string", &[Keys], &[Tag::Piano, Tag::Warm], H,
+            Model("grand_piano", &[])),
+        b("string_guitar", ("鉄弦のアコギの物理モデル", "Modeled steel-string guitar"), "acoustic_string", &[Guitar, Pluck], &[Tag::AcGuitar], H,
+            Model("steel_guitar", &[])),
+        b("string_nylon", ("ナイロン弦のギターの物理モデル", "Modeled nylon-string guitar"), "acoustic_string", &[Guitar, Pluck], &[Tag::AcGuitar, Tag::Warm, Tag::Soft], H,
+            Model("nylon_guitar", &[])),
+        b("string_upright", ("ウッドベースの物理モデル", "Modeled upright bass"), "acoustic_string", &[Bass], &[Tag::UprightBass, Tag::Warm], H,
+            Model("upright_bass", &[])),
         b("string_bass", ("弦の物理モデル(ベース)", "Modeled strings (bass)"), "pluck", &[Bass], &[Tag::ElBass, Tag::Warm], H,
             Params(&[("decay", 3.5), ("brightness", 0.25), ("pick", 0.3), ("gain_db", -4.0)])),
         b("string_harp", ("弦の物理モデル(ハープ)", "Modeled strings (harp)"), "pluck", &[Pluck, Strings], &[Tag::Harp, Tag::Pizzicato, Tag::FolkString], H,
@@ -629,7 +635,14 @@ mod tests {
     fn bases_use_known_knobs() {
         for b in BASES {
             let spec = glaux_dsp::instrument_params(b.instrument).unwrap();
-            if let Make::Params(params) = &b.make {
+            if let Make::Model(model, _) = &b.make {
+                let s = spec.iter().find(|s| s.name == "model").unwrap();
+                let glaux_core::ParamRange::Enum { choices, .. } = &s.range else {
+                    panic!("{}", b.key)
+                };
+                assert!(choices.contains(model), "{}: {model}", b.key);
+            }
+            if let Make::Params(params) | Make::Model(_, params) = &b.make {
                 for (k, v) in *params {
                     let s = spec.iter().find(|s| s.name == *k);
                     let s = s.unwrap_or_else(|| panic!("{}: {k}", b.key));

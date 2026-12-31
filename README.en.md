@@ -64,7 +64,7 @@ at matched loudness without losing your place, then adopt the one you like. An a
 
 ![The sound editor: shaping a wavetable while watching how the waveform and harmonics change](docs/images/screenshot-sound-editor.png)
 
-- **10 built-in instruments** — subtractive, FM, 4-operator FM, wavetable, additive, granular, drums, plucked string, sampler, SoundFont / SFZ
+- **11 built-in instruments** — subtractive, FM, 4-operator FM, wavetable, additive, granular, drums, plucked string, acoustic strings (modeled pianos, acoustic guitars and upright bass), sampler, SoundFont / SFZ
 - **Sound editor** — Shape wavetable, additive, 4-operator FM, granular, sampler and SFZ sounds while watching the waveform, harmonics and modulation routing. You can also ask the AI in words, like "make it fatter"
 - **Acoustic instruments** — A General MIDI SoundFont (128 instruments) is installed automatically on first launch. Free SFZ instruments can be downloaded from the instrument picker
 - **Plugins** — CLAP / VST3 support. Free plugins such as Surge XT, Dexed and OB-Xf can be installed from their authors' official releases with "Get free plugins" (Windows)

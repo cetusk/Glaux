@@ -139,8 +139,15 @@ impl ArtMod {
     fn from(a: glaux_core::Articulation) -> ArtMod {
         use glaux_core::Articulation as A;
         match a {
-            // レガート・ポルタメントはエンジン側(つなぎ目のフェードと音程の滑り)で表現する
-            A::Normal | A::Staccato | A::Vibrato | A::Bend | A::Legato | A::Portamento => ArtMod {
+            // レガート・ポルタメントはエンジン側(つなぎ目のフェードと音程の滑り)で表現する。
+            // ハーモニクスは弦の物理モデルだけの奏法
+            A::Normal
+            | A::Staccato
+            | A::Vibrato
+            | A::Bend
+            | A::Legato
+            | A::Portamento
+            | A::Harmonic => ArtMod {
                 cutoff_mul: 1.0,
                 decay_mul: 1.0,
                 sustain_mul: 1.0,

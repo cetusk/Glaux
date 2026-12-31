@@ -493,6 +493,19 @@ fn program_for(track: &Track, avg_pitch: f64) -> Option<u8> {
         Some(PluginSource::Sf2 { preset, .. }) => Some((*preset).min(127) as u8),
         Some(PluginSource::Builtin { name }) if name == "drum" => None,
         Some(PluginSource::Builtin { name }) if name == "pluck" => Some(25),
+        Some(PluginSource::Builtin { name }) if name == "acoustic_string" => {
+            let device = track.device.as_ref()?;
+            let model = match device.params.get("model") {
+                Some(glaux_core::ParamValue::Enum(m)) => m.as_str(),
+                _ => "grand_piano",
+            };
+            Some(match model {
+                "steel_guitar" => 25,
+                "nylon_guitar" => 24,
+                "upright_bass" => 32,
+                _ => 0,
+            })
+        }
         Some(PluginSource::Builtin { name }) if name == "fm" => Some(4),
         Some(PluginSource::Builtin { name }) if name == "wavetable" => Some(89),
         _ if avg_pitch < 48.0 => Some(38), // シンセベース

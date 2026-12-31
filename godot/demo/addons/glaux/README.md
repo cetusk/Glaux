@@ -165,7 +165,7 @@ func on_boss_defeated() -> void:
 | `get_next_beat_time()` | 次の拍の時刻(秒) |
 | `get_section()` | いまのマーカー名 |
 | `get_time_of(bar, beat)` | その小節・拍の時刻(秒) |
-| `get_notes(track, from, to)` | `[from, to)` 秒に始まる音の一覧(先読み用)。`{time, duration, pitch, velocity, articulation, pitch_curve, glide_ms, vibrato}`。`articulation` は奏法(通常は `""`、ほかに `palm_mute` `staccato` `accent` `vibrato` `bend` `legato` `portamento`)、`pitch_curve` は音程の動き(しゃくり・こぶし・フォールなど。`[[音の頭からの秒, セント], …]`、無ければ空)、`glide_ms` は滑る時間(無ければ `null`) |
+| `get_notes(track, from, to)` | `[from, to)` 秒に始まる音の一覧(先読み用)。`{time, duration, pitch, velocity, articulation, pitch_curve, glide_ms, vibrato}`。`articulation` は奏法(通常は `""`、ほかに `palm_mute` `staccato` `accent` `vibrato` `bend` `legato` `portamento` `harmonic`)、`pitch_curve` は音程の動き(しゃくり・こぶし・フォールなど。`[[音の頭からの秒, セント], …]`、無ければ空)、`glide_ms` は滑る時間(無ければ `null`) |
 | `get_beats(from, to)` | `[from, to)` 秒の拍の一覧 `{time, bar, beat, beats_in_bar}` |
 | `get_sections()` | マーカーの一覧 `{time, name}` |
 | `get_track_names()` / `get_length()` | トラック名の一覧 / 曲の長さ(秒) |

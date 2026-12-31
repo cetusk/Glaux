@@ -6,4 +6,5 @@ import GlauxTheory.HomomorphicPitch
 import GlauxTheory.SelfMetricPartition
 import GlauxTheory.OffsetKnee
 import GlauxTheory.StudioAcoustics
+import GlauxTheory.AcousticString
 import GlauxTheory.AxiomCheck

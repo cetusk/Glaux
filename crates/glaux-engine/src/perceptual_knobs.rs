@@ -79,6 +79,7 @@ pub fn instrument_rows(name: &str) -> &'static Rows {
         "fm" => FM,
         "fm4" => FM4,
         "pluck" => PLUCK,
+        "acoustic_string" => ACOUSTIC_STRING,
         "drum" => DRUM,
         "additive" => ADDITIVE,
         "granular" => GRANULAR,
@@ -318,6 +319,39 @@ const PLUCK: &Rows = &Rows {
         row(Noise, "pick", Add(0.3), true),
         row(Punch, "decay", Ratio(1.0), false),
         row(Punch, "pick", Add(0.3), true),
+    ],
+};
+
+/// `pluck_pos` と `distance_m` は 0 が「楽器の普通の値」で、つながって動かないので入れない
+const ACOUSTIC_STRING: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "brightness", Add(0.35), true),
+        row(Body, "body_size", Add(0.35), true),
+        row(Attack, "hammer_hardness", Add(0.35), true),
+        row(Space, "room_mic", Add(0.3), true),
+    ],
+    extra: &[
+        row(Presence, "hammer_hardness", Add(0.35), true),
+        row(Air, "brightness", Add(0.35), true),
+        row(Decay, "decay", Ratio(1.2), true),
+        row(Resonance, "sympathetic", Add(0.4), true),
+        row(Motion, "detune_2pol", Add(0.35), true),
+        row(Noise, "noise_detail", Add(0.4), true),
+        row(Metallic, "inharmonicity", Add(1.0), true),
+    ],
+    probe: &[
+        row(Brightness, "hammer_hardness", Add(0.35), true),
+        row(Brightness, "body_size", Add(0.35), false),
+        row(Presence, "brightness", Add(0.35), true),
+        row(Air, "hammer_hardness", Add(0.35), true),
+        row(Grit, "preamp", Add(0.4), true),
+        row(Grit, "hammer_hardness", Add(0.35), true),
+        row(Decay, "sympathetic", Add(0.4), true),
+        row(Release, "room_mic", Add(0.3), true),
+        row(Release, "sympathetic", Add(0.4), true),
+        row(Width, "room_mic", Add(0.3), true),
+        row(Punch, "decay", Ratio(1.0), false),
+        row(Punch, "hammer_hardness", Add(0.35), true),
     ],
 };
 

@@ -6,9 +6,10 @@ import GlauxTheory.HomomorphicPitch
 import GlauxTheory.SelfMetricPartition
 import GlauxTheory.OffsetKnee
 import GlauxTheory.StudioAcoustics
+import GlauxTheory.AcousticString
 
 /-!
-42 定理と、それを支える 4 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+47 定理と、それを支える 4 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -195,3 +196,23 @@ import GlauxTheory.StudioAcoustics
 /-- info: 'GlauxTheory.late_field_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.late_field_passive
+
+/-- info: 'GlauxTheory.theorem_9_1_dual_polarization_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_9_1_dual_polarization_passive
+
+/-- info: 'GlauxTheory.theorem_9_2_dispersion_allpass_lossless' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_9_2_dispersion_allpass_lossless
+
+/-- info: 'GlauxTheory.theorem_9_3_contact_force_nonlinear' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_9_3_contact_force_nonlinear
+
+/-- info: 'GlauxTheory.theorem_9_4_sympathetic_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_9_4_sympathetic_bounded
+
+/-- info: 'GlauxTheory.theorem_9_5_body_modes_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_9_5_body_modes_bounded

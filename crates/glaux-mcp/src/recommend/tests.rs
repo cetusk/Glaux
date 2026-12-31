@@ -140,7 +140,7 @@ fn an_acoustic_piano_uses_the_best_material_available() {
         // 内蔵だけなら弦の物理モデルで代わりを務め、足りない素材を教える
         let list = ask(text, &Inventory::builtin_only());
         assert!(
-            list[0].title.contains("ピアノの代わり"),
+            list[0].title.contains("グランドピアノ") || list[0].title.contains("バラードピアノ"),
             "{text}\n{}",
             show(&list)
         );

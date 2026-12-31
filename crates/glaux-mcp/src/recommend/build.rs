@@ -508,6 +508,15 @@ pub fn base_patch(b: &Base, intent: &Intent) -> (Device, Vec<Effect>) {
             }
             (d, vec![])
         }
+        Make::Model(model, params) => {
+            let mut d = Device::builtin(b.instrument);
+            d.params
+                .insert("model".to_owned(), ParamValue::Enum((*model).to_owned()));
+            for (k, v) in *params {
+                d.params.insert((*k).to_owned(), ParamValue::Float(*v));
+            }
+            (d, vec![])
+        }
     }
 }
 

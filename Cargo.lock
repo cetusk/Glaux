@@ -1716,6 +1716,7 @@ dependencies = [
  "glaux-core",
  "hound",
  "rustfft",
+ "rustysynth",
  "serde",
  "serde_json",
 ]

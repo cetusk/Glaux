@@ -1000,7 +1000,7 @@ pub struct WriteChordsParams {
     /// クリップの名前(既定 "Chords")。
     #[serde(default)]
     pub name: Option<String>,
-    /// 和音の音すべてに付ける奏法: palm_mute(刻み)/ staccato(カッティング)/ accent / legato / portamento / vibrato / bend。省略で通常。
+    /// 和音の音すべてに付ける奏法: palm_mute(刻み)/ staccato(カッティング)/ accent / legato / portamento / vibrato / bend / harmonic。省略で通常。
     #[serde(default)]
     pub articulation: Option<String>,
     /// 採用済みの計画に沿う(既定 true): 鳴らさない・固定の区間には書かず、音域を帯へ、強さを存在の段階と区間の curve へ
@@ -2110,7 +2110,7 @@ pub struct SetLayerParams {
     /// true でこの層を外す(index が必要)。
     #[serde(default)]
     pub remove: Option<bool>,
-    /// 音源: 内蔵の名前(subtractive / fm / wavetable / pluck / drum)。preset・sfz・soundfont のどれかでもよい。
+    /// 音源: 内蔵の名前(subtractive / fm / wavetable / pluck / acoustic_string / drum)。preset・sfz・soundfont のどれかでもよい。
     #[serde(default)]
     pub instrument: Option<String>,
     /// 内蔵の音源のつまみ(list_params の名前 → 値。例 {"waveform": "sine", "cutoff": 800})。
@@ -9338,7 +9338,7 @@ impl GlauxServer {
         let articulation: glaux_core::Articulation = match &p.articulation {
             Some(a) => serde_json::from_value(json!(a)).map_err(|_| {
                 format!(
-                    "articulation は palm_mute / staccato / accent / legato / portamento / vibrato / bend / normal(got: {a})"
+                    "articulation は palm_mute / staccato / accent / legato / portamento / vibrato / bend / harmonic / normal(got: {a})"
                 )
             })?,
             None => Default::default(),
@@ -13961,7 +13961,7 @@ impl GlauxServer {
                     || name == "sampler"
                 {
                     return Err(format!(
-                        "instrument は subtractive / fm / wavetable / pluck / drum(got: {name})"
+                        "instrument は subtractive / fm / wavetable / pluck / acoustic_string / drum(got: {name})"
                     ));
                 }
                 let mut d = glaux_core::Device::builtin(name.clone());

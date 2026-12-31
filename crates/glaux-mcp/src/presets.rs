@@ -311,6 +311,15 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
         }
         d
     };
+    // 生の弦の物理モデル(部屋・マイクは楽器ごとの既定)
+    let strings = |model: &str, params: &[(&str, f64)]| {
+        let mut d = device("acoustic_string", params);
+        d.params.insert(
+            "model".to_owned(),
+            glaux_core::ParamValue::Enum(model.to_owned()),
+        );
+        d
+    };
     // 層: 名前・移調・音量
     let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
         let mut l = glaux_core::Layer::new(device);
@@ -1654,12 +1663,83 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                 fx("limiter", &[("input_db", 0.0), ("ceiling_db", -2.0)]),
             ],
         ),
+        preset(
+            "モデリング・グランドピアノ",
+            "acoustic_string のグランドピアノ。強弱がそのまま表情になり、鍵盤の並びが左右に見える。伴奏・ソロの両方に。\
+             和音をつなげるときは device/pedal のオートメーションで踏み替える",
+            strings("grand_piano", &[]),
+            vec![],
+        ),
+        preset(
+            "モデリング・バラードピアノ",
+            "acoustic_string の温かいグランドピアノ。柔らかいハンマーと、多めの共鳴・部屋の響き。ゆっくりした曲の弾き語り・前奏に。\
+             ペダルは踏んだまま(pedal 1)なので、和音が変わる所で device/pedal を 0 に戻す",
+            strings(
+                "grand_piano",
+                &[
+                    ("hammer_hardness", 0.35),
+                    ("sympathetic", 0.6),
+                    ("brightness", 0.42),
+                    ("room_mic", 0.28),
+                    ("pedal", 1.0),
+                ],
+            ),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.6)])],
+        ),
+        preset(
+            "モデリング・アップライトピアノ",
+            "acoustic_string のレトロなアップライトピアノ。短めで素朴な鳴りと、わずかなうなり・打鍵の音。ポップス・ジャズの刻む伴奏に",
+            strings(
+                "upright_piano",
+                &[("detune_2pol", 0.45), ("noise_detail", 0.55)],
+            ),
+            vec![],
+        ),
+        preset(
+            "モデリング・フェルトピアノ",
+            "acoustic_string のアップライトピアノの弦にフェルトを挟んだ、柔らかく近い音。打鍵・離鍵の音が聞こえる静かな曲・劇伴に。\
+             弱め(強さ 30〜70)で弾く",
+            strings(
+                "upright_piano",
+                &[
+                    ("hammer_hardness", 0.12),
+                    ("brightness", 0.25),
+                    ("noise_detail", 0.85),
+                    ("distance_m", 0.45),
+                    ("preamp", 0.25),
+                    ("gain_db", 4.0),
+                ],
+            ),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.45)])],
+        ),
+        preset(
+            "モデリング・フォークギター",
+            "acoustic_string の鉄弦のアコースティックギター。アルペジオ・ストロークの伴奏に。ノートの奏法 harmonic でハーモニクス、\
+             palm_mute で刻み。弾く位置は pluck_pos(0.08 で硬く、0.25 で太く)",
+            strings("steel_guitar", &[]),
+            vec![],
+        ),
+        preset(
+            "モデリング・クラシックギター",
+            "acoustic_string のナイロン弦のギター。丸く温かい、ボサノバの伴奏・独奏に。pluck_pos を上げるほど柔らかい",
+            strings("nylon_guitar", &[("room_mic", 0.18)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・ウッドベース",
+            "acoustic_string のウッドベース(指弾き)。ジャズの 4 ビート・アコースティックな曲の低音に。音域は E1〜G3",
+            strings(
+                "upright_bass",
+                &[("noise_detail", 0.6), ("room_mic", 0.05)],
+            ),
+            vec![],
+        ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v14";
+const FACTORY_VERSION: &str = "v15";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {
@@ -1926,6 +2006,60 @@ mod tests {
             assert!(rms > 0.01, "{}: 小さすぎる {rms}", preset.name);
             assert!(peak < 1.0, "{}: 割れる {peak}", preset.name);
         }
+    }
+
+    /// 生の弦の物理モデルの手本: 5 つの楽器が揃い、弱く弾いても聞こえ、和音を強く弾いても割れない。左右に広がる
+    #[test]
+    fn acoustic_string_presets_cover_every_model_and_never_clip() {
+        use glaux_core::{Clip, ClipId, Project, Tick, TrackId, TrackKind};
+        let mut models = std::collections::BTreeSet::new();
+        for preset in factory_presets().into_iter().filter(|p| {
+            matches!(&p.device.source, PluginSource::Builtin { name } if name == "acoustic_string")
+        }) {
+            let Some(glaux_core::ParamValue::Enum(model)) = preset.device.params.get("model")
+            else {
+                panic!("{}", preset.name)
+            };
+            models.insert(model.clone());
+            let root = if model == "upright_bass" { 33 } else { 48 };
+            let peak = |pitches: &[u8], vel: u8| {
+                let mut project = Project::new("t");
+                let mut track = Track::new(TrackId::new(), "S", TrackKind::Midi);
+                let mut clip = Clip::new_midi(ClipId::new(), "c", Tick(0), Tick(1920));
+                for p in pitches {
+                    clip.notes_mut().unwrap().push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": glaux_core::NoteId::new(),
+                            "pos": 0, "dur": 1920, "pitch": p, "vel": vel
+                        }))
+                        .unwrap(),
+                    );
+                }
+                track.clips.push(clip);
+                project.tracks.push(track.clone());
+                for c in apply_commands(&track, &preset) {
+                    project.apply(&c).unwrap();
+                }
+                let out =
+                    glaux_engine::render_project(&project, 48_000.0, &Default::default()).unwrap();
+                out.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+            };
+            let soft = peak(&[root + 12], 40);
+            assert!(soft > 0.004, "{}: 小さすぎる {soft}", preset.name);
+            let chord: Vec<u8> = match model.as_str() {
+                "upright_bass" => vec![root],
+                _ => vec![root, root + 7, root + 12, root + 16],
+            };
+            let loud = peak(&chord, 110);
+            assert!(loud < 0.75, "{}: 大きすぎる {loud}", preset.name);
+            assert!(loud > 0.2, "{}: 小さすぎる {loud}", preset.name);
+            println!("{}: 弱 {soft:.3} 強 {loud:.3}", preset.name);
+        }
+        let all: std::collections::BTreeSet<String> = glaux_dsp::ACOUSTIC_STRING_MODELS
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect();
+        assert_eq!(models, all);
     }
 
     /// 母音・2 本目のオシレータ・PWM・音程のエンベロープの手本は、狙いのつまみが焼き込まれている
