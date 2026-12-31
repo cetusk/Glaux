@@ -137,7 +137,8 @@ impl Templates {
         for z in 0..ZONES {
             let center = (LO + 12 * z + 6) as i32;
             let near: Vec<usize> = (0..pitches.len())
-                .filter(|i| keep[*i] && (pitches[*i] as i32 - center).abs() <= 9)
+                .filter(|i| keep[*i] && pitches[*i] as usize >= LO)
+                .filter(|i| (pitches[*i] as i32 - center).abs() <= 9)
                 .collect();
             // 音符の少ない高さは、1 つ下のオクターブの型を引き継ぐ
             let mut row = if z > 0 { zone[z - 1] } else { [0f32; SPAN] };

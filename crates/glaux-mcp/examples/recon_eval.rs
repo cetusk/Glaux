@@ -8,6 +8,9 @@
 //! cargo run --release -p glaux-mcp --example recon_eval -- [オプション]
 //!   --cases N        組み立てる曲の数(既定 24)
 //!   --seed N         乱数の種(既定 1)
+//!   --wobble-cases N  ウォブル・激しい変調の電子音楽を N 曲足す(`recon_eval/wobble.rs`、調査文書 13.30 節)。
+//!                    --cases 0 と組み合わせるとその曲だけ
+//!   --wobble-seed N  その乱数の種(既定 101 = 調整に使ってよい組。102 = 確かめにだけ使う組)
 //!   --sf2 FILE       GM の SoundFont で鳴らす曲も混ぜる(ピアノ・ギター・弦・ドラムキット)
 //!   --dataset DIR    実在の録音の評価セット(音声と同じ名前の .beats / .lab / .key)
 //!   --project DIR    Glaux の曲(.glaux のフォルダ。それを並べたフォルダでもよい)を書き出して、曲の中身(テンポ・拍子・音符)を正解に測る。
@@ -50,6 +53,13 @@
 //!                    通したパートの点も出す(本番の既定は「柱3」の振り分け)。重みの扱いは --phase と同じ
 //!   --harmonic       (--partition と)打楽器の層を先に差し引いた音(`glaux_engine::separate`)から候補と手がかりを作る
 //!   --partition-save FILE  (--partition と)この回のすべての曲で学んだ散り方を書き出す
+//!   --homomorphic    フィルタによらない高さの確からしさ(`glaux_engine::homomorphic_pitch`、調査文書 13.30 節)を手がかりと
+//!                    候補に足した経路を、本番の既定(L-4)と比べる。ウォブルの曲(--wobble-cases)があれば学習に足した場合も測る。
+//!                    自分の曲・種 1・種 101 は試す曲(の組)を抜いて学んだ重み、--unseen の曲は残り全部で学んだ重みで測る。
+//!                    環境変数 RECON_ABLATE で、手がかりを外した結果も出す
+//!   --unseen         確かめにだけ使う曲(普通の曲の種 2・3 を 24 曲ずつ、ウォブルの種 102 を 16 曲)を足す
+//!   --unseen-sf2 FILE  種 2・3 の半分を鳴らす SoundFont(--sf2 と違い、学習に使う --cases の曲の音は変えない)
+//!   --homomorphic-save FILE  (--homomorphic と)学習用の曲すべてで学んだ重みを書き出す
 //!   --timbre         パートの音色の割り当てを測る: 曲全体から起こしたパートごとに、決まった音色と曲に合わせた音色のどちらが
 //!                    正解のトラックの音源の 1 音に近いか、起こした曲全体の響きが元の曲に近いか(調査文書 13.25 節)
 //!   --save DIR       組み立てた曲の音声(wav)と正解(json)を書き出す(聴いて確かめる用)
@@ -69,6 +79,11 @@ use glaux_engine::mir_eval::{self, ChordSpan, ChordVocab, NoteSpan};
 use glaux_mcp::recon::{self, BeatMethod, ChordMethod, SkeletonOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[path = "recon_eval/homomorphic.rs"]
+mod homomorphic;
+#[path = "recon_eval/wobble.rs"]
+mod wobble;
 
 // ---- 乱数(再現できるように自前) ----------------------------------------
 
@@ -705,12 +720,39 @@ fn shift_tuning(frames: &[f32], cents: f64) -> (Vec<f32>, f64) {
     (out, 1.0 / r)
 }
 
-fn synth_case(i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case {
+/// 自動生成の曲の種類
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// バンド・ピアノ・電子音楽の普通の曲([`make_song`])
+    Plain,
+    /// ウォブル・激しい変調の電子音楽([`wobble::make_wobble_song`])
+    Wobble,
+}
+
+fn synth_case(style: Style, i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case {
     let mut rng = Rng::new(seed * 1000 + i as u64);
     let sf2_name = sf2
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned());
-    let song = make_song(&mut rng, sf2_name.as_deref());
+    let (song, named) = match style {
+        Style::Plain => (
+            make_song(&mut rng, sf2_name.as_deref()),
+            vec![
+                ("Lead", recon::PartKind::Melody),
+                ("Bass", recon::PartKind::Bass),
+                ("Chords", recon::PartKind::Poly),
+                ("Drums", recon::PartKind::Drums),
+            ],
+        ),
+        Style::Wobble => {
+            let (song, mut named) = wobble::make_wobble_song(&mut rng);
+            named.extend([
+                ("Kick", recon::PartKind::Drums),
+                ("Drums", recon::PartKind::Drums),
+            ]);
+            (song, named)
+        }
+    };
     let mut bank = glaux_engine::data::SampleBank::default();
     if let Some(dir) = sf2.and_then(|p| p.parent()) {
         bank = bank.with_sf2_dir(dir);
@@ -762,12 +804,7 @@ fn synth_case(i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case
     // パートごとの正解の音符
     let mut parts = Vec::new();
     if with_parts {
-        for (name, kind) in [
-            ("Lead", recon::PartKind::Melody),
-            ("Bass", recon::PartKind::Bass),
-            ("Chords", recon::PartKind::Poly),
-            ("Drums", recon::PartKind::Drums),
-        ] {
+        for (name, kind) in named {
             let Some(track) = song.project.tracks.iter().find(|t| t.name == name) else {
                 continue;
             };
@@ -812,7 +849,10 @@ fn synth_case(i: usize, seed: u64, sf2: Option<&Path>, with_parts: bool) -> Case
         })
         .collect();
     Case {
-        name: format!("synth-{i:02}"),
+        name: match style {
+            Style::Plain => format!("synth-{i:02}"),
+            Style::Wobble => format!("wobble-{i:02}"),
+        },
         tags,
         frames,
         side: Some(side),
@@ -1933,18 +1973,43 @@ fn main() {
     let phase = args.iter().any(|a| a == "--phase");
     let inverse = args.iter().any(|a| a == "--inverse");
     let partition = args.iter().any(|a| a == "--partition");
+    // 音符を採点する(パートの正解をそろえる)
+    let homomorphic = args.iter().any(|a| a == "--homomorphic");
+    let score_notes = with_parts || tensor || phase || inverse || partition || homomorphic;
 
     let started = std::time::Instant::now();
     let mut cases: Vec<Case> = Vec::new();
     for i in 0..n_cases {
         // SoundFont があれば半分をそれで鳴らす
         let use_sf2 = sf2.as_deref().filter(|_| i % 2 == 1);
-        cases.push(synth_case(
-            i,
-            seed,
-            use_sf2,
-            with_parts || tensor || phase || inverse || partition,
-        ));
+        cases.push(synth_case(Style::Plain, i, seed, use_sf2, score_notes));
+    }
+    let n_wobble: usize = arg("--wobble-cases")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let wobble_seed: u64 = arg("--wobble-seed")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(101);
+    for i in 0..n_wobble {
+        cases.push(synth_case(Style::Wobble, i, wobble_seed, None, score_notes));
+    }
+    if args.iter().any(|a| a == "--unseen") {
+        // 確かめにだけ使う曲: 普通の曲の種 2・3 と、ウォブルの種 102
+        let sf2 = arg("--unseen-sf2").map(PathBuf::from);
+        let mut unseen = |style: Style, n: usize, seed: u64| {
+            for i in 0..n {
+                let use_sf2 = sf2
+                    .as_deref()
+                    .filter(|_| i % 2 == 1 && style == Style::Plain);
+                let mut c = synth_case(style, i, seed, use_sf2, score_notes);
+                c.name = format!("{seed}-{}", c.name);
+                c.tags.push(format!("{}{seed}", homomorphic::UNSEEN));
+                cases.push(c);
+            }
+        };
+        unseen(Style::Plain, 24, 2);
+        unseen(Style::Plain, 24, 3);
+        unseen(Style::Wobble, 16, 102);
     }
     if let Some(d) = arg("--dataset") {
         cases.extend(dataset_cases(Path::new(&d)));
@@ -2080,6 +2145,9 @@ fn main() {
     }
     if inverse {
         eval_inverse(&cases);
+    }
+    if homomorphic {
+        homomorphic::eval(&cases, arg("--homomorphic-save").as_deref().map(Path::new));
     }
     if partition {
         eval_partition(
@@ -3545,9 +3613,25 @@ struct PhaseSong<'a> {
     /// 曲全体の音から推定した骨組みと、チューニングのずれ(セント)
     skeleton: recon::Skeleton,
     tuning: f64,
+    /// 譜起こしのモデルの活性(曲全体の音・左右の差)
+    priors: (
+        glaux_engine::phase_carrier::PitchPrior,
+        Option<glaux_engine::phase_carrier::PitchPrior>,
+    ),
     /// 候補の集合([`PHASE_SETS`] の並び)
     sets: Vec<PhaseSet>,
     base: Vec<recon::RawNote>,
+}
+
+impl PhaseSong<'_> {
+    /// 手がかりの材料(曲全体の音から求めたものだけ)
+    fn context(&self) -> glaux_engine::phase_carrier::Context<'_> {
+        glaux_engine::phase_carrier::Context {
+            beats: &self.skeleton.beats,
+            mid: Some(&self.priors.0),
+            side: self.priors.1.as_ref(),
+        }
+    }
 }
 
 /// 候補と手がかりと、正解の音符に当たったか(学習と採点にだけ使う)
@@ -3672,6 +3756,7 @@ fn phase_songs(cases: &[Case], harmonic: bool) -> Vec<PhaseSong<'_>> {
             field,
             skeleton: sk,
             tuning,
+            priors: (prior, side_prior.map(|s| s.1)),
             sets,
             base,
         });

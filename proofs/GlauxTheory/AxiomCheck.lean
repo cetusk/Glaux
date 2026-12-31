@@ -2,9 +2,10 @@ import GlauxTheory.TensorFold
 import GlauxTheory.PhaseCarrier
 import GlauxTheory.InverseRender
 import GlauxTheory.TrackPartition
+import GlauxTheory.HomomorphicPitch
 
 /-!
-20 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+25 定理が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -87,3 +88,23 @@ import GlauxTheory.TrackPartition
 /-- info: 'GlauxTheory.theorem_4_5_pipeline_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_4_5_pipeline_sound
+
+/-- info: 'GlauxTheory.theorem_5_1_homomorphic_filter_invariance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_5_1_homomorphic_filter_invariance
+
+/-- info: 'GlauxTheory.theorem_5_2_missing_fundamental_acf' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_5_2_missing_fundamental_acf
+
+/-- info: 'GlauxTheory.theorem_5_3_nacf_gain_invariance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_5_3_nacf_gain_invariance
+
+/-- info: 'GlauxTheory.theorem_5_4_modulated_carrier_residual' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_5_4_modulated_carrier_residual
+
+/-- info: 'GlauxTheory.theorem_5_5_multiband_lower_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_5_5_multiband_lower_bound

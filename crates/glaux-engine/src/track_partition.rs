@@ -24,6 +24,7 @@
 //! オフライン処理(UI・MCP のスレッドで呼ぶ)。
 
 use crate::budget;
+use crate::homomorphic_pitch as hp;
 use crate::inverse_render::{note_spectrum, rescore, RescoreOptions};
 use crate::notefit::Note;
 use crate::phase_carrier::{self as pc, PhaseField, PitchPrior, BINS, LO};
@@ -714,9 +715,20 @@ pub enum Splitter {
     Learned,
 }
 
+/// 音符を選ぶのに使う手がかり
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Evidence {
+    /// 位相・倍音・譜起こしのモデルの活性([`crate::phase_carrier`])
+    #[default]
+    Phase,
+    /// それに、フィルタによらない高さの確からしさ([`crate::homomorphic_pitch`])を足し、ウォブルの曲でも学んだ重みを使う。
+    /// ウォブルの曲では良くなったが、普通の曲では良くならなかったので、既定にはしない(調査文書 13.30 節)
+    Homomorphic,
+}
+
 /// 候補を選び直し([`crate::phase_carrier`]・[`crate::inverse_render`])、トラックへ振り分ける。
 /// 低い音を鳴らして選ぶ段(`inverse_render::choose_low_voice`)は、効き目を 1 曲でしか確かめられていないので通さない
-pub fn transcribe(mix: &Mix, splitter: Splitter) -> Transcription {
+pub fn transcribe(mix: &Mix, evidence: Evidence, splitter: Splitter) -> Transcription {
     let grid = BarGrid::new(mix.beats, mix.downbeats, mix.beats_per_bar.max(1));
     let (sr, tuning) = (mix.sample_rate, mix.tuning_cents);
     if mix.mid.is_empty() || mix.candidates.is_empty() {
@@ -729,9 +741,17 @@ pub fn transcribe(mix: &Mix, splitter: Splitter) -> Transcription {
         mid: mix.mid_prior,
         side: mix.side_prior,
     };
-    let x = pc::describe(&field, &candidates, &cx);
-    let evidence = pc::EvidenceModel::builtin(mix.mid_prior.is_some());
-    let p: Vec<f32> = x.iter().map(|x| evidence.probability(x)).collect();
+    let mut x = pc::describe(&field, &candidates, &cx);
+    let with_prior = mix.mid_prior.is_some();
+    let model = match evidence {
+        Evidence::Phase => pc::EvidenceModel::builtin(with_prior),
+        Evidence::Homomorphic => {
+            let homo = hp::HomomorphicPitchField::new(mix.mid, mix.side, sr, tuning);
+            hp::extend_features(&homo, &candidates, &mut x);
+            hp::evidence_model(with_prior)
+        }
+    };
+    let p: Vec<f32> = x.iter().map(|x| model.probability(x)).collect();
     let q = rescore(&field, &candidates, &x, &p, &RescoreOptions::default()).probability;
     let kept = pc::refine_scored(&field, &candidates, &x, &q, &Default::default());
     let tensor = tf::analyze(mix.mid, mix.side, sr, tuning, grid, &Default::default());
@@ -1063,7 +1083,11 @@ mod tests {
         let (mid, side) = mid_side(&audio);
         let (beats, downbeats) = grid(24.0);
         let candidates: Vec<Note> = truth.iter().map(|t| t.0).collect();
-        let ways = [Splitter::Folded, Splitter::Learned];
+        let ways = [
+            (Evidence::Phase, Splitter::Folded),
+            (Evidence::Phase, Splitter::Learned),
+            (Evidence::Homomorphic, Splitter::Folded),
+        ];
         for (side, how) in [Some(&side[..]), None]
             .into_iter()
             .flat_map(|s| ways.map(|w| (s, w)))
@@ -1080,7 +1104,7 @@ mod tests {
                 mid_prior: None,
                 side_prior: None,
             };
-            let r = transcribe(&mix, how);
+            let r = transcribe(&mix, how.0, how.1);
             assert!(!r.notes.is_empty());
             assert_eq!(r.notes.len(), r.partition.source.len());
             assert_eq!(r.notes.len(), r.probability.len());
@@ -1090,7 +1114,7 @@ mod tests {
                 candidates: &[],
                 ..mix
             };
-            assert!(transcribe(&empty, how).notes.is_empty());
+            assert!(transcribe(&empty, how.0, how.1).notes.is_empty());
         }
     }
 }

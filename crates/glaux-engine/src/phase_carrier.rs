@@ -680,6 +680,56 @@ pub fn track_wobble_carriers(field: &PhaseField) -> Vec<ModulatedNote> {
     out
 }
 
+impl PhaseField {
+    /// 時刻 `secs` の前後 `within` 秒で、全帯域の増え方がいちばん大きい時刻
+    pub fn onset_time_near(&self, secs: f64, within: f64) -> f64 {
+        let (a, b) = (
+            self.frame((secs - within).max(0.0)),
+            self.frame(secs + within),
+        );
+        (a..=b)
+            .filter(|t| *t < self.frames)
+            .max_by(|a, b| self.flux[*a].total_cmp(&self.flux[*b]))
+            .map_or(secs, |t| t as f64 * self.hop)
+    }
+
+    /// 第 1〜16 倍音で見た、位相の揃い具合([`PhaseField::phase_coherence`] と同じ量)。
+    /// フィルタが動く音は、第 6 倍音までが丸ごと消えることがある
+    fn wide_coherence(&self, t: usize, pitch: usize) -> f32 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for h in 1..=16 {
+            let m = pitch as f64 + 12.0 * f64::from(h).log2();
+            let (re, size) = self.agreement(t, m.round() as usize);
+            if size > 0.0 {
+                num += re / size.sqrt();
+                den += size.sqrt();
+            }
+        }
+        if den > 0.0 {
+            num / den
+        } else {
+            0.0
+        }
+    }
+
+    /// 高さ `pitch` が `from`〜`to` 秒で鳴り続けている間に、弾き直したとみなす時刻(全帯域の増え方の山で、位相が飛ぶ所)
+    pub fn restarts(&self, pitch: usize, from: f64, to: f64) -> Vec<f64> {
+        if to <= from || self.frames == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<usize> = Vec::new();
+        for t in self.frame(from)..=self.frame(to) {
+            if self.is_flux_peak(t, SPLIT_FLUX_DB)
+                && self.wide_coherence(t, pitch) < SPLIT_COHERENCE
+                && out.last().is_none_or(|l| t > l + 8)
+            {
+                out.push(t);
+            }
+        }
+        out.into_iter().map(|t| t as f64 * self.hop).collect()
+    }
+}
+
 // ---- 候補 -------------------------------------------------------------------
 
 /// 立ち上がりとみなす、部分音の増え方の下限(dB)。取りこぼさないための緩い値で、余分は証拠で落とす
@@ -840,6 +890,8 @@ pub enum Cue {
     Prior,
     /// 譜起こしのモデルの活性(左右の差の音)
     SidePrior,
+    /// フィルタによらない高さの確からしさ([`crate::homomorphic_pitch`]。[`describe`] の後ろに足したときだけ使える)
+    Homomorphic,
 }
 
 /// 手がかりの名前とまとまり([`describe`] の並び順)
@@ -1046,7 +1098,7 @@ const KNOTS: usize = 5;
 /// 手がかりごとの折れ線の和で、候補が本物の音符である確率(対数オッズ)を出す
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EvidenceModel {
-    /// 使う手がかり([`FEATURES`] の番号)
+    /// 使う手がかり([`FEATURES`] の番号。その後ろは [`crate::homomorphic_pitch::FEATURES`])
     used: Vec<usize>,
     /// 手がかりごとの節の位置と、その値
     knots: Vec<[f32; KNOTS]>,
@@ -1091,12 +1143,13 @@ impl EvidenceModel {
     /// `without` に挙げた手がかりは使わない。評価の側で、試す曲を抜いて学ばせるのに使う
     pub fn fit(rows: &[(&[f32], bool)], without: &[Cue]) -> EvidenceModel {
         const L2: f64 = 30.0;
-        let used: Vec<usize> = (0..FEATURES.len())
-            .filter(|i| !without.contains(&FEATURES[*i].1))
-            .collect();
-        if rows.is_empty() {
+        let Some((first, _)) = rows.first() else {
             return EvidenceModel::default();
-        }
+        };
+        let cue = |i: usize| FEATURES.get(i).map_or(Cue::Homomorphic, |f| f.1);
+        let used: Vec<usize> = (0..first.len())
+            .filter(|i| !without.contains(&cue(*i)))
+            .collect();
         let knots: Vec<[f32; KNOTS]> = budget::par_map(used.len(), THREADS, |j| {
             let mut v: Vec<f32> = rows.iter().map(|r| r.0[used[j]]).collect();
             v.sort_by(f32::total_cmp);

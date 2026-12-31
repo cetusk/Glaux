@@ -1802,6 +1802,7 @@ pub fn transcribe_song(sk: &Skeleton, mix: &MixAudio) -> Result<SongNotes, Strin
             mid_prior: Some(&prior),
             side_prior: side_prior.as_ref(),
         },
+        tp::Evidence::default(),
         tp::Splitter::default(),
     );
     let heard = transcribe_part(
