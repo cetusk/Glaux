@@ -15,6 +15,8 @@
     afterPointerUp,
     cancelDrag,
     close,
+    commitStaged,
+    discardStaged,
     dragEnd,
     dragStart,
     ed,
@@ -186,6 +188,11 @@
       stop(e);
       if (e.repeat) return;
       redo();
+      return;
+    }
+    if (mod && e.code === "Enter" && view.staged && view.pendingCount > 0 && view.ab === "now") {
+      stop(e);
+      if (!e.repeat) commitStaged();
       return;
     }
     if (e.code === "Escape") {
@@ -370,6 +377,23 @@
     <span class="sep"></span>
     <button class="btn icon quiet" title={tr("取り消し(Ctrl+Z。このトラックの音色の変更)", "Undo (Ctrl+Z; this track's sound changes)")} disabled={!view.canUndo} onclick={undo}>↶</button>
     <button class="btn icon quiet" title={tr("やり直し(Ctrl+Y)", "Redo (Ctrl+Y)")} disabled={!view.canRedo} onclick={redo}>↷</button>
+    {#if view.staged}
+      <span class="sep"></span>
+      <button
+        class="btn primary"
+        disabled={view.pendingCount === 0 || view.ab === "before"}
+        title={view.pendingCount > 0
+          ? tr(`未確定の変更(${view.pendingCount}項目)を 1 件の編集として曲へ確定(Ctrl+Enter)\n${view.pendingSummary}`, `Apply ${view.pendingCount} pending changes as one edit (Ctrl+Enter)\n${view.pendingSummary}`)
+          : tr("動かした内容は試聴だけです。変更するとここから 1 件にまとめて曲へ確定できます", "Edits preview only. Once changed, apply them together as one edit here")}
+        onclick={commitStaged}
+      >{view.pendingCount > 0 ? tr(`適用 (${view.pendingCount})`, `Apply (${view.pendingCount})`) : tr("適用", "Apply")}</button>
+      <button
+        class="btn quiet"
+        disabled={view.pendingCount === 0 || view.ab === "before"}
+        title={tr("確定していない変更をすべて取り消して、曲の元の状態に戻す", "Discard all uncommitted changes and restore the song's current values")}
+        onclick={() => discardStaged()}
+      >{tr("破棄", "Discard")}</button>
+    {/if}
     <span class="sep"></span>
     <button class="btn ai" title={tr("選んでいる所(加工・編集した波形・つまみ・サンプルなど)を対象にして、下のチャットへ", "Send the selected part (an edit, a knob, a sample…) to the chat below as the target")} onclick={askAi}
       >✦ {tr("AI に頼む", "Ask AI")}</button
@@ -431,7 +455,15 @@
     {#if view.ab === "before"}
       <span class="abnote">{tr("A(作り込む前)を鳴らしています。調整するときは B に戻します", "Playing A (before). Switch back to B to edit")}</span>
     {/if}
-    <span class="hint" title={tr("ドラッグ中は試聴だけ", "Dragging only previews")}>{tr("変更は 1 つずつ曲の履歴に残る", "Each change is kept in the song history")}</span>
+    {#if view.staged}
+      <span class="hint" title={view.pendingSummary || tr("動かしてもすぐには曲へ反映されません。「適用」で 1 件の編集にまとめて確定します", "Edits preview only until you click Apply to commit them together")}
+        >{view.pendingCount > 0
+          ? tr(`未確定 ${view.pendingCount} 項目 — 「適用」で 1 件にまとめて反映`, `${view.pendingCount} pending — click Apply to commit together`)
+          : tr("動かしても試聴のみ — 「適用」で曲に反映", "Preview only — click Apply to commit")}</span
+      >
+    {:else}
+      <span class="hint" title={tr("ドラッグ中は試聴だけ", "Dragging only previews")}>{tr("変更は 1 つずつ曲の履歴に残る", "Each change is kept in the song history")}</span>
+    {/if}
   </div>
 </div>
 

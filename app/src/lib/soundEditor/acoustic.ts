@@ -193,6 +193,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
   return {
     kind,
     title,
+    staged: true,
     load: ({ params, specs: list }) => {
       specs = list;
       return { ...params };
@@ -240,7 +241,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
         { class: "col center a3d-col" },
         bar,
         el("div", { class: "a3d-stage" }, canvas),
-        el("div", { class: "hint" }, tr("青い点 = マイクの距離と角度、緑の点 = 演奏位置。何も無い所のドラッグで回す・Shift + ドラッグで平行移動・ホイールで寄り引き・ダブルクリックで戻す", "Blue dots = mic distance and angle, teal dot = playing position. Drag empty space to orbit, Shift-drag to pan, wheel to zoom, double-click to reset")),
+        el("div", { class: "hint" }, tr("動かした内容は試聴のみ。上の「適用」でまとめて 1 件の編集として曲へ反映、「破棄」で元に戻す。青い点 = マイク、緑の点 = 演奏位置、余白ドラッグ = 回転", "Edits preview only. Click Apply above to commit changes together as one edit, or Discard to reset. Blue = mic, teal = playing point, drag space = orbit")),
       );
 
       // ---- 右: 録り方と、楽器 ----
@@ -296,6 +297,7 @@ function acousticEditor(kind: InstrumentId, title: () => string): Editor {
       [tr("視点", "View"), tr("何も無い所をドラッグで回す、Shift + ドラッグで平行移動、ホイールで寄り引き、ダブルクリックで戻す。絵を選んでいれば矢印・+ / -・Home でも", "Drag empty space to orbit, Shift-drag to pan, wheel to zoom, double-click to reset. With the picture focused: arrow keys, + / -, Home")],
       [tr("指向性", "Polar"), tr("マイクが音を拾う向きの形。双指向性の赤い側は、音の向き(位相)が逆になる", "The shape of what the mic hears. The red side of a figure-8 is picked up with inverted phase")],
       [tr("反射線", "Reflections"), tr("壁・床・天井に 1 回当たって届く音の道。明るい点が当たる所(部屋なしでは出ない)", "Sound paths with one bounce. The bright dots are where they hit (none without a room)")],
+      [tr("確定と破棄", "Apply / discard"), tr("ここでの操作は試聴のみで、すぐには曲へ反映されない。上の「適用」(Ctrl+Enter)でここまでの変更を 1 件の編集にまとめて確定、「破棄」で元に戻す。確定前も Ctrl+Z で 1 手ずつ戻せる", "Edits here only preview and don't touch the song until you click Apply (Ctrl+Enter), bundling them into one history entry. Click Discard to reset, or Ctrl+Z to step back")],
       [tr("やめる", "Cancel"), tr("つまんでいる間に Esc か Ctrl+Z で、つまむ前に戻る", "Press Esc or Ctrl+Z while dragging to go back")],
     ],
   };

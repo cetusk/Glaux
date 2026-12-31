@@ -46,6 +46,8 @@ export interface Editor {
   commit?(cmds: unknown[], label: string, next: Data): Promise<{ entry_id: string; patch?: Data }>;
   /** 印が変わっている間の試聴に足す Command(仮のテーブルなど) */
   previewExtra?(next: Data): Promise<unknown[]>;
+  /** 変更をすぐ曲へ反映せず試作にため、「適用」で 1 件の編集に束ねて確定する画面か */
+  staged?: boolean;
   /** 「LFO・エンベロープも動かす」を切ったときに試聴で 0 にするつまみ */
   staticParams?: Params;
   render(body: HTMLElement): void;
@@ -98,6 +100,12 @@ export const view = $state({
   ab: "now" as "now" | "before",
   canUndo: false,
   canRedo: false,
+  /** 変更をためて「適用」で 1 件にまとめて確定する画面か */
+  staged: false,
+  /** 曲にまだ反映していない変更の数(パラメータ単位) */
+  pendingCount: 0,
+  /** 未確定の変更の要約(ツールチップ用) */
+  pendingSummary: "",
   loading: false,
   error: null as string | null,
   title: "",
@@ -261,6 +269,41 @@ export function toCommands(prev: Data, next: Data): unknown[] {
 type Undone = { orig: string; mode: "undo" | "revert"; revert?: string; label: string };
 const stacks: Record<string, { done: { id: string; label: string }[]; undone: Undone[] }> = {};
 const stack = () => (stacks[state.track] ??= { done: [], undone: [] });
+/** まとめて確定する画面の、まだ曲へ当てていない試作の並び(トラックごと) */
+type DraftStep = { before: Data; after: Data; label: string };
+const drafts: Record<string, { head: Data; done: DraftStep[]; undone: DraftStep[] }> = {};
+const draftOf = (tid = state.track) => {
+  if (!drafts[tid]) drafts[tid] = { head: clone(state.committed[tid] ?? {}), done: [], undone: [] };
+  return drafts[tid];
+};
+function clearDraft(tid = state.track) {
+  delete drafts[tid];
+}
+/** 試作中の画面で、未確定の変更の数と要約を更新する */
+function refreshPending() {
+  const e = state.inst ? EDITORS[state.inst] : undefined;
+  const isStaged = !!e?.staged;
+  view.staged = isStaged;
+  if (!isStaged || !state.track || !state.committed[state.track]) {
+    view.pendingCount = 0;
+    view.pendingSummary = "";
+    return;
+  }
+  const active = state.ab === "before" ? state.abStash : cur();
+  if (!active) {
+    view.pendingCount = 0;
+    view.pendingSummary = "";
+    return;
+  }
+  const cmds = toCommands(state.committed[state.track], soundOf(active));
+  view.pendingCount = cmds.length;
+  if (!cmds.length) {
+    view.pendingSummary = "";
+    return;
+  }
+  const names = [...new Set((drafts[state.track]?.done ?? []).map((s) => s.label))];
+  view.pendingSummary = names.slice(-5).join(" / ");
+}
 /** エディタが作った履歴の項目(取り消し・やり直しも)。AI の変更を拾うときに除く */
 const ownIds = new Set<string>();
 /** もう見た履歴の項目(開いたとき以前の物は積まない) */
@@ -268,15 +311,31 @@ const seenIds = new Set<string>();
 let queue: Promise<unknown> = Promise.resolve();
 function refreshUndo() {
   const s = stack();
-  view.canUndo = s.done.length > 0;
-  view.canRedo = s.undone.length > 0;
+  const d = state.inst && EDITORS[state.inst]?.staged ? drafts[state.track] : undefined;
+  view.canUndo = s.done.length > 0 || (d?.done.length ?? 0) > 0;
+  view.canRedo = (d?.undone.length ?? 0) > 0 || (s.undone.length > 0 && (d?.done.length ?? 0) === 0);
 }
 
-/** 離したとき: 確定した値との差を 1 件の編集として当てる(値が変わらない操作は積まない) */
+/** 離したとき: 確定した値との差を 1 件の編集として当てる(staged な画面では曲へ当てず、試作にためて試聴だけ行う) */
 export function pushHist(label: string) {
   if (state.ab === "before" || ui.dragCancelled) return;
   const e = ed();
   const next = soundOf(cur());
+  if (e.staged) {
+    const d = draftOf();
+    if (!toCommands(d.head, next).length) {
+      refreshPending();
+      refreshUndo();
+      return;
+    }
+    d.done.push({ before: clone(d.head), after: clone(next), label });
+    d.head = clone(next);
+    d.undone = [];
+    refreshPending();
+    refreshUndo();
+    syncPreview();
+    return;
+  }
   const prev = state.committed[state.track];
   const cmds = toCommands(prev, next);
   const custom = !!e.commit && !!e.signature && e.signature(prev) !== e.signature(next);
@@ -314,15 +373,109 @@ export function pushHist(label: string) {
   syncPreview();
 }
 
+/** 試作にためた変更を 1 件のアクションに束ねて曲へ確定する */
+export function commitStaged() {
+  if (!canEdit() || !state.track || !cur()) return;
+  const e = ed();
+  if (!e?.staged) return;
+  const next = soundOf(cur());
+  const prev = state.committed[state.track];
+  const cmds = toCommands(prev, next);
+  if (!cmds.length) {
+    clearDraft();
+    refreshPending();
+    refreshUndo();
+    return;
+  }
+  const steps = drafts[state.track]?.done ?? [];
+  const uniqLabels = [...new Set(steps.map((s) => s.label))];
+  const label =
+    uniqLabels.length === 1
+      ? uniqLabels[0]
+      : cmds.length === 1 && uniqLabels.length > 0
+        ? uniqLabels[uniqLabels.length - 1]
+        : tr(`音色・配置を調整(${cmds.length} 項目)`, `Apply sound & studio adjustments (${cmds.length} changes)`);
+  state.committed[state.track] = clone(next);
+  clearDraft();
+  lastPreview = "[]";
+  refreshPending();
+  refreshUndo();
+  const tid = state.track,
+    name = state.trackName,
+    gen = songGen;
+  queue = queue.then(async () => {
+    if (gen !== songGen) return;
+    try {
+      const r = await api.applyEdit(cmds, `${name}: ${label}`);
+      if (gen !== songGen) return;
+      ownIds.add(r.entry_id);
+      seenIds.add(r.entry_id);
+      const s = (stacks[tid] ??= { done: [], undone: [] });
+      const dup = s.done.find((x) => x.id === r.entry_id);
+      if (dup) dup.label = label;
+      else s.done.push({ id: r.entry_id, label });
+      s.undone = [];
+      refreshUndo();
+      toast(tr(`曲へ適用しました: ${label}`, `Applied to song: ${label}`));
+    } catch {
+      await reloadFromTrack(true);
+    }
+  });
+  syncPreview();
+}
+
+/** 試作にためた変更をすべて捨てて、確定済みの音へ戻す */
+export function discardStaged(silent = false) {
+  if (!state.track || !state.committed[state.track]) return;
+  if (!silent && !canEdit()) return;
+  stopAllSounds();
+  clearDraft();
+  state.data[state.track] = { ...clone(state.committed[state.track]), ...uiOf(cur() ?? {}) };
+  refreshPending();
+  refreshUndo();
+  ed()?.reload?.();
+  ed()?.refresh();
+  syncPreview();
+  if (!silent) toast(tr("未確定の変更を破棄しました", "Discarded uncommitted changes"));
+}
+
 /** 取り消し・やり直しの順番待ち(連打で並行に走ると、並びと曲の状態が食い違っていた) */
 let histQueue: Promise<unknown> = Promise.resolve();
 export function undo() {
   if (state.ab === "before") return showToast("warn", tr("A(作り込む前)を聴いている間は取り消せません", "You can't undo while listening to A (before)"));
+  const d = ed()?.staged ? drafts[state.track] : undefined;
+  if (d && d.done.length > 0) {
+    stopAllSounds();
+    const step = d.done.pop()!;
+    d.undone.push(step);
+    d.head = clone(step.before);
+    state.data[state.track] = { ...clone(step.before), ...uiOf(cur()) };
+    ed().refresh();
+    refreshPending();
+    refreshUndo();
+    syncPreview();
+    toast(tr(`試作を 1 つ戻す: ${step.label}`, `Undo draft: ${step.label}`));
+    return;
+  }
   histQueue = histQueue.then(doUndo, doUndo);
   return histQueue;
 }
 export function redo() {
   if (state.ab === "before") return showToast("warn", tr("A(作り込む前)を聴いている間はやり直せません", "You can't redo while listening to A (before)"));
+  const d = ed()?.staged ? drafts[state.track] : undefined;
+  if (d && d.undone.length > 0) {
+    stopAllSounds();
+    const step = d.undone.pop()!;
+    d.done.push(step);
+    d.head = clone(step.after);
+    state.data[state.track] = { ...clone(step.after), ...uiOf(cur()) };
+    ed().refresh();
+    refreshPending();
+    refreshUndo();
+    syncPreview();
+    toast(tr(`試作を 1 つ進める: ${step.label}`, `Redo draft: ${step.label}`));
+    return;
+  }
   histQueue = histQueue.then(doRedo, doRedo);
   return histQueue;
 }
@@ -604,8 +757,11 @@ export function forgetSong() {
   stopAllSounds();
   songGen++;
   loadSeq++;
-  for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks]) for (const k of Object.keys(r)) delete r[k];
+  for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks, drafts]) for (const k of Object.keys(r)) delete r[k];
   state.ab = view.ab = "now";
+  view.staged = false;
+  view.pendingCount = 0;
+  view.pendingSummary = "";
   state.abStash = null;
   ui.tool = {};
   ui.drag = null;
@@ -624,7 +780,7 @@ function trimTracks() {
   const ids = Object.keys(state.initial);
   for (const id of ids.slice(0, Math.max(0, ids.length - MAX_TRACKS))) {
     if (id === state.track) continue;
-    for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks]) delete r[id];
+    for (const r of [state.initial, state.initialDevice, state.data, state.committed, stacks, drafts]) delete r[id];
   }
 }
 /** 覚えた履歴の ID が増え続けないように、古いものから捨てる */
@@ -646,6 +802,12 @@ export function editorKindOf(t: Track | undefined | null): string | null {
 /** トラックを開く(初めてなら、今の音を「作り込む前」として覚える) */
 export async function openTrack(project: Project, trackId: string) {
   if (state.ab === "before") setAB("now");
+  // 前のトラックに未確定の試作があれば、勝手に曲へ反映せず破棄して切り替える
+  if (state.track && state.track !== trackId && view.pendingCount > 0) {
+    clearDraft(state.track);
+    if (state.committed[state.track]) state.data[state.track] = { ...clone(state.committed[state.track]), ...uiOf(state.data[state.track] ?? {}) };
+    toast(tr("前のトラックの未確定の変更は破棄しました", "Discarded uncommitted changes on the previous track"));
+  }
   stopAllSounds();
   const t = project.tracks.find((x) => x.id === trackId);
   const kind = editorKindOf(t);
@@ -671,12 +833,14 @@ export async function openTrack(project: Project, trackId: string) {
     }
     state.data[trackId] = { ...(ed().uiInit?.() ?? {}), ...(state.data[trackId] ? uiOf(state.data[trackId]) : {}), ...d };
     state.committed[trackId] = clone(soundOf(state.data[trackId]));
+    clearDraft(trackId);
   } catch (e) {
     view.error = String(e);
   } finally {
     view.loading = false;
   }
   if (seq !== loadSeq || state.track !== trackId || !view.open) return;
+  refreshPending();
   refreshUndo();
   ed().reload?.();
   if (lastPreview !== "[]") lastPreview = "";
@@ -729,11 +893,16 @@ async function reloadFromTrack(force: boolean) {
     (!e.signature || e.signature(d) === e.signature(committed));
   if (same && !force) return;
   state.committed[state.track] = clone(soundOf(d));
+  clearDraft(state.track);
   if (state.ab === "before") {
     state.abStash = { ...d };
+    refreshPending();
+    refreshUndo();
     return;
   }
   state.data[state.track] = { ...d, ...uiOf(cur() ?? {}) };
+  refreshPending();
+  refreshUndo();
   ed().reload?.();
   ed().refresh();
 }
@@ -748,9 +917,17 @@ function closeGone() {
 }
 
 export function close() {
+  const hadPending = view.pendingCount > 0;
   if (state.ab === "before") setAB("now");
+  if (state.track && hadPending) {
+    clearDraft(state.track);
+    if (state.committed[state.track]) state.data[state.track] = { ...clone(state.committed[state.track]), ...uiOf(state.data[state.track] ?? {}) };
+  }
   stopAllSounds();
   view.open = false;
+  view.staged = false;
+  view.pendingCount = 0;
+  view.pendingSummary = "";
   state.inst = "";
   state.track = "";
   reopen = primeNext = false;
@@ -758,6 +935,7 @@ export function close() {
   if (listen.solo || lastPreview !== "[]") api.previewEdit([]);
   listen.solo = false;
   lastPreview = "[]";
+  if (hadPending) toast(tr("未確定の変更は曲に反映せず破棄しました", "Closed without applying uncommitted changes"));
 }
 
 // ---- A / B ----
@@ -789,7 +967,10 @@ export function revertAll() {
     gen = songGen;
   state.data[state.track] = { ...clone(state.initial[state.track]), ...uiOf(cur()) };
   state.committed[state.track] = clone(soundOf(cur()));
+  clearDraft(state.track);
   lastPreview = "[]";
+  refreshPending();
+  refreshUndo();
   queue = queue.then(async () => {
     if (gen !== songGen) return;
     try {

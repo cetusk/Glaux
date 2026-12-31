@@ -54,6 +54,12 @@ export class GraphEdit {
     api.previewEdit([...this.#commands(changes).values()]);
   }
 
+  /** まとめて確定する前の試作一覧で表示と試聴を置き換える(戻した項目の残像を残さない) */
+  previewDraft(changes: ParamChange[]) {
+    this.live = Object.fromEntries(changes.map((c) => [c.p.path, c.value]));
+    api.previewEdit([...this.#commands(changes).values()]);
+  }
+
   /** 離した: 1 回の編集として確定する(元の値のままなら何もしない) */
   commit(changes: ParamChange[], label: string) {
     this.#owner = null;

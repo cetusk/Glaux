@@ -56,24 +56,55 @@
   let canvas = $state<HTMLCanvasElement | undefined>();
   let view: StudioView | null = null;
   const me = {};
-  /** つかんで動かした値(離すまで) */
-  let last: ParamChange[] | null = null;
+  /** 曲にまだ反映していない変更(パラメータ名 → 値)。「適用」を押すまで試聴だけ行う */
+  let draft = $state<Map<string, ParamChange>>(new Map());
+  /** 1 回のドラッグを始める前の試作(ドラッグ中の Esc でその操作だけ戻す) */
+  let dragSnap: Map<string, ParamChange> | null = null;
+  const draftCount = $derived(draft.size);
+
+  function syncDraftPreview(next: Map<string, ParamChange>) {
+    draft = next;
+    if (next.size > 0) edit.previewDraft([...next.values()]);
+    else edit.cancel();
+  }
 
   function onDrag(patch: StudioPatch) {
-    if (!last) edit.begin(me);
-    last = Object.entries(patch).flatMap(([name, value]) => {
+    if (!dragSnap) {
+      if (draft.size === 0) edit.begin(me);
+      dragSnap = new Map(draft);
+    }
+    const next = new Map(draft);
+    for (const [name, raw] of Object.entries(patch)) {
       const p = byName.get(name);
-      if (!p || (p.range.kind !== "float" && p.range.kind !== "int")) return [];
-      return [{ p, value: Math.min(p.range.max, Math.max(p.range.min, value as number)) }];
-    });
-    edit.preview(last);
+      if (!p || (p.range.kind !== "float" && p.range.kind !== "int")) continue;
+      const value = Math.min(p.range.max, Math.max(p.range.min, raw as number));
+      if (Math.abs(Number(p.current) - value) <= 1e-4) next.delete(name);
+      else next.set(name, { p, value });
+    }
+    syncDraftPreview(next);
   }
   function onDrop() {
-    const l = last;
-    last = null;
-    if (!l?.length) return;
-    const what = l[0].p.name === "angle_deg" ? tr("角度", "angle") : tr("距離", "distance");
-    edit.commit(l, tr(`${target} の ${fx.name} のマイクの${what}を変更`, `Change ${fx.name} mic ${what} on ${target}`));
+    // 離しただけでは曲へ反映せず、試作にためて試聴を続ける
+    dragSnap = null;
+  }
+  function applyDraft() {
+    const changes = [...draft.values()];
+    if (!changes.length) return;
+    draft = new Map();
+    dragSnap = null;
+    const what =
+      changes.length > 1
+        ? tr("配置", "placement")
+        : changes[0].p.name === "angle_deg"
+          ? tr("角度", "angle")
+          : tr("距離", "distance");
+    edit.commit(changes, tr(`${target} の ${fx.name} のマイクの${what}を変更`, `Change ${fx.name} mic ${what} on ${target}`));
+  }
+  function discardDraft() {
+    if (!draft.size && !dragSnap) return;
+    draft = new Map();
+    dragSnap = null;
+    edit.cancel();
   }
 
   onMount(() => {
@@ -87,8 +118,9 @@
       drag: (_, patch) => onDrag(patch),
       drop: onDrop,
       cancel: () => {
-        last = null;
-        edit.cancel();
+        const snap = dragSnap;
+        dragSnap = null;
+        if (snap) syncDraftPreview(snap);
       },
       wheel: "focus",
     });
@@ -110,6 +142,22 @@
     };
   });
   onDestroy(() => edit.release(me));
+  let prevCurrent: Record<string, number> = {};
+  $effect(() => {
+    const nextCur: Record<string, number> = {};
+    const externalChanged: string[] = [];
+    for (const p of fx.params) {
+      const v = Number(p.current);
+      nextCur[p.name] = v;
+      if (p.name in prevCurrent && prevCurrent[p.name] !== v && draft.has(p.name)) externalChanged.push(p.name);
+    }
+    prevCurrent = nextCur;
+    if (externalChanged.length) {
+      const next = new Map(draft);
+      for (const name of externalChanged) next.delete(name);
+      syncDraftPreview(next);
+    }
+  });
   $effect(() => {
     void scene;
     void show.room;
@@ -132,11 +180,27 @@
     >
     <button class="chip" title={tr("視点をはじめの位置に戻す(絵のダブルクリックでも)", "Back to the starting view (or double-click the picture)")} disabled={!camera.cam} onclick={() => view?.reset()}>{tr("戻す", "Reset")}</button>
   </div>
+  <div class="bar action-bar">
+    <span class="status">{draftCount > 0 ? tr(`未確定 ${draftCount} 項目（試聴中）`, `${draftCount} pending (preview)`) : tr("動かしても試聴のみ", "Preview only until applied")}</span>
+    <span class="grow"></span>
+    <button
+      class="chip apply"
+      disabled={draftCount === 0}
+      title={tr("動かしたマイクの距離・角度を 1 件の編集として曲へ確定する", "Apply mic distance and angle edits together as one history entry")}
+      onclick={applyDraft}>{draftCount > 0 ? tr(`適用 (${draftCount})`, `Apply (${draftCount})`) : tr("適用", "Apply")}</button
+    >
+    <button
+      class="chip"
+      disabled={draftCount === 0}
+      title={tr("確定していない変更を破棄して元の位置へ戻す", "Discard uncommitted placement changes")}
+      onclick={discardDraft}>{tr("破棄", "Discard")}</button
+    >
+  </div>
   <canvas
     bind:this={canvas}
     title={tr(
-      "青い点をつかんで、マイクの距離と角度を動かす。何も無い所のドラッグで回す、クリックした後のホイールで寄り引き",
-      "Drag the blue dots to move the mic's distance and angle. Drag empty space to orbit; click, then use the wheel to zoom",
+      "青い点をつかんでマイクの距離と角度を試聴。「適用」でまとめて曲へ確定、「破棄」で元に戻す。余白ドラッグで回す、クリック後のホイールで寄り引き",
+      "Drag blue dots to preview mic distance and angle. Click Apply to commit together or Discard to reset. Drag empty space to orbit; click, then wheel to zoom",
     )}
     aria-label={tr("マイクの配置の 3D の絵(同じ値は下のつまみでも変えられる)", "3D view of the mic placement (the knobs below change the same values)")}
   ></canvas>
@@ -173,6 +237,22 @@
   .chip.on {
     color: var(--accent);
     border-color: var(--accent);
+  }
+
+  .chip.apply:not(:disabled) {
+    color: var(--bg);
+    background: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  .action-bar {
+    padding: 0 2px;
+  }
+
+  .status {
+    font-size: 10.5px;
+    color: var(--text-dim);
   }
 
   .chip:disabled {
