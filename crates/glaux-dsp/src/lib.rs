@@ -23,8 +23,10 @@
 //! - `acoustic_string`: 生の弦楽器の物理モデル(ピアノ・アコギ・ウッドベース。ハンマーとピック・共鳴弦・胴・マイクまで)
 //! - `acoustic_bow`: 擦弦楽器の物理モデル(ヴァイオリン・ヴィオラ・チェロ・コントラバス。弓と弦の摩擦・胴・マイクまで)
 //! - `acoustic_wind`: 管楽器の物理モデル(フルート・クラリネット・サックス・トランペット・ホルン。息と管・ベル・マイクまで)
+//! - `acoustic_perc`: 生の打楽器とフォーリーの物理モデル(スネア・キックとタム・シンバル・ティンパニ・マリンバ / 打撃・足音・機械)
 
 mod acoustic_bow;
+mod acoustic_perc;
 mod acoustic_stage;
 mod acoustic_string;
 #[cfg(test)]
@@ -75,6 +77,9 @@ pub mod zerobuf;
 
 pub use acoustic_bow::{
     AcousticBowParams, AcousticBowVoice, BowModel, MODEL_NAMES as ACOUSTIC_BOW_MODELS,
+};
+pub use acoustic_perc::{
+    AcousticPercParams, AcousticPercVoice, PercModel, MODEL_NAMES as ACOUSTIC_PERC_MODELS,
 };
 pub use acoustic_stage::{AcousticPatch, AcousticStage, StudioKnobs};
 pub use acoustic_string::{

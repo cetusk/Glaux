@@ -503,7 +503,7 @@ fn note_name(p: u8) -> String {
 }
 
 fn is_drum(t: &Track) -> bool {
-    t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
+    t.device.as_ref().is_some_and(|d| d.is_unpitched())
 }
 
 /// 計画と実際を並べ、ずれを出す

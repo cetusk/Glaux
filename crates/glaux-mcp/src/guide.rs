@@ -390,6 +390,14 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   vel 50 前後で柔らかい)。旋律は 2 音目以降を legato(舌を突かない)、決めは accent と attack 0.8。息継ぎの隙間を 2〜4 小節ごとに空ける。\n\
   サックスの荒々しさは growl 0.2〜0.4、囁く音は mute 0.6、トランペットの弱音器は mute 1(1 音だけなら palm_mute)。\n\
   1 本で 1 つの旋律を吹く楽器なので、和音は音ごとにトラックを分けると自然(ホーンセクションは trumpet + saxophone 2 本など)。\n\
+- acoustic_perc: 生の打楽器と、物の音(フォーリー)。1 トラックに 1 つの楽器を model で選ぶ: snare_drum(D2 が普通の胴)/ kick_tom(音の高さが\n\
+  そのまま太鼓の高さ。C2 でキック、G2〜D3 でタム)/ cymbal(C#3 が普通のクラッシュ)/ timpani(D2〜C4)/ marimba_vibe(F2〜C7。material 0 で\n\
+  マリンバ、1 でビブラフォン)/ wood_metal_hit(material 0 = 木・0.33 = 石・0.66 = ガラス・1 = 金属)/ footstep_scrape / mechanical_foley。\n\
+  ドラムのパターンを手早く組むなら GM 配置の drum か SoundFont のキット、1 つの太鼓・金物を作り込む所(スネアの連打・劇伴の太鼓・\n\
+  シンバルの盛り上げ)に acoustic_perc。1 打ごとに音がわずかに変わり、前の響きも残るので、ロールと連打は強弱(vel)を付けるだけで自然になる。\n\
+  strike_pos 1 でリムショット、snare_buzz 0 で響き線を外す、tension_drop 0.8 以上で大きくうなる太鼓、mallet_hardness 0.1 で柔らかいマレット。\n\
+  止める音は staccato(ノートの終わりで手で掴む。シンバルのチョーク)、押さえて叩く音は palm_mute。効果音は伸ばすと続く\n\
+  (footstep_scrape は砂利の擦れ、mechanical_foley は歯車。tension_drop 0.6 以上できしみ)。room を dry_close にすれば、後から場面の響きを足せる。\n\
 - エレキギター: pluck だけでは「アンプに繋いでいない生弦」なので、必ず amp エフェクトを後ろに挿す。amp の gain_db は\n\
   〜10 でクリーン、15〜25 でクランチ、30 前後でオーバードライブ、40 以上でメタル。メタルの刻みはノートに articulation: \"palm_mute\"。\n\
   箱は cab: clean(明るく締まる。カッティング)/ british(1〜3 kHz が粘る。ロック・リード)/ modern(深い低域と引っ込んだ中域。メタル)/\n\
@@ -398,7 +406,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   シューゲイザー・歪み前リバーブギター〈reverb を amp の前に挿して残響ごと歪ませる〉)を load_preset するのが早い。\n\
 - 生楽器のパートは、内蔵シンセで真似るより、SoundFont・SFZ・CLAP の良い音源があればそれに差し替えることを検討する(実録の SFZ >\n\
   CLAP の専用音源 > GM の SoundFont > 内蔵シンセの順が目安。ピアノ・アコギ・ウッドベースは acoustic_string、弦の独奏は acoustic_bow、\n\
-  管の独奏は acoustic_wind も候補に入れて聴き比べる(つなぎ・強弱・ビブラートの多い旋律ほど物理モデルが有利)。最後は聴いて決める)。\n\
+  管の独奏は acoustic_wind、ティンパニ・マリンバ・スネアのロールは acoustic_perc も候補に入れて聴き比べる(つなぎ・強弱・ビブラートの多い旋律ほど物理モデルが有利)。最後は聴いて決める)。\n\
 - 本物っぽい楽器一式(ピアノ・ストリングス・ブラス等): SoundFont。list_soundfonts で .sf2 とプリセットを見て\n\
   set_soundfont_instrument。GM 音源(GeneralUser-GS.sf2)はアプリを初めて起動したときに自動で入る。.sf2 が無ければ\n\
   「アプリの設定 → 一般 →『はじめの確認』の『GM 音源を取得』で入れられる(手持ちの .sf2 の追加も可)」と案内する。\n\

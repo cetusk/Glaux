@@ -191,7 +191,12 @@ fn song() -> Project {
     let mut horn = Device::builtin("acoustic_wind");
     horn.params = serde_json::from_value(json!({ "model": "french_horn" })).unwrap();
     strings.layers.push(glaux_core::Layer::new(horn));
-    p.tracks = vec![lead, bass, drums, pluck, bus, space, piano, strings];
+    // 生のスネアと、重ねたシンバル
+    let mut kit = playing("Kit", "acoustic_perc", &[38, 38, 40, 38], &[]);
+    let mut cymbal = Device::builtin("acoustic_perc");
+    cymbal.params = serde_json::from_value(json!({ "model": "cymbal", "shimmer": 0.8 })).unwrap();
+    kit.layers.push(glaux_core::Layer::new(cymbal));
+    p.tracks = vec![lead, bass, drums, pluck, bus, space, piano, strings, kit];
     p.master.effects = ["multiband", "limiter"]
         .map(|f| Effect::builtin(FxId::new(), f))
         .to_vec();
@@ -274,8 +279,8 @@ fn grown() -> Project {
         serde_json::from_value(json!({ "type": "sfz", "instrument": "cc.sfz" })).unwrap();
     p.tracks[0].layers.push(glaux_core::Layer::new(sfz));
     p.tracks.push(track("Bus2", TrackKind::Bus, &["reverb"]));
-    let bus2 = p.tracks[9].id.clone();
-    p.tracks[8].output = Some(bus2);
+    let bus2 = p.tracks[10].id.clone();
+    p.tracks[9].output = Some(bus2);
     // 楽器と録り方が変わり(同じ段を使い続ける)、2 本目が増える
     set_device(
         &mut p.tracks[6],
@@ -293,6 +298,17 @@ fn grown() -> Project {
     let mut low = playing("Low", "acoustic_bow", &[28, 31], &[]);
     set_device(&mut low, json!({ "model": "contrabass" }));
     p.tracks.push(low);
+    // スネアはティンパニに持ち替え、擦り続ける効果音を足す
+    set_device(
+        &mut p.tracks[8],
+        json!({ "model": "timpani", "tension_drop": 1.0 }),
+    );
+    let mut foley = playing("Foley", "acoustic_perc", &[48, 52], &[]);
+    set_device(
+        &mut foley,
+        json!({ "model": "footstep_scrape", "snare_buzz": 0.9 }),
+    );
+    p.tracks.push(foley);
     p
 }
 

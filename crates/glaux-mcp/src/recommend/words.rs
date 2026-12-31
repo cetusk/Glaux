@@ -158,6 +158,7 @@ tags! {
     Snare = 3 "スネア",
     Cymbal = 3 "シンバル",
     Timpani = 3 "ティンパニ・太鼓",
+    Foley = 3 "足音・物音",
     Wobble = 2 "ワブル",
     Growl = 2 "グロウル",
     Reese = 2 "リース",
@@ -341,7 +342,9 @@ const WORDS: &[Word] = &[
     w(&["プラック", "pluck", "plucked", "はじく"], Some(Role::Pluck), &[]),
     w(&["ベル", "bell", "鐘", "チャイム", "chime", "glockenspiel", "グロッケン", "celesta", "チェレスタ", "オルゴール", "music box",
         "musicbox"], KEYS, &[Tag::Bell]),
-    ac(&["マリンバ", "marimba", "ビブラフォン", "vibraphone", "vibes", "木琴", "鉄琴", "xylophone", "シロフォン", "カリンバ",
+    // 金属の音板は、木の音板より澄んで伸びる
+    ac(&["ビブラフォン", "vibraphone", "vibes", "鉄琴"], KEYS, &[Tag::Mallet, Tag::Glassy]),
+    ac(&["マリンバ", "marimba", "木琴", "xylophone", "シロフォン", "カリンバ",
         "kalimba", "マレット", "mallet"], KEYS, &[Tag::Mallet]),
     ac(&["ハープ", "harp"], Some(Role::Pluck), &[Tag::Harp]),
     ac(&["琴", "koto", "三味線", "shamisen", "シタール", "sitar", "バンジョー", "banjo", "ウクレレ", "ukulele", "マンドリン",
@@ -410,6 +413,8 @@ const WORDS: &[Word] = &[
         "build up"], Some(Role::Sfx), &[Tag::Riser, Tag::Noisy]),
     w(&["効果音", "sound effect", "sfx", "インパクト", "impact", "環境音", "風の音", "wind", "雨", "rain", "seashore", "波の音",
         "レコードノイズ", "vinyl noise", "helicopter", "applause"], Some(Role::Sfx), &[Tag::Ambience]),
+    w(&["足音", "footstep", "footsteps", "フォーリー", "foley"], Some(Role::Sfx), &[Tag::Foley]),
+    w(&["ラチェット", "ratchet", "歯車", "gears"], Some(Role::Sfx), &[Tag::Foley, Tag::Industrial]),
     w(&["fx"], Some(Role::Sfx), &[]),
     // ---- 決め手になる特徴 ----
     w(&["金属的", "金属", "メタリック", "metallic", "metal", "鉄板", "鉄骨", "鉄", "steel", "anvil", "金床", "スクレープ", "scrape", "工具"],

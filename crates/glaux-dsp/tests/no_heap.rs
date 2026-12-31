@@ -6,7 +6,8 @@ use glaux_core::{Effect, FxId};
 use glaux_dsp::convolver::ConvEngine;
 use glaux_dsp::{
     bake_effect, bake_instrument, effect_catalog, AcousticStage, EffectState, InstrumentParams,
-    VoiceState, ACOUSTIC_BOW_MODELS, ACOUSTIC_STRING_MODELS, ACOUSTIC_WIND_MODELS,
+    VoiceState, ACOUSTIC_BOW_MODELS, ACOUSTIC_PERC_MODELS, ACOUSTIC_STRING_MODELS,
+    ACOUSTIC_WIND_MODELS,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -186,6 +187,82 @@ fn bowed_and_blown_instruments_never_touch_the_heap() {
                 stage.reset();
             });
             assert_eq!(n, 0, "{inst} {model} {sr}");
+        }
+    }
+}
+
+/// 打楽器と効果音: 連打する・止める・つまみを端から端まで動かす・楽器を替える(段は同じものを使い回す)
+#[test]
+fn struck_and_scraped_things_never_touch_the_heap() {
+    use glaux_core::{Articulation, Device, ParamValue};
+    use glaux_dsp::AcousticPatch;
+    glaux_dsp::string_pool::init();
+    let mut stage = AcousticStage::new(48_000.0);
+    let (mut mid, mut side) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let (mut a, mut b) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let mut voices: Vec<Option<VoiceState>> = (0..8).map(|_| None).collect();
+    for model in ACOUSTIC_PERC_MODELS {
+        let mut d = Device::builtin("acoustic_perc");
+        d.params
+            .insert("model".into(), ParamValue::Enum(model.into()));
+        let mut p = bake_instrument(Some(&d)).1;
+        for sr in [48_000.0, 96_000.0] {
+            let n = heap_uses(|| {
+                let arts = [
+                    Articulation::Normal,
+                    Articulation::Accent,
+                    Articulation::PalmMute,
+                    Articulation::Staccato,
+                    Articulation::Bend,
+                ];
+                for block in 0..80usize {
+                    mid.fill(0.0);
+                    side.fill(0.0);
+                    if block % 4 == 0 {
+                        // 前の声を残したまま、次を叩く
+                        let i = block / 4;
+                        let key = 34 + (i * 7 % 40) as u8;
+                        let hz = 440.0 * 2.0f32.powf((key as f32 - 69.0) / 12.0);
+                        let art = arts[i % arts.len()];
+                        let v = VoiceState::start_variant(&p, hz, key, 0.9, art, sr, i as u32);
+                        voices[i % 8] = Some(v);
+                    }
+                    for (i, v) in voices.iter_mut().enumerate() {
+                        let Some(v) = v else { continue };
+                        if (block + i) % 11 == 10 {
+                            v.note_off();
+                        }
+                        let n = v.render_block(&p, &mut a, &mut b, true).frames;
+                        for k in 0..n {
+                            mid[k] += a[k];
+                            side[k] += b[k];
+                        }
+                    }
+                    let x = block as f32 / 80.0;
+                    for name in [
+                        "material",
+                        "mallet_hardness",
+                        "strike_pos",
+                        "tension_drop",
+                        "snare_buzz",
+                        "shimmer",
+                        "damping",
+                        "size",
+                        "noise_detail",
+                        "room_mic",
+                        "preamp",
+                    ] {
+                        assert!(p.set_continuous(name, x));
+                    }
+                    if let Some(p) = AcousticPatch::of(&p) {
+                        stage.follow(p, 0.0, 0);
+                    }
+                    stage.process_block(&mut mid, &mut side);
+                }
+                voices.iter_mut().for_each(|v| *v = None);
+                stage.reset();
+            });
+            assert_eq!(n, 0, "{model} {sr}");
         }
     }
 }

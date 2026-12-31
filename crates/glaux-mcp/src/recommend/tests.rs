@@ -182,6 +182,24 @@ fn a_solo_string_or_wind_falls_back_to_the_modeled_instrument() {
     }
 }
 
+/// 生の打楽器とフォーリーは、内蔵だけなら物理モデル
+#[test]
+fn acoustic_percussion_falls_back_to_the_modeled_instrument() {
+    for (text, name) in [
+        ("ティンパニ", "ティンパニ"),
+        ("温かいマリンバ", "マリンバ"),
+        ("ビブラフォン", "ビブラフォン"),
+        ("砂利を歩く足音", "足音"),
+        ("timpani", "ティンパニ"),
+        ("marimba", "マリンバ"),
+        ("footstep foley", "足音"),
+        ("ラチェットの効果音", "ラチェット"),
+    ] {
+        let list = ask(text, &Inventory::builtin_only());
+        assert!(list[0].title.contains(name), "{text}\n{}", show(&list));
+    }
+}
+
 #[test]
 fn a_wobble_bass_uses_the_installed_synth() {
     for text in [

@@ -323,6 +323,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
     let strings = |model: &str, params: &[(&str, f64)]| modeled("acoustic_string", model, params);
     let bow = |model: &str, params: &[(&str, f64)]| modeled("acoustic_bow", model, params);
     let wind = |model: &str, params: &[(&str, f64)]| modeled("acoustic_wind", model, params);
+    let perc = |model: &str, params: &[(&str, f64)]| modeled("acoustic_perc", model, params);
     // 層: 名前・移調・音量
     let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
         let mut l = glaux_core::Layer::new(device);
@@ -1832,12 +1833,132 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
             wind("french_horn", &[("room_mic", 0.25)]),
             vec![fx("reverb", &[("mix", 0.12), ("size", 0.7)])],
         ),
+        preset(
+            "モデリング・スネア",
+            "acoustic_perc のスネア。強弱・打つ位置・響き線まで物理モデル。ロールやゴーストノートも同じ音の繰り返しにならない。\
+             D2 が普通の胴、strike_pos を 1 にするとリムショット、snare_buzz 0 で響き線を外す",
+            perc("snare_drum", &[("room_mic", 0.3)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・キックとタム",
+            "acoustic_perc のキックとタム。音の高さがそのまま太鼓の高さ(C2 でキック、G2 でフロアタム、D3 でハイタム)。\
+             フィル・タム回しに",
+            perc("kick_tom", &[("room_mic", 0.25), ("tension_drop", 0.5)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・シネマティック大太鼓",
+            "acoustic_perc の巨大な太鼓。強く叩くほど大きくうなってから下りてくる。劇伴のブーム・場面の転換に。C1〜C2 で",
+            perc(
+                "kick_tom",
+                &[
+                    ("tension_drop", 0.9),
+                    ("size", 1.0),
+                    ("damping", 0.05),
+                    ("mallet_hardness", 0.3),
+                    ("distance_m", 1.2),
+                    ("room_mic", 0.6),
+                    ("gain_db", 3.0),
+                ],
+            ),
+            vec![fx("reverb", &[("mix", 0.18), ("size", 0.85)])],
+        ),
+        preset(
+            "モデリング・クラッシュシンバル",
+            "acoustic_perc のシンバル。叩いた少し後に高い音が開く。奏法 staccato でノートの終わりに手で掴む(チョーク)。\
+             C#3 が普通のクラッシュ、低い音ほど大きいライド寄り",
+            perc("cymbal", &[("shimmer", 0.6), ("gain_db", 5.0)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・ティンパニ",
+            "acoustic_perc のティンパニ。音程のはっきりした、ホールの奥で鳴る太鼓。ロールは 32 分で強弱を付けて。奏法 bend で\
+             ペダルのしゃくり。音域は D2〜C4",
+            perc("timpani", &[("room_mic", 0.3)]),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.75)])],
+        ),
+        preset(
+            "モデリング・マリンバ",
+            "acoustic_perc のマリンバ。木の音板と共鳴管の、丸く温かい音。ミニマルな反復・かわいい旋律に。音域は F2〜C7",
+            perc("marimba_vibe", &[("mallet_hardness", 0.4), ("gain_db", 3.0)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・ビブラフォン",
+            "acoustic_perc のビブラフォン。長く伸びる金属の音板。夜のジャズ・ローファイの和音に。ノートを離すと止まるので、\
+             伸ばしたい音は長く書く。音域は F3〜F6",
+            perc(
+                "marimba_vibe",
+                &[
+                    ("material", 1.0),
+                    ("mallet_hardness", 0.3),
+                    ("damping", 0.15),
+                    ("gain_db", 3.0),
+                ],
+            ),
+            vec![fx("reverb", &[("mix", 0.12), ("size", 0.5)])],
+        ),
+        preset(
+            "モデリング・木を叩く音",
+            "acoustic_perc で木の塊を叩く、乾いた打撃音。ノックの効果音・ウッドブロック風の刻みに。高い音ほど小さい物になる",
+            perc("wood_metal_hit", &[("material", 0.0), ("snare_buzz", 0.0), ("gain_db", 6.0)]),
+            vec![],
+        ),
+        preset(
+            "モデリング・割れるガラス",
+            "acoustic_perc でガラスを割る効果音。叩いた後に破片が散る。snare_buzz で破片の量、size で器の大きさ",
+            perc(
+                "wood_metal_hit",
+                &[
+                    ("material", 0.66),
+                    ("snare_buzz", 0.9),
+                    ("mallet_hardness", 0.9),
+                    ("size", 0.35),
+                ],
+            ),
+            vec![],
+        ),
+        preset(
+            "モデリング・鉄を叩く音",
+            "acoustic_perc で鉄の棒や板を叩く、長く尾を引く金属の打撃音。工場の打音・アクションの剣や扉に",
+            perc(
+                "wood_metal_hit",
+                &[
+                    ("material", 1.0),
+                    ("snare_buzz", 0.0),
+                    ("shimmer", 0.7),
+                    ("mallet_hardness", 0.8),
+                ],
+            ),
+            vec![],
+        ),
+        preset(
+            "モデリング・砂利を歩く足音",
+            "acoustic_perc の足音。1 音が 1 歩(踵から爪先)で、伸ばすと砂利を擦り続ける。material 0 と snare_buzz 0.1 で木の床。\
+             強さを 1 歩ごとに変えると自然",
+            perc(
+                "footstep_scrape",
+                &[("material", 0.33), ("snare_buzz", 0.7), ("noise_detail", 0.5)],
+            ),
+            vec![],
+        ),
+        preset(
+            "モデリング・ラチェットと歯車",
+            "acoustic_perc の機械の音。短いノートでスイッチのカチッ、伸ばすと歯車が回り続け、離すと掛け金が戻る。\
+             size を下げると速く小さい機械になる",
+            perc(
+                "mechanical_foley",
+                &[("material", 0.6), ("snare_buzz", 0.7), ("gain_db", 6.0)],
+            ),
+            vec![],
+        ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v16";
+const FACTORY_VERSION: &str = "v17";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {
@@ -2123,6 +2244,10 @@ mod tests {
                 "upright_bass" | "contrabass" => 33,
                 "violin" | "flute" => 62,
                 "trumpet" | "saxophone" => 56,
+                "snare_drum" | "kick_tom" => 33,
+                "cymbal" | "footstep_scrape" => 43,
+                "timpani" => 40,
+                "marimba_vibe" | "wood_metal_hit" | "mechanical_foley" => 55,
                 _ => 48,
             };
             let peak = |pitches: &[u8], vel: u8| {
@@ -2163,6 +2288,7 @@ mod tests {
             .iter()
             .chain(&glaux_dsp::ACOUSTIC_BOW_MODELS)
             .chain(&glaux_dsp::ACOUSTIC_WIND_MODELS)
+            .chain(&glaux_dsp::ACOUSTIC_PERC_MODELS)
             .map(|m| (*m).to_owned())
             .collect();
         assert_eq!(models, all);

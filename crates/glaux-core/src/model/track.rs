@@ -3,7 +3,7 @@
 //! 楽器もエフェクトも [`PluginSource`] で「内蔵 / CLAP / サンプラー」を切り替える。
 //! 今は内蔵だけ実装し、外部音源のための枠を先に用意しておく。
 
-use super::{AutomationLane, Clip, ParamMap};
+use super::{AutomationLane, Clip, ParamMap, ParamValue};
 use crate::id::{AssetId, ClipId, FxId, TrackId};
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +105,19 @@ pub struct Device {
 }
 
 impl Device {
+    /// 鳴らす鍵盤が音程を表さない楽器か(和声・音域・音のぶつかりの分析から外す)。
+    /// ドラムの楽器と、`acoustic_perc` の音程の無い楽器(ティンパニと音板のほか)
+    pub fn is_unpitched(&self) -> bool {
+        if self.source.is_drum_kit() {
+            return true;
+        }
+        let PluginSource::Builtin { name } = &self.source else {
+            return false;
+        };
+        let tuned = |m: &ParamValue| matches!(m, ParamValue::Enum(m) if m == "timpani" || m == "marimba_vibe");
+        name == "acoustic_perc" && !self.params.get("model").is_some_and(tuned)
+    }
+
     pub fn builtin(name: impl Into<String>) -> Self {
         Device {
             source: PluginSource::Builtin { name: name.into() },
@@ -932,5 +945,29 @@ mod sfz_cc_tests {
             r#"{"type":"sfz","instrument":"a","cc":{"200":1}}"#
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod unpitched_tests {
+    use super::*;
+
+    /// 音程の無い打楽器は和声の分析から外し、ティンパニと音板は入れる
+    #[test]
+    fn only_tuned_percussion_counts_as_pitched() {
+        let perc = |model: Option<&str>| {
+            let mut d = Device::builtin("acoustic_perc");
+            if let Some(m) = model {
+                d.params.insert("model".into(), ParamValue::Enum(m.into()));
+            }
+            d.is_unpitched()
+        };
+        assert!(perc(None), "既定はスネア");
+        for m in ["snare_drum", "kick_tom", "cymbal", "footstep_scrape"] {
+            assert!(perc(Some(m)), "{m}");
+        }
+        assert!(!perc(Some("timpani")) && !perc(Some("marimba_vibe")));
+        assert!(Device::builtin("drum").is_unpitched());
+        assert!(!Device::builtin("acoustic_bow").is_unpitched());
     }
 }

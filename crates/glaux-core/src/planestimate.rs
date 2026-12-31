@@ -18,7 +18,7 @@ pub struct Estimate {
 }
 
 fn is_drum(t: &Track) -> bool {
-    t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
+    t.device.as_ref().is_some_and(|d| d.is_unpitched())
 }
 
 /// トラックの名前から働きを推し量る(名前で分からなければ None)

@@ -386,6 +386,7 @@ fn builtin_params_outside_the_range_sound_like_the_edge() {
         "acoustic_string",
         "acoustic_bow",
         "acoustic_wind",
+        "acoustic_perc",
         "sampler",
         "drum",
     ] {

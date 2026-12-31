@@ -76,6 +76,12 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("legato", "T", "スラー", "Slur"),
     artEntry("portamento", "P", "グリッサンド", "Glissando"),
   ],
+  acoustic_perc: [
+    artEntry("palm_mute", "M", "手で押さえる", "Hand-muted"),
+    artEntry("staccato", "S", "すぐ止める", "Choke"),
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("bend", "B", "ペダルで上げる", "Pedal up"),
+  ],
   sampler: [
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),

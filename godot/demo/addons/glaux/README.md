@@ -250,7 +250,7 @@ func _process(_delta: float) -> void:
 
 ## 3. 使えるもの・使えないもの
 
-- 使える: 内蔵音源(subtractive / fm / wavetable / drum / pluck / acoustic_string / acoustic_bow / acoustic_wind / sampler など)、内蔵エフェクト、音声クリップ、
+- 使える: 内蔵音源(subtractive / fm / wavetable / drum / pluck / acoustic_string / acoustic_bow / acoustic_wind / acoustic_perc / sampler など)、内蔵エフェクト、音声クリップ、
   テンポ・拍子の変化、オートメーション、センド / バス、レガート / ポルタメント
 - SoundFont(sf2): `.sf2` ファイルを曲フォルダの `soundfonts/` か `res://soundfonts/` に置けば鳴ります。
   見つからない・読めない音声や SoundFont は、その音だけ鳴らず、`get_warnings()` にトラックとファイルの名前が出ます

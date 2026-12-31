@@ -3146,7 +3146,8 @@ fn build_inner(
             InstrumentParams::Sampler(p) => p.stereo && p.data.side.is_some(),
             InstrumentParams::AcousticString(_)
             | InstrumentParams::AcousticBow(_)
-            | InstrumentParams::AcousticWind(_) => true,
+            | InstrumentParams::AcousticWind(_)
+            | InstrumentParams::AcousticPerc(_) => true,
             _ => false,
         };
     }
@@ -3196,7 +3197,7 @@ fn build_inner(
     let strings = crate::render::string_owners(&data).count();
     if strings > crate::render::MAX_STRING_STAGES {
         tracing::warn!(
-            "生楽器(acoustic_string・acoustic_bow・acoustic_wind)のトラック・層が {strings} 個あります。{} 個を越えた分は、胴とマイクを通さない音で鳴ります",
+            "生楽器(acoustic_string・acoustic_bow・acoustic_wind・acoustic_perc)のトラック・層が {strings} 個あります。{} 個を越えた分は、胴とマイクを通さない音で鳴ります",
             crate::render::MAX_STRING_STAGES
         );
     }
@@ -3550,6 +3551,7 @@ mod tests {
             "acoustic_string",
             "acoustic_bow",
             "acoustic_wind",
+            "acoustic_perc",
             "drum",
         ] {
             let mut base = project_with_notes(vec![note(0, 3840, 45, 110)]);

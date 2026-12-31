@@ -81,7 +81,7 @@ struct Sound {
 }
 
 fn is_drum(t: &Track) -> bool {
-    t.device.as_ref().is_some_and(|d| d.source.is_drum_kit())
+    t.device.as_ref().is_some_and(|d| d.is_unpitched())
 }
 
 /// クリップの鳴る音(ループは展開)

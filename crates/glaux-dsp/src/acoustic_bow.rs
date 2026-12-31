@@ -1070,7 +1070,7 @@ mod tests {
             for key in keys {
                 let (l, r) = Play::new(&p, key, 0.8).wet();
                 let top = peak(&l).max(peak(&r));
-                assert!((0.0 * 0.12..98.0).contains(&top), "{model} {key}: {top}");
+                assert!((0.12..0.98).contains(&top), "{model} {key}: {top}");
                 assert!(
                     l.iter().sum::<f32>().abs() / (l.len() as f32) < 2e-3,
                     "直流"

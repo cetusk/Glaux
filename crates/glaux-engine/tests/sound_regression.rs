@@ -90,6 +90,14 @@ fn cases() -> Vec<(String, Project)> {
         ("acoustic_wind", "saxophone"),
         ("acoustic_wind", "trumpet"),
         ("acoustic_wind", "french_horn"),
+        ("acoustic_perc", "snare_drum"),
+        ("acoustic_perc", "kick_tom"),
+        ("acoustic_perc", "cymbal"),
+        ("acoustic_perc", "timpani"),
+        ("acoustic_perc", "marimba_vibe"),
+        ("acoustic_perc", "wood_metal_hit"),
+        ("acoustic_perc", "footstep_scrape"),
+        ("acoustic_perc", "mechanical_foley"),
     ] {
         let mut p = Project::new(model);
         let mut t = phrase(dev);

@@ -836,8 +836,8 @@ const BRANCH_RINGS: usize = 16;
 /// 分岐の揃えを使わない印
 const NO_RING: u8 = u8::MAX;
 
-/// 生楽器(acoustic_string・acoustic_bow・acoustic_wind)の、共鳴弦・胴・録音の段の数(トラックか層に 1 つ。
-/// 3 つの音源で同じ段を使い回す)。
+/// 生楽器(acoustic_string・acoustic_bow・acoustic_wind・acoustic_perc)の、共鳴弦・胴・録音の段の数(トラックか層に 1 つ。
+/// 4 つの音源で同じ段を使い回す)。
 /// 越えた分は、段を通さない乾いた音で鳴る
 pub const MAX_STRING_STAGES: usize = 16;
 /// 再生用の段の遅延線が足りる、最低限のサンプルレート(曲のデータより先にレンダラを作るときのため)
@@ -6082,6 +6082,7 @@ mod tests {
             "acoustic_string",
             "acoustic_bow",
             "acoustic_wind",
+            "acoustic_perc",
         ];
         for (k, name) in names.into_iter().enumerate() {
             let mut t = Track::new(TrackId::new(), name, TrackKind::Midi);

@@ -82,6 +82,7 @@ pub fn instrument_rows(name: &str) -> &'static Rows {
         "acoustic_string" => ACOUSTIC_STRING,
         "acoustic_bow" => ACOUSTIC_BOW,
         "acoustic_wind" => ACOUSTIC_WIND,
+        "acoustic_perc" => ACOUSTIC_PERC,
         "drum" => DRUM,
         "additive" => ADDITIVE,
         "granular" => GRANULAR,
@@ -416,6 +417,44 @@ const ACOUSTIC_WIND: &Rows = &Rows {
         row(Resonance, "body_size", Add(0.35), true),
         row(Width, "room_mic", Add(0.3), true),
         row(Punch, "attack", Add(0.35), true),
+    ],
+};
+
+/// `distance_m` は 0 が「楽器の普通の値」で、つながって動かないので入れない
+const ACOUSTIC_PERC: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "mallet_hardness", Add(0.35), true),
+        row(Body, "size", Add(0.35), true),
+        row(Attack, "noise_detail", Add(0.35), true),
+        row(Space, "room_mic", Add(0.3), true),
+    ],
+    extra: &[
+        row(Presence, "strike_pos", Add(0.35), true),
+        row(Air, "shimmer", Add(0.35), true),
+        row(Noise, "snare_buzz", Add(0.35), true),
+        row(Metallic, "material", Add(0.35), true),
+        row(Punch, "tension_drop", Add(0.35), true),
+        row(Decay, "damping", Add(0.3), false),
+        row(Release, "damping", Add(0.3), false),
+    ],
+    probe: &[
+        row(Brightness, "strike_pos", Add(0.35), true),
+        row(Brightness, "shimmer", Add(0.35), true),
+        row(Brightness, "snare_buzz", Add(0.35), true),
+        row(Brightness, "material", Add(0.35), true),
+        row(Body, "strike_pos", Add(0.35), false),
+        row(Body, "tension_drop", Add(0.35), true),
+        row(Attack, "mallet_hardness", Add(0.35), true),
+        row(Presence, "mallet_hardness", Add(0.35), true),
+        row(Air, "noise_detail", Add(0.35), true),
+        row(Air, "snare_buzz", Add(0.35), true),
+        row(Noise, "noise_detail", Add(0.35), true),
+        row(Metallic, "shimmer", Add(0.35), true),
+        row(Grit, "preamp", Add(0.4), true),
+        row(Punch, "mallet_hardness", Add(0.35), true),
+        row(Decay, "material", Add(0.35), true),
+        row(Release, "room_mic", Add(0.3), true),
+        row(Width, "room_mic", Add(0.3), true),
     ],
 };
 

@@ -31,13 +31,15 @@ class Hash {
   }
 }
 
-/** ドラムの楽器か(glaux-core の PluginSource::is_drum_kit と同じ) */
+/** 鍵盤が音程を表さない楽器か(glaux-core の Device::is_unpitched と同じ) */
 export function isDrumTrack(t: Track): boolean {
-  const d = t.device as { type?: string; name?: string; bank?: number; instrument?: string } | null | undefined;
+  const d = t.device as { type?: string; name?: string; bank?: number; instrument?: string; params?: Record<string, unknown> } | null | undefined;
   if (!d) return false;
   if (d.type === "sf2") return d.bank === 128;
   if (d.type === "sfz") return /drum|kit|perc/i.test(d.instrument ?? "");
-  return (d.type === undefined || d.type === "builtin") && d.name === "drum";
+  if (d.type !== undefined && d.type !== "builtin") return false;
+  const model = d.params?.model;
+  return d.name === "drum" || (d.name === "acoustic_perc" && model !== "timpani" && model !== "marimba_vibe");
 }
 
 function notesSig(clips: MidiClip[], full: boolean): string {

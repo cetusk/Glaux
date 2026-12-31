@@ -499,6 +499,19 @@ fn program_for(track: &Track, avg_pitch: f64) -> Option<u8> {
                 Some(glaux_core::ParamValue::Enum(m)) => m.as_str(),
                 _ => "",
             };
+            if name == "acoustic_perc" {
+                return match model {
+                    "timpani" => Some(47),
+                    "marimba_vibe" => match device.params.get("material") {
+                        Some(glaux_core::ParamValue::Float(m)) if *m > 0.5 => Some(11),
+                        _ => Some(12),
+                    },
+                    "wood_metal_hit" | "mechanical_foley" => Some(115), // ウッドブロック
+                    "footstep_scrape" => Some(117),                     // 低い太鼓
+                    // スネア・キックとタム・シンバルは、GM のドラムの鍵盤と同じ並び
+                    _ => None,
+                };
+            }
             Some(match (name.as_str(), model) {
                 (_, "steel_guitar") => 25,
                 (_, "nylon_guitar") => 24,
@@ -1079,5 +1092,27 @@ mod tests {
         assert!(matches!(&devices[1].source, PluginSource::Builtin { name } if name == "drum"));
 
         assert!(parse(b"not a midi file").is_err());
+    }
+
+    /// 生の打楽器: 太鼓とシンバルはドラムのチャンネル、音程のある楽器は GM の同じ楽器
+    #[test]
+    fn acoustic_percussion_exports_to_matching_gm_sounds() {
+        let program = |model: &str, material: f64| {
+            let mut t = Track::new(TrackId::new(), "p", TrackKind::Midi);
+            let mut d = Device::builtin("acoustic_perc");
+            d.params
+                .insert("model".into(), glaux_core::ParamValue::Enum(model.into()));
+            d.params
+                .insert("material".into(), glaux_core::ParamValue::Float(material));
+            t.device = Some(d);
+            program_for(&t, 60.0)
+        };
+        for drum in ["snare_drum", "kick_tom", "cymbal"] {
+            assert_eq!(program(drum, 0.0), None, "{drum}");
+        }
+        assert_eq!(program("timpani", 0.0), Some(47));
+        assert_eq!(program("marimba_vibe", 0.0), Some(12));
+        assert_eq!(program("marimba_vibe", 1.0), Some(11));
+        assert_eq!(program("wood_metal_hit", 0.0), Some(115));
     }
 }

@@ -3,6 +3,7 @@
 //! description は AI が読む唯一の「つまみの説明書」。聴感上の効果を書くこと。
 
 use crate::acoustic_bow::{AcousticBowParams, ACOUSTIC_BOW_SPECS};
+use crate::acoustic_perc::{AcousticPercParams, ACOUSTIC_PERC_SPECS};
 use crate::acoustic_string::{AcousticStringParams, ACOUSTIC_STRING_SPECS};
 use crate::acoustic_wind::{AcousticWindParams, ACOUSTIC_WIND_SPECS};
 use crate::additive::{FORMANT_HZ_RANGE, TILT_RANGE};
@@ -2844,6 +2845,33 @@ pub static ACOUSTIC_WIND_ARTS: &[ArticulationInfo] = &[
         description: "息を続けたまま、直前の音から滑らせて移る。サックスのしゃくり・トランペットの上がり下がりに。",
     },
 ];
+/// 打楽器と効果音(acoustic_perc)
+pub static ACOUSTIC_PERC_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "palm_mute",
+        key: "M",
+        display_name: "手で押さえる",
+        description: "手や布で押さえて叩いた、詰まった短い音。シンバルでは、ノートの終わりで手で掴んで止める(チョーク)。",
+    },
+    ArticulationInfo {
+        name: "staccato",
+        key: "S",
+        display_name: "すぐ止める",
+        description: "普通に叩いて、ノートの終わりで手で止める。ティンパニの短い音・シンバルのチョーク・ビブラフォンの切った音に。",
+    },
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "その音だけ強く叩く(大きく、明るく、膜の音は高く始まる)。拍の要・ロールの終わりに。",
+    },
+    ArticulationInfo {
+        name: "bend",
+        key: "B",
+        display_name: "ペダルで上げる",
+        description: "全音下から書かれた高さへ滑り上がる。ティンパニのペダル、効果音の上がる動きに。",
+    },
+];
 pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
     ART_ACCENT,
@@ -2975,6 +3003,7 @@ pub fn articulations_for(instrument: &str) -> &'static [ArticulationInfo] {
         "acoustic_string" => ACOUSTIC_STRING_ARTS,
         "acoustic_bow" => ACOUSTIC_BOW_ARTS,
         "acoustic_wind" => ACOUSTIC_WIND_ARTS,
+        "acoustic_perc" => ACOUSTIC_PERC_ARTS,
         "clap" => CLAP_ARTS,
         _ => SUBTRACTIVE_ARTS,
     }
@@ -3122,6 +3151,18 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             params: ACOUSTIC_WIND_SPECS,
             articulations: ACOUSTIC_WIND_ARTS,
         },
+        InstrumentInfo {
+            name: "acoustic_perc",
+            description: "生の打楽器と効果音(フォーリー)の物理モデル。model でスネア・キックとタム・シンバル・ティンパニ・マリンバとビブラフォン、\
+                または木〜金属の打撃・足音と擦れ・機械の音を選ぶ。膜や金属板の固有の鳴りを 1 つずつ計算するので、強さ・打つ位置・叩く物の硬さで\
+                音色が本物と同じ向きに変わり、同じ音を連打しても 1 打ごとに少しずつ違う。部屋・マイクまで入っていて、録音したような音で鳴る。\
+                1 トラックに 1 つの楽器(drum のように 1 つでキット全部は鳴らない)なので、キットはスネア・キックとタム・シンバルを別のトラックに分ける。\
+                ノートの高さは kick_tom・timpani・marimba_vibe では音程そのもの、ほかは大きさの違い(スネアは D2、シンバルは C#3、打撃は C4 が普通)。\
+                footstep_scrape と mechanical_foley は、音を伸ばすと擦り続ける・回り続ける。生のドラム・劇伴・ゲームと映像の効果音に。\
+                電子音楽のドラムには drum や SoundFont の方が向く。",
+            params: ACOUSTIC_PERC_SPECS,
+            articulations: ACOUSTIC_PERC_ARTS,
+        },
     ]
 }
 
@@ -3141,6 +3182,7 @@ pub fn instrument_params(name: &str) -> Option<&'static [ParamSpec]> {
         "acoustic_string" => Some(ACOUSTIC_STRING_SPECS),
         "acoustic_bow" => Some(ACOUSTIC_BOW_SPECS),
         "acoustic_wind" => Some(ACOUSTIC_WIND_SPECS),
+        "acoustic_perc" => Some(ACOUSTIC_PERC_SPECS),
         _ => None,
     }
 }
@@ -3409,6 +3451,7 @@ impl crate::InstrumentParams {
             I::AcousticString(p) => return p.set_continuous(name, value),
             I::AcousticBow(p) => return p.set_continuous(name, value),
             I::AcousticWind(p) => return p.set_continuous(name, value),
+            I::AcousticPerc(p) => return p.set_continuous(name, value),
             I::Sampler(p) => match name {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 12.0)),
                 "attack_ms" => p.attack = value.clamp(0.5, 5000.0) * 0.001,
@@ -3630,6 +3673,10 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
         "acoustic_wind" => (
             InstrumentKind::AcousticWind,
             InstrumentParams::AcousticWind(AcousticWindParams::from_map(map)),
+        ),
+        "acoustic_perc" => (
+            InstrumentKind::AcousticPerc,
+            InstrumentParams::AcousticPerc(AcousticPercParams::from_map(map)),
         ),
         "pluck" => {
             let s = PLUCK_SPECS;

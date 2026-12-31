@@ -4,6 +4,7 @@
 //! アロケーションしない(RT セーフ)。
 
 use crate::acoustic_bow::{AcousticBowParams, AcousticBowVoice};
+use crate::acoustic_perc::{AcousticPercParams, AcousticPercVoice};
 use crate::acoustic_string::{AcousticStringParams, AcousticStringVoice};
 use crate::acoustic_wind::{AcousticWindParams, AcousticWindVoice};
 use crate::additive::{AdditiveParams, AdditiveVoice};
@@ -32,6 +33,7 @@ pub enum InstrumentKind {
     AcousticString,
     AcousticBow,
     AcousticWind,
+    AcousticPerc,
 }
 
 /// トラックごとに焼き込まれたパラメータ。
@@ -54,6 +56,7 @@ pub enum InstrumentParams {
     AcousticString(AcousticStringParams),
     AcousticBow(AcousticBowParams),
     AcousticWind(AcousticWindParams),
+    AcousticPerc(AcousticPercParams),
 }
 
 impl InstrumentParams {
@@ -133,6 +136,7 @@ pub enum VoiceState {
     AcousticString(AcousticStringVoice),
     AcousticBow(AcousticBowVoice),
     AcousticWind(AcousticWindVoice),
+    AcousticPerc(AcousticPercVoice),
 }
 
 impl VoiceState {
@@ -215,6 +219,9 @@ impl VoiceState {
             InstrumentParams::AcousticWind(p) => VoiceState::AcousticWind(
                 AcousticWindVoice::start(p, freq, vel, articulation, sample_rate, 0),
             ),
+            InstrumentParams::AcousticPerc(p) => VoiceState::AcousticPerc(
+                AcousticPercVoice::start(p, freq, vel, articulation, sample_rate, 0),
+            ),
         }
     }
 
@@ -233,6 +240,7 @@ impl VoiceState {
             VoiceState::AcousticString(v) => v.expr.set_curve(curve),
             VoiceState::AcousticBow(v) => v.expr.set_curve(curve),
             VoiceState::AcousticWind(v) => v.expr.set_curve(curve),
+            VoiceState::AcousticPerc(v) => v.expr.set_curve(curve),
             VoiceState::Drum(_) => {}
         }
     }
@@ -252,6 +260,7 @@ impl VoiceState {
             VoiceState::AcousticString(v) => v.expr.set_vibrato(spec),
             VoiceState::AcousticBow(v) => v.expr.set_vibrato(spec),
             VoiceState::AcousticWind(v) => v.expr.set_vibrato(spec),
+            VoiceState::AcousticPerc(v) => v.expr.set_vibrato(spec),
             VoiceState::Drum(_) => {}
         }
     }
@@ -272,6 +281,7 @@ impl VoiceState {
             VoiceState::AcousticString(v) => v.expr.set_wheel(wheel),
             VoiceState::AcousticBow(v) => v.expr.set_wheel(wheel),
             VoiceState::AcousticWind(v) => v.expr.set_wheel(wheel),
+            VoiceState::AcousticPerc(v) => v.expr.set_wheel(wheel),
             VoiceState::Drum(_) => {}
         }
     }
@@ -295,6 +305,7 @@ impl VoiceState {
             }
             (VoiceState::AcousticBow(v), InstrumentParams::AcousticBow(p)) => v.next_stereo(p).0,
             (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => v.next_stereo(p).0,
+            (VoiceState::AcousticPerc(v), InstrumentParams::AcousticPerc(p)) => v.next_stereo(p).0,
             _ => 0.0,
         }
     }
@@ -312,6 +323,7 @@ impl VoiceState {
             }
             (VoiceState::AcousticBow(v), InstrumentParams::AcousticBow(p)) => v.next_stereo(p),
             (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => v.next_stereo(p),
+            (VoiceState::AcousticPerc(v), InstrumentParams::AcousticPerc(p)) => v.next_stereo(p),
             (v, p) => (v.next(p), 0.0),
         }
     }
@@ -355,6 +367,10 @@ impl VoiceState {
                 stereo: true,
             },
             (VoiceState::AcousticWind(v), InstrumentParams::AcousticWind(p)) => Rendered {
+                frames: v.render_block(p, mid, side, stop),
+                stereo: true,
+            },
+            (VoiceState::AcousticPerc(v), InstrumentParams::AcousticPerc(p)) => Rendered {
                 frames: v.render_block(p, mid, side, stop),
                 stereo: true,
             },
@@ -509,6 +525,10 @@ impl VoiceState {
             InstrumentParams::AcousticWind(p) => VoiceState::AcousticWind(
                 AcousticWindVoice::start(p, freq, vel, articulation, sample_rate, variant),
             ),
+            // 打つ位置・硬さ・鳴りの割合の揺れと雑音の種
+            InstrumentParams::AcousticPerc(p) => VoiceState::AcousticPerc(
+                AcousticPercVoice::start(p, freq, vel, articulation, sample_rate, variant),
+            ),
             _ => Self::start(params, freq, pitch, vel, articulation, sample_rate),
         }
     }
@@ -558,6 +578,7 @@ impl VoiceState {
             VoiceState::AcousticString(v) => v.note_off(),
             VoiceState::AcousticBow(v) => v.note_off(),
             VoiceState::AcousticWind(v) => v.note_off(),
+            VoiceState::AcousticPerc(v) => v.note_off(),
         }
     }
 
@@ -577,6 +598,7 @@ impl VoiceState {
             (VoiceState::AcousticString(v), _) => v.finished(),
             (VoiceState::AcousticBow(v), _) => v.finished(),
             (VoiceState::AcousticWind(v), _) => v.finished(),
+            (VoiceState::AcousticPerc(v), _) => v.finished(),
         }
     }
 }

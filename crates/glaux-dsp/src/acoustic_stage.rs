@@ -1,11 +1,12 @@
 //! 生楽器の「声の後」の段。トラックに 1 つ置き、弦楽器(`acoustic_string`)・擦弦楽器(`acoustic_bow`)・
-//! 管楽器(`acoustic_wind`)で同じものを使い回す。
+//! 管楽器(`acoustic_wind`)・打楽器と効果音(`acoustic_perc`)で同じものを使い回す。
 //!
-//! 声の合算(楽器の 2 か所の振動)→ 共鳴弦(定理 9.4。管楽器には無い)→ 胴・ベルの固有の鳴り(定理 9.5)→
+//! 声の合算(楽器の 2 か所の振動)→ 共鳴弦(定理 9.4。管楽器と打楽器には無い)→ 胴・ベルの固有の鳴り(定理 9.5)→
 //! 3 個の放射点 → [`StudioMicStage`] で 1 回だけ録る。
 //! 楽器の種類が変わっても、係数を入れ替えるだけで確保はしない。
 
 use crate::acoustic_bow::AcousticBowParams;
+use crate::acoustic_perc::AcousticPercParams;
 use crate::acoustic_string::AcousticStringParams;
 use crate::acoustic_wind::AcousticWindParams;
 use crate::modfx::choice;
@@ -129,6 +130,7 @@ pub enum AcousticPatch {
     String(AcousticStringParams),
     Bow(AcousticBowParams),
     Wind(AcousticWindParams),
+    Perc(AcousticPercParams),
 }
 
 impl From<&AcousticStringParams> for AcousticPatch {
@@ -149,6 +151,12 @@ impl From<&AcousticWindParams> for AcousticPatch {
     }
 }
 
+impl From<&AcousticPercParams> for AcousticPatch {
+    fn from(p: &AcousticPercParams) -> Self {
+        AcousticPatch::Perc(*p)
+    }
+}
+
 impl AcousticPatch {
     /// この音源の声を受ける段が要る音源なら、そのつまみ
     pub fn of(inst: &crate::InstrumentParams) -> Option<AcousticPatch> {
@@ -156,6 +164,7 @@ impl AcousticPatch {
             crate::InstrumentParams::AcousticString(p) => Some(p.into()),
             crate::InstrumentParams::AcousticBow(p) => Some(p.into()),
             crate::InstrumentParams::AcousticWind(p) => Some(p.into()),
+            crate::InstrumentParams::AcousticPerc(p) => Some(p.into()),
             _ => None,
         }
     }
@@ -165,6 +174,7 @@ impl AcousticPatch {
             (AcousticPatch::String(a), AcousticPatch::String(b)) => a.model == b.model,
             (AcousticPatch::Bow(a), AcousticPatch::Bow(b)) => a.model == b.model,
             (AcousticPatch::Wind(a), AcousticPatch::Wind(b)) => a.model == b.model,
+            (AcousticPatch::Perc(a), AcousticPatch::Perc(b)) => a.model == b.model,
             _ => false,
         }
     }
@@ -174,6 +184,7 @@ impl AcousticPatch {
             AcousticPatch::String(p) => p.model.radiator(),
             AcousticPatch::Bow(p) => p.model.radiator(),
             AcousticPatch::Wind(p) => p.model.radiator(),
+            AcousticPatch::Perc(p) => p.model.radiator(),
         }
     }
 
@@ -182,6 +193,16 @@ impl AcousticPatch {
             AcousticPatch::String(p) => p.body_size,
             AcousticPatch::Bow(p) => p.body_size,
             AcousticPatch::Wind(p) => p.body_size,
+            // 胴の大きさは、鳴りの量ではなく高さで変わる
+            AcousticPatch::Perc(_) => 0.5,
+        }
+    }
+
+    /// 胴の固有の鳴りの高さの倍率
+    fn body_scale(&self) -> f32 {
+        match self {
+            AcousticPatch::Perc(p) => p.body_scale(),
+            _ => 1.0,
         }
     }
 
@@ -190,7 +211,7 @@ impl AcousticPatch {
             AcousticPatch::String(p) => p.sympathetic,
             // 弾き続ける間ずっと入るので、弾いて消えていく弦より控えめに
             AcousticPatch::Bow(p) => 0.3 * p.sympathetic,
-            AcousticPatch::Wind(_) => 0.0,
+            AcousticPatch::Wind(_) | AcousticPatch::Perc(_) => 0.0,
         }
     }
 
@@ -203,7 +224,7 @@ impl AcousticPatch {
 
     /// 共鳴する弦を持つか
     fn sings(&self) -> bool {
-        !matches!(self, AcousticPatch::Wind(_))
+        !matches!(self, AcousticPatch::Wind(_) | AcousticPatch::Perc(_))
     }
 
     /// `i` 番目の共鳴弦の高さ(MIDI)と長さ(60dB 減るまでの秒)
@@ -211,7 +232,7 @@ impl AcousticPatch {
         match self {
             AcousticPatch::String(p) => p.model.sympathetic_string(i, pedal, held),
             AcousticPatch::Bow(p) => p.model.sympathetic_string(i),
-            AcousticPatch::Wind(_) => (60.0, 0.03),
+            AcousticPatch::Wind(_) | AcousticPatch::Perc(_) => (60.0, 0.03),
         }
     }
 
@@ -221,25 +242,26 @@ impl AcousticPatch {
             AcousticPatch::String(p) => p.studio(),
             AcousticPatch::Bow(p) => p.studio(),
             AcousticPatch::Wind(p) => p.studio(),
+            AcousticPatch::Perc(p) => p.studio(),
         }
     }
 }
 
 /// 同時に計算する幅
-const LANES: usize = 4;
-type Lane = [f32; LANES];
+pub(crate) const LANES: usize = 4;
+pub(crate) type Lane = [f32; LANES];
 
 /// 回りながら減る共鳴の集まり(定理 9.4・9.5)。`N` × 4 個
 #[derive(Clone, Debug)]
-struct Resonators<const N: usize> {
-    re: [Lane; N],
-    im: [Lane; N],
+pub(crate) struct Resonators<const N: usize> {
+    pub re: [Lane; N],
+    pub im: [Lane; N],
     /// 1 サンプルの回転 × 減り(実部・虚部)
-    turn: [[Lane; 2]; N],
+    pub turn: [[Lane; 2]; N],
 }
 
 impl<const N: usize> Resonators<N> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Resonators {
             re: [[0.0; LANES]; N],
             im: [[0.0; LANES]; N],
@@ -263,7 +285,13 @@ impl<const N: usize> Resonators<N> {
     /// 1 サンプル進める(`input` は組ごとの入力)
     #[inline(always)]
     fn step(&mut self, input: impl Fn(usize) -> Lane) {
-        for g in 0..N {
+        self.step_first(N, input);
+    }
+
+    /// 初めの `groups` 組だけ 1 サンプル進める
+    #[inline(always)]
+    pub fn step_first(&mut self, groups: usize, input: impl Fn(usize) -> Lane) {
+        for g in 0..groups.min(N) {
             let x = input(g);
             let [c, s] = &self.turn[g];
             let (re, im) = (&mut self.re[g], &mut self.im[g]);
@@ -278,7 +306,7 @@ impl<const N: usize> Resonators<N> {
 
 /// 組ごとの値に出口の重みを掛けて足す
 #[inline(always)]
-fn collect<const N: usize, const O: usize>(v: &[Lane; N], out: &[[Lane; O]; N]) -> [f32; O] {
+pub(crate) fn collect<const O: usize>(v: &[Lane], out: &[[Lane; O]]) -> [f32; O] {
     let mut sum = [[0.0f32; LANES]; O];
     for (v, out) in v.iter().zip(out) {
         for (sum, w) in sum.iter_mut().zip(out) {
@@ -408,8 +436,8 @@ impl AcousticStage {
         let was = self.seen.replace(now).filter(|w| w.0.same_model(&p));
         let changed =
             |f: fn(&AcousticPatch) -> f32| was.as_ref().map_or(true, |w| f(&w.0) != f(&p));
-        if changed(AcousticPatch::body_size) {
-            self.set_body(p.radiator(), p.body_size());
+        if changed(AcousticPatch::body_size) || changed(AcousticPatch::body_scale) {
+            self.set_body(p.radiator(), p.body_size(), p.body_scale());
         }
         if changed(AcousticPatch::sympathetic) {
             self.bank_in = 2.0 * p.sympathetic() / self.sample_rate;
@@ -425,11 +453,12 @@ impl AcousticStage {
         }
     }
 
-    fn set_body(&mut self, s: &Radiator, size: f32) {
+    fn set_body(&mut self, s: &Radiator, size: f32, scale: f32) {
         let sr = self.sample_rate;
         // 0.5 で 1 倍
         let amount = 4.0 * size * size;
         for (i, &(hz, q, out)) in s.modes.iter().enumerate() {
+            let hz = hz * scale;
             // 幅が hz / q になる減り方。山の高さが 1 になるように入れる
             let r = (-PI * hz / (q * sr)).exp();
             self.body.set(i, hz, r, sr);

@@ -8,10 +8,12 @@ import GlauxTheory.OffsetKnee
 import GlauxTheory.StudioAcoustics
 import GlauxTheory.AcousticString
 import GlauxTheory.BowedWind
+import GlauxTheory.AcousticPerc
 
 /-!
-52 定理と、それを支える 8 つ(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
-損のある輪の有界性・動く読み出し・リードの弁の受動性・円すい管の有界性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
+57 定理と、それを支える 11 個(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
+損のある輪の有界性・動く読み出し・リードの弁の受動性・円すい管の有界性・
+鳴りどうしのやりとりのエネルギー保存・位相の回転のエネルギー保存・鳴りごとの減りの受動性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
 -/
 
@@ -254,3 +256,35 @@ import GlauxTheory.BowedWind
 /-- info: 'GlauxTheory.cone_bore_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.cone_bore_bounded
+
+/-- info: 'GlauxTheory.theorem_11_1_modal_exchange_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_11_1_modal_exchange_passive
+
+/-- info: 'GlauxTheory.theorem_11_2_tension_pitch_drop' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_11_2_tension_pitch_drop
+
+/-- info: 'GlauxTheory.theorem_11_3_snare_contact_gate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_11_3_snare_contact_gate
+
+/-- info: 'GlauxTheory.theorem_11_4_foley_contact_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_11_4_foley_contact_bounded
+
+/-- info: 'GlauxTheory.theorem_11_5_restrike_superposition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_11_5_restrike_superposition
+
+/-- info: 'GlauxTheory.exchange_energy' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.exchange_energy
+
+/-- info: 'GlauxTheory.spin_keeps_energy' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.spin_keeps_energy
+
+/-- info: 'GlauxTheory.damped_energy' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.damped_energy

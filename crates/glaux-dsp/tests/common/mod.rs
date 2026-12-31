@@ -200,6 +200,7 @@ pub fn cases(variants: usize) -> Vec<Case> {
         "acoustic_string",
         "acoustic_bow",
         "acoustic_wind",
+        "acoustic_perc",
     ];
     for (ni, name) in names.into_iter().enumerate() {
         let mut rng = Rng(0x1234_5678 ^ ((ni as u32 + 1).wrapping_mul(0x9e37_79b9)));

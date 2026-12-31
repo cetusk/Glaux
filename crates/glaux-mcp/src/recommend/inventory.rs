@@ -232,7 +232,7 @@ pub fn preset_profile(p: &Preset) -> Profile {
     merge(&mut tags, &texture);
     // 弦の物理モデルとギターのプリセットは、生と電子の間
     let nature = match source {
-        "pluck" | "acoustic_string" | "acoustic_bow" | "acoustic_wind" => {
+        "pluck" | "acoustic_string" | "acoustic_bow" | "acoustic_wind" | "acoustic_perc" => {
             if roles.contains(&Role::Guitar) && !tags.iter().any(|t| t.is_instrument()) {
                 tags.push(if tags.contains(&Tag::Distorted) {
                     Tag::ElGuitar
@@ -552,6 +552,25 @@ pub const BASES: &[Base] = &{
             Model("trumpet", &[])),
         b("wind_horn", ("ホルンの物理モデル", "Modeled French horn"), "acoustic_wind", &[Brass], &[Tag::Horn, Tag::Warm, Tag::Soft], H,
             Model("french_horn", &[])),
+        // 生の打楽器とフォーリーの物理モデル
+        b("perc_snare", ("スネアの物理モデル", "Modeled snare drum"), "acoustic_perc", &[Drums, Percussion], &[Tag::Snare, Tag::Punchy], H,
+            Model("snare_drum", &[])),
+        b("perc_kick", ("キックとタムの物理モデル", "Modeled kick and toms"), "acoustic_perc", &[Drums, Percussion], &[Tag::Kick, Tag::Warm], H,
+            Model("kick_tom", &[])),
+        b("perc_cymbal", ("シンバルの物理モデル", "Modeled cymbal"), "acoustic_perc", &[Drums, Percussion], &[Tag::Cymbal, Tag::Bright], H,
+            Model("cymbal", &[])),
+        b("perc_timpani", ("ティンパニの物理モデル", "Modeled timpani"), "acoustic_perc", &[Percussion], &[Tag::Timpani, Tag::Cinematic, Tag::Heavy], H,
+            Model("timpani", &[])),
+        b("perc_marimba", ("マリンバの物理モデル", "Modeled marimba"), "acoustic_perc", &[Keys, Percussion], &[Tag::Mallet, Tag::Warm], H,
+            Model("marimba_vibe", &[])),
+        b("perc_vibes", ("ビブラフォンの物理モデル", "Modeled vibraphone"), "acoustic_perc", &[Keys], &[Tag::Mallet, Tag::Glassy, Tag::Soft], H,
+            Model("marimba_vibe", &[("material", 1.0), ("mallet_hardness", 0.35)])),
+        b("perc_hit", ("物を叩く音の物理モデル", "Modeled object hit"), "acoustic_perc", &[Percussion, Sfx], &[Tag::Punchy, Tag::Dry], H,
+            Model("wood_metal_hit", &[])),
+        b("perc_steps", ("足音・擦れの物理モデル", "Modeled footsteps and scrapes"), "acoustic_perc", &[Sfx], &[Tag::Foley, Tag::Dry], H,
+            Model("footstep_scrape", &[])),
+        b("perc_machine", ("機械の動く音の物理モデル", "Modeled mechanical foley"), "acoustic_perc", &[Sfx], &[Tag::Foley, Tag::Industrial, Tag::Dry], H,
+            Model("mechanical_foley", &[])),
         // 笛に近い、倍音の少ない FM
         b("flute", ("FM の笛", "FM flute"), "fm", &[Woodwind, Lead], &[Tag::Flute, Tag::Soft, Tag::Clean], E,
             Params(&[("ratio", 1.0), ("index", 0.6), ("index_decay", 0.2), ("index_sustain", 0.4), ("attack", 0.06), ("decay", 0.5),
