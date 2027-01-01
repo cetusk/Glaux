@@ -10634,3 +10634,183 @@ async fn rebuilding_knobs_keeps_the_current_sound() {
     let v = ok_json(&call(&fx, "set_character", args).await);
     assert!(v.get("entry_id").is_none(), "{v}");
 }
+
+/// 物理逆問題ツール `infer_physical_performance` が、ゴースト倍音除去・奏法逆推定・機材逆算を
+/// 1 回の Undo バッチでトラックへ反映し、undo で完全復元できる
+#[tokio::test]
+async fn infer_physical_performance_prunes_ghosts_infers_articulations_and_inverts_rig() {
+    glaux_dsp::string_pool::init();
+    let fx = setup().await;
+
+    // 1. 正解トラック (modern_highgain + PalmMute / Normal / Bend) をレンダリングして参照 WAV を生成
+    let mut truth_proj = glaux_core::Project::new("truth");
+    let mut t_dev = glaux_core::Device::builtin("electric_string");
+    t_dev.params.insert(
+        "model".into(),
+        glaux_core::ParamValue::Enum("les_paul_humbucker".into()),
+    );
+    t_dev
+        .params
+        .insert("tone".into(), glaux_core::ParamValue::Float(0.75));
+    let mut t_amp = glaux_core::Effect::builtin(glaux_core::FxId::new(), "tube_amp");
+    t_amp.params.insert(
+        "amp_model".into(),
+        glaux_core::ParamValue::Enum("modern_highgain".into()),
+    );
+    t_amp
+        .params
+        .insert("gain".into(), glaux_core::ParamValue::Float(0.82));
+    t_amp.params.insert(
+        "room".into(),
+        glaux_core::ParamValue::Enum("dry_close".into()),
+    );
+    let mut trk = glaux_core::Track::new(
+        glaux_core::TrackId::new(),
+        "TruthGtr",
+        glaux_core::TrackKind::Midi,
+    );
+    trk.device = Some(t_dev);
+    trk.effects = vec![t_amp];
+    // 120 BPM (1秒 = 960 tick) で 3 ノート
+    let mk_note = |idx: usize, pos: u64, dur: u64, pitch: u8, art: glaux_core::Articulation| {
+        glaux_core::Note {
+            locked: false,
+            id: glaux_core::NoteId::parse(&format!("nt_tr000{idx}")).unwrap(),
+            pos: glaux_core::Tick(pos),
+            dur: glaux_core::Tick(dur),
+            pitch,
+            vel: 110,
+            articulation: art,
+            pitch_curve: vec![],
+            glide_ms: None,
+            vibrato: None,
+            volume_curve: vec![],
+            brightness_curve: vec![],
+            condition: None,
+        }
+    };
+    let mut truth_clip = glaux_core::Clip::new_midi(
+        glaux_core::ClipId::new(),
+        "Truth",
+        glaux_core::Tick(0),
+        glaux_core::Tick(2400),
+    );
+    if let glaux_core::ClipContent::Midi { notes, .. } = &mut truth_clip.content {
+        *notes = vec![
+            mk_note(1, 48, 384, 40, glaux_core::Articulation::PalmMute),
+            mk_note(2, 624, 432, 40, glaux_core::Articulation::Normal),
+            mk_note(3, 1248, 480, 52, glaux_core::Articulation::Bend),
+        ];
+    }
+    trk.clips.push(truth_clip);
+    truth_proj.tracks.push(trk);
+    let bank = glaux_engine::SampleBank::default();
+    let stereo = glaux_engine::export::render_project(&truth_proj, 48_000.0, &bank).unwrap();
+    let mono: Vec<f32> = stereo
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|lr| 0.5 * (lr[0] + lr[1]))
+        .collect();
+    let wav_path = fx.dir.join("gtr_ref.wav");
+    write_mono_wav(&wav_path, &mono, 48_000);
+
+    // 2. プロジェクト側には外れたアンプ (clean_twin) と偽オクターブ入り・全 normal の 4 ノートを配置
+    let r = call(
+        &fx,
+        "apply_commands",
+        json!({
+            "label": "初期ギター",
+            "commands": [
+                {
+                    "op": "add_track",
+                    "track": {
+                        "id": "trk_gtrinv",
+                        "name": "Guitar",
+                        "kind": "midi",
+                        "device": {
+                            "type": "builtin",
+                            "name": "electric_string",
+                            "params": { "model": "les_paul_humbucker", "tone": 0.90 }
+                        },
+                        "effects": [
+                            {
+                                "id": "fx_amp001",
+                                "type": "builtin",
+                                "name": "tube_amp",
+                                "params": { "amp_model": "clean_twin", "gain": 0.20, "room": "dry_close" }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "op": "add_clip",
+                    "track": "trk_gtrinv",
+                    "clip": {
+                        "id": "clp_gtrinv",
+                        "name": "Riff",
+                        "start": 0,
+                        "length": 2400,
+                        "kind": "midi",
+                        "notes": [
+                            { "id": "nt_g00001", "pos": 48, "dur": 384, "pitch": 40, "vel": 110 },
+                            { "id": "nt_g00002", "pos": 624, "dur": 432, "pitch": 40, "vel": 110 },
+                            { "id": "nt_g00003", "pos": 624, "dur": 432, "pitch": 52, "vel": 75 },
+                            { "id": "nt_g00004", "pos": 1248, "dur": 480, "pitch": 52, "vel": 110 }
+                        ]
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    ok_json(&r);
+    let before = project_json(&fx).await;
+
+    // 3. infer_physical_performance を apply=true, invert_rig=true で実行
+    let v = ok_json(
+        &call(
+            &fx,
+            "infer_physical_performance",
+            json!({
+                "track_id": "trk_gtrinv",
+                "file": wav_path.to_string_lossy(),
+                "invert_rig": true,
+                "apply": true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(v["applied"], true, "{v}");
+    assert!(v.get("entry_id").is_some(), "{v}");
+    assert_eq!(v["summary"]["original_notes"], 4, "{v}");
+    assert_eq!(v["summary"]["kept_notes"], 3, "{v}");
+    assert_eq!(
+        v["summary"]["pruned_ghosts"].as_array().unwrap().len(),
+        1,
+        "{v}"
+    );
+
+    let after = project_json(&fx).await;
+    let gtr = &after["tracks"][0];
+    let notes = gtr["clips"][0]["notes"].as_array().unwrap();
+    assert_eq!(
+        notes.len(),
+        3,
+        "偽オクターブが除去されているはず: {notes:?}"
+    );
+    assert_eq!(notes[0]["articulation"], "palm_mute", "{notes:?}");
+    assert!(
+        notes[1].get("articulation").is_none(),
+        "normal は既定値のため省略される: {notes:?}"
+    );
+    assert_eq!(notes[2]["articulation"], "bend", "{notes:?}");
+    assert_eq!(
+        gtr["effects"][0]["params"]["amp_model"], "modern_highgain",
+        "歪みアンプが逆推定されているはず: {gtr}"
+    );
+
+    // 4. 1 回の undo で元の 4 ノート・clean_twin へ完全復元される
+    ok_json(&call(&fx, "undo", json!({})).await);
+    assert_eq!(project_json(&fx).await["tracks"], before["tracks"]);
+}

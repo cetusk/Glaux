@@ -41,6 +41,7 @@ mod project_view;
 pub mod recipes;
 pub mod recommend;
 pub mod recon;
+pub mod recon_physics;
 pub mod recon_timbre;
 pub mod roles;
 pub mod server;

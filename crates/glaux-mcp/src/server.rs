@@ -634,6 +634,24 @@ pub struct TranscribeReferenceParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct InferPhysicalPerformanceParams {
+    /// 物理モデル音源（electric_string / acoustic_string / acoustic_bow / acoustic_wind / acoustic_perc）を持つ対象トラック ID
+    pub track_id: String,
+    /// 比較対象となる観測音声クリップ ID（clip_id / file のどちらか 1 つを指定）
+    #[serde(default)]
+    pub clip_id: Option<String>,
+    /// 比較対象となる観測音声ファイルのパス（WAV / MP3 / FLAC / OGG / M4A）
+    #[serde(default)]
+    pub file: Option<String>,
+    /// アンプ・トーン・マイク位置・弾く位置などの物理連続パラメータも逆推定するか（既定 true）
+    #[serde(default)]
+    pub invert_rig: Option<bool>,
+    /// true のとき、除去された偽倍音ゴースト・逆推定された奏法・機材パラメータを 1 回の Undo でトラックへ反映する（既定 false）
+    #[serde(default)]
+    pub apply: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CompareWithReferenceParams {
     /// 参考曲の音声クリップ ID(`clp_xxxxxx`、kind: "audio")。
     #[serde(default)]
@@ -7152,6 +7170,177 @@ impl GlauxServer {
         out["parts"] = json!(counts);
         if importing {
             out["transpose"] = json!(transpose);
+        }
+        Ok(JsonText(out))
+    }
+
+    #[tool(
+        description = "物理シミュレーション逆問題（Analysis-by-Synthesis）で観測音声から演奏表現と機材パラメータを逆推定する。\
+        物理音源（electric_string / acoustic_*）を持つトラックのノートと観測音声（clip_id または file）を比較し、\
+        (1) 歪み・非調和性で生じた偽倍音・混変調ゴーストの除去、(2) ノート単位の奏法（PalmMute / GhostNote / Slap / \
+        PinchHarmonic / Bend / Scoop / Fall / Vibrato / Trill / Tremolo）の逆推定、(3) 弦の非調和性 B と弾く位置推定、\
+        (4) 真空管アンプ・ギター・マイクの連続パラメータ逆推定を行う。apply: true で 1 回の Undo で反映。"
+    )]
+    async fn infer_physical_performance(
+        &self,
+        params: Parameters<InferPhysicalPerformanceParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        let _activity = self.handle.begin_activity("infer_physical_performance");
+        let p = params.0;
+        let tid = glaux_core::TrackId::parse(&p.track_id).map_err(|e| e.to_string())?;
+        let source = match (&p.clip_id, &p.file) {
+            (Some(c), None) => crate::sound::SoundSource::Clip(
+                glaux_core::ClipId::parse(c).map_err(|e| e.to_string())?,
+            ),
+            (None, Some(f)) => crate::sound::SoundSource::File(std::path::PathBuf::from(f)),
+            _ => return Err("clip_id / file のどちらか 1 つを指定してください".to_owned()),
+        };
+        let invert_rig = p.invert_rig.unwrap_or(true);
+        let apply = p.apply.unwrap_or(false);
+
+        let (project, _) = self.handle.get_project_shared().await?;
+        let dir = self.handle.project_dir().await?;
+        let track = project
+            .tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .cloned()
+            .ok_or_else(|| format!("トラックが見つかりません: {}", p.track_id))?;
+        let device = track
+            .device
+            .clone()
+            .ok_or_else(|| "このトラックには音源が設定されていません".to_owned())?;
+        if !crate::recon_physics::is_physical_instrument(&device) {
+            return Err(
+                "物理音源（electric_string / acoustic_string / acoustic_bow / acoustic_wind / acoustic_perc）のトラックを指定してください"
+                    .to_owned(),
+            );
+        }
+
+        // トラック上の MIDI ノートを秒単位へ変換
+        let tmap = &project.tempo_map;
+        let mut raw_notes = Vec::new();
+        for c in &track.clips {
+            if let glaux_core::ClipContent::Midi { notes, .. } = &c.content {
+                for n in notes {
+                    let abs_start = c.start.0 + n.pos.0;
+                    let abs_end = abs_start + n.dur.0;
+                    raw_notes.push(crate::recon::RawNote {
+                        start: tmap.tick_to_seconds(glaux_core::Tick(abs_start)),
+                        end: tmap.tick_to_seconds(glaux_core::Tick(abs_end)),
+                        pitch: n.pitch,
+                        vel: n.vel,
+                    });
+                }
+            }
+        }
+        if raw_notes.is_empty() {
+            return Err("対象トラックに MIDI ノートがありません".to_owned());
+        }
+
+        let effects = track.effects.clone();
+        let project_bg = project.clone();
+        let dir_bg = dir.clone();
+        let raw_bg = raw_notes.clone();
+        let dev_bg = device.clone();
+        let fx_bg = effects.clone();
+        let (phys_notes, final_dev, final_fx, summary) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let sound =
+                    crate::sound::load(&project_bg, std::path::Path::new(&dir_bg), &source)?;
+                Ok(crate::recon_physics::analyze_physical_performance(
+                    &raw_bg,
+                    &sound.frames,
+                    sound.sample_rate,
+                    0.0,
+                    &dev_bg,
+                    &fx_bg,
+                    invert_rig,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+        let mut out = json!({
+            "applied": false,
+            "summary": summary,
+        });
+
+        if apply {
+            use glaux_core::{Command, ParamPath};
+            // 残ったノートを (start_ms, pitch) で照合し、ゴースト除去と奏法更新を行う
+            let key_of = |s: f64, pitch: u8| -> (i64, u8) { ((s * 1000.0).round() as i64, pitch) };
+            let mut art_by_key = std::collections::HashMap::new();
+            for pn in &phys_notes {
+                art_by_key.insert(key_of(pn.note.start, pn.note.pitch), pn.articulation);
+            }
+            let mut cmds = Vec::new();
+            for c in &track.clips {
+                if let glaux_core::ClipContent::Midi { notes, .. } = &c.content {
+                    let mut next_notes = Vec::with_capacity(notes.len());
+                    let mut changed = false;
+                    for n in notes {
+                        let abs_start = c.start.0 + n.pos.0;
+                        let sec = tmap.tick_to_seconds(glaux_core::Tick(abs_start));
+                        if let Some(&art) = art_by_key.get(&key_of(sec, n.pitch)) {
+                            let mut nn = n.clone();
+                            if nn.articulation != art {
+                                nn.articulation = art;
+                                changed = true;
+                            }
+                            next_notes.push(nn);
+                        } else {
+                            // 偽倍音ゴーストとして除去
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let mut nc = c.clone();
+                        if let glaux_core::ClipContent::Midi { notes: dst, .. } = &mut nc.content {
+                            *dst = next_notes;
+                        }
+                        cmds.push(Command::ReplaceClip {
+                            id: c.id.clone(),
+                            clip: nc,
+                        });
+                    }
+                }
+            }
+            for (k, v) in &final_dev.params {
+                if device.params.get(k) != Some(v) {
+                    cmds.push(Command::SetParam {
+                        track: tid.clone(),
+                        path: ParamPath::device(k.clone()),
+                        value: v.clone(),
+                    });
+                }
+            }
+            for (old_fx, new_fx) in effects.iter().zip(&final_fx) {
+                for (k, v) in &new_fx.params {
+                    if old_fx.params.get(k) != Some(v) {
+                        cmds.push(Command::SetParam {
+                            track: tid.clone(),
+                            path: ParamPath::effect(old_fx.id.clone(), k.clone()),
+                            value: v.clone(),
+                        });
+                    }
+                }
+            }
+            if !cmds.is_empty() {
+                let label = glaux_core::tr!(
+                    "物理逆推定（ゴースト除去・奏法・機材）を反映",
+                    "Apply physical inverse performance & rig estimate"
+                );
+                let author = self.author(&ctx);
+                let (entry_id, m) = self
+                    .apply_checked(Command::batch(label.clone(), cmds), author, label)
+                    .await?;
+                out = mutated_json(&m);
+                out["applied"] = json!(true);
+                out["entry_id"] = json!(entry_id);
+                out["summary"] = json!(summary);
+            }
         }
         Ok(JsonText(out))
     }

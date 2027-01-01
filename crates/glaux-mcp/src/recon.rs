@@ -1229,6 +1229,24 @@ pub fn part_track_commands(
     quantize: f64,
     sound: &crate::recon_timbre::Sound,
 ) -> Vec<glaux_core::Command> {
+    let phys: Vec<crate::recon_physics::PhysicalNote> = notes
+        .iter()
+        .map(|&note| crate::recon_physics::PhysicalNote {
+            note,
+            articulation: Default::default(),
+        })
+        .collect();
+    part_track_commands_physical(plan, part, &phys, quantize, sound)
+}
+
+/// 物理逆推定で奏法が付与されたノート列からトラック作成コマンドを生成する
+pub fn part_track_commands_physical(
+    plan: &GridPlan,
+    part: &PartSpec,
+    notes: &[crate::recon_physics::PhysicalNote],
+    quantize: f64,
+    sound: &crate::recon_timbre::Sound,
+) -> Vec<glaux_core::Command> {
     use glaux_core::{
         Clip, ClipContent, ClipId, Command, Note, NoteId, Tick, Track, TrackId, TrackKind,
     };
@@ -1242,7 +1260,8 @@ pub fn part_track_commands(
     };
     let mut out: Vec<Note> = notes
         .iter()
-        .filter_map(|n| {
+        .filter_map(|pn| {
+            let n = pn.note;
             // 曲の頭より前(弱起なしで切った所)の音は捨て、またがる音は頭から
             if plan.audio_start_sec + n.end <= 0.0 {
                 return None;
@@ -1256,7 +1275,7 @@ pub fn part_track_commands(
                 dur: Tick((b - a).round().max(1.0) as u64),
                 pitch: n.pitch,
                 vel: n.vel.clamp(1, 127),
-                articulation: Default::default(),
+                articulation: pn.articulation,
                 pitch_curve: vec![],
                 glide_ms: None,
                 vibrato: None,
@@ -1578,6 +1597,16 @@ pub struct PartReport {
     /// 参考曲の中のこのパートの音の特徴(測れたときだけ)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub features: Option<crate::recon_timbre::Features>,
+    /// 物理逆問題で除去された偽倍音・混変調ゴースト数
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pruned_ghosts: usize,
+    /// 物理逆問題で推定された奏法の内訳（Normal 以外が含まれるときのみ表示）
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub articulations: std::collections::BTreeMap<String, usize>,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 impl PartReport {
@@ -1588,6 +1617,8 @@ impl PartReport {
             sound: sound.map(|s| s.label()),
             matched: sound.is_some_and(|s| s.matched),
             features: sound.and_then(|s| s.features.clone()),
+            pruned_ghosts: 0,
+            articulations: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1681,12 +1712,74 @@ pub fn transcribe_commands(
     let sounds = part_sounds(sk, mix, sr, parts, &notes, stems.as_ref(), timbre);
     let mut counts = Vec::new();
     for ((p, notes), sound) in parts.iter().zip(&notes).zip(&sounds) {
-        counts.push(PartReport::new(&p.spec.name, notes.len(), sound.as_ref()));
-        // 見つからなかったパート(曲に無い役割など)はトラックを作らない
         let Some(sound) = sound else {
+            counts.push(PartReport::new(&p.spec.name, notes.len(), None));
             continue;
         };
-        cmds.extend(part_track_commands(&plan, &p.spec, notes, quantize, sound));
+        // 物理音源が選ばれたパートでは、物理順シミュレーション逆問題で偽倍音ゴースト除去＋奏法逆推定を適用
+        let (phys_notes, pruned_ghosts, articulations) =
+            if crate::recon_physics::is_physical_instrument(&sound.device)
+                && p.spec.kind != PartKind::Drums
+                && !notes.is_empty()
+            {
+                let stem_path = p.source.clone().or_else(|| {
+                    let s = stems.as_ref()?;
+                    match p.spec.kind {
+                        PartKind::Melody => s.melody.clone(),
+                        PartKind::Bass => s.bass.clone(),
+                        PartKind::Drums => s.drums.clone(),
+                        PartKind::Poly => s.other.clone(),
+                    }
+                });
+                let stem =
+                    stem_path.and_then(|f| crate::sound::load_file(std::path::Path::new(&f)).ok());
+                let (part_audio, part_sr) = match &stem {
+                    Some(s) => (s.frames.as_slice(), s.sample_rate),
+                    None => (mix, sr),
+                };
+                let (pn, _, _, summary) = crate::recon_physics::analyze_physical_performance(
+                    notes,
+                    part_audio,
+                    part_sr,
+                    sk.tuning_cents,
+                    &sound.device,
+                    &sound.effects,
+                    false,
+                );
+                let non_normal = summary.articulation_counts.keys().any(|k| k != "Normal");
+                (
+                    pn,
+                    summary.pruned_ghosts.len(),
+                    if non_normal {
+                        summary.articulation_counts
+                    } else {
+                        Default::default()
+                    },
+                )
+            } else {
+                (
+                    notes
+                        .iter()
+                        .map(|&note| crate::recon_physics::PhysicalNote {
+                            note,
+                            articulation: Default::default(),
+                        })
+                        .collect(),
+                    0,
+                    Default::default(),
+                )
+            };
+        let mut rep = PartReport::new(&p.spec.name, phys_notes.len(), Some(sound));
+        rep.pruned_ghosts = pruned_ghosts;
+        rep.articulations = articulations;
+        counts.push(rep);
+        cmds.extend(part_track_commands_physical(
+            &plan,
+            &p.spec,
+            &phys_notes,
+            quantize,
+            sound,
+        ));
     }
     Ok((cmds, counts))
 }

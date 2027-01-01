@@ -107,6 +107,8 @@ impl Sound {
                     }),
                     "wavetable" => Some(text("table").unwrap_or("analog").to_owned()),
                     "drum" => Some(text("kit").unwrap_or("modern").to_owned()),
+                    "electric_string" | "acoustic_string" | "acoustic_bow" | "acoustic_wind"
+                    | "acoustic_perc" => text("model").map(str::to_owned),
                     _ => None,
                 };
                 match detail {
@@ -727,7 +729,7 @@ fn builtin_archetypes(part: &PartSpec, ft: &Features) -> Vec<Cand> {
         ]);
         v.push(Cand::builtin("fm", p));
     }
-    // 弦を弾く音は減衰し続けるので、伸ばす役割・ゆっくり立ち上がる音には使わない
+    // 弦を弾く音・物理モデルは減衰し続けるので、伸ばす役割・ゆっくり立ち上がる音には使わない
     if !sustained && ft.attack_ms <= 60.0 {
         for b in [0.3, 0.7] {
             v.push(Cand::builtin(
@@ -735,6 +737,76 @@ fn builtin_archetypes(part: &PartSpec, ft: &Features) -> Vec<Cand> {
                 vec![("brightness", f(b)), ("decay", f(1.5))],
             ));
         }
+        // 物理モデル候補（アコギ・ピアノ・エレキギター＋真空管アンプ・エレキベース＋SVT）
+        if part.kind == PartKind::Bass {
+            v.push(
+                Cand::builtin("electric_string", vec![("model", e("jazz_bass"))]).with_effect(
+                    "tube_amp",
+                    vec![
+                        ("amp_model", e("bass_svt")),
+                        ("gain", f(0.32)),
+                        ("room", e("dry_close")),
+                    ],
+                ),
+            );
+            v.push(Cand::builtin(
+                "acoustic_string",
+                vec![("model", e("upright_bass"))],
+            ));
+        } else {
+            v.push(
+                Cand::builtin("electric_string", vec![("model", e("strat_single"))]).with_effect(
+                    "tube_amp",
+                    vec![
+                        ("amp_model", e("clean_twin")),
+                        ("gain", f(0.24)),
+                        ("room", e("dry_close")),
+                    ],
+                ),
+            );
+            v.push(
+                Cand::builtin("electric_string", vec![("model", e("les_paul_humbucker"))])
+                    .with_effect(
+                        "tube_amp",
+                        vec![
+                            ("amp_model", e("brit_plexi")),
+                            ("gain", f(0.58)),
+                            ("room", e("dry_close")),
+                        ],
+                    ),
+            );
+            v.push(
+                Cand::builtin("electric_string", vec![("model", e("les_paul_humbucker"))])
+                    .with_effect(
+                        "tube_amp",
+                        vec![
+                            ("amp_model", e("modern_highgain")),
+                            ("gain", f(0.78)),
+                            ("room", e("dry_close")),
+                        ],
+                    ),
+            );
+            v.push(Cand::builtin(
+                "acoustic_string",
+                vec![("model", e("grand_piano"))],
+            ));
+            v.push(Cand::builtin(
+                "acoustic_string",
+                vec![("model", e("steel_guitar"))],
+            ));
+        }
+    }
+    if part.kind == PartKind::Melody {
+        v.push(Cand::builtin("acoustic_bow", vec![("model", e("violin"))]));
+        v.push(Cand::builtin("acoustic_wind", vec![("model", e("flute"))]));
+        v.push(Cand::builtin(
+            "acoustic_wind",
+            vec![("model", e("saxophone"))],
+        ));
+        v.push(Cand::builtin(
+            "acoustic_wind",
+            vec![("model", e("trumpet"))],
+        ));
     }
     v
 }
@@ -813,6 +885,33 @@ fn axes(instrument: &str, role: Option<Role>) -> Vec<Vec<Setting>> {
             one("decay", &[0.2, 0.5, 1.0, 2.0, 4.0]),
             one("pick", &[0.2, 0.6, 1.0]),
         ],
+        "electric_string" => vec![
+            one("tone", &[0.2, 0.45, 0.7, 0.9, 1.0]),
+            vec![
+                vec![("pickup", e("neck"))],
+                vec![("pickup", e("middle"))],
+                vec![("pickup", e("bridge"))],
+            ],
+            one("pick_pos", &[0.08, 0.14, 0.22, 0.30]),
+            one("pick_hardness", &[0.2, 0.5, 0.85]),
+            one("palm_mute", &[0.0, 0.35, 0.7]),
+        ],
+        "acoustic_string" => vec![
+            one("pluck_pos", &[0.08, 0.16, 0.26]),
+            one("hammer_hardness", &[0.25, 0.55, 0.85]),
+            one("body_size", &[0.25, 0.5, 0.8]),
+            one("distance_m", &[0.25, 0.6, 1.3]),
+        ],
+        "acoustic_bow" => vec![
+            one("bow_position", &[0.15, 0.45, 0.8]),
+            one("bow_pressure", &[0.3, 0.6, 0.85]),
+            one("distance_m", &[0.35, 0.8, 1.5]),
+        ],
+        "acoustic_wind" => vec![
+            one("breath", &[0.3, 0.55, 0.8]),
+            one("mute", &[0.0, 0.45, 0.85]),
+            one("distance_m", &[0.35, 0.8, 1.5]),
+        ],
         "drum" => vec![
             one("tone", &[0.15, 0.3, 0.45, 0.6, 0.75, 0.9]),
             one("decay", &[0.6, 0.8, 1.0, 1.4]),
@@ -868,9 +967,39 @@ impl Fitter<'_> {
     fn with_effects(&self, (mut score, mut cand): (f32, Cand)) -> (f32, Cand) {
         let drums = self.target.drums;
         let mut stages: Vec<Vec<Cand>> = Vec::new();
-        // 歪み(内蔵の音源だけ。SoundFont は録った音なのでそのまま。ドラムは、歪んだベースと重なる打点に引かれるので
-        // 足さず、歪んだ音は industrial のキットに任せる)
-        if !drums && !cand.instrument().is_empty() {
+        let has_tube_amp = cand
+            .effects
+            .iter()
+            .any(|fx| matches!(&fx.source, PluginSource::Builtin { name } if name == "tube_amp"));
+        // 既に tube_amp を持つ物理エレキ弦は distortion を二重掛けせず、アンプの gain / mic_pos / mid を詰める
+        if has_tube_amp {
+            for (k, vals) in [
+                ("gain", &[0.20, 0.40, 0.60, 0.80, 0.92][..]),
+                ("mic_pos", &[0.08, 0.35, 0.65, 0.92][..]),
+                ("mid", &[0.25, 0.55, 0.80][..]),
+                ("treble", &[0.30, 0.60, 0.85][..]),
+            ] {
+                let tries: Vec<Cand> = vals
+                    .iter()
+                    .map(|&v| {
+                        let mut next = cand.clone();
+                        if let Some(amp) = next.effects.iter_mut().find(|fx| {
+                            matches!(&fx.source, PluginSource::Builtin { name } if name == "tube_amp")
+                        }) {
+                            amp.params.insert(k.into(), f(v));
+                        }
+                        next
+                    })
+                    .collect();
+                if let Some((s, c)) = best_of(self.scores(&tries), tries) {
+                    if s < score * 0.99 {
+                        (score, cand) = (s, c);
+                    }
+                }
+            }
+        }
+        // 歪み(内蔵の音源だけ。SoundFont・既に tube_amp を持つ物理エレキ弦は除く)
+        if !drums && !cand.instrument().is_empty() && !has_tube_amp {
             stages.push(
                 [(6.0, 7000.0), (12.0, 6000.0), (20.0, 5000.0)]
                     .iter()
