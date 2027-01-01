@@ -4,7 +4,7 @@
   // 開いている間だけ作られる(閉じていれば何も描かない)
   import { onDestroy, onMount } from "svelte";
   import { tr } from "./i18n.svelte";
-  import { buildAcousticScene, type MicId, type MikingId, type PolarId, type RoomId } from "./soundEditor/acoustic3d";
+  import { buildAcousticScene, type CabId, type MicId, type MikingId, type PolarId, type RoomId } from "./soundEditor/acoustic3d";
   import type { ShowFlags } from "./soundEditor/acoustic3d/look";
   import { StudioView, type CameraState, type InputActivity, type StudioPatch } from "./soundEditor/acoustic3d/view";
   import type { GraphEdit, ParamChange } from "./graphEdit.svelte";
@@ -30,8 +30,44 @@
     const p = byName.get(name);
     return p ? valueOf(p) : or;
   };
-  const scene = $derived(
-    buildAcousticScene({
+  const isTubeAmp = $derived(fx.name === "tube_amp");
+  const DEFAULT_CAB: Record<string, CabId> = {
+    clean_twin: "open_2x12",
+    chime_ac: "alnico_2x12",
+    brit_plexi: "greenback_4x12",
+    modern_highgain: "v30_4x12",
+    bass_svt: "bass_8x10",
+  };
+  const resolvedCab = $derived.by((): CabId => {
+    const raw = choice("cab");
+    if (raw && raw !== "auto") return raw as CabId;
+    return DEFAULT_CAB[choice("amp_model")] ?? "greenback_4x12";
+  });
+  const tubeMicKind = $derived.by((): MicId => {
+    const mt = choice("mic_type");
+    if (mt === "r121") return "ribbon";
+    if (mt === "u87") return "condenser";
+    return "dynamic";
+  });
+  const scene = $derived.by(() => {
+    if (isTubeAmp) {
+      // tube_amp.rs の StudioMicSetup と完全に同じ距離・角度へ同期する
+      const room = (choice("room") || "dead_booth") as RoomId;
+      const micPos = num("mic_pos", 0.25);
+      return buildAcousticScene({
+        source: "cab",
+        cab: resolvedCab,
+        model: "grand_piano",
+        room,
+        miking: room === "dry_close" ? "mono_close" : "xy",
+        mic: tubeMicKind,
+        polar: "cardioid",
+        distance_m: 0.16 + 0.18 * micPos,
+        angle_deg: micPos * 28,
+        room_mic: room === "dry_close" ? 0 : num("room_mic", 0.14),
+      });
+    }
+    return buildAcousticScene({
       // 楽器は描かない(中心の 1 点を録る)。形の名前は寸法を引くためだけ
       source: "center",
       model: "grand_piano",
@@ -42,8 +78,8 @@
       distance_m: num("distance_m", 0.5),
       angle_deg: num("angle_deg", 0),
       room_mic: num("room_mic", 0),
-    }),
-  );
+    });
+  });
 
   let show = $state<ShowFlags>({ room: true, polar: true, rays: true, points: true });
   let camera = $state<CameraState>({ preset: "perspective", cam: null, key: "" });
@@ -75,6 +111,23 @@
       dragSnap = new Map(draft);
     }
     const next = new Map(draft);
+    if (isTubeAmp) {
+      // 3D 上の距離・角度ドラッグを tube_amp の mic_pos(0=センター → 1=エッジ) へ逆算反映
+      const p = byName.get("mic_pos");
+      if (p && (p.range.kind === "float" || p.range.kind === "int")) {
+        const fromDist = typeof patch.distance_m === "number" ? (patch.distance_m - 0.16) / 0.18 : null;
+        const fromAng = typeof patch.angle_deg === "number" ? Math.abs(patch.angle_deg) / 28 : null;
+        const rawPos =
+          fromDist !== null && fromAng !== null ? 0.5 * (fromDist + fromAng) : (fromDist ?? fromAng);
+        if (rawPos !== null) {
+          const value = Math.min(p.range.max, Math.max(p.range.min, Number(rawPos.toFixed(3))));
+          if (Math.abs(Number(p.current) - value) <= 1e-4) next.delete("mic_pos");
+          else next.set("mic_pos", { p, value });
+        }
+      }
+      syncDraftPreview(next);
+      return;
+    }
     for (const [name, raw] of Object.entries(patch)) {
       const p = byName.get(name);
       if (!p || (p.range.kind !== "float" && p.range.kind !== "int")) continue;

@@ -268,18 +268,18 @@
 
   // ---- つまみのグループ(名前で分ける。知らない名前は「その他」) ----
   const GROUPS: [string, string, string[]][] = [
-    ["音の元", "Source", ["model", "waveform", "pulse_width", "osc_level", "unison", "detune", "osc2_level", "osc2_waveform", "osc2_semi", "osc2_detune", "osc2_sync", "sub", "noise", "noise_color", "crackle", "table", "position", "ratio", "feedback", "pick", "root", "tune", "algorithm", "sample", "partials"]],
+    ["音の元", "Source", ["model", "pickup", "pickup_type", "waveform", "pulse_width", "osc_level", "unison", "detune", "osc2_level", "osc2_waveform", "osc2_semi", "osc2_detune", "osc2_sync", "sub", "noise", "noise_color", "crackle", "table", "position", "ratio", "feedback", "pick", "root", "tune", "algorithm", "sample", "partials"]],
     ["オペレーター", "Operators", ["op1_ratio", "op1_level", "op1_attack", "op1_decay", "op1_sustain", "op2_ratio", "op2_level", "op2_attack", "op2_decay", "op2_sustain", "op3_ratio", "op3_level", "op3_attack", "op3_decay", "op3_sustain", "op4_ratio", "op4_level", "op4_attack", "op4_decay", "op4_sustain"]],
-    ["弾き方", "Playing", ["hammer_hardness", "pluck_pos", "noise_detail", "pedal", "bow_pressure", "bow_speed", "bow_position", "rosin_noise", "breath", "embouchure", "breath_noise", "growl", "mute", "vibrato", "vibrato_rate"]],
+    ["弾き方", "Playing", ["hammer_hardness", "pluck_pos", "pick_pos", "pick_hardness", "noise_detail", "pedal", "bow_pressure", "bow_speed", "bow_position", "rosin_noise", "breath", "embouchure", "breath_noise", "growl", "mute", "vibrato", "vibrato_rate"]],
     ["叩く物", "Struck object", ["material", "mallet_hardness", "strike_pos", "tension_drop", "snare_buzz", "shimmer", "size"]],
-    ["弦・管と胴", "Strings, bore & body", ["inharmonicity", "detune_2pol", "sympathetic", "bell_flare", "body_size"]],
+    ["弦・管と胴", "Strings, bore & body", ["inharmonicity", "detune_2pol", "sympathetic", "bell_flare", "body_size", "string_age", "body_resonance"]],
     ["スタジオとマイク", "Studio & mics", ["room", "miking", "mic", "polar", "distance_m", "angle_deg", "room_mic", "preamp"]],
     ["粒", "Grains", ["grain_ms", "density", "spray_ms", "pitch_rand", "window", "scan"]],
     ["倍音", "Harmonics", ["tilt", "odd_even", "formant_hz", "formant_db", "formant_width", "damping", "inharmonic"]],
     ["再生(ループ・スライス)", "Playback (loop/slice)", ["loop", "loop_start", "loop_end", "loop_xfade_ms", "slices", "orig_bpm", "stereo"]],
     ["広がり・揺らぎ", "Width & drift", ["spread", "analog", "wobble"]],
     ["変調", "Modulation", ["index", "index_decay", "index_sustain", "pos_env", "pos_decay", "lfo_rate", "lfo_depth"]],
-    ["音色", "Tone", ["filter_type", "cutoff", "resonance", "drive", "filter_env", "vel_cutoff", "key_track", "tone", "brightness", "vel_bright"]],
+    ["音色", "Tone", ["filter_type", "cutoff", "resonance", "drive", "filter_env", "vel_cutoff", "key_track", "tone", "volume", "brightness", "vel_bright"]],
     ["フィルタのエンベロープ", "Filter envelope", ["filter_attack", "filter_decay", "filter_sustain"]],
     ["LFO", "LFO", ["lfo1_target", "lfo1_shape", "lfo1_rate", "lfo1_depth", "lfo2_target", "lfo2_shape", "lfo2_rate", "lfo2_depth"]],
     ["エンベロープ", "Envelope", ["attack", "decay", "sustain", "release", "attack_ms", "decay_ms", "release_ms"]],
@@ -1136,14 +1136,16 @@
                           <FxEqGraph {fx} target={targetName} edit={graphEdit} valueOf={shownValue} onSet={(p, v) => commitParam(p, v, fx.name)} />
                         {:else if isDynKind(fx.name)}
                           <FxDynamicsGraph {fx} kind={fx.name} target={targetName} edit={graphEdit} valueOf={shownValue} reduction={reductions?.[fx.id] ?? null} />
-                        {:else if fx.name === "studio_mic"}
+                        {:else if fx.name === "studio_mic" || fx.name === "tube_amp"}
                           <button
                             class="detail-t"
-                            title={tr("部屋の中のマイクの位置を 3D の絵で見て、つかんで動かす", "See the mic in the room in 3D and drag it into place")}
+                            title={fx.name === "tube_amp"
+                              ? tr("キャビネットとマイクの位置を 3D の絵で見て、ドラッグでマイク位置を動かす", "See the amp cabinet and mic in 3D and drag to adjust mic position")
+                              : tr("部屋の中のマイクの位置を 3D の絵で見て、つかんで動かす", "See the mic in the room in 3D and drag it into place")}
                             onclick={() => (studioOpen[fx.id] = !studioOpen[fx.id])}
                             aria-expanded={!!studioOpen[fx.id]}
                           >
-                            <span class="chev" class:shut={!studioOpen[fx.id]}><Icon name="chevron-down" size={12} /></span>{tr("3D 配置", "3D Studio")}
+                            <span class="chev" class:shut={!studioOpen[fx.id]}><Icon name="chevron-down" size={12} /></span>{fx.name === "tube_amp" ? tr("3D キャビネット", "3D Cabinet") : tr("3D 配置", "3D Studio")}
                           </button>
                           {#if studioOpen[fx.id]}
                             <FxStudioMicView {fx} target={targetName} edit={graphEdit} valueOf={shownValue} />

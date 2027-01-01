@@ -35,7 +35,13 @@
 
   const threshold = $derived(kind === "limiter" ? val("ceiling_db") - val("input_db") : val("threshold_db"));
   const ratio = $derived(Math.max(1, val("ratio", 1)));
-  const knee = $derived(val("knee_db"));
+  const knee = $derived.by(() => {
+    if (kind !== "analog_comp") return val("knee_db");
+    const m = String(byName.get("comp_model")?.current ?? "fet_1176");
+    if (m === "opto_la2a") return 10;
+    if (m === "vca_bus") return 6;
+    return ratio >= 18 ? 2 : 5;
+  });
   const makeup = $derived(val("makeup_db"));
   /// サイドチェインは、ソースのトラックを選ぶまで何もしない
   const noSource = $derived(kind === "sidechain" && !byName.get("source")?.current);
@@ -43,6 +49,7 @@
   function out(x: number): number {
     switch (kind) {
       case "compressor":
+      case "analog_comp":
         return compressorOut(x, threshold, ratio, knee);
       case "sidechain":
         return noSource ? x : duckOut(x, threshold, val("duck_db"));
@@ -83,7 +90,7 @@
     return `M${xOf(FLOOR).toFixed(1)} ${low(FLOOR)}L${at} ${low(t)}L${at} ${low(t + 0.001)}L${xOf(0).toFixed(1)} ${low(0.001)}`;
   }
   const curve = $derived(kind === "gate" || (kind === "sidechain" && !noSource) ? stepPath() : pathOf(out));
-  const withMakeup = $derived(kind === "compressor" && makeup > 0.05 ? pathOf((x) => out(x) + makeup) : null);
+  const withMakeup = $derived((kind === "compressor" || kind === "analog_comp") && makeup > 0.05 ? pathOf((x) => out(x) + makeup) : null);
 
   // ---- つかむ点 ----
   interface Handle {
@@ -105,11 +112,11 @@
       if (p) list.push({ id, p, axis, x: Math.min(W - 8, Math.max(8, xOf(x))), y: inside(yOf(y)), label, move });
     };
     const t = tr("スレッショルド", "Threshold");
-    if (kind === "compressor") {
+    if (kind === "compressor" || kind === "analog_comp") {
       add("threshold", "threshold_db", "x", threshold, out(threshold), t, (v, d) => round1(v + d));
       add("amount", "ratio", "y", 0, out(0), tr("レシオ", "Ratio"), (v, d) => {
         // 曲線の右端(入力 0 dB)の出力を動かして、そこを通る比にする
-        const r = ratioFromEnd(threshold - threshold / v + d, threshold, 1, 20);
+        const r = ratioFromEnd(threshold - threshold / v + d, threshold, kind === "analog_comp" ? 1.5 : 1, 20);
         return r === null ? v : Number(r.toFixed(r < 10 ? 2 : 1));
       });
     } else if (kind === "limiter") {

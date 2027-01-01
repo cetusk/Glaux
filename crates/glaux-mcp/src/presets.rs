@@ -2076,7 +2076,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                         ("threshold_db", -20.0),
                         ("ratio", 4.0),
                         ("color", 0.3),
-                        ("makeup_db", 2.0),
+                        ("makeup_db", 4.5),
                     ],
                     &[("comp_model", "opto_la2a")],
                 ),
@@ -2132,6 +2132,46 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                         ("output_db", -2.0),
                     ],
                     &[("amp_model", "chime_ac"), ("room", "dead_booth")],
+                ),
+            ],
+        ),
+        preset(
+            "エレキ・Klonエッジクランチ",
+            "テレキャスターリア + Klon クリーンブレンドペダル + クラス A 真空管アンプ + BBD アナログディレイ。コードの分離と立体感が際立つモダンロック・ブルースに",
+            elec("tele_twang", &[("pick_hardness", 0.65), ("tone", 0.82)]),
+            vec![
+                fx_with(
+                    "pedal_drive",
+                    &[
+                        ("drive", 0.46),
+                        ("tone", 0.6),
+                        ("clean_blend", 0.15),
+                        ("level_db", 2.0),
+                    ],
+                    &[("pedal_model", "klon_clean")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.34),
+                        ("bass", 0.5),
+                        ("mid", 0.58),
+                        ("treble", 0.64),
+                        ("master", 0.5),
+                        ("output_db", -1.5),
+                    ],
+                    &[("amp_model", "chime_ac"), ("room", "wood_room")],
+                ),
+                fx_with(
+                    "analog_delay",
+                    &[
+                        ("time_ms", 310.0),
+                        ("feedback", 0.34),
+                        ("tone", 0.45),
+                        ("wow_flutter", 0.25),
+                        ("mix", 0.22),
+                    ],
+                    &[("delay_model", "bbd_delay"), ("head_mode", "single")],
                 ),
             ],
         ),
@@ -2232,26 +2272,42 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
         ),
         preset(
             "エレキ・プレシジョンベース",
-            "electric_string のプレシジョンベース(スプリットハム) + SVT 真空管ベースアンプ。太く前に出るロック・ポップスの低音に。音域は E1〜G3",
+            "electric_string のプレシジョンベース(スプリットハム) + 1176 FET コンプ + SVT 真空管ベースアンプ。太く前に出るロック・ポップスの低音に。音域は E1〜G3",
             elec("precision_bass", &[("pick_hardness", 0.58)]),
-            vec![fx_with(
-                "tube_amp",
-                &[
-                    ("gain", 0.48),
-                    ("bass", 0.58),
-                    ("mid", 0.6),
-                    ("treble", 0.58),
-                    ("master", 0.55),
-                ],
-                &[("amp_model", "bass_svt"), ("room", "dry_close")],
-            )],
+            vec![
+                fx_with(
+                    "analog_comp",
+                    &[
+                        ("threshold_db", -22.0),
+                        ("ratio", 6.0),
+                        ("attack_ms", 0.5),
+                        ("release_ms", 120.0),
+                        ("sc_hpf_hz", 90.0),
+                        ("color", 0.4),
+                        ("makeup_db", 2.0),
+                    ],
+                    &[("comp_model", "fet_1176")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.46),
+                        ("bass", 0.58),
+                        ("mid", 0.6),
+                        ("treble", 0.58),
+                        ("master", 0.54),
+                        ("output_db", -1.5),
+                    ],
+                    &[("amp_model", "bass_svt"), ("room", "dry_close")],
+                ),
+            ],
         ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v19";
+const FACTORY_VERSION: &str = "v20";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {

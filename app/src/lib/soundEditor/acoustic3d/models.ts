@@ -237,6 +237,78 @@ export function buildSourceMeshes(origin:Vec3):Mesh3D[]{
   for(const [id,z,r]of [['woofer',-.08,.082],['tweeter',.1,.03]] as const)out.push(tubeMesh(`instrument/${id}-ring`,'steel',[[0,-.008,z],[0,-.016,z]],r,24),tubeMesh(`instrument/${id}`,'membrane',[[0,-.015,z],[0,-.019,z]],[r*.86,r*.3],24));
   return [...out,...stand('instrument/support',[0,.1,HEIGHT-.21]).map(m=>transformMesh(m,p=>add(p,[0,0,-HEIGHT])))].map(m=>transformMesh(m,p=>add(p,origin)));
 }
+export type CabId = 'open_2x12' | 'alnico_2x12' | 'greenback_4x12' | 'v30_4x12' | 'bass_8x10' | 'bypass';
+/** エフェクト(tube_amp)のギター/ベースキャビネットと真空管ヘッドの実寸 3D 造形。 */
+export function buildCabMeshes(cab:CabId,origin:Vec3):Mesh3D[]{
+  if(cab==='bypass')return buildSourceMeshes(origin);
+  const out:Mesh3D[]=[];
+  const speaker=(id:string,x:number,yFront:number,z:number,r:number)=>{
+    out.push(
+      tubeMesh(`instrument/${id}-frame`,'steel',[[x,yFront,z],[x,yFront-.012,z]],r,20),
+      tubeMesh(`instrument/${id}-cone`,'membrane',[[x,yFront-.01,z],[x,yFront+.025,z]],[r*.88,r*.24],20),
+      tubeMesh(`instrument/${id}-cap`,'ebony',[[x,yFront+.022,z],[x,yFront+.008,z]],[r*.24,r*.08],14),
+    );
+  };
+  const headUnit=(zBase:number,w:number,d:number,h:number,brassPanel:boolean)=>{
+    out.push(
+      boxMesh('instrument/amp-head','ebony',[0,.16,zBase+h/2],[w,d,h]),
+      boxMesh('instrument/amp-panel',brassPanel?'brass':'steel',[0,.16-d/2-.004,zBase+h*.42],[w*.88,.008,h*.28]),
+      boxMesh('instrument/amp-vent','panel',[0,.16-d/2-.003,zBase+h*.76],[w*.82,.006,h*.2]),
+    );
+    for(let i=0;i<6;i++){
+      const kx=-w*.32+i*(w*.64/5);
+      out.push(tubeMesh(`instrument/knob-${i}`,'brass',[[kx,.16-d/2-.008,zBase+h*.42],[kx,.16-d/2-.026,zBase+h*.42]],.011,10));
+    }
+  };
+  if(cab==='open_2x12'||cab==='alnico_2x12'){
+    // コンボ 2x12(床から少し持ち上げたアンプスタンドまたは脚付き)
+    const w=.72,d=.30,h=.56,z0=-.26;
+    const bodyMat=cab==='alnico_2x12'?'wood':'ebony';
+    out.push(
+      boxMesh('instrument/cabinet',bodyMat,[0,.15,z0+h/2],[w,d,h]),
+      boxMesh('instrument/grille','panel',[0,.15-d/2-.004,z0+h*.44],[w*.92,.008,h*.74]),
+      boxMesh('instrument/amp-panel',cab==='alnico_2x12'?'brass':'steel',[0,.15-d/2-.005,z0+h*.88],[w*.9,.01,h*.14]),
+    );
+    for(let i=0;i<5;i++){
+      const kx=-.24+i*.12;
+      out.push(tubeMesh(`instrument/knob-${i}`,'brass',[[kx,.15-d/2-.01,z0+h*.88],[kx,.15-d/2-.026,z0+h*.88]],.01,10));
+    }
+    speaker('sp-l',-.165,.15-d/2-.006,z0+h*.44,.145);
+    speaker('sp-r',.165,.15-d/2-.006,z0+h*.44,.145);
+    out.push(...stand('instrument/support',[0,.15,HEIGHT+z0]).map(m=>transformMesh(m,p=>add(p,[0,0,-HEIGHT]))));
+  }else if(cab==='greenback_4x12'||cab==='v30_4x12'){
+    // 4x12 ハーフスタック(キャビネット + 上に載る真空管ヘッド)
+    const w=.76,d=.36,h=.76,z0=-.46;
+    out.push(
+      boxMesh('instrument/cabinet','ebony',[0,.18,z0+h/2],[w,d,h]),
+      boxMesh('instrument/grille','panel',[0,.18-d/2-.004,z0+h/2],[w*.92,.008,h*.9]),
+      boxMesh('instrument/trim','brass',[0,.18-d/2-.006,z0+h*.95],[w*.94,.006,.014]),
+    );
+    for(const [ix,sx] of [[-.175,'l'],[.175,'r']] as const)for(const [iz,sz] of [[-.175,'b'],[.175,'t']] as const){
+      speaker(`sp-${sx}${sz}`,ix,.18-d/2-.006,z0+h/2+iz,.145);
+    }
+    headUnit(z0+h+.005,.72,.26,.28,cab==='greenback_4x12');
+    // キャスター台座(床まで)
+    for(const [cx,cy] of [[-.32,.04],[.32,.04],[-.32,.32],[.32,.32]] as const){
+      out.push(boxMesh(`instrument/leg-${cx}-${cy}`,'stand',[cx,cy,z0-.32],[.05,.05,.64]));
+    }
+  }else{
+    // 8x10 冷蔵庫ベースキャビネット + SVT 真空管ヘッド
+    const w=.66,d=.40,h=1.10,z0=-.62;
+    out.push(
+      boxMesh('instrument/cabinet','ebony',[0,.20,z0+h/2],[w,d,h]),
+      boxMesh('instrument/grille','panel',[0,.20-d/2-.004,z0+h/2],[w*.9,.008,h*.92]),
+    );
+    for(let row=0;row<4;row++)for(const [ix,sx] of [[-.145,'l'],[.145,'r']] as const){
+      speaker(`sp-${sx}${row}`,ix,.20-d/2-.006,z0+.16+row*.26,.115);
+    }
+    headUnit(z0+h+.005,.62,.30,.28,false);
+    for(const [cx,cy] of [[-.28,.04],[.28,.04],[-.28,.36],[.28,.36]] as const){
+      out.push(boxMesh(`instrument/leg-${cx}-${cy}`,'stand',[cx,cy,z0-.24],[.05,.05,.48]));
+    }
+  }
+  return out.map(m=>transformMesh(m,p=>add(p,origin)));
+}
 export function buildMicrophoneMeshes(capsule:CapsulePlacement,kind:MicId):Mesh3D[]{
   const {pos,axis,id}=capsule,s=CAPSULES[kind],back=add(pos,scale(axis,-s.bodyLength)),out:Mesh3D[]=[];
   if(kind==='ribbon'){

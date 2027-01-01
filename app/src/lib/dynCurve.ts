@@ -1,8 +1,8 @@
 // 音量を抑えるエフェクト(compressor / sidechain / limiter / gate)の静特性(入力 dB → 出力 dB)。
 // 式は裏側(crates/glaux-dsp の effects.rs・limiter.rs・studio.rs)と同じ。**裏側の式を変えたらここも合わせる**
 
-export type DynKind = "compressor" | "sidechain" | "limiter" | "gate";
-export const DYN_KINDS: readonly string[] = ["compressor", "sidechain", "limiter", "gate"];
+export type DynKind = "compressor" | "analog_comp" | "sidechain" | "limiter" | "gate";
+export const DYN_KINDS: readonly string[] = ["compressor", "analog_comp", "sidechain", "limiter", "gate"];
 export const isDynKind = (name: string): name is DynKind => DYN_KINDS.includes(name);
 
 /** コンプ(メイクアップの前): ソフトニー付きの折れ線 */

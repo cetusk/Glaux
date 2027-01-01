@@ -2,8 +2,8 @@ import { actionParamFromRay, add, cameraFrame, clamp, distance, dot, finite, fir
 import type { OrbitCamera, Ray3, ReflectionPath, Vec3, WallId } from './math3d';
 import { actionFromDsp, actionToDsp, INSTRUMENTS, instrumentOrigin, microphoneRig, MIKINGS, pointOnActionPath, proximityDb, ROOMS, ROOM_MIC_DEFAULTS, roomBounds, roomMicrophones, sourceWorldPosition } from './specs';
 import type { CapsulePlacement, InstrumentId, MicId, MikingId, ModelId, PolarId, RoomId, SourcePoint } from './specs';
-import { buildInstrumentMeshes, buildPolarMeshes, buildRigMeshes, buildRoomMeshes, buildSourceMeshes, lineMesh } from './models';
-import type { Face3D, MaterialTag, Mesh3D } from './models';
+import { buildCabMeshes, buildInstrumentMeshes, buildPolarMeshes, buildRigMeshes, buildRoomMeshes, buildSourceMeshes, lineMesh } from './models';
+import type { CabId, Face3D, MaterialTag, Mesh3D } from './models';
 
 export interface AcousticSceneState {
   instrument?: InstrumentId; model: ModelId;
@@ -12,8 +12,10 @@ export interface AcousticSceneState {
   distance_m?: number; angle_deg?: number; room_mic?: number;
   /** 表示上の正規化位置。DSP へ渡すときは actionToDsp を使う。 */
   action_pos?: number; size?: number; material?: number; lid_open?: number;
-  /** 'center' は楽器の代わりに中心の 1 点を録る(studio_mic エフェクト。DSP の SourcePoint::CENTER)。 */
-  source?: 'instrument' | 'center';
+  /** 'center' は studio_mic のモニタースピーカー、'cab' は tube_amp の実寸キャビネットを描く。 */
+  source?: 'instrument' | 'center' | 'cab';
+  /** source === 'cab' のときに描くキャビネット種別 */
+  cab?: CabId;
 }
 export interface ResolvedSceneState {
   instrument: InstrumentId; model: ModelId; room: RoomId; miking: MikingId; mic: MicId; polar: PolarId;
@@ -42,13 +44,13 @@ function memoMeshes(size:number){
 }
 const roomMemo=memoMeshes(4),instrumentMemo=memoMeshes(4);
 export function buildAcousticScene(input:AcousticSceneState):AcousticScene {
-  const state=resolveSceneState(input),{model,room,miking,mic,polar,distance_m,angle_deg}=state,origin=instrumentOrigin(room),spec=INSTRUMENTS[model],center1=input.source==='center';
-  const points:readonly SourcePoint[]=center1?[{name:'音源',pos:[0,0,0],directivity_hf:.5}]:spec.sources;
-  // 形が変わるのは、擦弦は弓の位置、打楽器は材質、グランドピアノは蓋だけ
-  const shape=[model,room,center1,spec.instrument==='acoustic_bow'&&state.action_pos,spec.instrument==='acoustic_perc'&&state.material,model==='grand_piano'&&state.lid_open].join('|');
+  const state=resolveSceneState(input),{model,room,miking,mic,polar,distance_m,angle_deg}=state,origin=instrumentOrigin(room),spec=INSTRUMENTS[model],center1=input.source==='center'||input.source==='cab',cab=input.cab??'greenback_4x12';
+  const points:readonly SourcePoint[]=center1?[{name:input.source==='cab'?'スピーカーコーン':'音源',pos:[0,0,0],directivity_hf:.5}]:spec.sources;
+  // 形が変わるのは、擦弦は弓の位置、打楽器は材質、グランドピアノは蓋、アンプはキャビネット種別だけ
+  const shape=[model,room,input.source??'instrument',input.source==='cab'&&cab,spec.instrument==='acoustic_bow'&&state.action_pos,spec.instrument==='acoustic_perc'&&state.material,model==='grand_piano'&&state.lid_open].join('|');
   const close=microphoneRig(room,miking,polar,distance_m,angle_deg),far=roomMicrophones(room,distance_m),capsules=[...close,...far];
   const drawn=[...(miking==='mono_close'?close.slice(0,1):close),...far];
-  const meshes=[...roomMemo(room,()=>buildRoomMeshes(room)),...instrumentMemo(shape,()=>center1?buildSourceMeshes(origin):buildInstrumentMeshes(model,origin,state)),...buildRigMeshes(drawn,mic),...drawn.flatMap(c=>buildPolarMeshes(c))];
+  const meshes=[...roomMemo(room,()=>buildRoomMeshes(room)),...instrumentMemo(shape,()=>input.source==='cab'?buildCabMeshes(cab,origin):center1?buildSourceMeshes(origin):buildInstrumentMeshes(model,origin,state)),...buildRigMeshes(drawn,mic),...drawn.flatMap(c=>buildPolarMeshes(c))];
   const emitters=points.map((s,i)=>({...s,id:`source-${i}`,world:sourceWorldPosition(s,room)}));
   const reflections:SceneReflection[]=[];
   for(const source of emitters)for(const c of drawn)for(const path of firstOrderReflections(source.world,c.pos,roomBounds(room))){
