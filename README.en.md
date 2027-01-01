@@ -104,7 +104,7 @@ The files are not code-signed, so Windows may show "Windows protected your PC" t
 On first launch, Glaux automatically downloads a General MIDI SoundFont (128 sounds such as piano, strings and brass).
 A setup check also shows whether audio output, the AI chat CLI and a SoundFont are available, and lets you
 fix what is missing on the spot (for example, download a General MIDI SoundFont). You can also open the demo song from there.
-A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), the full user manual in [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), the full user manual in [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md) (browser version: [`docs/USER_MANUAL.html`](docs/USER_MANUAL.html)), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 ### Build it yourself
 
