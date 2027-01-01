@@ -779,8 +779,9 @@ fn timbre_articulation_candidates(device: &Device, dur: f64) -> Vec<Articulation
         "electric_string" => {
             cands.push(Articulation::PalmMute);
             cands.push(Articulation::GhostNote);
-            cands.push(Articulation::Slap);
-            if !is_bass {
+            if is_bass {
+                cands.push(Articulation::Slap);
+            } else {
                 cands.push(Articulation::PinchHarmonic);
             }
             if dur >= 0.24 {
@@ -843,7 +844,7 @@ pub fn infer_articulations(
             .collect();
     }
 
-    // 同時発音の重なり判定（単独ノートのみ厳密に奏法推定。最大 64 ノートを並列処理）
+    // 同時発音の重なり判定（単独ノートのみ厳密に奏法推定。最大 256 ノートを並列処理）
     let isolated: Vec<bool> = notes
         .iter()
         .enumerate()
@@ -855,7 +856,48 @@ pub fn infer_articulations(
         })
         .collect();
 
-    let eval_indices: Vec<usize> = (0..notes.len()).filter(|&i| isolated[i]).take(64).collect();
+    let eval_indices: Vec<usize> = (0..notes.len())
+        .filter(|&i| isolated[i])
+        .take(256)
+        .collect();
+
+    // トラック全体の相対エンベロープ減衰比（late / early RMS）を事前計測
+    // （別音源・実録音などモデル誤差が大きい場合でも PalmMute と Normal の 3〜5 倍の減衰差を安定識別）
+    let note_env_stats = |n: RawNote| -> (f32, f32) {
+        let s0 = (n.start * sr as f64).round().max(0.0) as usize;
+        let dur = (n.end - n.start).clamp(0.06, 0.45);
+        let e1 = s0 + (dur * 0.35 * sr as f64).round() as usize;
+        let l0 = s0 + (dur * 0.55 * sr as f64).round() as usize;
+        let l1 = s0 + (dur * 0.95 * sr as f64).round() as usize;
+        let rms = |a: usize, b: usize| -> f32 {
+            let a = a.min(audio.len());
+            let b = b.min(audio.len());
+            if b <= a {
+                return 0.0;
+            }
+            let ss: f32 = audio[a..b].iter().map(|x| x * x).sum();
+            (ss / (b - a) as f32).sqrt()
+        };
+        let er = rms(s0, e1);
+        let lr = rms(l0, l1);
+        (er, lr / er.max(1e-6))
+    };
+
+    let env_by_eval: Vec<(f32, f32)> = eval_indices
+        .iter()
+        .map(|&i| note_env_stats(notes[i]))
+        .collect();
+    let (ref_rms, ref_decay) = if env_by_eval.len() >= 4 {
+        let mut rms_v: Vec<f32> = env_by_eval.iter().map(|x| x.0).collect();
+        let mut dec_v: Vec<f32> = env_by_eval.iter().map(|x| x.1).collect();
+        rms_v.sort_by(f32::total_cmp);
+        dec_v.sort_by(f32::total_cmp);
+        let med_rms = rms_v[rms_v.len() / 2];
+        let p80_dec = dec_v[(dec_v.len() * 4 / 5).min(dec_v.len() - 1)];
+        (med_rms, p80_dec)
+    } else {
+        (0.0, 0.0)
+    };
 
     let inferred = glaux_engine::budget::par_map(eval_indices.len(), 8, |k| {
         let idx = eval_indices[k];
@@ -877,6 +919,7 @@ pub fn infer_articulations(
         if cands.len() <= 1 {
             return (idx, Articulation::Normal);
         }
+        let has_pm_cand = cands.contains(&Articulation::PalmMute);
         let mut normal_loss = f32::INFINITY;
         let mut best_art = Articulation::Normal;
         let mut best_loss = f32::INFINITY;
@@ -904,10 +947,19 @@ pub fn infer_articulations(
 
         // Normal より 12% 以上明確にスペクトル＋包絡が一致する場合のみ非 Normal 奏法を採用
         if best_art != Articulation::Normal && best_loss < normal_loss * 0.88 {
-            (idx, best_art)
-        } else {
-            (idx, Articulation::Normal)
+            return (idx, best_art);
         }
+
+        // Step 3 (クロスモデル補助): 別音源・実録音等でベースラインのスペクトル誤差が大きい場合でも、
+        // トラック内の相対減衰比で明確に短くミュートされている音（かつ GhostNote の極小音ではない）を PalmMute として救済
+        if has_pm_cand && dur >= 0.08 && ref_decay >= 0.55 {
+            let (er, dec) = env_by_eval[k];
+            if dec < 0.42 && dec < ref_decay * 0.52 && er >= ref_rms * 0.35 {
+                return (idx, Articulation::PalmMute);
+            }
+        }
+
+        (idx, Articulation::Normal)
     });
 
     let mut arts = vec![Articulation::Normal; notes.len()];
@@ -1942,5 +1994,64 @@ mod tests {
         println!("string_physics={est:?}");
         assert!(est.inharmonicity_b.is_some());
         assert!(est.estimated_pick_pos.is_some());
+    }
+
+    #[test]
+    fn infers_palm_mute_cross_model_from_distorted_pluck() {
+        glaux_dsp::string_pool::init();
+        // 実プロジェクト (StS1_BattleWithTheChamp の Chug) と同系統の別音源: pluck + distortion + reverb
+        let mut src_dev = Device::builtin("pluck");
+        src_dev
+            .params
+            .insert("brightness".into(), ParamValue::Float(0.7));
+        src_dev
+            .params
+            .insert("decay".into(), ParamValue::Float(1.2));
+        let mut dist = Effect::builtin(FxId::new(), "distortion");
+        dist.params
+            .insert("drive_db".into(), ParamValue::Float(28.0));
+        dist.params.insert("mix".into(), ParamValue::Float(1.0));
+        let mut rev = Effect::builtin(FxId::new(), "reverb");
+        rev.params.insert("mix".into(), ParamValue::Float(0.12));
+        rev.params.insert("size".into(), ParamValue::Float(0.35));
+
+        let truth = vec![
+            (0.05, 0.35, 36u8, Articulation::Normal),
+            (0.50, 0.80, 36, Articulation::PalmMute),
+            (0.95, 1.25, 36, Articulation::PalmMute),
+            (1.40, 1.70, 36, Articulation::Normal),
+            (1.85, 2.15, 36, Articulation::PalmMute),
+            (2.30, 2.60, 36, Articulation::Normal),
+        ];
+        let synth: Vec<SynthNote> = truth
+            .iter()
+            .map(|&(s, e, p, a)| SynthNote {
+                start: s,
+                end: e,
+                pitch: p,
+                vel: 110,
+                articulation: a,
+            })
+            .collect();
+        let audio = render_segment(&src_dev, &[dist, rev], &synth, 2.80, SR).unwrap();
+        let raw: Vec<RawNote> = truth
+            .iter()
+            .map(|&(s, e, p, _)| RawNote {
+                start: s,
+                end: e,
+                pitch: p,
+                vel: 110,
+            })
+            .collect();
+
+        // 逆推定側は別の物理音源 (electric_string + tube_amp) を使用（Out-of-Domain 検証）
+        let (inv_dev, inv_fx) = electric_rig("les_paul_humbucker", "modern_highgain", 0.75, 0.65);
+        let got = infer_articulations(&raw, &audio, SR, 0.0, &inv_dev, &inv_fx);
+        for (g, &(_, _, _, w)) in got.iter().zip(&truth) {
+            assert_eq!(
+                g.articulation, w,
+                "クロスモデル PalmMute 識別不一致: {got:?}"
+            );
+        }
     }
 }
