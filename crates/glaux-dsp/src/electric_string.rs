@@ -740,6 +740,13 @@ pub struct ElectricStringVoice {
     pm_s: [f32; 2],
     /// 奏法による強制パームミュート最小値
     art_pm: f32,
+    /// 左手完全ミュート・ブラッシング(GhostNote)の超短減衰フラグ
+    ghost: bool,
+    /// ピックエッジのプラスチック対スチール瞬間クリック共振子(2.8〜4.8 kHz)
+    pick_re: f32,
+    pick_im: f32,
+    pick_rc: f32,
+    pick_rs: f32,
     /// 離弦ダンパー
     damp: f32,
     damp_gain: f32,
@@ -832,23 +839,24 @@ impl ElectricStringVoice {
             _ => 0.0,
         };
         let (hard_bias, amp_mul, noise_mul) = match articulation {
-            Articulation::Accent => (0.14, 1.25, 1.2),
+            Articulation::Accent => (0.18, 1.25, 1.85),
             Articulation::Legato => (-0.35, 0.82, 0.12),
             Articulation::Harmonic => (-0.45, 0.92, 0.15),
-            Articulation::PinchHarmonic => (0.32, 1.18, 2.2),
-            Articulation::PalmMute => (0.08, 1.08, 1.1),
-            Articulation::GhostNote => (0.28, 0.42, 4.4),
+            Articulation::PinchHarmonic => (0.32, 1.18, 2.4),
+            Articulation::PalmMute => (0.12, 1.08, 1.5),
+            // 左手ミュート・ブラッシング: ピック擦過が主役の乾いた「チャッ / ツク」
+            Articulation::GhostNote => (0.35, 0.62, 6.2),
             Articulation::Slap => (0.38, 1.48, 2.8),
-            Articulation::Tremolo => (0.12, 0.95, 1.35),
-            Articulation::Staccato => (0.06, 1.0, 1.0),
-            _ => (0.0, 1.0, 1.0),
+            Articulation::Tremolo => (0.16, 0.95, 1.65),
+            Articulation::Staccato => (0.14, 1.04, 1.6),
+            _ => (0.0, 1.0, 1.25),
         };
         let hardness = (p.pick_hardness + hard_bias + 0.025 * wander[0]).clamp(0.0, 1.0);
 
         // 減衰: 基音と高域の 2 点から 1 次ローパスを求める
         let w1 = TAU * play_freq / sr;
         let t1_mul = if ghost {
-            0.07
+            0.0028
         } else if pinch {
             1.35
         } else if harmonic {
@@ -920,7 +928,30 @@ impl ElectricStringVoice {
         };
 
         let hz = |f: f32| 1.0 - (-TAU * f / sr).exp();
-        let noise_lvl = 0.08 * p.noise_detail * noise_mul * speed * (0.4 + 0.8 * hardness);
+        let base_noise = if s.bass { 0.09 } else { 0.16 };
+        let noise_lvl = base_noise * p.noise_detail * noise_mul * speed * (0.45 + 0.85 * hardness);
+        // プラスチックピックがスチール弦を弾き離す瞬間クリック共振(2.8〜4.8 kHz、1.4ms 減衰)
+        let click_hz = if s.bass {
+            2100.0 + 900.0 * hardness
+        } else {
+            3100.0 + 1600.0 * hardness + 250.0 * wander[0]
+        };
+        let click_r = (-1.0 / (if ghost { 0.0022 } else { 0.0014 } * sr)).exp();
+        let (click_s, click_c) = (TAU * click_hz.min(0.42 * sr) / sr).sin_cos();
+        let click_amp = if legato || harmonic {
+            0.0
+        } else {
+            (0.06 + 0.12 * hardness)
+                * speed
+                * (0.35 + 0.65 * p.noise_detail)
+                * if ghost {
+                    1.45
+                } else if s.bass {
+                    0.45
+                } else {
+                    1.0
+                }
+        };
         let two = period * 1.02 + 8.0 > STRING_LEN as f32;
         let lines = Line::alloc(two).and_then(|a| Some([a, Line::alloc(two)?]));
         let silent = lines.is_none();
@@ -953,13 +984,18 @@ impl ElectricStringVoice {
             loss_s: [0.0; 2],
             pm_s: [0.0; 2],
             art_pm,
+            ghost,
+            pick_re: click_amp,
+            pick_im: 0.0,
+            pick_rc: click_r * click_c,
+            pick_rs: click_r * click_s,
             damp: 0.0,
             damp_gain: decay_gain(
                 period,
-                s.t_off * if staccato { 0.45 } else { 1.0 } * 0.85_f32.powf(oct),
+                s.t_off * if staccato { 0.20 } else { 1.0 } * 0.85_f32.powf(oct),
                 sr,
             ),
-            damp_k: 1.0 - (-1.0 / (0.006 * sr)).exp(),
+            damp_k: 1.0 - (-1.0 / (if staccato { 0.0025 } else { 0.006 } * sr)).exp(),
             pos: (1, 0.0),
             touch,
             share: if legato { [0.75, 0.55] } else { [0.92, 0.36] },
@@ -967,14 +1003,24 @@ impl ElectricStringVoice {
             noise: PickNoise {
                 rng,
                 level: noise_lvl,
-                fall: (-1.0 / (if s.bass { 0.0055 } else { 0.0032 } * sr)).exp(),
+                fall: (-1.0
+                    / (if ghost {
+                        0.0042
+                    } else if s.bass {
+                        0.0055
+                    } else {
+                        0.0024
+                    } * sr))
+                    .exp(),
                 lp: [0.0; 2],
-                coef: if s.bass && slap {
+                coef: if ghost {
+                    [hz(6800.0), hz(1500.0)]
+                } else if s.bass && slap {
                     [hz(5800.0), hz(1100.0)]
                 } else if s.bass {
                     [hz(3600.0), hz(650.0)]
                 } else {
-                    [hz(7800.0), hz(1300.0)]
+                    [hz(7200.0), hz(1800.0)]
                 },
             },
             off_noise: 0.28 * noise_lvl,
@@ -1134,11 +1180,13 @@ impl ElectricStringVoice {
             (0.72 + (base_q - 0.72) * p.tone.powf(1.3) * (1.0 - 0.35 * vol_load)).clamp(0.55, 4.0);
         let rlc_coeffs = SvfCoeffs::low_pass_q(sr, fr, q);
 
-        // パームミュート: ブリッジ側集中減衰(定理 12.4)
+        // パームミュート / 左手ミュート(GhostNote)の減衰(定理 12.4)
         let pm = p.palm_mute.max(self.art_pm).clamp(0.0, 1.0);
-        // ミュート量に応じて高域が先に落ち、低音の芯が残る
-        let pm_lp = 0.22 * pm * pm;
-        let pm_gain = if pm > 1e-4 {
+        // ミュート量に応じて高域が先に落ち、低音の芯が残る。GhostNote は乾いた中域デッド音にするため LP は軽め
+        let pm_lp = if self.ghost { 0.08 } else { 0.22 * pm * pm };
+        let pm_gain = if self.ghost {
+            decay_gain(self.period, if spec.bass { 0.024 } else { 0.014 }, sr).min(0.95)
+        } else if pm > 1e-4 {
             let t_pm = (0.16 + 0.65 * (1.0 - pm) * (1.0 - pm)) * if spec.bass { 1.4 } else { 1.0 };
             decay_gain(self.period, t_pm, sr).min(0.998)
         } else {
@@ -1301,9 +1349,18 @@ impl ElectricStringVoice {
             let induced = (flux - self.prev_flux) * vel_scale + disp_mix * flux;
             self.prev_flux = flux;
 
-            // ピックエッジ雑音とボディ微小共鳴(定理 12.5)
+            // ピックエッジ雑音・瞬間クリックとボディ微小共鳴(定理 12.5)
             let hiss = self.noise.next();
-            let raw = induced + 0.65 * hiss;
+            let click = if self.pick_re.abs() + self.pick_im.abs() > 1e-6 {
+                let nr = self.pick_rc * self.pick_re - self.pick_rs * self.pick_im;
+                let ni = self.pick_rs * self.pick_re + self.pick_rc * self.pick_im;
+                self.pick_re = nr;
+                self.pick_im = ni;
+                nr
+            } else {
+                0.0
+            };
+            let raw = induced + 0.85 * hiss + click;
             let body_sig = if body_mix > 1e-4 {
                 let mut sum = 0.0;
                 for m in &mut self.body {
@@ -1689,44 +1746,46 @@ mod tests {
             di
         };
 
-        // 1. ストラト・ファンクカッティング(ブラッシング + アクセント + しゃくり + フォール)
+        // 1. ストラト・ファンクカッティング(左手ミュート主体の乾いた 16 分カッティング：ダウン/アップ交互レイク + ブラッシング + しゃくり + フォール)
         let strat = make_params(
             "strat_single",
             &[
-                ("pickup", ParamValue::Enum("neck_mid".into())),
-                ("tone", ParamValue::Float(0.88)),
+                ("pickup", ParamValue::Enum("bridge_mid".into())),
+                ("pick_hardness", ParamValue::Float(0.78)),
+                ("noise_detail", ParamValue::Float(0.85)),
+                ("tone", ParamValue::Float(0.90)),
             ],
         );
         let step = 0.125; // 16分音符 @ 120 BPM
         let mut cut_evs = Vec::new();
+        let chord = [56u8, 62, 66, 68]; // E9 上4弦
         for bar in 0..2 {
             let b = bar as f32 * 2.0;
-            // E9 コードの16分カッティング: アクセントとブラッシング(GhostNote)の交互
-            for (s, art, vel) in [
-                (0, Articulation::Accent, 0.92),
-                (1, Articulation::GhostNote, 0.78),
-                (2, Articulation::GhostNote, 0.72),
-                (3, Articulation::Staccato, 0.85),
-                (4, Articulation::GhostNote, 0.75),
-                (5, Articulation::GhostNote, 0.72),
-                (6, Articulation::Scoop, 0.88),
-                (7, Articulation::GhostNote, 0.74),
-                (8, Articulation::Accent, 0.94),
-                (9, Articulation::GhostNote, 0.76),
-                (10, Articulation::Staccato, 0.84),
-                (11, Articulation::GhostNote, 0.74),
-                (12, Articulation::GhostNote, 0.72),
-                (13, Articulation::Scoop, 0.86),
-                (14, Articulation::Fall, 0.90),
+            // 16分の表はダウンストローク(低→高)、裏はアップストローク(高→低)でピックのレイク感を出す
+            for (s, art, vel, dur) in [
+                (0, Articulation::Staccato, 0.92, 0.060),
+                (1, Articulation::GhostNote, 0.82, 0.045),
+                (2, Articulation::GhostNote, 0.78, 0.045),
+                (3, Articulation::Accent, 0.90, 0.055),
+                (4, Articulation::GhostNote, 0.80, 0.045),
+                (5, Articulation::GhostNote, 0.76, 0.045),
+                (6, Articulation::Scoop, 0.90, 0.080),
+                (7, Articulation::GhostNote, 0.78, 0.045),
+                (8, Articulation::GhostNote, 0.82, 0.045),
+                (9, Articulation::Staccato, 0.92, 0.058),
+                (10, Articulation::GhostNote, 0.78, 0.045),
+                (11, Articulation::GhostNote, 0.76, 0.045),
+                (12, Articulation::Accent, 0.94, 0.062),
+                (13, Articulation::GhostNote, 0.78, 0.045),
+                (14, Articulation::Fall, 0.90, 0.24),
             ] {
                 let t = b + s as f32 * step;
-                let dur = if art == Articulation::Fall {
-                    0.28
-                } else {
-                    0.11
-                };
-                for (k, &m) in [56u8, 62, 66, 68].iter().enumerate() {
-                    cut_evs.push((t + k as f32 * 0.004, dur, m, vel, art));
+                let upstroke = s % 2 == 1;
+                let rake = if upstroke { 0.0075 } else { 0.0095 };
+                for k in 0..chord.len() {
+                    let idx = if upstroke { chord.len() - 1 - k } else { k };
+                    let v = vel * if upstroke { 0.92 } else { 1.0 };
+                    cut_evs.push((t + k as f32 * rake, dur, chord[idx], v, art));
                 }
             }
         }
@@ -1734,9 +1793,13 @@ mod tests {
         let (l1, r1) = run_amp(
             "clean_twin",
             &[
-                ("gain", ParamValue::Float(0.28)),
+                ("gain", ParamValue::Float(0.24)),
+                ("treble", ParamValue::Float(0.68)),
+                ("mid", ParamValue::Float(0.58)),
+                ("bass", ParamValue::Float(0.36)),
                 ("cab", ParamValue::Enum("open_2x12".into())),
-                ("output_db", ParamValue::Float(-2.0)),
+                ("room_mic", ParamValue::Float(0.04)),
+                ("output_db", ParamValue::Float(-1.5)),
             ],
             &di1,
         );
@@ -1873,13 +1936,13 @@ mod tests {
         );
         write_wav(&out_dir.join("03_bass_slap_thumb_pop_ghost.wav"), &l3, &r3);
 
-        // 4. アコースティック生楽器 3種(ヴァイオリン弓トレモロ/バルトークピチカート/人工フラジオ、サックスしゃくり/フラッター/フォール、スネアゴースト/リムショット/ロール)
-        let total4 = (7.2 * SR) as usize;
+        // 4. アコースティック生楽器 3種(ヴァイオリン通常→弓トレモロ/バルトークピチカート/人工フラジオ、サックスしゃくり/フラッター/フォール、スネアゴースト/リムショット/ロール)
+        let total4 = (7.9 * SR) as usize;
         let mut l4 = vec![0.0f32; total4];
         let mut r4 = vec![0.0f32; total4];
         let mut stage = AcousticStage::new(SR);
 
-        // 4a. ヴァイオリン (0.0〜2.3s)
+        // 4a. ヴァイオリン (0.0〜3.0s): 通常弓 → 弓トレモロ → バルトークピチカート → 人工フラジオレット
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("violin".into()));
@@ -1887,9 +1950,10 @@ mod tests {
             let mut mid = vec![0.0f32; total4];
             let mut side = vec![0.0f32; total4];
             for &(t0, dur, midi, vel, art) in &[
-                (0.00, 0.85, 69u8, 0.85, Articulation::Tremolo),
-                (0.95, 0.45, 69, 0.95, Articulation::Slap),
-                (1.45, 0.75, 69, 0.85, Articulation::PinchHarmonic),
+                (0.00, 0.55, 69u8, 0.80, Articulation::Normal),
+                (0.62, 1.00, 69, 0.82, Articulation::Tremolo),
+                (1.70, 0.45, 69, 0.92, Articulation::Slap),
+                (2.22, 0.72, 69, 0.85, Articulation::PinchHarmonic),
             ] {
                 let s0 = (t0 * SR) as usize;
                 let n = (dur * SR) as usize;
@@ -1912,7 +1976,7 @@ mod tests {
             }
             stage.reset();
         }
-        // 4b. サックス (2.4〜4.8s)
+        // 4b. サックス (3.15〜5.55s)
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("saxophone".into()));
@@ -1920,9 +1984,9 @@ mod tests {
             let mut mid = vec![0.0f32; total4];
             let mut side = vec![0.0f32; total4];
             for &(t0, dur, midi, vel, art) in &[
-                (2.40, 0.65, 62u8, 0.85, Articulation::Scoop),
-                (3.15, 0.75, 65, 0.88, Articulation::Tremolo),
-                (4.00, 0.75, 67, 0.88, Articulation::Fall),
+                (3.15, 0.65, 62u8, 0.85, Articulation::Scoop),
+                (3.90, 0.75, 65, 0.88, Articulation::Tremolo),
+                (4.75, 0.75, 67, 0.88, Articulation::Fall),
             ] {
                 let s0 = (t0 * SR) as usize;
                 let n = (dur * SR) as usize;
@@ -1945,7 +2009,7 @@ mod tests {
             }
             stage.reset();
         }
-        // 4c. スネア (5.0〜7.1s): ゴースト → リムショット → ロール
+        // 4c. スネア (5.7〜7.8s): ゴースト → リムショット → ロール
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("snare_drum".into()));
@@ -1953,11 +2017,11 @@ mod tests {
             let mut mid = vec![0.0f32; total4];
             let mut side = vec![0.0f32; total4];
             for (idx, &(t0, dur, vel, art)) in [
-                (5.00, 0.14, 0.85, Articulation::GhostNote),
-                (5.16, 0.14, 0.85, Articulation::GhostNote),
-                (5.32, 0.25, 0.92, Articulation::Slap),
-                (5.65, 0.14, 0.85, Articulation::GhostNote),
-                (5.82, 0.95, 0.88, Articulation::Tremolo),
+                (5.70, 0.14, 0.85, Articulation::GhostNote),
+                (5.86, 0.14, 0.85, Articulation::GhostNote),
+                (6.02, 0.25, 0.92, Articulation::Slap),
+                (6.35, 0.14, 0.85, Articulation::GhostNote),
+                (6.52, 0.95, 0.88, Articulation::Tremolo),
             ]
             .iter()
             .enumerate()

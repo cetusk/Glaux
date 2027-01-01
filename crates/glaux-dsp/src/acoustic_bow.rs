@@ -536,7 +536,7 @@ impl AcousticBowVoice {
             Articulation::GhostNote => (-0.25, 0.05, 0.42),
             Articulation::Slap => (0.45, 1.2, 1.38),
             Articulation::Harmonic | Articulation::PinchHarmonic => (-0.1, 0.0, 0.8),
-            Articulation::Tremolo => (0.25, 0.65, 1.02),
+            Articulation::Tremolo => (0.12, 0.18, 1.0),
             _ => (0.0, 0.15, 1.0),
         };
         let attack = (p.attack + hard).clamp(0.0, 1.0);
@@ -584,7 +584,7 @@ impl AcousticBowVoice {
             level_db: 0.0,
             harmonic: articulation == Articulation::Harmonic || pinch,
             trem_rate: if articulation == Articulation::Tremolo && !pizz {
-                12.5 / sr
+                10.5 / sr
             } else {
                 0.0
             },
@@ -805,6 +805,7 @@ impl AcousticBowVoice {
             // 弓(か指)が弦に加える速さ
             let grip = self.gesture.next(!self.released);
             let white = self.noise.next();
+            let mut turn_hiss = 0.0f32;
             let push = if plucked {
                 let mut f = self.finger(speed);
                 // バルトーク・ピチカート: 放した直後に指板への強いスナップ衝撃を足す
@@ -814,20 +815,22 @@ impl AcousticBowVoice {
                 }
                 f
             } else if grip > 0.0 {
-                // 弓トレモロ: 12.5 Hz で弓を高速に往復反転(返し瞬間にわずかな松脂アタック)
-                let (dir, trem_bite) = if self.trem_rate > 0.0 {
+                // 弓トレモロ: 半周期ごとの弓返し(約 21 strokes/sec)で速さと弓圧を同時に抜き、
+                // ヘルムホルツ運動の単一角を保ったまま澄んだトレモロの揺らめきを作る(シェレン上限を超えない)
+                let (vel_mod, press_mod) = if self.trem_rate > 0.0 {
                     self.trem_phase += self.trem_rate;
                     if self.trem_phase >= 1.0 {
                         self.trem_phase -= 1.0;
                     }
-                    let s = (TAU * self.trem_phase).sin();
-                    let d = if s >= 0.0 { 1.0 } else { -1.0 };
-                    let turn = (1.0 - s.abs()).powi(2);
-                    (d * (0.45 + 0.55 * s.abs()), 0.55 * turn)
+                    let s = (TAU * self.trem_phase).sin().abs();
+                    let stroke = 0.50 + 0.50 * s.powf(0.55);
+                    turn_hiss = 0.35 * (1.0 - s).powi(2);
+                    (stroke, 0.72 + 0.28 * stroke)
                 } else {
-                    (1.0, 0.0)
+                    (1.0, 1.0)
                 };
-                let force = press * speed * grip * (1.0 + self.bite.0 + trem_bite);
+                let eff_speed = speed * grip * vel_mod;
+                let force = press * eff_speed * press_mod * (1.0 + self.bite.0);
                 self.bite.0 *= self.bite.1;
                 let ruffle = if self.bow.slipping {
                     grain * white
@@ -835,9 +838,9 @@ impl AcousticBowVoice {
                     0.0
                 };
                 self.bow.rub(
-                    dir * speed * grip - (from_nut + from_bridge),
+                    eff_speed - (from_nut + from_bridge),
                     force * (1.0 + ruffle),
-                    KNEE * speed * grip,
+                    KNEE * eff_speed.max(1e-4),
                 )
             } else {
                 0.0
@@ -848,8 +851,8 @@ impl AcousticBowVoice {
             self.write = (w + 1) & mask;
             self.heard = arrived;
 
-            // 擦れの音: 滑っている間だけ強い
-            let slip = if self.bow.slipping { 1.0 } else { 0.35 };
+            // 擦れの音: 滑っている間と弓返しの瞬間にだけわずかに増える
+            let slip = if self.bow.slipping { 1.0 } else { 0.35 } + turn_hiss;
             for (lp, k) in self.hiss.iter_mut().zip(self.hiss_k) {
                 *lp += k * (white * slip - *lp);
             }
@@ -1166,7 +1169,12 @@ mod tests {
         // Bartok pizz は強い頭を持ち減衰する
         assert!(rms(cut(&bartok, 0.0, 0.1)) > 1e-3);
         assert!(rms(cut(&bartok, 0.7, 1.0)) < rms(cut(&bartok, 0.0, 0.1)) * 0.25);
-        // 弓トレモロは持続して鳴る
+        // 弓トレモロは持続して鳴り、ヘルムホルツ運動が崩れて荒ぶらない(音程が破綻しない)
         assert!(rms(cut(&trem, 0.2, 0.9)) > 1e-3);
+        let trem_err = off_tune(cut(&trem, 0.2, 0.8), hz(69));
+        assert!(
+            trem_err.abs() < 25.0,
+            "violin tremolo pitch drifted / chaotic: {trem_err:+.1} cents"
+        );
     }
 }
