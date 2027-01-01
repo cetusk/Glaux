@@ -1957,7 +1957,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
         ),
         preset(
             "エレキ・ストラトクリーン",
-            "electric_string のストラト系シングルコイル + 真空管クリーンアンプ(clean_twin)。澄んだ鈴鳴りのカッティング・アルペジオに",
+            "electric_string のストラト系シングルコイル + 真空管クリーンアンプ(clean_twin) + スプリングリバーブ。澄んだ鈴鳴りのカッティング・アルペジオに",
             elec("strat_single", &[("tone", 0.88)]),
             vec![
                 fx_with(
@@ -1968,11 +1968,171 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
                         ("mid", 0.45),
                         ("treble", 0.65),
                         ("master", 0.48),
-                        ("room_mic", 0.16),
+                        ("room_mic", 0.14),
                     ],
                     &[("amp_model", "clean_twin"), ("room", "wood_room")],
                 ),
-                fx("reverb", &[("mix", 0.12), ("size", 0.45)]),
+                fx_with(
+                    "analog_reverb",
+                    &[
+                        ("decay_s", 2.0),
+                        ("drip", 0.62),
+                        ("damping", 0.42),
+                        ("mix", 0.22),
+                    ],
+                    &[("reverb_model", "spring_tank")],
+                ),
+            ],
+        ),
+        preset(
+            "エレキ・TSブーストリード",
+            "レスポール系ハム + TS 中域ブーストペダル + Brit Plexi + テープエコー＆EMT プレート。太く歌うロックリードソロに",
+            elec("les_paul_humbucker", &[("tone", 0.86)]),
+            vec![
+                fx_with(
+                    "pedal_drive",
+                    &[
+                        ("drive", 0.35),
+                        ("tone", 0.62),
+                        ("tight", 0.55),
+                        ("level_db", 3.0),
+                    ],
+                    &[("pedal_model", "ts_mid")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.62),
+                        ("bass", 0.5),
+                        ("mid", 0.66),
+                        ("treble", 0.62),
+                        ("master", 0.58),
+                        ("sag", 0.38),
+                        ("room_mic", 0.12),
+                    ],
+                    &[("amp_model", "brit_plexi"), ("room", "dead_booth")],
+                ),
+                fx_with(
+                    "analog_delay",
+                    &[
+                        ("time_ms", 380.0),
+                        ("feedback", 0.38),
+                        ("tone", 0.48),
+                        ("wow_flutter", 0.28),
+                        ("mix", 0.24),
+                    ],
+                    &[("delay_model", "tape_echo"), ("head_mode", "dual")],
+                ),
+                fx_with(
+                    "analog_reverb",
+                    &[
+                        ("decay_s", 2.4),
+                        ("damping", 0.45),
+                        ("predelay_ms", 24.0),
+                        ("mix", 0.18),
+                    ],
+                    &[("reverb_model", "emt_plate")],
+                ),
+            ],
+        ),
+        preset(
+            "エレキ・ファズサイケデリック",
+            "ストラトシングル + ゲルマニウムファズ + 真空管アンプ + スプリングリバーブ。弱弾きで澄み強弾きで毛羽立つヴィンテージファズ",
+            elec("strat_single", &[("tone", 0.78)]),
+            vec![
+                fx_with(
+                    "pedal_drive",
+                    &[("drive", 0.76), ("tone", 0.52), ("tight", 0.25)],
+                    &[("pedal_model", "fuzz_ge")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.32),
+                        ("bass", 0.54),
+                        ("mid", 0.58),
+                        ("treble", 0.56),
+                        ("master", 0.55),
+                        ("sag", 0.55),
+                        ("output_db", -2.0),
+                    ],
+                    &[("amp_model", "brit_plexi"), ("room", "wood_room")],
+                ),
+                fx_with(
+                    "analog_reverb",
+                    &[("decay_s", 2.3), ("drip", 0.72), ("mix", 0.24)],
+                    &[("reverb_model", "spring_tank")],
+                ),
+            ],
+        ),
+        preset(
+            "エレキ・80sコーラスクリーン",
+            "ストラトシングル + LA-2A 光学コンプ + Clean Twin + BBD ステレオコーラス＆プレート。透き通るアルペジオ・ネオソウルに",
+            elec("strat_single", &[("tone", 0.9)]),
+            vec![
+                fx_with(
+                    "analog_comp",
+                    &[
+                        ("threshold_db", -20.0),
+                        ("ratio", 4.0),
+                        ("color", 0.3),
+                        ("makeup_db", 2.0),
+                    ],
+                    &[("comp_model", "opto_la2a")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.2),
+                        ("bass", 0.52),
+                        ("mid", 0.48),
+                        ("treble", 0.66),
+                        ("master", 0.46),
+                        ("room_mic", 0.1),
+                    ],
+                    &[("amp_model", "clean_twin"), ("room", "wood_room")],
+                ),
+                fx_with(
+                    "analog_delay",
+                    &[
+                        ("time_ms", 260.0),
+                        ("wow_flutter", 0.52),
+                        ("mod_rate_hz", 0.75),
+                        ("tone", 0.68),
+                        ("width", 1.0),
+                        ("mix", 0.45),
+                    ],
+                    &[("delay_model", "bbd_chorus")],
+                ),
+                fx_with(
+                    "analog_reverb",
+                    &[("decay_s", 2.2), ("predelay_ms", 18.0), ("mix", 0.2)],
+                    &[("reverb_model", "emt_plate")],
+                ),
+            ],
+        ),
+        preset(
+            "エレキ・オルタナRATディストーション",
+            "テレキャスターリア + RAT ハードクリップペダル + クラス A 真空管アンプ。ザラついた荒々しいオルタナ／インディーロックに",
+            elec("tele_twang", &[("pick_hardness", 0.75), ("tone", 0.85)]),
+            vec![
+                fx_with(
+                    "pedal_drive",
+                    &[("drive", 0.68), ("tone", 0.56), ("tight", 0.42)],
+                    &[("pedal_model", "rat_hard")],
+                ),
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.36),
+                        ("bass", 0.52),
+                        ("mid", 0.56),
+                        ("treble", 0.62),
+                        ("master", 0.5),
+                        ("output_db", -2.0),
+                    ],
+                    &[("amp_model", "chime_ac"), ("room", "dead_booth")],
+                ),
             ],
         ),
         preset(
@@ -2091,7 +2251,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v18";
+const FACTORY_VERSION: &str = "v19";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {

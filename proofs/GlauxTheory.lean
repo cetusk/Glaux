@@ -11,4 +11,5 @@ import GlauxTheory.BowedWind
 import GlauxTheory.AcousticPerc
 import GlauxTheory.ElectricString
 import GlauxTheory.TubeAmp
+import GlauxTheory.AnalogFx
 import GlauxTheory.AxiomCheck

@@ -1104,6 +1104,14 @@ pub enum EffectParams {
     StudioMic(crate::studio_mic::StudioMicParams),
     /// 実機級の多段真空管アンプ＆キャビネット
     TubeAmp(crate::tube_amp::TubeAmpParams),
+    /// 定番ギタードライブペダル(TS / RAT / Fuzz / Klon)
+    PedalDrive(crate::pedal_drive::PedalDriveParams),
+    /// 名機アナログコンプレッサー(1176 FET / LA-2A 光学 / VCA バス)
+    AnalogComp(crate::analog_comp::AnalogCompParams),
+    /// 物理スプリング＆プレートリバーブ
+    AnalogReverb(crate::analog_reverb::AnalogReverbParams),
+    /// ヒステリシステープエコー＆BBD アナログディレイ／コーラス
+    AnalogDelay(crate::analog_delay::AnalogDelayParams),
     /// 音程を動かすもの(pitch_shift / harmonizer / pitch_correct)
     Pitch(crate::pitch::PitchParams),
     /// glaux-dsp の外(CLAP プラグイン)で処理するエフェクト。ここでは素通し
@@ -1135,6 +1143,10 @@ enum EffectKind {
     GrainDelay,
     StudioMic,
     TubeAmp,
+    PedalDrive,
+    AnalogComp,
+    AnalogReverb,
+    AnalogDelay,
     Mod(u8),
     Studio(u8),
     Pitch(u8),
@@ -1209,6 +1221,14 @@ pub struct EffectState {
     studio_mic: Option<Box<crate::studio_mic::StudioMicState>>,
     /// 多段真空管アンプ＆キャビネット(部屋録りの遅延線は buf)
     tube_amp: Option<Box<crate::tube_amp::TubeAmpState>>,
+    /// 定番ドライブペダル
+    pedal_drive: Option<Box<crate::pedal_drive::PedalDriveState>>,
+    /// 名機アナログコンプレッサー
+    analog_comp: Option<Box<crate::analog_comp::AnalogCompState>>,
+    /// 物理スプリング＆プレートリバーブ(遅延線は buf)
+    analog_reverb: Option<Box<crate::analog_reverb::AnalogReverbState>>,
+    /// テープエコー＆BBD ディレイ／コーラス(遅延線は buf)
+    analog_delay: Option<Box<crate::analog_delay::AnalogDelayState>>,
     pitch: Option<Box<crate::pitch::PitchState>>,
     /// つまみの平滑化(ミックス・ゲインなど。種類ごとに使い方が違う)
     sm: [Smoothed; 4],
@@ -1254,6 +1274,10 @@ impl EffectState {
             grain_delay: Some(Default::default()),
             studio_mic: Some(Default::default()),
             tube_amp: Some(Default::default()),
+            pedal_drive: Some(Default::default()),
+            analog_comp: Some(Default::default()),
+            analog_reverb: Some(Default::default()),
+            analog_delay: Some(Default::default()),
             pitch: Some(Default::default()),
             ..Self::empty()
         }
@@ -1279,6 +1303,10 @@ impl EffectState {
             grain_delay: matches!(p, EffectParams::GrainDelay(_)).then(Default::default),
             studio_mic: matches!(p, EffectParams::StudioMic(_)).then(Default::default),
             tube_amp: matches!(p, EffectParams::TubeAmp(_)).then(Default::default),
+            pedal_drive: matches!(p, EffectParams::PedalDrive(_)).then(Default::default),
+            analog_comp: matches!(p, EffectParams::AnalogComp(_)).then(Default::default),
+            analog_reverb: matches!(p, EffectParams::AnalogReverb(_)).then(Default::default),
+            analog_delay: matches!(p, EffectParams::AnalogDelay(_)).then(Default::default),
             pitch: matches!(p, EffectParams::Pitch(_)).then(Default::default),
             ..Self::empty()
         };
@@ -1299,6 +1327,10 @@ impl EffectState {
                 EffectParams::GrainDelay(_) => self.grain_delay.is_some(),
                 EffectParams::StudioMic(_) => self.studio_mic.is_some(),
                 EffectParams::TubeAmp(_) => self.tube_amp.is_some(),
+                EffectParams::PedalDrive(_) => self.pedal_drive.is_some(),
+                EffectParams::AnalogComp(_) => self.analog_comp.is_some(),
+                EffectParams::AnalogReverb(_) => self.analog_reverb.is_some(),
+                EffectParams::AnalogDelay(_) => self.analog_delay.is_some(),
                 EffectParams::Pitch(_) => self.pitch.is_some(),
                 _ => true,
             }
@@ -1326,6 +1358,8 @@ impl EffectState {
             EffectParams::Resonator(rp) => rp.buf_len(),
             EffectParams::StudioMic(sp) => sp.buf_len(),
             EffectParams::TubeAmp(tp) => tp.buf_len(),
+            EffectParams::AnalogReverb(rp) => rp.buf_len(),
+            EffectParams::AnalogDelay(dp) => dp.buf_len(),
             _ => 0,
         }
     }
@@ -1369,6 +1403,22 @@ impl EffectState {
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self
                 .tube_amp
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .pedal_drive
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .analog_comp
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .analog_reverb
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .analog_delay
                 .as_ref()
                 .map_or(0, |v| std::mem::size_of_val(&**v))
             + self.resonance.as_ref().map_or(0, |v| v.bytes())
@@ -1427,6 +1477,10 @@ impl EffectState {
             grain_delay: None,
             studio_mic: None,
             tube_amp: None,
+            pedal_drive: None,
+            analog_comp: None,
+            analog_reverb: None,
+            analog_delay: None,
             pitch: None,
             sm: Default::default(),
             clock_tps: 0.0,
@@ -1453,6 +1507,9 @@ impl EffectState {
         match p {
             EffectParams::Compressor(_) | EffectParams::Sidechain(_) => Some(self.gr.take()),
             EffectParams::Limiter(_) => self.limiter.as_mut().map(|s| s.take_gain_reduction()),
+            EffectParams::AnalogComp(_) => {
+                self.analog_comp.as_mut().map(|s| s.take_gain_reduction())
+            }
             EffectParams::Studio(StudioParams::Gate(_)) => {
                 self.studio.as_mut().map(|s| s.take_gate_reduction())
             }
@@ -1494,6 +1551,10 @@ impl EffectState {
             EffectParams::GrainDelay(_) => EffectKind::GrainDelay,
             EffectParams::StudioMic(_) => EffectKind::StudioMic,
             EffectParams::TubeAmp(_) => EffectKind::TubeAmp,
+            EffectParams::PedalDrive(_) => EffectKind::PedalDrive,
+            EffectParams::AnalogComp(_) => EffectKind::AnalogComp,
+            EffectParams::AnalogReverb(_) => EffectKind::AnalogReverb,
+            EffectParams::AnalogDelay(_) => EffectKind::AnalogDelay,
             EffectParams::Pitch(p) => EffectKind::Pitch(p.kind()),
             EffectParams::External => EffectKind::None,
         }
@@ -1551,6 +1612,18 @@ impl EffectState {
                 **s = Default::default();
             }
             if let (EffectKind::TubeAmp, Some(s)) = (kind, &mut self.tube_amp) {
+                **s = Default::default();
+            }
+            if let (EffectKind::PedalDrive, Some(s)) = (kind, &mut self.pedal_drive) {
+                **s = Default::default();
+            }
+            if let (EffectKind::AnalogComp, Some(s)) = (kind, &mut self.analog_comp) {
+                **s = Default::default();
+            }
+            if let (EffectKind::AnalogReverb, Some(s)) = (kind, &mut self.analog_reverb) {
+                **s = Default::default();
+            }
+            if let (EffectKind::AnalogDelay, Some(s)) = (kind, &mut self.analog_delay) {
                 **s = Default::default();
             }
             if let (EffectKind::Pitch(_), Some(s)) = (kind, &mut self.pitch) {
@@ -1695,6 +1768,26 @@ impl EffectState {
                     s.process_block_with_mix(tp, &mut self.buf, l, r);
                 }
             }
+            EffectParams::PedalDrive(pp) => {
+                if let Some(s) = &mut self.pedal_drive {
+                    s.process_block_with_mix(pp, l, r);
+                }
+            }
+            EffectParams::AnalogComp(cp) => {
+                if let Some(s) = &mut self.analog_comp {
+                    s.process_block_with_mix(cp, l, r);
+                }
+            }
+            EffectParams::AnalogReverb(rp) => {
+                if let Some(s) = &mut self.analog_reverb {
+                    s.process_block_with_mix(rp, &mut self.buf, l, r);
+                }
+            }
+            EffectParams::AnalogDelay(dp) => {
+                if let Some(s) = &mut self.analog_delay {
+                    s.process_block_with_mix(dp, &mut self.buf, l, r);
+                }
+            }
             EffectParams::Pitch(pp) => each(l, r, |l, r| self.pitch(pp, l, r)),
             EffectParams::Tape(t) => each(l, r, |l, r| self.tape(t, l, r)),
         }
@@ -1760,6 +1853,22 @@ impl EffectState {
             },
             EffectParams::TubeAmp(tp) => match &mut self.tube_amp {
                 Some(s) => s.process(tp, &mut self.buf, l, r),
+                None => (l, r),
+            },
+            EffectParams::PedalDrive(pp) => match &mut self.pedal_drive {
+                Some(s) => s.process(pp, l, r),
+                None => (l, r),
+            },
+            EffectParams::AnalogComp(cp) => match &mut self.analog_comp {
+                Some(s) => s.process(cp, l, r),
+                None => (l, r),
+            },
+            EffectParams::AnalogReverb(rp) => match &mut self.analog_reverb {
+                Some(s) => s.process(rp, &mut self.buf, l, r),
+                None => (l, r),
+            },
+            EffectParams::AnalogDelay(dp) => match &mut self.analog_delay {
+                Some(s) => s.process(dp, &mut self.buf, l, r),
                 None => (l, r),
             },
             EffectParams::Pitch(pp) => self.pitch(pp, l, r),
@@ -3832,6 +3941,10 @@ pub fn effect_params_spec(name: &str) -> Option<&'static [ParamSpec]> {
         "grain_delay" => Some(crate::grain_delay::GRAIN_DELAY_SPECS),
         "studio_mic" => Some(crate::studio_mic::STUDIO_MIC_SPECS),
         "tube_amp" => Some(crate::tube_amp::TUBE_AMP_SPECS),
+        "pedal_drive" => Some(crate::pedal_drive::PEDAL_DRIVE_SPECS),
+        "analog_comp" => Some(crate::analog_comp::ANALOG_COMP_SPECS),
+        "analog_reverb" => Some(crate::analog_reverb::ANALOG_REVERB_SPECS),
+        "analog_delay" => Some(crate::analog_delay::ANALOG_DELAY_SPECS),
         "virtual_bass" => Some(VIRTUAL_BASS_SPECS),
         other => crate::modfx::specs(other)
             .or_else(|| crate::studio::specs(other))
@@ -3976,6 +4089,10 @@ pub fn effect_catalog() -> Vec<crate::params::InstrumentInfo> {
         crate::grain_delay::catalog(),
         crate::studio_mic::catalog(),
         crate::tube_amp::catalog(),
+        crate::pedal_drive::catalog(),
+        crate::analog_comp::catalog(),
+        crate::analog_reverb::catalog(),
+        crate::analog_delay::catalog(),
     ]
     .into_iter()
     .chain(crate::modfx::catalog())
@@ -4058,6 +4175,7 @@ impl EffectParams {
             EffectParams::Compressor(_)
                 | EffectParams::Sidechain(_)
                 | EffectParams::Limiter(_)
+                | EffectParams::AnalogComp(_)
                 | EffectParams::Studio(crate::studio::StudioParams::Gate(_))
         )
     }
@@ -4287,6 +4405,10 @@ impl EffectParams {
             EffectParams::GrainDelay(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::StudioMic(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::TubeAmp(p) => return p.set_continuous(name, v, sample_rate),
+            EffectParams::PedalDrive(p) => return p.set_continuous(name, v, sample_rate),
+            EffectParams::AnalogComp(p) => return p.set_continuous(name, v, sample_rate),
+            EffectParams::AnalogReverb(p) => return p.set_continuous(name, v, sample_rate),
+            EffectParams::AnalogDelay(p) => return p.set_continuous(name, v, sample_rate),
             EffectParams::Convolution(p) => match name {
                 "mix" => p.mix = v.clamp(0.0, 1.0),
                 "wet_db" => p.wet = db(v.clamp(-24.0, 12.0)),
@@ -4693,6 +4815,18 @@ pub fn bake_effect(
         "tube_amp" => Some(EffectParams::TubeAmp(
             crate::tube_amp::TubeAmpParams::from_map(map, sample_rate),
         )),
+        "pedal_drive" => Some(EffectParams::PedalDrive(
+            crate::pedal_drive::PedalDriveParams::from_map(map, sample_rate),
+        )),
+        "analog_comp" => Some(EffectParams::AnalogComp(
+            crate::analog_comp::AnalogCompParams::from_map(map, sample_rate),
+        )),
+        "analog_reverb" => Some(EffectParams::AnalogReverb(
+            crate::analog_reverb::AnalogReverbParams::from_map(map, sample_rate),
+        )),
+        "analog_delay" => Some(EffectParams::AnalogDelay(
+            crate::analog_delay::AnalogDelayParams::from_map(map, sample_rate),
+        )),
         "width" => {
             let s = WIDTH_SPECS;
             Some(EffectParams::Width(crate::width::WidthParams::new(
@@ -4808,6 +4942,20 @@ mod tests {
             ("tube_amp", "sag", 0.5),
             ("tube_amp", "mic_pos", 0.7),
             ("tube_amp", "room_mic", 0.3),
+            ("pedal_drive", "drive", 0.75),
+            ("pedal_drive", "tone", 0.3),
+            ("pedal_drive", "clean_blend", 0.25),
+            ("analog_comp", "threshold_db", -24.0),
+            ("analog_comp", "ratio", 8.0),
+            ("analog_comp", "auto_release", 0.0),
+            ("analog_comp", "color", 0.6),
+            ("analog_reverb", "decay_s", 3.5),
+            ("analog_reverb", "drip", 0.8),
+            ("analog_reverb", "damping", 0.3),
+            ("analog_delay", "time_ms", 420.0),
+            ("analog_delay", "feedback", 0.75),
+            ("analog_delay", "wow_flutter", 0.5),
+            ("analog_delay", "saturation", 0.7),
             ("deesser", "freq", 8000.0),
             ("deesser", "split", 1.0),
             ("ring_mod", "freq_hz", 440.0),

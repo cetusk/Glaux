@@ -113,10 +113,14 @@
   --fx-eq: #4f8fdd;
   --fx-compressor: #9aa3ad;
   --fx-distortion: #e07a2e;
+  --fx-pedal_drive: #e88b35;
   --fx-amp: #e05555;
   --fx-tube_amp: #d94c3d;
+  --fx-analog_comp: #8ea4b8;
   --fx-reverb: #a47ae0;
+  --fx-analog_reverb: #b884e6;
   --fx-delay: #3fbf9f;
+  --fx-analog_delay: #4cc49c;
   --fx-chorus: #38a9d6;
   --fx-tape: #c08a55;
   --fx-multiband: #7f9cc0;

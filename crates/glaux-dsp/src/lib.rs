@@ -34,6 +34,9 @@ mod acoustic_string;
 mod acoustic_trial;
 mod acoustic_wind;
 mod additive;
+mod analog_comp;
+mod analog_delay;
+mod analog_reverb;
 pub mod convolver;
 mod drum;
 mod dynamics;
@@ -49,6 +52,7 @@ mod modfx;
 mod multi;
 mod oversample;
 mod params;
+mod pedal_drive;
 mod pitch;
 mod player;
 mod pluck;
@@ -92,6 +96,14 @@ pub use acoustic_wind::{
     AcousticWindParams, AcousticWindVoice, WindModel, MODEL_NAMES as ACOUSTIC_WIND_MODELS,
 };
 pub use additive::{AdditiveParams, AdditiveVoice};
+pub use analog_comp::{AnalogCompParams, AnalogCompState, CompModel, COMP_MODEL_NAMES};
+pub use analog_delay::{
+    AnalogDelayModel, AnalogDelayParams, AnalogDelayState, HeadMode, DELAY_MODEL_NAMES,
+    HEAD_MODE_NAMES,
+};
+pub use analog_reverb::{
+    AnalogReverbModel, AnalogReverbParams, AnalogReverbState, REVERB_MODEL_NAMES,
+};
 pub use drum::{DrumKit, DrumParams};
 pub use effects::{
     amp_cab_name, bake_effect, convolution_length, effect_catalog, effect_params_spec, AmpCab,
@@ -114,6 +126,7 @@ pub use params::{
     instrument_params, parse_key_adjust, sampler_orig_bpm, ArticulationInfo, InstrumentInfo,
     KeyAdjust,
 };
+pub use pedal_drive::{PedalDriveParams, PedalDriveState, PedalModel, PEDAL_MODEL_NAMES};
 pub use pluck::PluckParams;
 pub use sampler::{detect_slices, hermite, Mips, SampleData, SamplerParams, SamplerVoice};
 pub use studio_mic::{

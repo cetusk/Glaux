@@ -11,9 +11,10 @@ import GlauxTheory.BowedWind
 import GlauxTheory.AcousticPerc
 import GlauxTheory.ElectricString
 import GlauxTheory.TubeAmp
+import GlauxTheory.AnalogFx
 
 /-!
-67 定理と、それを支える 11 個(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
+72 定理と、それを支える 11 個(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
 損のある輪の有界性・動く読み出し・リードの弁の受動性・円すい管の有界性・
 鳴りどうしのやりとりのエネルギー保存・位相の回転のエネルギー保存・鳴りごとの減りの受動性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
@@ -330,3 +331,23 @@ import GlauxTheory.TubeAmp
 /-- info: 'GlauxTheory.theorem_13_5_speaker_cone_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_13_5_speaker_cone_passive
+
+/-- info: 'GlauxTheory.theorem_14_1_pedal_clip_and_klon_blend_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_14_1_pedal_clip_and_klon_blend_bounded
+
+/-- info: 'GlauxTheory.theorem_14_2_analog_comp_gain_and_opto_release' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_14_2_analog_comp_gain_and_opto_release
+
+/-- info: 'GlauxTheory.theorem_14_3_dispersive_allpass_unit_gain' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_14_3_dispersive_allpass_unit_gain
+
+/-- info: 'GlauxTheory.theorem_14_4_householder_plate_fdn_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_14_4_householder_plate_fdn_passive
+
+/-- info: 'GlauxTheory.theorem_14_5_tape_bbd_feedback_bibo_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_14_5_tape_bbd_feedback_bibo_bounded

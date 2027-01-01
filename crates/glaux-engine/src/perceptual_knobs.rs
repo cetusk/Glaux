@@ -104,6 +104,10 @@ pub fn effect_rows(name: &str) -> &'static Rows {
         "distortion" => FX_DISTORTION,
         "amp" => FX_AMP,
         "tube_amp" => FX_TUBE_AMP,
+        "pedal_drive" => FX_PEDAL_DRIVE,
+        "analog_comp" => FX_ANALOG_COMP,
+        "analog_reverb" => FX_ANALOG_REVERB,
+        "analog_delay" => FX_ANALOG_DELAY,
         "tape" => FX_TAPE,
         "transient" => FX_TRANSIENT,
         "eq8" => FX_EQ8,
@@ -846,6 +850,70 @@ const FX_TUBE_AMP: &Rows = &Rows {
         row(Body, "mid", Add(0.3), true),
         row(Grit, "master", Add(0.3), true),
         row(Punch, "sag", Add(0.35), false),
+    ],
+};
+
+const FX_PEDAL_DRIVE: &Rows = &Rows {
+    classic: &[
+        row(Grit, "drive", Add(0.3), true),
+        row(Brightness, "tone", Add(0.3), true),
+    ],
+    extra: &[
+        row(Presence, "tone", Add(0.3), true),
+        row(Punch, "tight", Add(0.3), true),
+    ],
+    probe: &[
+        row(Grit, "clean_blend", Add(0.35), false),
+        row(Body, "tight", Add(0.3), false),
+    ],
+};
+
+const FX_ANALOG_COMP: &Rows = &Rows {
+    classic: &[],
+    extra: &[
+        row(Punch, "threshold_db", Add(8.0), true),
+        row(Attack, "attack_ms", Ratio(1.5), true),
+        row(Decay, "release_ms", Ratio(1.5), false),
+        row(Grit, "color", Add(0.35), true),
+    ],
+    probe: &[
+        row(Punch, "attack_ms", Ratio(1.5), true),
+        row(Punch, "ratio", Ratio(1.0), false),
+        row(Body, "color", Add(0.35), true),
+    ],
+};
+
+const FX_ANALOG_REVERB: &Rows = &Rows {
+    classic: &[
+        row(Space, "mix", Add(0.22), true),
+        row(Brightness, "damping", Add(0.35), false),
+    ],
+    extra: &[
+        row(Decay, "decay_s", Ratio(1.5), true),
+        row(Release, "decay_s", Ratio(1.5), true),
+        row(Width, "width", Add(0.35), true),
+        row(Metallic, "drip", Add(0.35), true),
+    ],
+    probe: &[
+        row(Grit, "drive", Add(0.35), true),
+        row(Body, "low_cut_hz", Ratio(1.5), false),
+    ],
+};
+
+const FX_ANALOG_DELAY: &Rows = &Rows {
+    classic: &[
+        row(Space, "mix", Add(0.22), true),
+        row(Brightness, "tone", Add(0.35), true),
+    ],
+    extra: &[
+        row(Release, "feedback", Add(0.25), true),
+        row(Motion, "wow_flutter", Add(0.35), true),
+        row(Width, "width", Add(0.35), true),
+        row(Grit, "saturation", Add(0.35), true),
+    ],
+    probe: &[
+        row(Motion, "mod_rate_hz", Ratio(1.5), true),
+        row(Detune, "wow_flutter", Add(0.35), true),
     ],
 };
 

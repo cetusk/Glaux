@@ -481,6 +481,46 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
             ["gain", "tight", "sag", "mic_pos"],
         ));
     }
+    for pedal_model in ["ts_mid", "rat_hard", "fuzz_ge", "klon_clean"] {
+        cases.push((
+            bake(
+                "pedal_drive",
+                &[
+                    ("pedal_model", choice(pedal_model)),
+                    ("mix", ParamValue::Float(0.9)),
+                ],
+            ),
+            ["drive", "tone", "tight", "clean_blend"],
+        ));
+    }
+    for comp_model in ["fet_1176", "opto_la2a", "vca_bus"] {
+        cases.push((
+            bake("analog_comp", &[("comp_model", choice(comp_model))]),
+            ["threshold_db", "ratio", "color", "mix"],
+        ));
+    }
+    for reverb_model in ["spring_tank", "emt_plate"] {
+        cases.push((
+            bake("analog_reverb", &[("reverb_model", choice(reverb_model))]),
+            ["decay_s", "drip", "damping", "mix"],
+        ));
+    }
+    for (delay_model, head_mode) in [
+        ("tape_echo", "tri_tap"),
+        ("bbd_delay", "ping_pong"),
+        ("bbd_chorus", "single"),
+    ] {
+        cases.push((
+            bake(
+                "analog_delay",
+                &[
+                    ("delay_model", choice(delay_model)),
+                    ("head_mode", choice(head_mode)),
+                ],
+            ),
+            ["time_ms", "feedback", "wow_flutter", "saturation"],
+        ));
+    }
     for mode in ["tanh", "asymmetric", "fold", "hard"] {
         cases.push((
             bake(
