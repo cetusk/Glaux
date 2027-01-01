@@ -528,6 +528,19 @@ fn program_for(track: &Track, avg_pitch: f64) -> Option<u8> {
                 _ => 0,
             })
         }
+        Some(PluginSource::Builtin { name }) if name == "electric_string" => {
+            let model = match track.device.as_ref().and_then(|d| d.params.get("model")) {
+                Some(glaux_core::ParamValue::Enum(m)) => m.as_str(),
+                _ => "",
+            };
+            Some(match model {
+                "jazz_bass" => 33,          // Electric Bass (finger)
+                "precision_bass" => 34,     // Electric Bass (pick)
+                "semi_hollow" => 26,        // Electric Guitar (jazz)
+                "les_paul_humbucker" => 29, // Overdriven Guitar
+                _ => 27,                    // Electric Guitar (clean)
+            })
+        }
         Some(PluginSource::Builtin { name }) if name == "fm" => Some(4),
         Some(PluginSource::Builtin { name }) if name == "wavetable" => Some(89),
         _ if avg_pitch < 48.0 => Some(38), // シンセベース

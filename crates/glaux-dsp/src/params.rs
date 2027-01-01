@@ -8,6 +8,7 @@ use crate::acoustic_string::{AcousticStringParams, ACOUSTIC_STRING_SPECS};
 use crate::acoustic_wind::{AcousticWindParams, ACOUSTIC_WIND_SPECS};
 use crate::additive::{FORMANT_HZ_RANGE, TILT_RANGE};
 use crate::drum::DrumParams;
+use crate::electric_string::{ElectricStringParams, ELECTRIC_STRING_SPECS};
 use crate::fm::FmParams;
 use crate::pluck::PluckParams;
 use crate::subtractive::{SubtractiveParams, Waveform};
@@ -2872,6 +2873,42 @@ pub static ACOUSTIC_PERC_ARTS: &[ArticulationInfo] = &[
         description: "全音下から書かれた高さへ滑り上がる。ティンパニのペダル、効果音の上がる動きに。",
     },
 ];
+/// エレキギターとエレキベース(electric_string)
+pub static ELECTRIC_STRING_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "palm_mute",
+        key: "M",
+        display_name: "パームミュート",
+        description: "ブリッジ側を手刀で軽く押さえて弾く。高域が素早く消えて低音の芯が残るタイトなロック・メタルの刻みに。",
+    },
+    ART_STACCATO,
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "その音だけ硬く強くピッキングする(立ち上がりが鋭く、後段アンプを深く歪ませる)。",
+    },
+    ArticulationInfo {
+        name: "harmonic",
+        key: "O",
+        display_name: "ハーモニクス",
+        description: "弦の節に触れて鳴らす 1 オクターブ上の澄んだ倍音。イントロやフレーズのアクセントに。",
+    },
+    ART_VIBRATO,
+    ART_BEND,
+    ArticulationInfo {
+        name: "legato",
+        key: "T",
+        display_name: "ハンマリング / プリング",
+        description: "ピッキングせず左手で滑らかに音をつなぐ。速弾きやブルースのフレーズに。",
+    },
+    ArticulationInfo {
+        name: "portamento",
+        key: "P",
+        display_name: "スライド",
+        description: "フレット上を滑らせて次の音へ移る。ギター・ベースの歌い回しに。",
+    },
+];
 pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
     ART_ACCENT,
@@ -3004,6 +3041,7 @@ pub fn articulations_for(instrument: &str) -> &'static [ArticulationInfo] {
         "acoustic_bow" => ACOUSTIC_BOW_ARTS,
         "acoustic_wind" => ACOUSTIC_WIND_ARTS,
         "acoustic_perc" => ACOUSTIC_PERC_ARTS,
+        "electric_string" => ELECTRIC_STRING_ARTS,
         "clap" => CLAP_ARTS,
         _ => SUBTRACTIVE_ARTS,
     }
@@ -3163,6 +3201,15 @@ pub fn instrument_catalog() -> Vec<InstrumentInfo> {
             params: ACOUSTIC_PERC_SPECS,
             articulations: ACOUSTIC_PERC_ARTS,
         },
+        InstrumentInfo {
+            name: "electric_string",
+            description: "エレキギターとエレキベースの物理モデル(純粋 DI 出力)。model でストラト(strat_single)・レスポール(les_paul_humbucker)・\
+                テレキャスター(tele_twang)・セミアコ(semi_hollow)・ジャズベース(jazz_bass)・プレシジョンベース(precision_bass)を選ぶ。\
+                鋼弦の導波路と磁気ピックアップ(シングル / ハムバッカー / P-90 / スプリット)、RLC 共振、トーン / ボリューム RC 負荷、\
+                パームミュートまで物理計算する。後段に amp / distortion 等のエフェクトを挿してクリーン〜クランチ〜ハイゲインを作る。",
+            params: ELECTRIC_STRING_SPECS,
+            articulations: ELECTRIC_STRING_ARTS,
+        },
     ]
 }
 
@@ -3183,6 +3230,7 @@ pub fn instrument_params(name: &str) -> Option<&'static [ParamSpec]> {
         "acoustic_bow" => Some(ACOUSTIC_BOW_SPECS),
         "acoustic_wind" => Some(ACOUSTIC_WIND_SPECS),
         "acoustic_perc" => Some(ACOUSTIC_PERC_SPECS),
+        "electric_string" => Some(ELECTRIC_STRING_SPECS),
         _ => None,
     }
 }
@@ -3452,6 +3500,7 @@ impl crate::InstrumentParams {
             I::AcousticBow(p) => return p.set_continuous(name, value),
             I::AcousticWind(p) => return p.set_continuous(name, value),
             I::AcousticPerc(p) => return p.set_continuous(name, value),
+            I::ElectricString(p) => return p.set_continuous(name, value),
             I::Sampler(p) => match name {
                 "gain_db" => p.gain = db_to_amp(value.clamp(-24.0, 12.0)),
                 "attack_ms" => p.attack = value.clamp(0.5, 5000.0) * 0.001,
@@ -3677,6 +3726,10 @@ pub fn bake_instrument(device: Option<&Device>) -> (InstrumentKind, InstrumentPa
         "acoustic_perc" => (
             InstrumentKind::AcousticPerc,
             InstrumentParams::AcousticPerc(AcousticPercParams::from_map(map)),
+        ),
+        "electric_string" => (
+            InstrumentKind::ElectricString,
+            InstrumentParams::ElectricString(ElectricStringParams::from_map(map)),
         ),
         "pluck" => {
             let s = PLUCK_SPECS;

@@ -83,6 +83,7 @@ pub fn instrument_rows(name: &str) -> &'static Rows {
         "acoustic_bow" => ACOUSTIC_BOW,
         "acoustic_wind" => ACOUSTIC_WIND,
         "acoustic_perc" => ACOUSTIC_PERC,
+        "electric_string" => ELECTRIC_STRING,
         "drum" => DRUM,
         "additive" => ADDITIVE,
         "granular" => GRANULAR,
@@ -455,6 +456,31 @@ const ACOUSTIC_PERC: &Rows = &Rows {
         row(Decay, "material", Add(0.35), true),
         row(Release, "room_mic", Add(0.3), true),
         row(Width, "room_mic", Add(0.3), true),
+    ],
+};
+
+const ELECTRIC_STRING: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "tone", Add(0.35), true),
+        row(Body, "body_resonance", Add(0.35), true),
+        row(Attack, "pick_hardness", Add(0.35), true),
+    ],
+    extra: &[
+        row(Presence, "string_age", Add(0.35), false),
+        row(Air, "tone", Add(0.35), true),
+        row(Noise, "noise_detail", Add(0.35), true),
+        row(Decay, "palm_mute", Add(0.35), false),
+        row(Release, "sustain", Ratio(0.6), true),
+        row(Punch, "pick_hardness", Add(0.35), true),
+    ],
+    probe: &[
+        row(Brightness, "string_age", Add(0.35), false),
+        row(Brightness, "pick_hardness", Add(0.35), true),
+        row(Body, "tone", Add(0.35), false),
+        row(Body, "palm_mute", Add(0.35), false),
+        row(Presence, "tone", Add(0.35), true),
+        row(Resonance, "body_resonance", Add(0.35), true),
+        row(Decay, "sustain", Ratio(0.6), true),
     ],
 };
 

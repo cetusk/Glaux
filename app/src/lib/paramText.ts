@@ -615,6 +615,21 @@ const DESC_EN: Record<string, string> = {
   "acoustic_perc:room_mic": "Blend of the room mics placed further back. 0.2-0.4 gives drums air and size, 0.6+ is the whole-room rock sound. Use 0-0.1 for close sound effects.",
   "acoustic_perc:preamp": "Colour of the mic preamp (slight saturation). 0.1-0.3 adds density, 0.5+ squashes the attack and sounds thick, 0 is clean.",
   "acoustic_perc:gain_db": "Level of the instrument, before the mics. Louder also drives the preamp harder.",
+
+  // electric_string
+  "electric_string:model": "Electric guitar or bass model: strat_single, les_paul_humbucker, tele_twang, semi_hollow, jazz_bass, or precision_bass.",
+  "electric_string:pickup": "Pickup selector position. auto uses the model default; neck_mid and bridge_mid blend two pickups in parallel for glassy quack.",
+  "electric_string:pickup_type": "Pickup coil type: single (bright, crisp), humbucker (hotter, fatter midrange with dual-coil comb roll-off), p90 (gritty midrange), or split_bass.",
+  "electric_string:pick_pos": "Plucking position along the string (0 = model default). Lower values near the bridge sound tighter and brighter; higher values near the neck sound warmer.",
+  "electric_string:pick_hardness": "Pick or finger hardness. Lower for soft fingerstyle, higher for a sharp hard-pick attack.",
+  "electric_string:palm_mute": "Bridge palm-muting amount. Higher damps highs quickly while keeping low-end punch for tight rock and metal chugs.",
+  "electric_string:tone": "Guitar tone knob (RC load). Full open lets the pickup RLC resonance sing; rolling down softens the resonant peak and highs.",
+  "electric_string:volume": "Guitar volume knob. Rolling back lowers output and gently rounds the highs, cleaning up a downstream amp.",
+  "electric_string:sustain": "String sustain multiplier (1.0 is standard).",
+  "electric_string:string_age": "String wear. 0 is fresh bright strings; 1 is mellow broken-in strings.",
+  "electric_string:body_resonance": "Subtle wood/neck and semi-hollow cavity mechanical resonance.",
+  "electric_string:noise_detail": "Pick scrape, finger contact, and release noise level.",
+  "electric_string:gain_db": "DI output level before downstream pedals or amps.",
   // pluck
   "pluck:decay": "How long the string rings. Short is muted and crisp; long sustains so arpeggio notes ring into each other.",
   "pluck:brightness": "String brightness (how long the highs last). Higher is a jangly steel-string sound; lower is a round, nylon-string tone.",

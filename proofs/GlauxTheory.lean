@@ -9,4 +9,5 @@ import GlauxTheory.StudioAcoustics
 import GlauxTheory.AcousticString
 import GlauxTheory.BowedWind
 import GlauxTheory.AcousticPerc
+import GlauxTheory.ElectricString
 import GlauxTheory.AxiomCheck

@@ -7,7 +7,7 @@ use glaux_dsp::convolver::ConvEngine;
 use glaux_dsp::{
     bake_effect, bake_instrument, effect_catalog, AcousticStage, EffectState, InstrumentParams,
     VoiceState, ACOUSTIC_BOW_MODELS, ACOUSTIC_PERC_MODELS, ACOUSTIC_STRING_MODELS,
-    ACOUSTIC_WIND_MODELS,
+    ACOUSTIC_WIND_MODELS, ELECTRIC_STRING_MODELS,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -274,6 +274,71 @@ fn struck_and_scraped_things_never_touch_the_heap() {
                 }
                 voices.iter_mut().for_each(|v| *v = None);
                 stage.reset();
+            });
+            assert_eq!(n, 0, "{model} {sr}");
+        }
+    }
+}
+
+/// エレキギターとエレキベース: 6 モデルすべて・全連続つまみ操作・96kHz 最低音までヒープ確保ゼロ
+#[test]
+fn electric_strings_never_touch_the_heap() {
+    use glaux_core::{Articulation, Device, ParamValue};
+    glaux_dsp::string_pool::init();
+    let (mut mid, mut side) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+    let mut voices: Vec<Option<VoiceState>> = (0..6).map(|_| None).collect();
+    for model in ELECTRIC_STRING_MODELS {
+        let mut d = Device::builtin("electric_string");
+        d.params
+            .insert("model".into(), ParamValue::Enum(model.into()));
+        let mut p = bake_instrument(Some(&d)).1;
+        for sr in [48_000.0, 96_000.0] {
+            let n = heap_uses(|| {
+                let arts = [
+                    Articulation::Normal,
+                    Articulation::PalmMute,
+                    Articulation::Harmonic,
+                    Articulation::Legato,
+                    Articulation::Accent,
+                    Articulation::Bend,
+                ];
+                for block in 0..60usize {
+                    if block % 5 == 0 {
+                        let i = block / 5;
+                        let key = if model.contains("bass") {
+                            28 + (i * 5 % 24) as u8
+                        } else {
+                            40 + (i * 5 % 36) as u8
+                        };
+                        let hz = 440.0 * 2.0f32.powf((key as f32 - 69.0) / 12.0);
+                        let art = arts[i % arts.len()];
+                        voices[i % 6] = Some(VoiceState::start_variant(
+                            &p, hz, key, 0.9, art, sr, i as u32,
+                        ));
+                    }
+                    let x = block as f32 / 60.0;
+                    for name in [
+                        "pick_pos",
+                        "pick_hardness",
+                        "palm_mute",
+                        "tone",
+                        "volume",
+                        "sustain",
+                        "string_age",
+                        "body_resonance",
+                        "noise_detail",
+                    ] {
+                        assert!(p.set_continuous(name, x));
+                    }
+                    for (i, v) in voices.iter_mut().enumerate() {
+                        let Some(v) = v else { continue };
+                        if (block + i) % 13 == 12 {
+                            v.note_off();
+                        }
+                        v.render_block(&p, &mut mid, &mut side, true);
+                    }
+                }
+                voices.iter_mut().for_each(|v| *v = None);
             });
             assert_eq!(n, 0, "{model} {sr}");
         }

@@ -324,6 +324,7 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
     let bow = |model: &str, params: &[(&str, f64)]| modeled("acoustic_bow", model, params);
     let wind = |model: &str, params: &[(&str, f64)]| modeled("acoustic_wind", model, params);
     let perc = |model: &str, params: &[(&str, f64)]| modeled("acoustic_perc", model, params);
+    let elec = |model: &str, params: &[(&str, f64)]| modeled("electric_string", model, params);
     // 層: 名前・移調・音量
     let layer = |name: &str, transpose: i8, volume_db: f32, device: Device| {
         let mut l = glaux_core::Layer::new(device);
@@ -1954,6 +1955,42 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
             ),
             vec![],
         ),
+        preset(
+            "エレキ・ストラトクリーン",
+            "electric_string のストラト系シングルコイル DI。澄んだ高域と鈴鳴りのカッティング・アルペジオに。後段にアンプやコーラスを足して",
+            elec("strat_single", &[("tone", 0.88), ("gain_db", -2.0)]),
+            vec![fx("reverb", &[("mix", 0.14), ("size", 0.45)])],
+        ),
+        preset(
+            "エレキ・レスポールクランチ",
+            "electric_string のレスポール系ハムバッカー。太く長いサステインで歪みアンプに繋ぐと粘るロックリフに。奏法 palm_mute でタイトな刻み",
+            elec("les_paul_humbucker", &[("tone", 0.82), ("gain_db", -3.0)]),
+            vec![],
+        ),
+        preset(
+            "エレキ・テレキャスカッティング",
+            "electric_string のテレキャスター系リア。歯切れのよい鋭いトゥワングでファンク・ロックのコードカッティングに",
+            elec("tele_twang", &[("pick_hardness", 0.72), ("gain_db", -2.0)]),
+            vec![],
+        ),
+        preset(
+            "エレキ・セミアコジャズ",
+            "electric_string のセミホロウ系フロント。トーンを少し絞った温かい箱鳴りでジャズ・ネオソウルに",
+            elec("semi_hollow", &[("tone", 0.58), ("body_resonance", 0.6), ("gain_db", -2.0)]),
+            vec![fx("reverb", &[("mix", 0.16), ("size", 0.5)])],
+        ),
+        preset(
+            "エレキ・ジャズベース",
+            "electric_string のジャズベース(2 ピックアップ並列)。輪郭の明瞭な指弾き・スラップの土台に。音域は E1〜G3",
+            elec("jazz_bass", &[("pick_hardness", 0.35)]),
+            vec![],
+        ),
+        preset(
+            "エレキ・プレシジョンベース",
+            "electric_string のプレシジョンベース(スプリットハム)。太く前に出るロック・ポップスの低音に。音域は E1〜G3",
+            elec("precision_bass", &[("pick_hardness", 0.58)]),
+            vec![],
+        ),
     ]
 }
 
@@ -2290,6 +2327,61 @@ mod tests {
             .chain(&glaux_dsp::ACOUSTIC_BOW_MODELS)
             .chain(&glaux_dsp::ACOUSTIC_WIND_MODELS)
             .chain(&glaux_dsp::ACOUSTIC_PERC_MODELS)
+            .map(|m| (*m).to_owned())
+            .collect();
+        assert_eq!(models, all);
+    }
+
+    /// エレキ弦の物理モデルの手本: 全 6 モデルが揃い、弱音〜和音強音で割れず鳴る
+    #[test]
+    fn electric_string_presets_cover_every_model_and_never_clip() {
+        use glaux_core::{Clip, ClipId, Project, Tick, TrackId, TrackKind};
+        let mut models = std::collections::BTreeSet::new();
+        for preset in factory_presets().into_iter().filter(|p| {
+            matches!(&p.device.source, PluginSource::Builtin { name } if name == "electric_string")
+        }) {
+            let Some(glaux_core::ParamValue::Enum(model)) = preset.device.params.get("model")
+            else {
+                panic!("{}", preset.name)
+            };
+            models.insert(model.clone());
+            let bass = model.contains("bass");
+            let root = if bass { 33 } else { 48 };
+            let peak = |pitches: &[u8], vel: u8| {
+                let mut project = Project::new("t");
+                let mut track = Track::new(TrackId::new(), "E", TrackKind::Midi);
+                let mut clip = Clip::new_midi(ClipId::new(), "c", Tick(0), Tick(1920));
+                for p in pitches {
+                    clip.notes_mut().unwrap().push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": glaux_core::NoteId::new(),
+                            "pos": 0, "dur": 1920, "pitch": p, "vel": vel
+                        }))
+                        .unwrap(),
+                    );
+                }
+                track.clips.push(clip);
+                project.tracks.push(track.clone());
+                for c in apply_commands(&track, &preset) {
+                    project.apply(&c).unwrap();
+                }
+                let out =
+                    glaux_engine::render_project(&project, 48_000.0, &Default::default()).unwrap();
+                out.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+            };
+            let soft = peak(&[root + 12], 40);
+            assert!(soft > 0.008, "{}: 小さすぎる {soft}", preset.name);
+            let chord: Vec<u8> = if bass {
+                vec![root + 5]
+            } else {
+                vec![root, root + 7, root + 12, root + 16]
+            };
+            let loud = peak(&chord, 110);
+            assert!(loud < 0.85, "{}: 大きすぎる {loud}", preset.name);
+            assert!(loud > 0.15, "{}: 小さすぎる {loud}", preset.name);
+        }
+        let all: std::collections::BTreeSet<String> = glaux_dsp::ELECTRIC_STRING_MODELS
+            .iter()
             .map(|m| (*m).to_owned())
             .collect();
         assert_eq!(models, all);

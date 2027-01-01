@@ -24,6 +24,7 @@
 //! - `acoustic_bow`: 擦弦楽器の物理モデル(ヴァイオリン・ヴィオラ・チェロ・コントラバス。弓と弦の摩擦・胴・マイクまで)
 //! - `acoustic_wind`: 管楽器の物理モデル(フルート・クラリネット・サックス・トランペット・ホルン。息と管・ベル・マイクまで)
 //! - `acoustic_perc`: 生の打楽器とフォーリーの物理モデル(スネア・キックとタム・シンバル・ティンパニ・マリンバ / 打撃・足音・機械)
+//! - `electric_string`: エレキギターとエレキベースの物理モデル(鋼弦・磁気ピックアップ・RLC トーン回路・パームミュート・DI 出力)
 
 mod acoustic_bow;
 mod acoustic_perc;
@@ -37,6 +38,7 @@ pub mod convolver;
 mod drum;
 mod dynamics;
 mod effects;
+mod electric_string;
 mod expr;
 mod fm;
 mod fm4;
@@ -93,6 +95,10 @@ pub use drum::{DrumKit, DrumParams};
 pub use effects::{
     amp_cab_name, bake_effect, convolution_length, effect_catalog, effect_params_spec, AmpCab,
     ConvParams, EffectParams, EffectState, SvfCoeffs, SvfState,
+};
+pub use electric_string::{
+    ElectricModel, ElectricStringParams, ElectricStringVoice, PickupPos, PickupType,
+    MODEL_NAMES as ELECTRIC_STRING_MODELS,
 };
 pub use expr::{articulation_cents, articulation_moves_pitch, NoteShape, PitchCurve, VibratoSpec};
 pub use fm::{FmParams, FmVoice};

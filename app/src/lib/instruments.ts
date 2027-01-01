@@ -22,6 +22,7 @@ export const BUILTIN_INSTRUMENTS: { name: string; icon: IconName; readonly desc:
   builtin("acoustic_bow", "music", "弓で弾く弦(バイオリン・ビオラ・チェロ・コントラバスの独奏。スタジオで録った音で鳴る)", "Bowed strings (solo violin, viola, cello, double bass; recorded in a studio room)"),
   builtin("acoustic_wind", "wind", "管楽器(フルート・クラリネット・サックス・トランペット・ホルンの独奏。スタジオで録った音で鳴る)", "Winds and brass (solo flute, clarinet, sax, trumpet, French horn; recorded in a studio room)"),
   builtin("acoustic_perc", "drum", "生の打楽器と効果音(スネア・キックとタム・シンバル・ティンパニ・マリンバ / ビブラフォン・物を叩く音・足音・機械。スタジオで録った音で鳴る)", "Acoustic percussion and foley (snare, kick and toms, cymbals, timpani, marimba / vibraphone, struck objects, footsteps, machines; recorded in a studio room)"),
+  builtin("electric_string", "guitar", "エレキギター / ベース(ストラト・レスポール・テレキャス・セミアコ・ジャズベ・プレベ。磁気ピックアップと RLC トーンの DI 出力)", "Electric guitar & bass (Strat, Les Paul, Tele, semi-hollow, Jazz & Precision bass; magnetic pickups and RLC tone DI)"),
   builtin("fm", "bell", "FM(エレピ・ベル・マレット・FM ベース)", "FM (e-piano, bells, mallets, FM bass)"),
   builtin("wavetable", "waves", "ウェーブテーブル(うねるベース・変化するパッド・母音)", "Wavetable (wobbly basses, evolving pads, vowels)"),
   builtin("fm4", "bell", "4 オペレーター FM(DX のエレピ・ベル・ブラス・オルガン)", "4-operator FM (DX e-piano, bells, brass, organ)"),
