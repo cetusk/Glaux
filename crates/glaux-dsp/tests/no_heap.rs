@@ -462,6 +462,25 @@ fn metal_and_split_distortion_never_touch_the_heap_while_automated() {
             ["gain_db", "tone", "presence", "level_db"],
         ));
     }
+    for (amp_model, room) in [
+        ("clean_twin", "wood_room"),
+        ("chime_ac", "dead_booth"),
+        ("brit_plexi", "dead_booth"),
+        ("modern_highgain", "wood_room"),
+        ("bass_svt", "dry_close"),
+    ] {
+        cases.push((
+            bake(
+                "tube_amp",
+                &[
+                    ("amp_model", choice(amp_model)),
+                    ("room", choice(room)),
+                    ("mix", ParamValue::Float(0.85)),
+                ],
+            ),
+            ["gain", "tight", "sag", "mic_pos"],
+        ));
+    }
     for mode in ["tanh", "asymmetric", "fold", "hard"] {
         cases.push((
             bake(

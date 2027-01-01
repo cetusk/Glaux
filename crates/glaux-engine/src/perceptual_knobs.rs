@@ -103,6 +103,7 @@ pub fn effect_rows(name: &str) -> &'static Rows {
         "chorus" => FX_CHORUS,
         "distortion" => FX_DISTORTION,
         "amp" => FX_AMP,
+        "tube_amp" => FX_TUBE_AMP,
         "tape" => FX_TAPE,
         "transient" => FX_TRANSIENT,
         "eq8" => FX_EQ8,
@@ -826,6 +827,26 @@ const FX_MULTIBAND: &Rows = &Rows {
         row(Decay, "upward", Add(0.35), true),
     ],
     probe: &[row(Release, "upward", Add(0.35), true)],
+};
+
+const FX_TUBE_AMP: &Rows = &Rows {
+    classic: &[
+        row(Brightness, "treble", Add(0.3), true),
+        row(Body, "bass", Add(0.3), true),
+        row(Space, "room_mic", Add(0.25), true),
+    ],
+    extra: &[
+        row(Grit, "gain", Add(0.3), true),
+        row(Presence, "presence", Add(0.3), true),
+        row(Punch, "tight", Add(0.3), true),
+    ],
+    probe: &[
+        row(Brightness, "presence", Add(0.3), true),
+        row(Brightness, "mic_pos", Add(0.35), false),
+        row(Body, "mid", Add(0.3), true),
+        row(Grit, "master", Add(0.3), true),
+        row(Punch, "sag", Add(0.35), false),
+    ],
 };
 
 const FX_STUDIO_MIC: &Rows = &Rows {

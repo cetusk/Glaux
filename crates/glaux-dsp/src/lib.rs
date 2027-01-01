@@ -66,6 +66,7 @@ mod studio;
 mod studio_mic;
 mod subtractive;
 pub mod tone;
+mod tube_amp;
 pub mod varispeed;
 mod vocoder;
 mod voice;
@@ -120,6 +121,10 @@ pub use studio_mic::{
     StudioMicState, MAX_SOURCES,
 };
 pub use subtractive::{NoiseColor, SubtractiveParams, Waveform};
+pub use tube_amp::{
+    CabMic, SpeakerCab, TubeAmpModel, TubeAmpParams, TubeAmpState, AMP_MODEL_NAMES, CAB_NAMES,
+    MIC_NAMES,
+};
 pub use voice::{InstrumentKind, InstrumentParams, Rendered, VoiceState};
 pub use wave::Wave;
 pub use wavetable::{

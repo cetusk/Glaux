@@ -10,9 +10,10 @@ import GlauxTheory.AcousticString
 import GlauxTheory.BowedWind
 import GlauxTheory.AcousticPerc
 import GlauxTheory.ElectricString
+import GlauxTheory.TubeAmp
 
 /-!
-62 定理と、それを支える 11 個(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
+67 定理と、それを支える 11 個(定理 7.5 の系・純音に倍音の間隔の証拠が無いこと・部屋の残りの受動性・バイアス付きの飽和曲線の有界性・
 損のある輪の有界性・動く読み出し・リードの弁の受動性・円すい管の有界性・
 鳴りどうしのやりとりのエネルギー保存・位相の回転のエネルギー保存・鳴りごとの減りの受動性)が使う公理の確かめ。Lean の標準の 3 つ(`propext`・`Classical.choice`・`Quot.sound`)だけに頼る。
 `sorryAx` や独自の公理が混ざると、下の期待する出力と食い違って `lake build` が失敗する
@@ -309,3 +310,23 @@ import GlauxTheory.ElectricString
 /-- info: 'GlauxTheory.theorem_12_5_body_coupling_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms GlauxTheory.theorem_12_5_body_coupling_passive
+
+/-- info: 'GlauxTheory.theorem_13_1_triode_grid_bias_bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_13_1_triode_grid_bias_bounded
+
+/-- info: 'GlauxTheory.theorem_13_2_wdf_adaptor_power_conservation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_13_2_wdf_adaptor_power_conservation
+
+/-- info: 'GlauxTheory.theorem_13_3_fmv_tonestack_passive_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_13_3_fmv_tonestack_passive_bounds
+
+/-- info: 'GlauxTheory.theorem_13_4_power_sag_gain_monotone' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_13_4_power_sag_gain_monotone
+
+/-- info: 'GlauxTheory.theorem_13_5_speaker_cone_passive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms GlauxTheory.theorem_13_5_speaker_cone_passive

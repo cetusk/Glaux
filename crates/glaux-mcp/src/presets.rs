@@ -1957,46 +1957,141 @@ pub(crate) fn factory_presets() -> Vec<Preset> {
         ),
         preset(
             "エレキ・ストラトクリーン",
-            "electric_string のストラト系シングルコイル DI。澄んだ高域と鈴鳴りのカッティング・アルペジオに。後段にアンプやコーラスを足して",
-            elec("strat_single", &[("tone", 0.88), ("gain_db", -2.0)]),
-            vec![fx("reverb", &[("mix", 0.14), ("size", 0.45)])],
+            "electric_string のストラト系シングルコイル + 真空管クリーンアンプ(clean_twin)。澄んだ鈴鳴りのカッティング・アルペジオに",
+            elec("strat_single", &[("tone", 0.88)]),
+            vec![
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.24),
+                        ("bass", 0.55),
+                        ("mid", 0.45),
+                        ("treble", 0.65),
+                        ("master", 0.48),
+                        ("room_mic", 0.16),
+                    ],
+                    &[("amp_model", "clean_twin"), ("room", "wood_room")],
+                ),
+                fx("reverb", &[("mix", 0.12), ("size", 0.45)]),
+            ],
         ),
         preset(
             "エレキ・レスポールクランチ",
-            "electric_string のレスポール系ハムバッカー。太く長いサステインで歪みアンプに繋ぐと粘るロックリフに。奏法 palm_mute でタイトな刻み",
-            elec("les_paul_humbucker", &[("tone", 0.82), ("gain_db", -3.0)]),
-            vec![],
+            "electric_string のレスポール系ハムバッカー + 真空管ブリティッシュアンプ(brit_plexi)。太く粘るロックリフ・ソロに。奏法 palm_mute でタイトな刻み",
+            elec("les_paul_humbucker", &[("tone", 0.84)]),
+            vec![fx_with(
+                "tube_amp",
+                &[
+                    ("gain", 0.62),
+                    ("tight", 0.35),
+                    ("bass", 0.52),
+                    ("mid", 0.62),
+                    ("treble", 0.62),
+                    ("master", 0.58),
+                    ("sag", 0.4),
+                    ("room_mic", 0.14),
+                ],
+                &[("amp_model", "brit_plexi"), ("room", "dead_booth")],
+            )],
+        ),
+        preset(
+            "エレキ・ハイゲインメタル",
+            "electric_string のレスポール系ハムバッカー + 4 段真空管ハイゲインアンプ(modern_highgain / V30 4x12)。奏法 palm_mute でザクザクした低音リフ刻みに",
+            elec(
+                "les_paul_humbucker",
+                &[("pick_hardness", 0.78), ("tone", 0.9)],
+            ),
+            vec![fx_with(
+                "tube_amp",
+                &[
+                    ("gain", 0.82),
+                    ("tight", 0.62),
+                    ("bass", 0.54),
+                    ("mid", 0.48),
+                    ("treble", 0.66),
+                    ("presence", 0.62),
+                    ("master", 0.52),
+                    ("sag", 0.25),
+                    ("room_mic", 0.1),
+                ],
+                &[("amp_model", "modern_highgain"), ("room", "dead_booth")],
+            )],
         ),
         preset(
             "エレキ・テレキャスカッティング",
-            "electric_string のテレキャスター系リア。歯切れのよい鋭いトゥワングでファンク・ロックのコードカッティングに",
-            elec("tele_twang", &[("pick_hardness", 0.72), ("gain_db", -2.0)]),
-            vec![],
+            "electric_string のテレキャスター系リア + クラス A 真空管アンプ(chime_ac)。歯切れのよい鋭いトゥワングでファンク・ロックのコードカッティングに",
+            elec("tele_twang", &[("pick_hardness", 0.72)]),
+            vec![fx_with(
+                "tube_amp",
+                &[
+                    ("gain", 0.38),
+                    ("bass", 0.48),
+                    ("mid", 0.58),
+                    ("treble", 0.68),
+                    ("master", 0.52),
+                    ("room_mic", 0.14),
+                ],
+                &[("amp_model", "chime_ac"), ("room", "dead_booth")],
+            )],
         ),
         preset(
             "エレキ・セミアコジャズ",
-            "electric_string のセミホロウ系フロント。トーンを少し絞った温かい箱鳴りでジャズ・ネオソウルに",
-            elec("semi_hollow", &[("tone", 0.58), ("body_resonance", 0.6), ("gain_db", -2.0)]),
-            vec![fx("reverb", &[("mix", 0.16), ("size", 0.5)])],
+            "electric_string のセミホロウ系フロント + 真空管クリーンアンプ。トーンを少し絞った温かい箱鳴りでジャズ・ネオソウルに",
+            elec("semi_hollow", &[("tone", 0.58), ("body_resonance", 0.6)]),
+            vec![
+                fx_with(
+                    "tube_amp",
+                    &[
+                        ("gain", 0.18),
+                        ("bass", 0.58),
+                        ("mid", 0.52),
+                        ("treble", 0.46),
+                        ("master", 0.42),
+                        ("room_mic", 0.16),
+                    ],
+                    &[("amp_model", "clean_twin"), ("room", "wood_room")],
+                ),
+                fx("reverb", &[("mix", 0.12), ("size", 0.5)]),
+            ],
         ),
         preset(
             "エレキ・ジャズベース",
-            "electric_string のジャズベース(2 ピックアップ並列)。輪郭の明瞭な指弾き・スラップの土台に。音域は E1〜G3",
+            "electric_string のジャズベース(2 ピックアップ並列) + SVT 真空管ベースアンプ。輪郭の明瞭な指弾き・スラップの土台に。音域は E1〜G3",
             elec("jazz_bass", &[("pick_hardness", 0.35)]),
-            vec![],
+            vec![fx_with(
+                "tube_amp",
+                &[
+                    ("gain", 0.36),
+                    ("bass", 0.6),
+                    ("mid", 0.55),
+                    ("treble", 0.55),
+                    ("master", 0.52),
+                ],
+                &[("amp_model", "bass_svt"), ("room", "dry_close")],
+            )],
         ),
         preset(
             "エレキ・プレシジョンベース",
-            "electric_string のプレシジョンベース(スプリットハム)。太く前に出るロック・ポップスの低音に。音域は E1〜G3",
+            "electric_string のプレシジョンベース(スプリットハム) + SVT 真空管ベースアンプ。太く前に出るロック・ポップスの低音に。音域は E1〜G3",
             elec("precision_bass", &[("pick_hardness", 0.58)]),
-            vec![],
+            vec![fx_with(
+                "tube_amp",
+                &[
+                    ("gain", 0.48),
+                    ("bass", 0.58),
+                    ("mid", 0.6),
+                    ("treble", 0.58),
+                    ("master", 0.55),
+                ],
+                &[("amp_model", "bass_svt"), ("room", "dry_close")],
+            )],
         ),
     ]
 }
 
 /// 出荷時プリセットの版。上げると次回起動時に同名の出荷時プリセットを更新する
 /// (ユーザーが独自に作った別名のプリセットには触れない)。
-const FACTORY_VERSION: &str = "v17";
+const FACTORY_VERSION: &str = "v18";
 
 /// 出荷時プリセットを入れたことがあるか([`ensure_factory`] が済んでいるか)
 pub(crate) fn has_factory(dir: &Path) -> bool {
