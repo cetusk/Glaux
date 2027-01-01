@@ -64,7 +64,7 @@ at matched loudness without losing your place, then adopt the one you like. An a
 
 ![The sound editor: shaping a wavetable while watching how the waveform and harmonics change](docs/images/screenshot-sound-editor.png)
 
-- **14 built-in instruments** — subtractive, FM, 4-operator FM, wavetable, additive, granular, drums, plucked string, acoustic strings (modeled pianos, acoustic guitars and upright bass), bowed strings (modeled violin to double bass), winds and brass (modeled flute, clarinet, sax, trumpet and French horn), acoustic percussion and foley (modeled snare, kick and toms, cymbals, timpani, marimba, struck objects, footsteps), sampler, SoundFont / SFZ
+- **15 built-in instruments** — subtractive, FM, 4-operator FM, wavetable, additive, granular, drums, plucked string, acoustic strings (modeled pianos, acoustic guitars and upright bass), bowed strings (modeled violin to double bass), winds and brass (modeled flute, clarinet, sax, trumpet and French horn), acoustic percussion and foley (modeled snare, kick and toms, cymbals, timpani, marimba, struck objects, footsteps), electric guitar & bass (modeled Strat, Les Paul, Tele, semi-hollow, Jazz & Precision bass), sampler, SoundFont / SFZ
 - **Sound editor** — Shape wavetable, additive, 4-operator FM, granular, sampler and SFZ sounds while watching the waveform, harmonics and modulation routing. You can also ask the AI in words, like "make it fatter"
 - **Acoustic instruments** — A General MIDI SoundFont (128 instruments) is installed automatically on first launch. Free SFZ instruments can be downloaded from the instrument picker
 - **Plugins** — CLAP / VST3 support. Free plugins such as Surge XT, Dexed and OB-Xf can be installed from their authors' official releases with "Get free plugins" (Windows)
@@ -74,7 +74,7 @@ at matched loudness without losing your place, then adopt the one you like. An a
 ![The mixer and the effect node view](docs/images/screenshot-mixer.png)
 
 - **Mixer** — See every track as a vertical strip with volume, pan, sends and meters
-- **39 effects** — EQ, 8-band EQ, dynamic EQ, resonance suppressor, virtual bass, compressor, multiband compressor (with OTT-style upward compression), transient shaper, limiter, clipper, gate, de-esser, saturation, stereo width, reverb (with metallic, ducking and freeze modes), convolution reverb, delay, chorus, phaser, trance gate, ring modulator, disperser, frequency shifter, metallic resonator, pitch correction, harmonizer, vocoder, granular delay, amp (5 cabinets), recording studio and microphones (room, placement, mic type, distance), and more
+- **44 effects** — EQ, 8-band EQ, dynamic EQ, resonance suppressor, virtual bass, compressor, analog compressor (1176 FET / LA-2A optical / SSL VCA), multiband compressor (with OTT-style upward compression), transient shaper, limiter, clipper, gate, de-esser, saturation, stereo width, reverb (with metallic, ducking and freeze modes), spring / plate reverb, convolution reverb, delay, tape / BBD delay, chorus, phaser, trance gate, ring modulator, disperser, frequency shifter, metallic resonator, pitch correction, harmonizer, vocoder, granular delay, tube amp (WDF, 5 cabinets), drive pedals (TS / RAT / Fuzz Face / Klon), recording studio and microphones (room, placement, mic type, distance), and more
 - **Node view** — Effects are cards you place freely and connect with cables, including splitting and merging (e.g. dry + reverb in parallel). Good settings can be saved as effect presets for other songs
 - **Monitor** — See the stereo image (goniometer and correlation) and listen in mono, side only, swapped, or with headphone crossfeed (never included in exports)
 - **Export** — WAV / FLAC (full mix or per-track stems), loudness targets for streaming and broadcast (-14 / -16 / -23 LUFS), MIDI, for games, and as a sound-effect song
@@ -104,7 +104,7 @@ The files are not code-signed, so Windows may show "Windows protected your PC" t
 On first launch, Glaux automatically downloads a General MIDI SoundFont (128 sounds such as piano, strings and brass).
 A setup check also shows whether audio output, the AI chat CLI and a SoundFont are available, and lets you
 fix what is missing on the spot (for example, download a General MIDI SoundFont). You can also open the demo song from there.
-A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), the full user manual in [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 ### Build it yourself
 
@@ -201,6 +201,7 @@ The source code and documentation are dual-licensed under **MIT or Apache-2.0** 
 | Timbre vocabulary (from LAION-CLAP text embeddings) | Bundled | Apache-2.0 |
 | Groove templates (aggregated and adapted from Google Magenta's [Groove MIDI Dataset](https://magenta.withgoogle.com/datasets/groove); `crates/glaux-core/data/grooves.json`) | Bundled | CC BY 4.0 |
 | LAION-CLAP audio model | Downloaded on first use | Apache-2.0 |
+| YourMT3+ multi-instrument transcription model (ONNX) | Downloaded on demand | Apache-2.0 |
 | UI icons (Lucide) | Bundled ([full text](app/LICENSE-lucide.txt)) | ISC (partly MIT) |
 | General MIDI SoundFont (GeneralUser GS v2.0.3 by S. Christian Collins) | Not bundled; downloaded automatically on first launch (also from the setup check) | GeneralUser GS License v2.0 |
 | Free SFZ instruments (8 from [sfzinstruments](https://github.com/sfzinstruments): Osiris Piano by Versilian Studios and Karoryfer Samples, E-Pianos by Greg Sullivan, Big Rusty Drums / Swagbass / Emilyguitar by Karoryfer Samples, Cello by Karoryfer Samples and Bigcat Instruments, MTG Solo Saxophones by MTG, Ixox Flute by Xavier Hosxe) | Not bundled; can be downloaded from the instrument picker (authors and licenses in each folder's `CREDITS.txt`) | CC0-1.0 / CC-BY-3.0 / CC-BY-4.0 |
