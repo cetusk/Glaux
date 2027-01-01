@@ -305,7 +305,7 @@ fn build_with(
 /// 空間を足すエフェクトか
 fn is_space(e: &Effect) -> bool {
     matches!(&e.source, PluginSource::Builtin { name }
-        if matches!(name.as_str(), "reverb" | "convolution" | "delay" | "grain_delay"))
+        if matches!(name.as_str(), "reverb" | "analog_reverb" | "convolution" | "delay" | "analog_delay" | "grain_delay"))
 }
 
 /// 使うプラグインが、入っていて、数の上限に収まるか

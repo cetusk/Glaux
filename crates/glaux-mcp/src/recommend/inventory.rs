@@ -230,8 +230,16 @@ pub fn preset_profile(p: &Preset) -> Profile {
         .filter(|t| !t.is_instrument() && !name.avoid.contains(t))
         .collect();
     merge(&mut tags, &texture);
-    // 弦の物理モデルとギターのプリセットは、生と電子の間
+    // 弦・管・打楽器の物理モデルとエレキ弦のプリセットは、生と電子の間
     let nature = match source {
+        "electric_string" => {
+            if roles.contains(&Role::Bass) && !tags.iter().any(|t| t.is_instrument()) {
+                tags.push(Tag::ElBass);
+            } else if roles.contains(&Role::Guitar) && !tags.iter().any(|t| t.is_instrument()) {
+                tags.push(Tag::ElGuitar);
+            }
+            Nature::Hybrid
+        }
         "pluck" | "acoustic_string" | "acoustic_bow" | "acoustic_wind" | "acoustic_perc" => {
             if roles.contains(&Role::Guitar) && !tags.iter().any(|t| t.is_instrument()) {
                 tags.push(if tags.contains(&Tag::Distorted) {
@@ -529,6 +537,19 @@ pub const BASES: &[Base] = &{
             Model("nylon_guitar", &[])),
         b("string_upright", ("ウッドベースの物理モデル", "Modeled upright bass"), "acoustic_string", &[Bass], &[Tag::UprightBass, Tag::Warm], H,
             Model("upright_bass", &[])),
+        // エレキギター / エレキベースの物理モデル(ピックアップ + RLC 共振)
+        b("elec_strat", ("ストラト系エレキギターの物理モデル", "Modeled Strat-style electric guitar"), "electric_string", &[Guitar, Lead], &[Tag::ElGuitar, Tag::Clean, Tag::Bright], H,
+            Model("strat_single", &[])),
+        b("elec_lespaul", ("レスポール系エレキギターの物理モデル", "Modeled Les Paul-style electric guitar"), "electric_string", &[Guitar, Lead], &[Tag::ElGuitar, Tag::Warm, Tag::Heavy], H,
+            Model("les_paul_humbucker", &[])),
+        b("elec_tele", ("テレキャス系エレキギターの物理モデル", "Modeled Tele-style electric guitar"), "electric_string", &[Guitar], &[Tag::ElGuitar, Tag::Bright, Tag::Punchy], H,
+            Model("tele_twang", &[])),
+        b("elec_semihollow", ("セミアコギターの物理モデル", "Modeled semi-hollow electric guitar"), "electric_string", &[Guitar], &[Tag::ElGuitar, Tag::Warm, Tag::Soft], H,
+            Model("semi_hollow", &[])),
+        b("elec_jbass", ("ジャズベースの物理モデル", "Modeled jazz electric bass"), "electric_string", &[Bass], &[Tag::ElBass, Tag::Punchy, Tag::Bright], H,
+            Model("jazz_bass", &[])),
+        b("elec_pbass", ("プレシジョンベースの物理モデル", "Modeled precision electric bass"), "electric_string", &[Bass], &[Tag::ElBass, Tag::Warm, Tag::Punchy], H,
+            Model("precision_bass", &[])),
         b("string_bass", ("弦の物理モデル(ベース)", "Modeled strings (bass)"), "pluck", &[Bass], &[Tag::ElBass, Tag::Warm], H,
             Params(&[("decay", 3.5), ("brightness", 0.25), ("pick", 0.3), ("gain_db", -4.0)])),
         b("string_harp", ("弦の物理モデル(ハープ)", "Modeled strings (harp)"), "pluck", &[Pluck, Strings], &[Tag::Harp, Tag::Pizzicato, Tag::FolkString], H,
@@ -626,6 +647,10 @@ mod tests {
         assert_eq!(of("インダストリアル金属打撃").roles[0], Role::Percussion);
         assert_eq!(of("グラニュラー・シネマティックパッド").roles[0], Role::Pad);
         assert_eq!(of("メタルハイゲインギター").roles[0], Role::Guitar);
+        assert_eq!(of("エレキ・ハイゲインメタル").nature, Nature::Hybrid);
+        assert_eq!(of("エレキ・ハイゲインメタル").roles[0], Role::Guitar);
+        assert_eq!(of("エレキ・ジャズベース").nature, Nature::Hybrid);
+        assert_eq!(of("エレキ・ジャズベース").roles[0], Role::Bass);
         assert!(of("アコースティックギター").tags.contains(&Tag::AcGuitar));
         assert!(of("ボコーダー・キャリア(ロボット声用)")
             .tags

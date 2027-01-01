@@ -222,22 +222,22 @@ impl Purpose {
                 ],
             ),
             Amp => (
-                "amp",
+                "tube_amp",
                 vec![
-                    ("gain_db", k(8.0, 22.0, 38.0)),
-                    ("tone", F(0.5)),
-                    ("presence", F(0.4)),
                     (
-                        "cab",
+                        "amp_model",
                         S(if s.heavy {
-                            "modern"
+                            "modern_highgain"
                         } else if s.light {
-                            "clean"
+                            "clean_twin"
                         } else {
-                            "british"
+                            "brit_plexi"
                         }),
                     ),
-                    ("level_db", F(-12.0)),
+                    ("gain", k(0.28, 0.56, 0.78)),
+                    ("master", F(0.55)),
+                    ("room", S("dead_booth")),
+                    ("output_db", F(-3.0)),
                 ],
             ),
             Resonate => (
@@ -748,14 +748,14 @@ fn drop_unwanted(list: &mut Vec<(Purpose, Style)>, intent: &Intent) {
 /// 内蔵のエフェクトが受け持つ役目
 fn groups_of(effect: &str) -> &'static [&'static str] {
     match effect {
-        "distortion" | "amp" => &["drive", "saturate"],
+        "distortion" | "amp" | "tube_amp" | "pedal_drive" => &["drive", "saturate"],
         "saturation" => &["saturate", "drive"],
         "clipper" => &["clip"],
         "tape" => &["tape", "saturate"],
         "multiband" => &["ott", "comp"],
-        "compressor" => &["comp"],
-        "reverb" | "convolution" => &["space"],
-        "delay" => &["delay"],
+        "compressor" | "analog_comp" => &["comp"],
+        "reverb" | "analog_reverb" | "convolution" => &["space"],
+        "delay" | "analog_delay" => &["delay"],
         "grain_delay" => &["grain", "delay"],
         "chorus" | "width" | "phaser" | "flanger" => &["width"],
         "resonator" => &["resonator"],

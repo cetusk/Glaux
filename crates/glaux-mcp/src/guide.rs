@@ -403,12 +403,16 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   strike_pos 1 でリムショット、snare_buzz 0 で響き線を外す、tension_drop 0.8 以上で大きくうなる太鼓、mallet_hardness 0.1 で柔らかいマレット。\n\
   止める音は staccato(ノートの終わりで手で掴む。シンバルのチョーク)、押さえて叩く音は palm_mute。効果音は伸ばすと続く\n\
   (footstep_scrape は砂利の擦れ、mechanical_foley は歯車。tension_drop 0.6 以上できしみ)。room を dry_close にすれば、後から場面の響きを足せる。\n\
-- エレキギター: pluck だけでは「アンプに繋いでいない生弦」なので、必ず amp エフェクトを後ろに挿す。amp の gain_db は\n\
-  〜10 でクリーン、15〜25 でクランチ、30 前後でオーバードライブ、40 以上でメタル。メタルの刻みはノートに articulation: \"palm_mute\"。\n\
-  箱は cab: clean(明るく締まる。カッティング)/ british(1〜3 kHz が粘る。ロック・リード)/ modern(深い低域と引っ込んだ中域。メタル)/\n\
-  bass(ベースギター)/ off(ライン直結。後ろに convolution で外部 IR を掛けるとき)。default は素直な箱。\n\
-  出荷時プリセット(クリーンエレキ / クランチギター / メタルギター / メタルハイゲインギター /\n\
-  シューゲイザー・歪み前リバーブギター〈reverb を amp の前に挿して残響ごと歪ませる〉)を load_preset するのが早い。\n\
+- electric_string(エレキギター / エレキベース): model で strat_single / les_paul_humbucker / tele_twang / semi_hollow / jazz_bass / precision_bass を選ぶ。\n\
+  磁気ピックアップ(pickup: neck〜bridge、pickup_type: single / humbucker / p90 / split_bass)・弾く位置(pick_pos)・硬さ(pick_hardness)・\n\
+  パームミュート(palm_mute)・本体トーン/ボリューム(tone / volume)・弦の古さ(string_age)・ボディ共鳴(body_resonance)を細かく制御できる。\n\
+  DI 信号なので、後ろに tube_amp(clean_twin / chime_ac / brit_plexi / modern_highgain / bass_svt。キャビネットと 3D マイク位置 mic_pos・部屋 room まで一体)を挿す。\n\
+  ブーストや歪み足しは前段に pedal_drive(ts_mid / rat_hard / fuzz_ge / klon_clean)。メタルの刻みはノートに palm_mute・pinch_harmonic・tremolo、\n\
+  ファンクカッティングは ghost_note・accent・scoop、スラップベースは slap・ghost_note。\n\
+  出荷時プリセット(エレキ・ストラトクリーン / エレキ・TSブーストリード / エレキ・ファズサイケデリック / エレキ・80sコーラスクリーン /\n\
+  エレキ・オルタナRATディストーション / エレキ・Klonエッジクランチ / エレキ・レスポールクランチ / エレキ・ハイゲインメタル /\n\
+  エレキ・テレキャスカッティング / エレキ・セミアコジャズ / エレキ・ジャズベース / エレキ・プレシジョンベース)を load_preset して追い込むのが早い。\n\
+  軽量な撥弦やハープには pluck + amp(または cab: off + convolution)も使える。\n\
 - 生楽器のパートは、内蔵シンセで真似るより、SoundFont・SFZ・CLAP の良い音源があればそれに差し替えることを検討する(実録の SFZ >\n\
   CLAP の専用音源 > GM の SoundFont > 内蔵シンセの順が目安。ピアノ・アコギ・ウッドベースは acoustic_string、弦の独奏は acoustic_bow、\n\
   管の独奏は acoustic_wind、ティンパニ・マリンバ・スネアのロールは acoustic_perc も候補に入れて聴き比べる(つなぎ・強弱・ビブラートの多い旋律ほど物理モデルが有利)。最後は聴いて決める)。\n\
@@ -522,7 +526,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   ドロップの前に 1 拍〜1 小節の無音。J-POP = A メロ 8 → B メロ 8 → サビ 8〜16(頭サビ・落ちサビ・ラスサビ)。サビは高い音・伸ばす音・リフレイン。\n\
 - EDM の音作り: スーパーソウは subtractive の unison 5〜7 + detune。ポンピングは sidechain エフェクト(source にキックのトラック ID。\n\
   CLAP 音源のトラックや、ドラムをまとめたバスもキーにできる。release_ms = 60000/BPM/2)か shape_automation の pump。ダブステップのウォブルは write_wobble(声ごとのモジュレーターの速さを拍ごとに切り替える)。\n\
-- メタル: pluck + amp + palm_mute の刻み(topic instruments)。Lo-fi・ヴィンテージ: tape エフェクト(wow / flutter・hiss・crackle・bits)。\n\
+- メタル: electric_string(les_paul_humbucker)+ pedal_drive(ts_mid)+ tube_amp(modern_highgain)+ palm_mute / pinch_harmonic の刻み(topic instruments)。\n\
+  Lo-fi・ヴィンテージ: tape エフェクト(wow / flutter・hiss・crackle・bits)や analog_delay(tape_echo)・analog_reverb(spring_tank)。\n\
 - 繰り返し: ドラムやリフは 1〜2 小節を書き、add_clip の clip に \"loop\": true, \"loop_len\"(既存のクリップなら set_clip_loop)。\n\
   区間ごとの変化(フィル・抜き差し)は別のクリップで。\n\
 - 数値の多くは経験則。critique_arrangement と analyze_audio で確かめる。",
@@ -591,9 +596,14 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   genre_profile に返す(source が default なら共通の基準)。dubstep / industrial / metal = 低いクレスト(4〜6 dB)は狙いとして責めず、\n\
   0 dBFS への張り付き・3〜5 kHz の刺さりを見る。dubstep / trap / industrial = 厚い低域(0.55〜0.65)はよく、左右の位相とサブの割れを見る。\n\
   jazz / classical / ambient = PLR 12 以上の自然な強弱を残す。目安に合わせること自体を目的にせず、狙いと違うときに使う。\n\
-- エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / multiband / transient / gate / limiter / width / virtual_bass / reverb / convolution(import_ir で) / distortion / saturation / amp / sidechain / delay / chorus / tape /\n\
+- エフェクト: add_effect(eq / eq8 / dynamic_eq / resonance / deesser / compressor / analog_comp / multiband / transient / gate / limiter / width / virtual_bass / reverb / analog_reverb / convolution(import_ir で) / distortion / saturation / pedal_drive / amp / tube_amp / sidechain / delay / analog_delay / chorus / tape /\n\
   clipper / bitcrush / ring_mod / disperser / freq_shift / resonator / tremolo / phaser / flanger / trance_gate / auto_filter / volume_shaper / pitch_shift / harmonizer / pitch_correct / vocoder / grain_delay / studio_mic)→\n\
   set_param(fx/<id>/<名前>)。マスターは add_master_effect / set_master_param。\n\
+- 実機系アナログ機材: ギター/ベースは pedal_drive(ts_mid 中域ブースト / rat_hard 荒いハードクリップ / fuzz_ge ゲルマニウムファズ / klon_clean クリーンブレンド)→\n\
+  tube_amp(clean_twin / chime_ac / brit_plexi / modern_highgain / bass_svt。gain・tight・bass/mid/treble・presence・master・sag・cab・mic_type・mic_pos 0=センター〜1=エッジ・room・room_mic)。\n\
+  アナログコンプは analog_comp(fet_1176 攻撃的アタック・all_buttons 相当の高レシオ / opto_la2a なめらかな 2 段リリース / vca_bus ミックスののり。color でトランス/真空管飽和)。\n\
+  物理残響は analog_reverb(spring_tank の drip でサーフ/ギター特有のチャープ跳ね / emt_plate の濃密な鉄板プレート)。\n\
+  テープ/BBD は analog_delay(tape_echo の head_mode single/dual/tri_tap/ping_pong と wow_flutter / bbd_delay / bbd_chorus)。\n\
 - 細かい帯域は eq8(8 バンド。b3_gain_db のように番号で選ぶ。range_db でその帯域が大きいときだけ動くダイナミック、stereo で mid / side だけ)。\n\
   歌のサ行の刺さりは deesser(split: true で freq のまわりの帯域だけを下げ、その上の空気感を残す。freq は刺さりの真ん中に)、かぶり・ノイズ・残響の尻尾は gate。倍音で太く温かくは saturation(tape / tube / transistor / soft_clip)。\n\
   コンプの癖は character(vca = バスのまとまり、fet = ドラム・歌を前へ、opto = なめらか)、頭の山を確実に取るなら lookahead_ms。\n\
@@ -605,7 +615,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - resonance は鳴きを抑える処理、resonator は金属の響きを足す処理(名前が似ているが逆)。\n\
 - multiband は 3 帯域のコンプ。upward を上げると小さい音も持ち上げる(OTT)。up_threshold_db -30 前後、time 0.5〜1 で速く、\n\
   depth で全体の量。-60 dB より小さい音は持ち上げない。シンセ・ベースは upward 0.3〜0.7、マスターでは 0.2 まで(潰れと雑音が増える)。\n\
-- distortion はシンセ・ドラム等の歪み。エレキギターの歪みは amp(instruments を参照)。\n\
+- distortion はシンセ・ドラム等の歪み。リアルなエレキギター/ベースの歪みは pedal_drive + tube_amp(軽量用途は amp。topic instruments を参照)。\n\
 - 空間: 複数のトラックに同じリバーブ・ディレイを掛けるなら、バス(add_track kind: \"bus\" + リバーブ mix 1.0)を作り、\n\
   各トラックから set_send で送る(トラックごとに挿すより空間がまとまり軽い)。\n\
 - delay の time_ms: 4 分 = 60000/BPM、付点 8 分 = 45000/BPM。厚みと広がりは chorus。歌・リードには duck_db 3〜6(ダッキングディレイ)。\n\
