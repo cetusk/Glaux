@@ -284,7 +284,7 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             let t = ((secs - 0.14) / 0.28).clamp(0.0, 1.0);
             -350.0 * t * t
         }
-        // トリル / 左手指トレモロ(定理 15.2): 0.04 秒後から 8.0 Hz で 0 ↔ +200c を滑らかな S 字(約 8ms)で均一往復
+        // トリル / 左手指トレモロ(定理 15.2): 0.04 秒後から 8.0 Hz で 0 ↔ +200c を完全 50:50 対称 S 字(約 8ms)で往復
         Articulation::Trill => {
             let secs = age / sample_rate;
             if secs < 0.04 {
@@ -294,7 +294,7 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             let lin = if p < 0.5 {
                 (p * 15.0).clamp(0.0, 1.0)
             } else {
-                ((1.0 - p) * 15.0).clamp(0.0, 1.0)
+                (1.0 - (p - 0.5) * 15.0).clamp(0.0, 1.0)
             };
             let u = lin * lin * (3.0 - 2.0 * lin);
             200.0 * u
@@ -611,6 +611,13 @@ mod tests {
         }
         assert_eq!(articulation_cents(Articulation::Staccato, 1000.0, sr), 0.0);
         assert!((articulation_cents(Articulation::Bend, 0.0, sr) + 200.0).abs() < 0.1);
+        // トリルは上下の音程が完全 50:50 対称(波の偏り無し)であること
+        for k in 0..8 {
+            let t_hi = 0.04 + (0.25 + k as f32) / 8.0;
+            let t_lo = 0.04 + (0.75 + k as f32) / 8.0;
+            assert!((articulation_cents(Articulation::Trill, t_hi * sr, sr) - 200.0).abs() < 1e-3);
+            assert!(articulation_cents(Articulation::Trill, t_lo * sr, sr).abs() < 1e-3);
+        }
     }
 
     #[test]

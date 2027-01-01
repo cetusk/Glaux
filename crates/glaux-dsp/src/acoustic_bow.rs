@@ -749,9 +749,17 @@ impl AcousticBowVoice {
     ) -> usize {
         let s = p.model.spec();
         let mask = self.mask;
-        let vib = Vibrato {
-            cents: p.vibrato * s.vibrato.0,
-            hz: p.vibrato_rate * s.vibrato.1,
+        let steady_art = self.trem_rate > 0.0 || self.expr.trill_state(self.sample_rate).is_some();
+        let vib = if steady_art {
+            Vibrato {
+                cents: 0.0,
+                hz: 0.0,
+            }
+        } else {
+            Vibrato {
+                cents: p.vibrato * s.vibrato.0,
+                hz: p.vibrato_rate * s.vibrato.1,
+            }
         };
         // 駒に寄せるほど弦は大きく振れる(速さ / 位置)。音の大きさはノートの強さで決まるように、半分以上を打ち消す
         let even = (p.beta() / s.beta).powf(0.7);
