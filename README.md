@@ -10,6 +10,7 @@
 <p align="center">
   <a href="#できること">できること</a> ·
   <a href="#はじめかたwindows">はじめかた</a> ·
+  <a href="https://cetusk.github.io/Glaux/">取扱説明書</a> ·
   <a href="#mcp-クライアントからつなぐ">MCP</a> ·
   <a href="#godot-4-で使う">Godot</a> ·
   <a href="#構成">構成</a> ·
@@ -100,7 +101,7 @@ Godot 4 の拡張で、曲をゲームの中で鳴らし、敵の動きや判定
 初めて起動すると、ピアノ・ストリングス・ブラスなど 128 音色の GM 音源(SoundFont)を自動で取得して入れます。
 「はじめの確認」も開き、音の出力・AI のチャット・SoundFont がそろっているかを確かめて、足りないものをその場で用意できます。
 デモ曲もここから開けます。
-使い方の流れは [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)、全機能の取扱説明書は [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（ブラウザ閲覧用: [`docs/USER_MANUAL.html`](docs/USER_MANUAL.html)）、困ったときは [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) にあります。
+使い方の流れは [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)、全機能の取扱説明書は [オンライン取扱説明書 (GitHub Pages)](https://cetusk.github.io/Glaux/) / [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md)（オフライン HTML 版: [`docs/USER_MANUAL.html`](docs/USER_MANUAL.html)）、困ったときは [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) にあります。
 
 ### 自分でビルドする
 

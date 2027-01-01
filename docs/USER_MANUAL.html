@@ -1,51 +1,101 @@
 <!DOCTYPE html>
-<html lang="ja" data-theme="dark">
+<html lang="ja" data-accent="turquoise">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Glaux（AI と一緒に曲を作る軽量デスクトップ DAW）の全機能取扱説明書" />
+  <meta name="theme-color" content="#141414" />
+  <link rel="icon" href="images/glaux-logo.png" type="image/png" />
   <title>Glaux 取扱説明書 — ユーザーマニュアル</title>
   <style>
     :root {
-      /* Glaux 公式パレット (app/src/app.css 準拠) */
+      color-scheme: dark;
+      /* Glaux 公式パレット (app/src/app.css & settings.svelte.ts 完全準拠) */
       --bg: #141414;
       --bg-panel: #1c1c1c;
+      --bg-lane: #212121;
+      --bg-lane-alt: #252525;
       --bg-raised: #242424;
       --bg-inset: #0f0f0f;
       --border: #333333;
-      --border-strong: #464646;
+      --border-strong: #444444;
       --text: #e6e6e6;
-      --text-dim: #9a9a9a;
-      --text-faint: #666666;
-      --accent: #ffc247; /* フクロウの目の琥珀色 */
-      --accent-dim: #b98c33;
-      --accent-soft: rgba(255, 194, 71, 0.14);
+      --text-dim: #8e8e8e;
+      --text-faint: #5f5f5f;
+      --text-on-accent: #081c1a;
+      --text-on-color: #1a1a1a;
+      /* アプリ既定アクセント: turquoise (settings.svelte.ts) */
+      --accent: #2dd4bf;
+      --accent-dim: #1f9e90;
+      --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+      --accent-border: color-mix(in srgb, var(--accent) 38%, transparent);
       --clip-midi: #4f8fdd;
       --clip-audio: #4fbf9a;
       --reference: #d98fa8;
       --ai: #b07ce8;
+      --human: #5da2e8;
       --ok: #3aa876;
       --warn: #e8a07c;
       --danger: #e05555;
-      --shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
       --mono: Consolas, "Cascadia Mono", "Noto Sans Mono", ui-monospace, monospace;
       --sans: "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+
+      /* エフェクト公式カラー (app/src/app.css) */
+      --fx-eq: #4f8fdd;
+      --fx-compressor: #9aa3ad;
+      --fx-distortion: #e07a2e;
+      --fx-pedal_drive: #e88b35;
+      --fx-amp: #e05555;
+      --fx-tube_amp: #d94c3d;
+      --fx-analog_comp: #8ea4b8;
+      --fx-reverb: #a47ae0;
+      --fx-analog_reverb: #b884e6;
+      --fx-delay: #3fbf9f;
+      --fx-analog_delay: #4cc49c;
+      --fx-chorus: #38a9d6;
+      --fx-tape: #c08a55;
+      --fx-multiband: #7f9cc0;
+      --fx-transient: #d0739a;
+      --fx-limiter: #d9534f;
+      --fx-width: #5fb3c9;
+      --fx-dynamic_eq: #6f86e8;
+      --fx-convolution: #8f6fd6;
+      --fx-resonance: #c9a86a;
+      --fx-virtual_bass: #b86a4c;
+      --fx-clipper: #e0913a;
+      --fx-bitcrush: #c47b3a;
+      --fx-tremolo: #4fb0a0;
+      --fx-phaser: #5aa0d8;
+      --fx-flanger: #6f8fe0;
+      --fx-trance_gate: #d6a33a;
+      --fx-auto_filter: #7a9f4f;
+      --fx-volume_shaper: #c9b04a;
+      --fx-ring_mod: #b7657f;
+      --fx-disperser: #a05fc4;
+      --fx-freq_shift: #4f9fb8;
+      --fx-resonator: #6fa8a3;
+      --fx-eq8: #5f9be6;
+      --fx-saturation: #d9822b;
+      --fx-deesser: #8fa6c9;
+      --fx-gate: #8c96a3;
+      --fx-pitch_shift: #b48be0;
+      --fx-harmonizer: #c495d8;
+      --fx-pitch_correct: #9b7fe0;
+      --fx-vocoder: #d07fc4;
+      --fx-grain_delay: #58b8b0;
+      --fx-studio_mic: #b59a72;
+      --fx-sidechain: #caa43a;
+      --fx-clap: #b07ce8;
     }
 
-    html[data-theme="light"] {
-      --bg: #f5f5f3;
-      --bg-panel: #ffffff;
-      --bg-raised: #efefec;
-      --bg-inset: #e8e8e4;
-      --border: #dcdcd6;
-      --border-strong: #c2c2ba;
-      --text: #1c1c1c;
-      --text-dim: #5e5e5a;
-      --text-faint: #8c8c86;
-      --accent: #c48500;
-      --accent-dim: #946300;
-      --accent-soft: rgba(196, 133, 0, 0.12);
-      --shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
-    }
+    /* Glaux 公式 6 種アクセントカラー (app/src/lib/settings.svelte.ts) */
+    html[data-accent="turquoise"] { --accent: #2dd4bf; --accent-dim: #1f9e90; }
+    html[data-accent="amber"]     { --accent: #ffc247; --accent-dim: #b98c33; }
+    html[data-accent="violet"]    { --accent: #b07ce8; --accent-dim: #8459b3; }
+    html[data-accent="sky"]       { --accent: #38bdf8; --accent-dim: #2a8fc0; }
+    html[data-accent="rose"]      { --accent: #fb7185; --accent-dim: #c05467; }
+    html[data-accent="lime"]      { --accent: #a3e635; --accent-dim: #7cae28; }
 
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
@@ -180,9 +230,61 @@
       padding-top: 12px;
       border-top: 1px solid var(--border);
       display: flex;
-      gap: 8px;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .accent-row {
+      display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
+    }
+    .accent-label {
+      font-size: 11.5px;
+      color: var(--text-dim);
+    }
+    .swatches {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .swatch {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      border: 2px solid transparent;
+      padding: 0;
+      cursor: pointer;
+      background: var(--sw);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+      transition: transform 0.12s, border-color 0.12s;
+    }
+    .swatch:hover { transform: scale(1.12); }
+    .swatch.active {
+      border-color: var(--text);
+      transform: scale(1.12);
+    }
+    .foot-links {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .foot-links a {
+      color: var(--text-dim);
+      text-decoration: none;
+      transition: color 0.12s;
+    }
+    .foot-links a:hover { color: var(--accent); }
+    .fx-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      margin-right: 7px;
+      vertical-align: middle;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.15);
     }
     .btn {
       background: var(--bg-raised);
@@ -271,7 +373,7 @@
     section.chapter > h2 .ch-badge {
       font-family: var(--mono);
       font-size: 12px;
-      color: var(--bg);
+      color: var(--text-on-accent);
       background: var(--accent);
       border-radius: 5px;
       padding: 2px 7px;
@@ -412,15 +514,10 @@
     }
     .tag-midi { background: rgba(79, 143, 221, 0.18); color: #7db4f5; border-color: rgba(79, 143, 221, 0.35); }
     .tag-audio { background: rgba(79, 191, 154, 0.18); color: #6adab4; border-color: rgba(79, 191, 154, 0.35); }
-    .tag-phys { background: rgba(255, 194, 71, 0.18); color: var(--accent); border-color: rgba(255, 194, 71, 0.35); }
+    .tag-phys { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
     .tag-ai { background: rgba(176, 124, 232, 0.18); color: #cfa6f7; border-color: rgba(176, 124, 232, 0.35); }
     .tag-ref { background: rgba(217, 143, 168, 0.18); color: #e8abc0; border-color: rgba(217, 143, 168, 0.35); }
     .tag-warn { background: rgba(232, 160, 124, 0.18); color: #f0b596; border-color: rgba(232, 160, 124, 0.35); }
-    html[data-theme="light"] .tag-midi { color: #1f5da8; }
-    html[data-theme="light"] .tag-audio { color: #1c7c5b; }
-    html[data-theme="light"] .tag-ai { color: #6e36b0; }
-    html[data-theme="light"] .tag-ref { color: #9c3c5c; }
-    html[data-theme="light"] .tag-warn { color: #a85026; }
 
     /* フィルタバー */
     .filter-bar {
@@ -543,7 +640,7 @@
   <div class="mobile-bar">
     <button class="btn" id="menuToggle">☰ 目次</button>
     <strong style="color:var(--accent)">Glaux 取扱説明書</strong>
-    <button class="btn" id="themeToggleMobile">☀ / 🌙</button>
+    <button class="btn" id="accentCycleMobile" title="アクセントカラー切替">● 色切替</button>
   </div>
 
   <div class="layout">
@@ -575,8 +672,21 @@
       </ul>
 
       <div class="sidebar-foot">
-        <button class="btn" id="themeToggle">☀ ライト / 🌙 ダーク</button>
-        <a href="USER_MANUAL.md" style="color:var(--text-dim);font-size:12px;text-decoration:none;">MD版</a>
+        <div class="accent-row">
+          <span class="accent-label">アクセント</span>
+          <div class="swatches" id="accentSwatches" role="radiogroup" aria-label="アクセントカラー">
+            <button class="swatch active" data-accent="turquoise" style="--sw:#2dd4bf" title="ターコイズ（既定）" aria-label="ターコイズ"></button>
+            <button class="swatch" data-accent="amber" style="--sw:#ffc247" title="アンバー" aria-label="アンバー"></button>
+            <button class="swatch" data-accent="violet" style="--sw:#b07ce8" title="バイオレット" aria-label="バイオレット"></button>
+            <button class="swatch" data-accent="sky" style="--sw:#38bdf8" title="スカイ" aria-label="スカイ"></button>
+            <button class="swatch" data-accent="rose" style="--sw:#fb7185" title="ローズ" aria-label="ローズ"></button>
+            <button class="swatch" data-accent="lime" style="--sw:#a3e635" title="ライム" aria-label="ライム"></button>
+          </div>
+        </div>
+        <div class="foot-links">
+          <a href="https://github.com/cetusk/Glaux" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/cetusk/Glaux/blob/main/docs/USER_MANUAL.md" target="_blank" rel="noopener">Markdown 版</a>
+        </div>
       </div>
     </aside>
 
@@ -980,16 +1090,39 @@
   </div>
 
   <script>
-    // テーマ切替
+    // Glaux 公式 6 種アクセントカラー切替 (settings.svelte.ts 準拠)
+    const ACCENTS = ["turquoise", "amber", "violet", "sky", "rose", "lime"];
     const html = document.documentElement;
-    const savedTheme = localStorage.getItem("glaux-manual-theme");
-    if (savedTheme === "light" || savedTheme === "dark") html.dataset.theme = savedTheme;
-    function toggleTheme() {
-      html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
-      localStorage.setItem("glaux-manual-theme", html.dataset.theme);
+    const swatches = [...document.querySelectorAll("#accentSwatches .swatch")];
+
+    function applyAccent(id) {
+      const next = ACCENTS.includes(id) ? id : "turquoise";
+      html.dataset.accent = next;
+      swatches.forEach((btn) => btn.classList.toggle("active", btn.dataset.accent === next));
+      try { localStorage.setItem("glaux-manual-accent", next); } catch {}
     }
-    document.getElementById("themeToggle").addEventListener("click", toggleTheme);
-    document.getElementById("themeToggleMobile").addEventListener("click", toggleTheme);
+    try {
+      const saved = localStorage.getItem("glaux-manual-accent");
+      applyAccent(saved || "turquoise");
+    } catch {
+      applyAccent("turquoise");
+    }
+    swatches.forEach((btn) => btn.addEventListener("click", () => applyAccent(btn.dataset.accent)));
+    document.getElementById("accentCycleMobile").addEventListener("click", () => {
+      const idx = ACCENTS.indexOf(html.dataset.accent);
+      applyAccent(ACCENTS[(idx + 1) % ACCENTS.length]);
+    });
+
+    // 第 6 章エフェクト一覧へアプリ公式の --fx-* カラードットを付与
+    document.querySelectorAll('table[data-filter-target="fx"] tbody tr').forEach((tr) => {
+      const codeEl = tr.querySelector("td:nth-child(2) code");
+      if (!codeEl) return;
+      const fxKey = codeEl.textContent.trim();
+      const dot = document.createElement("span");
+      dot.className = "fx-dot";
+      dot.style.background = `var(--fx-${fxKey}, var(--accent))`;
+      codeEl.parentElement.insertBefore(dot, codeEl);
+    });
 
     // モバイル目次開閉
     const sidebar = document.getElementById("sidebar");

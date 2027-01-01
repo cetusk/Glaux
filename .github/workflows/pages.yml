@@ -1,0 +1,49 @@
+name: Deploy User Manual to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "docs/USER_MANUAL.html"
+      - "docs/images/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Assemble static manual site
+        run: |
+          mkdir -p _site/images
+          cp docs/USER_MANUAL.html _site/index.html
+          cp docs/USER_MANUAL.html _site/USER_MANUAL.html
+          cp -r docs/images/. _site/images/
+          touch _site/.nojekyll
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

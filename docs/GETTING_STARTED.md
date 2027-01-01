@@ -117,7 +117,7 @@ AI は曲を直接編集し、タイムラインにすぐ反映されます。1 
 
 ## 5. もっと使う
 
-- 全機能の詳しい取扱説明書（音源・エフェクト・奏法・譜起こし・ショートカット一覧）: [`USER_MANUAL.md`](USER_MANUAL.md)（ブラウザ閲覧用: [`USER_MANUAL.html`](USER_MANUAL.html)）
+- 全機能の詳しい取扱説明書（音源・エフェクト・奏法・譜起こし・ショートカット一覧）: [オンライン取扱説明書 (GitHub Pages)](https://cetusk.github.io/Glaux/) / [`USER_MANUAL.md`](USER_MANUAL.md)（オフライン HTML 版: [`USER_MANUAL.html`](USER_MANUAL.html)）
 - AI ができること・作れるジャンル: [`CAPABILITIES.md`](CAPABILITIES.md)
 - 外部の MCP クライアント(ターミナルの Claude Code など)からつなぐ: [README の「MCP クライアントからつなぐ」](../README.md#mcp-クライアントからつなぐ)
 - ゲーム(Godot 4)で鳴らす: [`GODOT.md`](GODOT.md)

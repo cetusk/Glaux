@@ -10,6 +10,7 @@ Ask in the chat — "write a 4-bar bassline", "make only the chorus bigger" — 
 <p align="center">
   <a href="#features">Features</a> ·
   <a href="#getting-started-windows">Getting started</a> ·
+  <a href="https://cetusk.github.io/Glaux/">User Manual</a> ·
   <a href="#connect-from-an-mcp-client">MCP</a> ·
   <a href="#use-it-in-godot-4">Godot</a> ·
   <a href="#structure">Structure</a> ·
@@ -104,7 +105,7 @@ The files are not code-signed, so Windows may show "Windows protected your PC" t
 On first launch, Glaux automatically downloads a General MIDI SoundFont (128 sounds such as piano, strings and brass).
 A setup check also shows whether audio output, the AI chat CLI and a SoundFont are available, and lets you
 fix what is missing on the spot (for example, download a General MIDI SoundFont). You can also open the demo song from there.
-A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), the full user manual in [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md) (browser version: [`docs/USER_MANUAL.html`](docs/USER_MANUAL.html)), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
+A walkthrough (in Japanese) is in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md), the full user manual in [Online User Manual (GitHub Pages)](https://cetusk.github.io/Glaux/) / [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md) (offline HTML: [`docs/USER_MANUAL.html`](docs/USER_MANUAL.html)), and common problems in [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
 ### Build it yourself
 
