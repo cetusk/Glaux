@@ -22,6 +22,44 @@ pub fn clap_status() -> ModelStatus {
     }
 }
 
+/// 多楽器譜起こしモデル YourMT3+ (`encoder.onnx` + `decoder_step.onnx`、計約 181MB) の状態。
+pub fn yourmt3_status() -> ModelStatus {
+    let dir = glaux_ml::yourmt3::model_dir();
+    ModelStatus {
+        available: glaux_ml::yourmt3::available(),
+        path: dir.to_string_lossy().into_owned(),
+        bytes: glaux_ml::yourmt3::TOTAL_BYTES,
+    }
+}
+
+/// YourMT3+ の ONNX モデル 2 ファイルを取得する（すでにあれば何もしない）。
+/// SHA-256 を検証してから配置する。
+pub fn download_yourmt3(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {
+    use glaux_ml::yourmt3::{
+        DECODER_BYTES, DECODER_SHA256, DECODER_URL, ENCODER_BYTES, ENCODER_SHA256, ENCODER_URL,
+        TOTAL_BYTES,
+    };
+    let enc_path = glaux_ml::yourmt3::encoder_path();
+    let dec_path = glaux_ml::yourmt3::decoder_path();
+    download_verified(
+        ENCODER_URL,
+        &enc_path,
+        ENCODER_BYTES,
+        ENCODER_SHA256,
+        &mut |got, _| progress(got, TOTAL_BYTES),
+    )
+    .map_err(|e| format!("YourMT3+ encoder を取得できません: {e}"))?;
+    download_verified(
+        DECODER_URL,
+        &dec_path,
+        DECODER_BYTES,
+        DECODER_SHA256,
+        &mut |got, _| progress(ENCODER_BYTES + got, TOTAL_BYTES),
+    )
+    .map_err(|e| format!("YourMT3+ decoder を取得できません: {e}"))?;
+    Ok(glaux_ml::yourmt3::model_dir())
+}
+
 /// CLAP の音声側モデルを取得する(すでにあれば何もしない)。`progress(受信済み, 全体)` を 1MB ごとに呼ぶ。
 /// 一時ファイルに書いて SHA-256 を確かめてから置き換える。
 pub fn download_clap(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, String> {

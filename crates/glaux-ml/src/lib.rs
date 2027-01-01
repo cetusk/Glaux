@@ -17,6 +17,7 @@ pub mod clap;
 pub mod dbn;
 pub mod pitch;
 mod plans;
+pub mod yourmt3;
 
 use std::sync::OnceLock;
 use tract_onnx::prelude::*;

@@ -408,7 +408,7 @@ fn bench_project(proj_dir: &Path, wav_out_dir: &Path) -> Result<(), String> {
         sample_rate: SR as f32,
     };
     let t2 = std::time::Instant::now();
-    let est_parts = recon::transcribe_requests(&sk, &mix, &parts)?;
+    let est_parts = recon::transcribe_requests_legacy(&sk, &mix, &parts)?;
     let sounds = recon::part_sounds(
         &sk,
         &mid,
@@ -419,7 +419,7 @@ fn bench_project(proj_dir: &Path, wav_out_dir: &Path) -> Result<(), String> {
         &TimbreOptions::resolve(Some(true), None, &parts),
     );
     println!(
-        "[FullMix Transcribe] done in {:.2}s",
+        "[FullMix Legacy (BasicPitch + notefit + CommonFate)] done in {:.2}s",
         t2.elapsed().as_secs_f64()
     );
 
@@ -484,6 +484,35 @@ fn bench_project(proj_dir: &Path, wav_out_dir: &Path) -> Result<(), String> {
     print_m("Poly", m_poly, slabel(2).as_deref());
     print_m("Melody", m_mel, slabel(3).as_deref());
     print_m("ALL-PITCH", m_all, None);
+
+    // ---- Test 1B: YourMT3+ (純 Rust tract-onnx) による多楽器一括譜起こし比較 ----
+    if glaux_ml::yourmt3::available() {
+        let ty = std::time::Instant::now();
+        match recon::transcribe_requests_yourmt3(&mix, &parts) {
+            Ok((ymt_parts, ymt_progs)) => {
+                println!(
+                    "[FullMix YourMT3+ (Pure Rust tract-onnx)] done in {:.2}s, dom_progs={:?}",
+                    ty.elapsed().as_secs_f64(),
+                    ymt_progs
+                );
+                let mut ymt_pitched_all = Vec::new();
+                for part in ymt_parts.iter().take(4).skip(1) {
+                    ymt_pitched_all.extend(part.iter().copied());
+                }
+                let ym_drums = evaluate_notes(&truth_drums, &ymt_parts[0], 0.050);
+                let ym_bass = evaluate_notes(&truth_bass, &ymt_parts[1], 0.065);
+                let ym_poly = evaluate_notes(&truth_nonbass, &ymt_parts[2], 0.065);
+                let ym_mel = evaluate_notes(&truth_nonbass, &ymt_parts[3], 0.065);
+                let ym_all = evaluate_notes(&truth_pitched, &ymt_pitched_all, 0.065);
+                print_m("YMT-Drums", ym_drums, None);
+                print_m("YMT-Bass", ym_bass, None);
+                print_m("YMT-Poly", ym_poly, None);
+                print_m("YMT-Mel", ym_mel, None);
+                print_m("YMT-ALL", ym_all, None);
+            }
+            Err(e) => println!("[FullMix YourMT3+] ERROR: {e}"),
+        }
+    }
 
     // 物理音源が選ばれたパートについて、物理逆問題（ゴースト除去＋奏法推定）の効果をフルミックス上で確認
     for (i, p) in parts.iter().enumerate() {
@@ -587,7 +616,7 @@ fn bench_project(proj_dir: &Path, wav_out_dir: &Path) -> Result<(), String> {
             side: Some(&sside),
             sample_rate: SR as f32,
         };
-        let Ok(res) = recon::transcribe_requests(&sk, &smix, &req) else {
+        let Ok(res) = recon::transcribe_requests_legacy(&sk, &smix, &req) else {
             continue;
         };
         let est = &res[0];
@@ -624,6 +653,32 @@ fn bench_project(proj_dir: &Path, wav_out_dir: &Path) -> Result<(), String> {
             m.ghost_19,
             m.ghost_24
         );
+        if glaux_ml::yourmt3::available() {
+            if let Ok((yres, yprogs)) = recon::transcribe_requests_yourmt3(&smix, &req) {
+                let ym = evaluate_notes(&truth, &yres[0], 0.065);
+                let (ypp, ypr, ypf1) = MatchMetrics::prf(ym.tp_pitch, ym.n_est, ym.n_truth);
+                let (_, _, ypcf1) = MatchMetrics::prf(ym.tp_pc, ym.n_est, ym.n_truth);
+                let (_, _, yof1) = MatchMetrics::prf(ym.tp_onset, ym.n_est, ym.n_truth);
+                println!(
+                    "    -> YourMT3+     [prog={:<14}] truth={:4} est={:4} | OnsetF1={:5.1}% | Pitch P/R/F1={:5.1}/{:5.1}/{:5.1}% | PC-F1={:5.1}% | octErr={:3}(+{}/-{}) ghostFP={:3}(12:{}/19:{}/24:{})",
+                    format!("{:?}", yprogs[0]),
+                    ym.n_truth,
+                    ym.n_est,
+                    yof1,
+                    ypp,
+                    ypr,
+                    ypf1,
+                    ypcf1,
+                    ym.octave_errs,
+                    ym.oct_up,
+                    ym.oct_down,
+                    ym.ghost_fp,
+                    ym.ghost_12,
+                    ym.ghost_19,
+                    ym.ghost_24
+                );
+            }
+        }
 
         // ---- Test 3: 奏法付きトラック（例: StS1 Chug の PalmMute 等）に対する Out-of-Domain 物理逆推定 ----
         let truth_arts: BTreeMap<String, usize> = truth

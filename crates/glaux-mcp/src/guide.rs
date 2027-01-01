@@ -746,6 +746,8 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
   infer_physical_performance に渡すと、実モデルによる順シミュレーション比較(Analysis-by-Synthesis)で\n\
   歪み・非調和性による偽倍音ゴースト除去・ノート単位の奏法(PalmMute / GhostNote / Slap / PinchHarmonic / Bend / Scoop / Fall / Vibrato / Trill)逆推定・\n\
   弦の非調和性/弾く位置推定・真空管アンプ/ギター/マイクの連続パラメータ逆推定まで行える(apply: true で 1 回の Undo で反映)。\n\
+- 多楽器モデル YourMT3+: transcribe_reference に engine: \"yourmt3\" を指定すると、導入済みの YourMT3+ ONNX モデルで生楽器・歪みギター・ドラムを\n\
+  高精度に多楽器同時起こしする(未指定時は高速な basic_pitch + Common Fate 時間・位相同期補正を使用)。\n\
 - compare_with_reference: before = 参考曲、after = 自分の曲。tonal_balance の diff_db がプラスなら自分の曲の方が多い、\n\
   notes が目立つ違いの要約、match_gain_db が音量をそろえる補正量、groove が両方のノリ。サビどうしなど同じ役割の区間を\n\
   ref_start_sec / ref_end_sec と start_tick / end_tick で選んで比べると確か。直したらもう一度比べて近づいたか確かめる。\n\

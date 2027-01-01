@@ -1688,6 +1688,31 @@ pub fn part_sounds(
     crate::recon_timbre::settle(choices, parts, notes, mix, sr)
 }
 
+/// 譜起こしエンジンの選択
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TranscribeEngine {
+    /// 既定（basic-pitch + notefit + Common Fate。`GLAUX_USE_YOURMT3=1` で YourMT3+ 優先）
+    #[default]
+    Auto,
+    /// 軽量高速な `basic-pitch + notefit + Common Fate`（エレクトロ密集シンセにも強い）
+    BasicPitch,
+    /// 多楽器 Neural AMT `YourMT3+`（純 Rust ONNX。生楽器・ギター・ピアノ・ドラムに極めて強い）
+    YourMt3,
+}
+
+impl TranscribeEngine {
+    pub fn parse(s: Option<&str>) -> Result<Self, String> {
+        match s.unwrap_or("auto") {
+            "" | "auto" => Ok(TranscribeEngine::Auto),
+            "basic_pitch" | "basic-pitch" | "legacy" => Ok(TranscribeEngine::BasicPitch),
+            "yourmt3" | "yourmt3+" | "ymt3" => Ok(TranscribeEngine::YourMt3),
+            other => Err(format!(
+                "engine は auto / basic_pitch / yourmt3 のいずれかです: {other}"
+            )),
+        }
+    }
+}
+
 /// 参考曲からパートを起こし、格子とトラックを置くコマンドにする。(コマンド, パートごとの音符の数)
 pub fn transcribe_commands(
     project: &glaux_core::Project,
@@ -1698,6 +1723,30 @@ pub fn transcribe_commands(
     quantize: f64,
     timbre: &crate::recon_timbre::TimbreOptions,
 ) -> Result<TranscribedParts, String> {
+    transcribe_commands_with_engine(
+        project,
+        dir,
+        clip_id,
+        opts,
+        parts,
+        quantize,
+        timbre,
+        TranscribeEngine::Auto,
+    )
+}
+
+/// エンジンを明示指定して参考曲からパートを起こす。
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_commands_with_engine(
+    project: &glaux_core::Project,
+    dir: &std::path::Path,
+    clip_id: &glaux_core::ClipId,
+    opts: &GridOptions,
+    parts: &[PartRequest],
+    quantize: f64,
+    timbre: &crate::recon_timbre::TimbreOptions,
+    engine: TranscribeEngine,
+) -> Result<TranscribedParts, String> {
     let _job = glaux_engine::budget::heavy();
     let reference = clip_skeleton(project, dir, clip_id)?;
     let (sk, mix, sr) = (
@@ -1707,11 +1756,48 @@ pub fn transcribe_commands(
     );
     let (plan, _) = resolve_grid(sk, mix, sr, opts).ok_or("拍が少なすぎて格子を作れません")?;
     let mut cmds = grid_commands(project, &plan)?;
-    let notes = transcribe_requests(sk, &reference.mix(), parts)?;
+
+    let mut resolved_parts = parts.to_vec();
+    let use_ymt3 = match engine {
+        TranscribeEngine::YourMt3 => {
+            if !glaux_ml::yourmt3::available() {
+                return Err(format!(
+                    "YourMT3+ モデルが未導入です（配置先: {}）",
+                    glaux_ml::yourmt3::model_dir().display()
+                ));
+            }
+            true
+        }
+        TranscribeEngine::Auto => {
+            glaux_ml::yourmt3::available() && std::env::var_os("GLAUX_USE_YOURMT3").is_some()
+        }
+        TranscribeEngine::BasicPitch => false,
+    };
+
+    let notes = if use_ymt3
+        && resolved_parts
+            .iter()
+            .all(|p| p.source.is_none() && p.spec.role.is_none() && !p.from_chords)
+    {
+        let (ymt_notes, ymt_progs) =
+            transcribe_requests_yourmt3(&reference.mix(), &resolved_parts)?;
+        // YourMT3+ が推定した優勢 GM プログラムを未指定パートへ反映（後段の音色選定・物理逆問題へ橋渡し）
+        for (p, prog) in resolved_parts.iter_mut().zip(ymt_progs) {
+            if p.spec.program.is_none() {
+                if let Some(pr) = prog {
+                    p.spec.program = Some(pr as u16);
+                }
+            }
+        }
+        ymt_notes
+    } else {
+        transcribe_requests_legacy(sk, &reference.mix(), &resolved_parts)?
+    };
+
     let stems = separated_files(project, dir, clip_id);
-    let sounds = part_sounds(sk, mix, sr, parts, &notes, stems.as_ref(), timbre);
+    let sounds = part_sounds(sk, mix, sr, &resolved_parts, &notes, stems.as_ref(), timbre);
     let mut counts = Vec::new();
-    for ((p, notes), sound) in parts.iter().zip(&notes).zip(&sounds) {
+    for ((p, notes), sound) in resolved_parts.iter().zip(&notes).zip(&sounds) {
         let Some(sound) = sound else {
             counts.push(PartReport::new(&p.spec.name, notes.len(), None));
             continue;
@@ -1787,9 +1873,200 @@ pub fn transcribe_commands(
 /// 頼まれたパートを起こす(音の素ごとに)。時刻は参考曲の素材の秒。
 ///
 /// 参考曲そのものから起こすパートは、曲全体を 1 回起こしてトラックに振り分け([`transcribe_song`])、パートへ割り当てる
-/// ([`assign_parts`])。ドラムは打楽器の見分けから、伸ばす役割と `from_chords` の和音は推定した和音から組み立てる
-/// (どちらも、音符を起こすより和声が合う)
-pub fn transcribe_requests(
+/// YourMT3+ の GM ドラムキーを Glaux 標準ドラムキットの主要キーへ正規化
+fn normalize_drum_pitch(p: u8) -> u8 {
+    match p {
+        35 => 36,           // Acoustic Bass Drum -> Kick
+        37 | 40 => 38,      // Side Stick / Electric Snare -> Snare
+        44 => 42,           // Pedal Hi-Hat -> Closed Hi-Hat
+        52 | 55 | 57 => 49, // Chinese/Splash/Crash 2 -> Crash
+        53 | 59 => 51,      // Ride Bell / Ride 2 -> Ride
+        _ => p,
+    }
+}
+
+/// YourMT3+ のパート割り当て結果: `(パートごとのノート列, 各パートの優勢 GM プログラム番号)`
+pub type YourMt3Mapped = (Vec<Vec<RawNote>>, Vec<Option<u8>>);
+
+/// YourMT3+ の多楽器ノート列を要求された [`PartRequest`] へ割り当てる。
+pub fn map_yourmt3_to_parts(
+    mt_notes: &[glaux_ml::yourmt3::MultiTrackNote],
+    parts: &[PartRequest],
+) -> YourMt3Mapped {
+    use glaux_ml::yourmt3::{instrument_group, InstrumentGroup};
+    use std::collections::BTreeMap;
+
+    let to_raw = |n: &glaux_ml::yourmt3::MultiTrackNote| RawNote {
+        start: n.start_sec,
+        end: n.end_sec,
+        pitch: if n.is_drum {
+            normalize_drum_pitch(n.pitch)
+        } else {
+            n.pitch
+        },
+        vel: 100,
+    };
+
+    let mut out: Vec<Vec<RawNote>> = vec![Vec::new(); parts.len()];
+    let mut dom_prog: Vec<Option<u8>> = vec![None; parts.len()];
+    let mut used = vec![false; mt_notes.len()];
+    let single_part = parts.len() == 1;
+
+    // 1. ドラム
+    for (pi, p) in parts.iter().enumerate() {
+        if p.spec.kind == PartKind::Drums && p.spec.role.is_none() {
+            for (ni, n) in mt_notes.iter().enumerate() {
+                if n.is_drum && !used[ni] {
+                    used[ni] = true;
+                    out[pi].push(to_raw(n));
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. ベース（InstrumentGroup::Bass を最優先、無ければ低音域 <= 60、単一パートなら全非ドラム）
+    if let Some(pi) = parts
+        .iter()
+        .position(|p| p.spec.kind == PartKind::Bass && p.spec.role.is_none())
+    {
+        let mut bass_idx: Vec<usize> = mt_notes
+            .iter()
+            .enumerate()
+            .filter(|&(ni, n)| {
+                !used[ni]
+                    && !n.is_drum
+                    && instrument_group(n.program, false) == InstrumentGroup::Bass
+            })
+            .map(|(ni, _)| ni)
+            .collect();
+        if bass_idx.is_empty() {
+            bass_idx = mt_notes
+                .iter()
+                .enumerate()
+                .filter(|&(ni, n)| !used[ni] && !n.is_drum && (single_part || n.pitch <= 60))
+                .map(|(ni, _)| ni)
+                .collect();
+        }
+        let mut prog_cnt: BTreeMap<u8, usize> = BTreeMap::new();
+        let raw: Vec<RawNote> = bass_idx
+            .iter()
+            .map(|&ni| {
+                used[ni] = true;
+                *prog_cnt.entry(mt_notes[ni].program).or_insert(0) += 1;
+                to_raw(&mt_notes[ni])
+            })
+            .collect();
+        out[pi] = to_mono(raw, true);
+        dom_prog[pi] = prog_cnt
+            .into_iter()
+            .max_by_key(|&(_, c)| c)
+            .map(|(pr, _)| pr);
+    }
+
+    // 3. メロディ（Vocal / SynthLead / Reed / Pipe / Brass で最有力グループ、無ければ非ベースのトップライン）
+    if let Some(pi) = parts
+        .iter()
+        .position(|p| p.spec.kind == PartKind::Melody && p.spec.role.is_none())
+    {
+        let mut lead_groups: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+        for (ni, n) in mt_notes.iter().enumerate() {
+            if used[ni] || n.is_drum {
+                continue;
+            }
+            let g = instrument_group(n.program, false);
+            if matches!(
+                g,
+                InstrumentGroup::Vocal
+                    | InstrumentGroup::SynthLead
+                    | InstrumentGroup::Reed
+                    | InstrumentGroup::Pipe
+                    | InstrumentGroup::Brass
+                    | InstrumentGroup::GuitarDist
+            ) && (single_part || n.pitch >= 52)
+            {
+                lead_groups.entry(n.program).or_default().push(ni);
+            }
+        }
+        let mut chosen: Vec<usize> = lead_groups
+            .into_values()
+            .max_by_key(|v| v.len())
+            .filter(|v| v.len() >= 6 || single_part)
+            .unwrap_or_default();
+        if chosen.is_empty() {
+            chosen = mt_notes
+                .iter()
+                .enumerate()
+                .filter(|&(ni, n)| !used[ni] && !n.is_drum && (single_part || n.pitch >= 55))
+                .map(|(ni, _)| ni)
+                .collect();
+        }
+        let has_poly = parts
+            .iter()
+            .any(|p| p.spec.kind == PartKind::Poly && p.spec.role.is_none());
+        let mut prog_cnt: BTreeMap<u8, usize> = BTreeMap::new();
+        let raw: Vec<RawNote> = chosen
+            .iter()
+            .map(|&ni| {
+                if !has_poly || chosen.len() < mt_notes.len() / 2 {
+                    used[ni] = true;
+                }
+                *prog_cnt.entry(mt_notes[ni].program).or_insert(0) += 1;
+                to_raw(&mt_notes[ni])
+            })
+            .collect();
+        out[pi] = to_mono(raw, false);
+        dom_prog[pi] = prog_cnt
+            .into_iter()
+            .max_by_key(|&(_, c)| c)
+            .map(|(pr, _)| pr);
+    }
+
+    // 4. Poly（残りの全有音程楽器。複数 Poly が要求されていればプログラム別に配分）
+    let poly_indices: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.spec.kind == PartKind::Poly && p.spec.role.is_none())
+        .map(|(pi, _)| pi)
+        .collect();
+    if !poly_indices.is_empty() {
+        let mut by_prog: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+        for (ni, n) in mt_notes.iter().enumerate() {
+            if !used[ni] && !n.is_drum {
+                by_prog.entry(n.program).or_default().push(ni);
+            }
+        }
+        let mut groups: Vec<(u8, Vec<usize>)> = by_prog.into_iter().collect();
+        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        for (k, (prog, idxs)) in groups.into_iter().enumerate() {
+            let pi = poly_indices.get(k).copied().unwrap_or(poly_indices[0]);
+            if dom_prog[pi].is_none() {
+                dom_prog[pi] = Some(prog);
+            }
+            for ni in idxs {
+                used[ni] = true;
+                out[pi].push(to_raw(&mt_notes[ni]));
+            }
+        }
+    }
+
+    for v in &mut out {
+        v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    }
+    (out, dom_prog)
+}
+
+/// YourMT3+（純 Rust ONNX）による多楽器一括譜起こし。
+pub fn transcribe_requests_yourmt3(
+    mix: &MixAudio,
+    parts: &[PartRequest],
+) -> Result<YourMt3Mapped, String> {
+    let mt = glaux_ml::yourmt3::transcribe(mix.mid, mix.sample_rate).map_err(|e| e.to_string())?;
+    Ok(map_yourmt3_to_parts(&mt, parts))
+}
+
+/// 従来の `basic-pitch + notefit + Common Fate` 経路でパートを起こす（比較ベンチマーク・フォールバック用）。
+pub fn transcribe_requests_legacy(
     sk: &Skeleton,
     mix: &MixAudio,
     parts: &[PartRequest],
@@ -1810,7 +2087,34 @@ pub fn transcribe_requests(
     let mut from_mix = if song.is_empty() {
         Vec::new()
     } else {
-        assign_parts(sk, &transcribe_song(sk, mix)?, &song)
+        let song_notes = transcribe_song(sk, mix)?;
+        let mut assigned = assign_parts(sk, &song_notes, &song);
+        // Common Fate（時間・位相・包絡同期）により、Melody パートが同時発音の偽倍音（+12/+19/+24）を
+        // 高音優先で誤吸着した箇所だけを真の基音へ補正（Poly の本物のオクターブ和音は一切削らない）
+        if song
+            .iter()
+            .any(|p| p.role.is_none() && p.kind == PartKind::Melody)
+        {
+            let all_cands: Vec<RawNote> = song_notes
+                .tracks
+                .iter()
+                .flatten()
+                .chain(song_notes.held.iter())
+                .copied()
+                .collect();
+            for (spec, notes) in song.iter().zip(assigned.iter_mut()) {
+                if spec.role.is_none() && spec.kind == PartKind::Melody {
+                    crate::recon_physics::resolve_melody_common_fate(
+                        notes,
+                        &all_cands,
+                        mix.mid,
+                        mix.sample_rate,
+                        sk.tuning_cents,
+                    );
+                }
+            }
+        }
+        assigned
     }
     .into_iter();
     parts
@@ -1840,6 +2144,35 @@ pub fn transcribe_requests(
             transcribe_part(audio, rate, p.spec.kind, method, tuning)
         })
         .collect()
+}
+
+/// 頼まれたパートを起こす（既定は高速・高再現率な `basic-pitch + notefit + Common Fate`、
+/// `GLAUX_USE_YOURMT3=1` 指定時は YourMT3+ を優先使用）。
+pub fn transcribe_requests(
+    sk: &Skeleton,
+    mix: &MixAudio,
+    parts: &[PartRequest],
+) -> Result<Vec<Vec<RawNote>>, String> {
+    let can_use_ymt3 = glaux_ml::yourmt3::available()
+        && std::env::var_os("GLAUX_USE_YOURMT3").is_some()
+        && !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| p.source.is_none() && p.spec.role.is_none() && !p.from_chords);
+    if can_use_ymt3 {
+        if let Ok((mut ymt_parts, _)) = transcribe_requests_yourmt3(mix, parts) {
+            if ymt_parts.iter().any(|v| !v.is_empty()) {
+                if parts.len() == 1 && ymt_parts[0].is_empty() {
+                    return transcribe_requests_legacy(sk, mix, parts);
+                }
+                for v in &mut ymt_parts {
+                    v.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+                }
+                return Ok(ymt_parts);
+            }
+        }
+    }
+    transcribe_requests_legacy(sk, mix, parts)
 }
 
 /// 曲全体の音

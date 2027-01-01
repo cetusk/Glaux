@@ -626,6 +626,9 @@ pub struct TranscribeReferenceParams {
     /// 区間の印(イントロ・サビなど)も置く(既定 true)
     #[serde(default)]
     pub sections: Option<bool>,
+    /// 譜起こしエンジン("auto" / "basic_pitch" / "yourmt3"。yourmt3 は導入済みなら生楽器・ギター・ドラムを高精度多楽器分離)
+    #[serde(default)]
+    pub engine: Option<String>,
     /// 今の曲に取り込む(テンポ・拍子は変えず、拍の位置で写す): from_bar・to_bar(参考曲の小節、両端を含む)・at_bar(今の曲の置き始め)・
     /// transpose(半音。省略で今の曲の調へ)・track_id(パートが 1 つのときの置き先。省略で新しいトラック)
     #[serde(default)]
@@ -7119,6 +7122,7 @@ impl GlauxServer {
         let quantize = p.quantize.unwrap_or(0.5);
         let timbre = crate::recon_timbre::TimbreOptions::resolve(p.auto_timbre, None, &parts);
         let sections = p.sections.unwrap_or(true);
+        let engine = crate::recon::TranscribeEngine::parse(p.engine.as_deref())?;
         let n = parts.len();
         let into = p.into_song;
         let importing = into.is_some();
@@ -7130,8 +7134,8 @@ impl GlauxServer {
                         &project, dir, &cid, &opts, &parts, quantize, &timbre, imp,
                     );
                 }
-                let (mut cmds, counts) = crate::recon::transcribe_commands(
-                    &project, dir, &cid, &opts, &parts, quantize, &timbre,
+                let (mut cmds, counts) = crate::recon::transcribe_commands_with_engine(
+                    &project, dir, &cid, &opts, &parts, quantize, &timbre, engine,
                 )?;
                 if sections {
                     let r = crate::recon::clip_skeleton(&project, dir, &cid)?;

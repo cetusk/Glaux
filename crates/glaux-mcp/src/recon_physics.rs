@@ -576,6 +576,278 @@ pub fn prune_physical_ghosts(
     }
 }
 
+// ======= 音色非依存の聴覚情景分析（Common Fate: 時間・位相・包絡同期） ========
+
+/// 聴覚情景分析（Common Fate）による 2 音間の同一音源倍音判定メトリクス（音色テンプレート非依存）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CommonFateMetrics {
+    /// 基音帯域と高次倍音帯域の立ち上がり時刻差（ms）
+    pub onset_diff_ms: f32,
+    /// 重複区間における対数振幅包絡の Pearson 相関係数 (-1..=1)
+    pub env_corr: f32,
+    /// 複素 STFT 隣接フレーム位相差から得た瞬時周波数比 (f_h / (h * f_1)) の時間標準偏差（セント）
+    pub if_std_cents: f32,
+    /// 重複区間の前半→後半での高次倍音/基音エネルギー比の変化（dB。自然減衰なら 0 以下）
+    pub high_decay_slope_db: f32,
+    /// 4 つの時間・位相不変量から「同一音源の倍音（偽ゴースト）」と判定されたか
+    pub is_same_source_harmonic: bool,
+}
+
+/// 音色テンプレートを一切使わず、複素 STFT の時間発展（オンセット同期・包絡相関・瞬時周波数ロック・
+/// 高域自然減衰則）だけから、`cand` が `base` と同一音源の倍音（+12/+19/+24）かを判定する。
+pub fn common_fate_coherence(
+    audio: &[f32],
+    sr: f32,
+    tuning_cents: f64,
+    base: RawNote,
+    cand: RawNote,
+) -> Option<CommonFateMetrics> {
+    if cand.pitch <= base.pitch {
+        return None;
+    }
+    let diff = cand.pitch - base.pitch;
+    let h: usize = match diff {
+        12 => 2,
+        19 => 3,
+        24 => 4,
+        _ => return None,
+    };
+    let overlap_start = base.start.max(cand.start);
+    let overlap_end = base.end.min(cand.end);
+    let overlap = overlap_end - overlap_start;
+    if overlap < 0.045 || (cand.start - base.start).abs() > 0.055 {
+        return None;
+    }
+
+    let f0 = 440.0 * 2.0f64.powf((base.pitch as f64 - 69.0 + tuning_cents / 100.0) / 12.0);
+    let fh = f0 * h as f64;
+    if f0 < 30.0 || fh >= sr as f64 * 0.45 {
+        return None;
+    }
+
+    // 複素 STFT: 5ms ホップで立ち上がり前 (-25ms) から重複終了（最大 320ms）まで追跡
+    let fft_n = 2048usize;
+    let hop = ((sr * 0.005).round() as usize).max(64);
+    let hop_sec = hop as f64 / sr as f64;
+    let bin_hz = sr as f64 / fft_n as f64;
+
+    let win_start = (base.start.min(cand.start) - 0.025).max(0.0);
+    let win_end = overlap_end.min(overlap_start + 0.30);
+    let start_sample = (win_start * sr as f64).round() as usize;
+    let end_sample = ((win_end * sr as f64).round() as usize).min(audio.len());
+    if end_sample <= start_sample + hop * 4 {
+        return None;
+    }
+
+    let n_frames = (end_sample - start_sample) / hop;
+    if n_frames < 8 {
+        return None;
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_n);
+    let hann: Vec<f32> = (0..fft_n)
+        .map(|i| 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / fft_n as f32).cos()))
+        .collect();
+    let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_n];
+
+    let band_bins = |hz: f64| -> (usize, usize) {
+        let w = (hz * 0.035).max(bin_hz * 1.5);
+        let lo = (((hz - w) / bin_hz).floor().max(1.0) as usize).min(fft_n / 2 - 1);
+        let hi = (((hz + w) / bin_hz).ceil().max(1.0) as usize).min(fft_n / 2 - 1);
+        (lo, hi)
+    };
+    let (lo1, hi1) = band_bins(f0);
+    let (loh, hih) = band_bins(fh);
+
+    let mut e1 = Vec::with_capacity(n_frames);
+    let mut eh = Vec::with_capacity(n_frames);
+    let mut prev_c1: Option<(usize, Complex<f32>)> = None;
+    let mut prev_ch: Option<(usize, Complex<f32>)> = None;
+    let mut if_cents = Vec::new();
+    let mut times = Vec::with_capacity(n_frames);
+
+    for fi in 0..n_frames {
+        let center = start_sample + fi * hop;
+        let half = fft_n / 2;
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let idx = (center + i).checked_sub(half);
+            let s = idx.and_then(|k| audio.get(k).copied()).unwrap_or(0.0);
+            *slot = Complex::new(s * hann[i], 0.0);
+        }
+        fft.process(&mut buf);
+
+        let peak_bin = |lo: usize, hi: usize| -> (usize, Complex<f32>, f32) {
+            let mut bk = lo;
+            let mut bn = -1.0f32;
+            for (k, c) in buf[lo..=hi].iter().enumerate() {
+                let n2 = c.norm_sqr();
+                if n2 > bn {
+                    bn = n2;
+                    bk = lo + k;
+                }
+            }
+            (bk, buf[bk], bn.max(1e-18))
+        };
+
+        let (k1, c1, p1) = peak_bin(lo1, hi1);
+        let (kh, ch, ph) = peak_bin(loh, hih);
+        let db1 = 10.0 * p1.log10();
+        let dbh = 10.0 * ph.log10();
+        e1.push(db1);
+        eh.push(dbh);
+        let t_sec = win_start + fi as f64 * hop_sec;
+        times.push(t_sec);
+
+        // 重複区間のアクティブフレームでのみ瞬時周波数比を算出（同一ビンの隣接フレーム位相差）
+        if t_sec >= overlap_start + 0.015 && p1 > 1e-8 && ph > 1e-8 {
+            if let (Some((pk1, pc1)), Some((pkh, pch))) = (prev_c1, prev_ch) {
+                if pk1 == k1 && pkh == kh {
+                    let inst_hz = |k: usize, cur: Complex<f32>, prev: Complex<f32>| -> f64 {
+                        let expected = std::f64::consts::TAU * k as f64 * hop as f64 / fft_n as f64;
+                        let prod = cur * prev.conj();
+                        let dphi = (prod.im as f64).atan2(prod.re as f64);
+                        let mut dev = (dphi - expected) % std::f64::consts::TAU;
+                        if dev > std::f64::consts::PI {
+                            dev -= std::f64::consts::TAU;
+                        } else if dev < -std::f64::consts::PI {
+                            dev += std::f64::consts::TAU;
+                        }
+                        let bin_f =
+                            k as f64 + dev * fft_n as f64 / (std::f64::consts::TAU * hop as f64);
+                        bin_f * bin_hz
+                    };
+                    let f1_hat = inst_hz(k1, c1, pc1);
+                    let fh_hat = inst_hz(kh, ch, pch);
+                    if f1_hat > f0 * 0.85 && fh_hat > fh * 0.85 {
+                        let ratio = fh_hat / (h as f64 * f1_hat);
+                        let c = 1200.0 * ratio.log2();
+                        if c.is_finite() && c.abs() < 150.0 {
+                            if_cents.push(c as f32);
+                        }
+                    }
+                }
+            }
+        }
+        prev_c1 = Some((k1, c1));
+        prev_ch = Some((kh, ch));
+    }
+
+    // 1. サブフレーム・オンセット同期（立ち上がり前後の対数エネルギー最大正勾配時刻差）
+    let onset_frame = |env: &[f32]| -> usize {
+        let mut best_i = 1usize;
+        let mut best_d = f32::NEG_INFINITY;
+        for i in 1..env.len().min(14) {
+            let d = env[i] - env[i - 1];
+            if d > best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        best_i
+    };
+    let on1 = onset_frame(&e1);
+    let onh = onset_frame(&eh);
+    let onset_diff_ms = ((on1 as isize - onh as isize).abs() as f32) * (hop_sec as f32 * 1000.0);
+
+    // 2. 重複区間での対数振幅包絡 Pearson 相関係数
+    let act: Vec<usize> = (0..n_frames)
+        .filter(|&i| times[i] >= overlap_start)
+        .collect();
+    if act.len() < 4 {
+        return None;
+    }
+    let m1 = act.iter().map(|&i| e1[i]).sum::<f32>() / act.len() as f32;
+    let mh = act.iter().map(|&i| eh[i]).sum::<f32>() / act.len() as f32;
+    let mut num = 0.0f32;
+    let mut d1 = 0.0f32;
+    let mut dh = 0.0f32;
+    for &i in &act {
+        let a = e1[i] - m1;
+        let b = eh[i] - mh;
+        num += a * b;
+        d1 += a * a;
+        dh += b * b;
+    }
+    let env_corr = if d1 > 1e-4 && dh > 1e-4 {
+        (num / (d1 * dh).sqrt()).clamp(-1.0, 1.0)
+    } else {
+        0.85
+    };
+
+    // 3. 瞬時周波数ロック分散（セント）
+    let if_std_cents = if if_cents.len() >= 3 {
+        let mu = if_cents.iter().sum::<f32>() / if_cents.len() as f32;
+        let var = if_cents.iter().map(|&c| (c - mu).powi(2)).sum::<f32>() / if_cents.len() as f32;
+        var.sqrt()
+    } else {
+        12.0
+    };
+
+    // 4. 高域自然減衰則（重複前半 vs 後半の (eh - e1) 変化 dB）
+    let mid = act.len() / 2;
+    let early_diff = act[..mid].iter().map(|&i| eh[i] - e1[i]).sum::<f32>() / mid.max(1) as f32;
+    let late_diff =
+        act[mid..].iter().map(|&i| eh[i] - e1[i]).sum::<f32>() / (act.len() - mid).max(1) as f32;
+    let high_decay_slope_db = late_diff - early_diff;
+
+    let is_same_source_harmonic = onset_diff_ms <= 7.5
+        && env_corr >= 0.65
+        && if_std_cents <= 22.0
+        && high_decay_slope_db <= 2.5
+        && cand.end <= base.end + 0.14;
+
+    Some(CommonFateMetrics {
+        onset_diff_ms,
+        env_corr,
+        if_std_cents,
+        high_decay_slope_db,
+        is_same_source_harmonic,
+    })
+}
+
+/// メロディ（単音パート）が同時発音の偽倍音（+12/+19/+24）を誤って高音優先で拾ってしまった箇所を、
+/// Common Fate（時間・位相・包絡同期）に基づいて真の基音へ戻す。
+/// Poly パートの本物のオクターブ和音は一切削らないため、Recall を損なわずオクターブ誤りを解消する。
+pub fn resolve_melody_common_fate(
+    melody: &mut [RawNote],
+    all_candidates: &[RawNote],
+    audio: &[f32],
+    sr: f32,
+    tuning_cents: f64,
+) -> usize {
+    if melody.is_empty() || all_candidates.is_empty() || audio.len() < 2048 {
+        return 0;
+    }
+    let mut fixed = 0usize;
+    for m in melody.iter_mut() {
+        let mut base_match: Option<RawNote> = None;
+        for &b in all_candidates {
+            if b.pitch >= m.pitch {
+                continue;
+            }
+            let diff = m.pitch - b.pitch;
+            if !matches!(diff, 12 | 19 | 24) {
+                continue;
+            }
+            if (m.start - b.start).abs() > 0.055 {
+                continue;
+            }
+            if let Some(cf) = common_fate_coherence(audio, sr, tuning_cents, b, *m) {
+                if cf.is_same_source_harmonic && base_match.is_none_or(|prev| b.pitch < prev.pitch)
+                {
+                    base_match = Some(b);
+                }
+            }
+        }
+        if let Some(base) = base_match {
+            m.pitch = base.pitch;
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
 // ============== 逆問題 2: ノート単位奏法（Articulation）逆推定 ==================
 
 /// 対数倍音和（Log-Harmonic-Sum）でノート内の F0 軌跡（セント偏差、10ms 刻み）を頑健に追跡する
@@ -2053,5 +2325,85 @@ mod tests {
                 "クロスモデル PalmMute 識別不一致: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn common_fate_distinguishes_single_note_harmonic_from_real_octave_chord() {
+        glaux_dsp::string_pool::init();
+        // 1. 単独のこぎり波（強い第2倍音あり）: +12 は同一音源の偽倍音と判定されるはず
+        let mut synth = Device::builtin("subtractive");
+        synth
+            .params
+            .insert("waveform".into(), ParamValue::Enum("saw".into()));
+        synth
+            .params
+            .insert("cutoff".into(), ParamValue::Float(6000.0));
+        synth.params.insert("decay".into(), ParamValue::Float(0.25));
+        synth
+            .params
+            .insert("sustain".into(), ParamValue::Float(0.2));
+        let single = vec![SynthNote {
+            start: 0.05,
+            end: 0.45,
+            pitch: 60,
+            vel: 105,
+            articulation: Articulation::Normal,
+        }];
+        let single_audio = render_segment(&synth, &[], &single, 0.60, SR).unwrap();
+        let base = RawNote {
+            start: 0.05,
+            end: 0.45,
+            pitch: 60,
+            vel: 105,
+        };
+        let ghost_oct = RawNote {
+            start: 0.05,
+            end: 0.45,
+            pitch: 72,
+            vel: 85,
+        };
+        let cf_ghost = common_fate_coherence(&single_audio, SR, 0.0, base, ghost_oct).unwrap();
+        println!("single saw +12 cf={cf_ghost:?}");
+        assert!(
+            cf_ghost.is_same_source_harmonic,
+            "単音の+12倍音は Common Fate で同一音源と判定されるはず: {cf_ghost:?}"
+        );
+
+        // 2. 本物のオクターブ同時弾き（18ms の自然な打鍵差 + 上側が少し長く伸びる）: 別音として保護されるはず
+        let real_oct = vec![
+            SynthNote {
+                start: 0.05,
+                end: 0.35,
+                pitch: 60,
+                vel: 100,
+                articulation: Articulation::Normal,
+            },
+            SynthNote {
+                start: 0.068,
+                end: 0.55,
+                pitch: 72,
+                vel: 100,
+                articulation: Articulation::Normal,
+            },
+        ];
+        let oct_audio = render_segment(&synth, &[], &real_oct, 0.65, SR).unwrap();
+        let real_base = RawNote {
+            start: 0.05,
+            end: 0.35,
+            pitch: 60,
+            vel: 100,
+        };
+        let real_hi = RawNote {
+            start: 0.068,
+            end: 0.55,
+            pitch: 72,
+            vel: 100,
+        };
+        let cf_real = common_fate_coherence(&oct_audio, SR, 0.0, real_base, real_hi).unwrap();
+        println!("real octave chord cf={cf_real:?}");
+        assert!(
+            !cf_real.is_same_source_harmonic,
+            "本物のオクターブ同時弾きは別音として保護されるはず: {cf_real:?}"
+        );
     }
 }
