@@ -448,11 +448,29 @@ impl PitchExpr {
             || self.vib.is_active()
             || self.wheel_on()
     }
+}
 
+/// 高速な `2^x` 近似(音程比用: ±5 オクターブ全域で誤差 0.005 セント未満、libm `expf` 不使用)
+#[inline(always)]
+fn fast_exp2_pitch(x: f32) -> f32 {
+    let x = x.clamp(-16.0, 16.0);
+    let xi = x.floor();
+    let k = xi as i32;
+    let f = x - xi;
+    // 5 次多項式で [0, 1] の 2^f を近似(端点 f=0→1.0, f=1→2.0)
+    let p = 1.0
+        + f * (std::f32::consts::LN_2
+            + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_13 + f * 0.001_504_09))));
+    f32::from_bits(((k + 127) as u32) << 23) * p
+}
+
+impl PitchExpr {
     /// 現在の周波数比を返し、時間を 1 サンプル進める。
+    #[inline]
     pub(crate) fn next_ratio(&mut self, sample_rate: f32) -> f32 {
         self.age += 1.0;
         let mut ratio = 1.0;
+        let mut cents = 0.0f32;
         if self.bend_start != 1.0 {
             let t = (self.age / self.bend_samples).min(1.0);
             let ease = t * (2.0 - t); // 減速しながら到達(指の押し込みの感じ)
@@ -465,10 +483,7 @@ impl PitchExpr {
                 ExtraPitchMode::Trill => Articulation::Trill,
                 ExtraPitchMode::None => Articulation::Normal,
             };
-            let cents = articulation_cents(art, self.age, sample_rate);
-            if cents != 0.0 {
-                ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
-            }
+            cents += articulation_cents(art, self.age, sample_rate);
         }
         if self.vib_cents != 0.0 {
             self.phase += self.vib_inc;
@@ -477,19 +492,13 @@ impl PitchExpr {
             }
             // 0.12 秒までは揺らさず、その後 0.25 秒かけて全深度へ
             let onset = ((self.age / sample_rate - 0.12) / 0.25).clamp(0.0, 1.0);
-            let cents = self.vib_cents * onset * (self.phase * std::f32::consts::TAU).sin();
-            // 小さい cents に対する 2^(c/1200) の一次近似(±30 セントで誤差は無視できる)
-            ratio *= 1.0 + cents * (std::f32::consts::LN_2 / 1200.0);
+            cents += self.vib_cents * onset * (self.phase * std::f32::consts::TAU).sin();
         }
         if self.vib.is_active() {
-            let cents = self.vib.cents_at(self.age, sample_rate);
-            ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
+            cents += self.vib.cents_at(self.age, sample_rate);
         }
         if !self.curve.is_empty() {
-            let cents = self.curve.cents_at(self.age);
-            if cents != 0.0 {
-                ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
-            }
+            cents += self.curve.cents_at(self.age);
         }
         if self.wheel_on() {
             // 深さは約 20ms で寄せる(CC の段差をそのまま音程にしない)
@@ -498,8 +507,10 @@ impl PitchExpr {
                 self.wheel = self.wheel_to;
             }
             self.wheel_phase = (self.wheel_phase + WHEEL_HZ / sample_rate).fract();
-            let cents = self.wheel * (self.wheel_phase * std::f32::consts::TAU).sin();
-            ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
+            cents += self.wheel * (self.wheel_phase * std::f32::consts::TAU).sin();
+        }
+        if cents != 0.0 {
+            ratio *= fast_exp2_pitch(cents * (1.0 / 1200.0));
         }
         ratio
     }

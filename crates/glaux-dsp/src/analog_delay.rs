@@ -170,6 +170,12 @@ pub struct AnalogDelayParams {
     loop_hp: SvfCoeffs,
     loop_lp: SvfCoeffs,
     bbd_lp2: SvfCoeffs,
+    /// 事前焼き込み済みディレイ平滑係数・直交 LFO 回転係数
+    slew: f32,
+    slow_cos: f32,
+    slow_sin: f32,
+    fast_cos: f32,
+    fast_sin: f32,
 }
 
 impl AnalogDelayParams {
@@ -197,6 +203,11 @@ impl AnalogDelayParams {
             loop_hp: SvfCoeffs::identity(),
             loop_lp: SvfCoeffs::identity(),
             bbd_lp2: SvfCoeffs::identity(),
+            slew: 0.001,
+            slow_cos: 1.0,
+            slow_sin: 0.0,
+            fast_cos: 1.0,
+            fast_sin: 0.0,
         };
         p.refresh();
         p
@@ -244,20 +255,30 @@ impl AnalogDelayParams {
         };
         self.loop_lp = SvfCoeffs::low_pass_q(sr, lp_hz.min(0.42 * sr), 0.78);
         self.bbd_lp2 = SvfCoeffs::low_pass_q(sr, (lp_hz * 1.18).min(0.43 * sr), 0.72);
+        self.slew = 1.0 - (-1.0 / (0.045 * sr)).exp();
+        let (ss, sc) = (TAU * self.mod_rate_hz / sr).sin_cos();
+        self.slow_cos = sc;
+        self.slow_sin = ss;
+        let (fs, fc) = (TAU * (5.7 + 1.8 * self.mod_rate_hz) / sr).sin_cos();
+        self.fast_cos = fc;
+        self.fast_sin = fs;
     }
 }
 
-/// 遅延線の 4 点エルミート補間読み出し(テープのワウ・BBD 変調で高域劣化ゼロ)
+/// 遅延線の 4 点エルミート補間読み出し(整数除算 `%` ゼロの分岐最小実装)
 #[inline(always)]
 fn read_hermite(line: &[f32], cap: usize, w: usize, delay: f32) -> f32 {
-    let d = delay.clamp(1.0, (cap - 4) as f32);
-    let di = d.floor() as usize;
+    let d = delay.clamp(2.0, (cap - 4) as f32);
+    let di = d as usize;
     let frac = d - di as f32;
-    let idx = |back: usize| (w + cap - (back % cap)) % cap;
-    let y0 = line[idx(di + 1)];
-    let y1 = line[idx(di)];
-    let y2 = line[idx(di.saturating_sub(1))];
-    let y3 = line[idx(di.saturating_sub(2))];
+    let i1 = if w >= di { w - di } else { w + cap - di };
+    let i0 = if i1 == 0 { cap - 1 } else { i1 - 1 };
+    let i2 = if i1 + 1 >= cap { 0 } else { i1 + 1 };
+    let i3 = if i2 + 1 >= cap { 0 } else { i2 + 1 };
+    let y0 = line[i0];
+    let y1 = line[i1];
+    let y2 = line[i2];
+    let y3 = line[i3];
     let c0 = y1;
     let c1 = 0.5 * (y2 - y0);
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
@@ -290,9 +311,12 @@ pub struct AnalogDelayState {
     /// 平滑化された現在ディレイサンプル数(時間変更時のテープピッチベンド再現)
     smooth_delay: f32,
     primed: bool,
-    /// LFO 位相(ワウ / フラッター)
-    lfo_slow: f32,
-    lfo_fast: f32,
+    /// 直交回転 LFO(ワウ / フラッター。毎サンプルの sin を廃止)
+    slow_re: f32,
+    slow_im: f32,
+    fast_re: f32,
+    fast_im: f32,
+    lfo_cnt: u8,
     /// 磁気ヒステリシス状態(L/R)
     mag_l: f32,
     mag_r: f32,
@@ -333,11 +357,17 @@ impl AnalogDelayState {
         };
         if !self.primed {
             self.smooth_delay = target_delay;
+            self.slow_re = 1.0;
+            self.slow_im = 0.0;
+            self.fast_re = 1.0;
+            self.fast_im = 0.0;
             self.primed = true;
         }
-        let slew = 1.0 - (-1.0 / (0.045 * sr)).exp();
-        let lfo_slow_inc = TAU * p.mod_rate_hz / sr;
-        let lfo_fast_inc = TAU * (5.7 + 1.8 * p.mod_rate_hz) / sr;
+        let slew = p.slew;
+        let slow_cos = p.slow_cos;
+        let slow_sin = p.slow_sin;
+        let fast_cos = p.fast_cos;
+        let fast_sin = p.fast_sin;
         let is_tape = p.model == AnalogDelayModel::TapeEcho;
         let is_bbd = p.model != AnalogDelayModel::TapeEcho;
         let fb = match p.model {
@@ -347,47 +377,64 @@ impl AnalogDelayState {
         let wet_mix = p.mix;
         let dry_mix = 1.0 - wet_mix;
         let width = p.width;
+        let wow_amp = 0.0028 * sr * p.wow_flutter;
+        let flut_amp = 0.00045 * sr * p.wow_flutter;
+        let bbd_amp = 0.0032 * sr * p.wow_flutter;
+        let chorus_amp = 0.0042 * sr * p.wow_flutter.max(0.05);
 
+        self.hp_l.settle(&p.loop_hp);
+        self.hp_r.settle(&p.loop_hp);
+        self.lp1_l.settle(&p.loop_lp);
+        self.lp1_r.settle(&p.loop_lp);
+        if is_bbd {
+            self.lp2_l.settle(&p.bbd_lp2);
+            self.lp2_r.settle(&p.bbd_lp2);
+        }
+
+        let mut w = if self.w < cap { self.w } else { self.w % cap };
+        let max_d = (cap - 6) as f32;
         let n = l.len().min(r.len());
         for i in 0..n {
             let dry_l = if l[i].is_finite() { l[i] } else { 0.0 };
             let dry_r = if r[i].is_finite() { r[i] } else { 0.0 };
 
             self.smooth_delay += slew * (target_delay - self.smooth_delay);
-            self.lfo_slow += lfo_slow_inc;
-            if self.lfo_slow >= TAU {
-                self.lfo_slow -= TAU;
+            let mut sr_n = self.slow_re * slow_cos - self.slow_im * slow_sin;
+            let mut si_n = self.slow_re * slow_sin + self.slow_im * slow_cos;
+            self.lfo_cnt = self.lfo_cnt.wrapping_add(1);
+            let renorm = self.lfo_cnt == 0;
+            if renorm {
+                let ns = 1.5 - 0.5 * (sr_n * sr_n + si_n * si_n);
+                sr_n *= ns;
+                si_n *= ns;
             }
-            self.lfo_fast += lfo_fast_inc;
-            if self.lfo_fast >= TAU {
-                self.lfo_fast -= TAU;
-            }
+            self.slow_re = sr_n;
+            self.slow_im = si_n;
 
             let (mod_l, mod_r) = match p.model {
                 AnalogDelayModel::TapeEcho => {
-                    // ワウ(低速) + フラッター(高速)の合成揺れ
-                    let wow = self.lfo_slow.sin() * (0.0028 * sr * p.wow_flutter);
-                    let flut = self.lfo_fast.sin() * (0.00045 * sr * p.wow_flutter);
-                    let m = wow + flut;
-                    (m, -0.75 * wow + flut)
+                    let mut fr_n = self.fast_re * fast_cos - self.fast_im * fast_sin;
+                    let mut fi_n = self.fast_re * fast_sin + self.fast_im * fast_cos;
+                    if renorm {
+                        let nf = 1.5 - 0.5 * (fr_n * fr_n + fi_n * fi_n);
+                        fr_n *= nf;
+                        fi_n *= nf;
+                    }
+                    self.fast_re = fr_n;
+                    self.fast_im = fi_n;
+                    let wow = si_n * wow_amp;
+                    let flut = fi_n * flut_amp;
+                    (wow + flut, -0.75 * wow + flut)
                 }
-                AnalogDelayModel::BbdDelay => {
-                    let depth = 0.0032 * sr * p.wow_flutter;
-                    (
-                        self.lfo_slow.sin() * depth,
-                        (self.lfo_slow + 1.57).sin() * depth,
-                    )
-                }
+                AnalogDelayModel::BbdDelay => (si_n * bbd_amp, sr_n * bbd_amp),
                 AnalogDelayModel::BbdChorus => {
-                    // CE-1 / Dimension 系: 左右逆相の滑らかな正弦変調
-                    let depth = 0.0042 * sr * p.wow_flutter.max(0.05);
-                    (self.lfo_slow.sin() * depth, -self.lfo_slow.sin() * depth)
+                    let m = si_n * chorus_amp;
+                    (m, -m)
                 }
             };
 
-            let w = self.w % cap;
-            let d_l = (self.smooth_delay + mod_l).clamp(2.0, (cap - 6) as f32);
-            let d_r = (self.smooth_delay + mod_r).clamp(2.0, (cap - 6) as f32);
+            let d_l = (self.smooth_delay + mod_l).clamp(2.0, max_d);
+            let d_r = (self.smooth_delay + mod_r).clamp(2.0, max_d);
 
             let (tap_l, tap_r) = match p.model {
                 AnalogDelayModel::BbdChorus => (
@@ -407,7 +454,6 @@ impl AnalogDelayState {
                         (0.62 * h1_l + 0.68 * h2_l, 0.52 * h1_r + 0.74 * h2_r)
                     }
                     HeadMode::TriTap => {
-                        // RE-201 風の非等間隔 3 ヘッド(0.37 / 0.67 / 1.0)
                         let a_l = read_hermite(line_l, cap, w, (d_l * 0.37).max(2.0));
                         let b_l = read_hermite(line_l, cap, w, (d_l * 0.67).max(2.0));
                         let c_l = read_hermite(line_l, cap, w, d_l);
@@ -422,17 +468,15 @@ impl AnalogDelayState {
                 },
             };
 
-            // ループ内トーン整形(磁気ヘッド / BBD 急峻 LPF + 低域整理 HPF)
-            let mut fl = self.hp_l.process(&p.loop_hp, 1.0, tap_l);
-            let mut fr = self.hp_r.process(&p.loop_hp, 1.0, tap_r);
-            fl = self.lp1_l.process(&p.loop_lp, 1.0, fl);
-            fr = self.lp1_r.process(&p.loop_lp, 1.0, fr);
+            let mut fl = self.hp_l.step_settled(tap_l);
+            let mut fr = self.hp_r.step_settled(tap_r);
+            fl = self.lp1_l.step_settled(fl);
+            fr = self.lp1_r.step_settled(fr);
             if is_bbd {
-                fl = self.lp2_l.process(&p.bbd_lp2, 1.0, fl);
-                fr = self.lp2_r.process(&p.bbd_lp2, 1.0, fr);
+                fl = self.lp2_l.step_settled(fl);
+                fr = self.lp2_r.step_settled(fr);
             }
 
-            // 遅延線への書き込み(定理 14.5: ループ内飽和で fb > 1 でも厳密有界!)
             let (in_l, in_r) =
                 if p.head_mode == HeadMode::PingPong && p.model != AnalogDelayModel::BbdChorus {
                     let mono = 0.5 * (dry_l + dry_r);
@@ -442,15 +486,28 @@ impl AnalogDelayState {
                 };
             line_l[w] = loop_saturate(in_l, p.saturation, is_tape, &mut self.mag_l);
             line_r[w] = loop_saturate(in_r, p.saturation, is_tape, &mut self.mag_r);
-            self.w = (w + 1) % cap;
+            w += 1;
+            if w >= cap {
+                w = 0;
+            }
 
-            // ステレオ幅調整
             let mid = 0.5 * (fl + fr);
             let side = 0.5 * (fl - fr) * width;
-            let wl = mid + side;
-            let wr = mid - side;
-            l[i] = dry_mix * dry_l + wet_mix * wl;
-            r[i] = dry_mix * dry_r + wet_mix * wr;
+            l[i] = dry_mix * dry_l + wet_mix * (mid + side);
+            r[i] = dry_mix * dry_r + wet_mix * (mid - side);
+        }
+        self.w = w;
+        self.hp_l.flush_denorm();
+        self.hp_r.flush_denorm();
+        self.lp1_l.flush_denorm();
+        self.lp1_r.flush_denorm();
+        self.lp2_l.flush_denorm();
+        self.lp2_r.flush_denorm();
+        if self.mag_l.abs() < 1e-24 {
+            self.mag_l = 0.0;
+        }
+        if self.mag_r.abs() < 1e-24 {
+            self.mag_r = 0.0;
         }
     }
 

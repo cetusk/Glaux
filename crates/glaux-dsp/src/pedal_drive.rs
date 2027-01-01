@@ -125,6 +125,10 @@ pub struct PedalDriveParams {
     mid_focus: SvfCoeffs,
     post_tone: SvfCoeffs,
     post_lp: SvfCoeffs,
+    dc_r: f32,
+    ge_atk: f32,
+    ge_rel: f32,
+    slew_max: f32,
 }
 
 impl PedalDriveParams {
@@ -150,6 +154,10 @@ impl PedalDriveParams {
             mid_focus: SvfCoeffs::identity(),
             post_tone: SvfCoeffs::identity(),
             post_lp: SvfCoeffs::identity(),
+            dc_r: 0.999,
+            ge_atk: 0.01,
+            ge_rel: 0.001,
+            slew_max: 0.25,
         };
         p.refresh();
         p
@@ -211,6 +219,12 @@ impl PedalDriveParams {
                     SvfCoeffs::low_pass(sr, (4800.0 + 6000.0 * self.tone).min(0.43 * sr));
             }
         }
+        let os_sr = sr * 4.0;
+        self.dc_r = (-TAU * 16.0 / os_sr).exp();
+        self.ge_atk = 1.0 - (-1.0 / (0.003 * os_sr)).exp();
+        self.ge_rel = 1.0 - (-1.0 / (0.055 * os_sr)).exp();
+        // LM308 スルーレート制限: 高ドライブほど丸く太いエッジに
+        self.slew_max = (0.38 - 0.24 * self.drive) * (48_000.0 / sr).clamp(0.4, 2.0);
     }
 }
 
@@ -260,99 +274,163 @@ fn hard_diode_clip(x: f32, knee: f32) -> f32 {
     }
 }
 
-impl PedalDriveState {
-    fn process_core(&mut self, p: &PedalDriveParams, l: &mut [f32], r: &mut [f32]) {
-        let sr = p.sample_rate;
-        let os_sr = sr * 4.0;
-        let dc_r = (-TAU * 16.0 / os_sr).exp();
-        let ge_atk = 1.0 - (-1.0 / (0.003 * os_sr)).exp();
-        let ge_rel = 1.0 - (-1.0 / (0.055 * os_sr)).exp();
-        // LM308 スルーレート制限: 高ドライブほど丸く太いエッジに
-        let slew_max = (0.38 - 0.24 * p.drive) * (48_000.0 / sr).clamp(0.4, 2.0);
+impl PedalChan {
+    #[inline]
+    fn settle(&mut self, p: &PedalDriveParams) {
+        self.pre_hp.settle(&p.pre_hp);
+        self.mid_focus.settle(&p.mid_focus);
+        self.post_tone.settle(&p.post_tone);
+        self.post_lp.settle(&p.post_lp);
+    }
+
+    #[inline]
+    fn flush_denorm(&mut self) {
+        self.pre_hp.flush_denorm();
+        self.mid_focus.flush_denorm();
+        self.post_tone.flush_denorm();
+        self.post_lp.flush_denorm();
+        if self.slew_y.abs() < 1e-24 {
+            self.slew_y = 0.0;
+        }
+        if self.ge_bias.abs() < 1e-24 {
+            self.ge_bias = 0.0;
+        }
+        if self.dc_x.abs() < 1e-24 {
+            self.dc_x = 0.0;
+        }
+        if self.dc_y.abs() < 1e-24 {
+            self.dc_y = 0.0;
+        }
+    }
+
+    fn process_block<const MODEL: u8>(&mut self, p: &PedalDriveParams, buf: &mut [f32]) {
+        self.settle(p);
+        let dc_r = p.dc_r;
+        let ge_atk = p.ge_atk;
+        let ge_rel = p.ge_rel;
+        let slew_max = p.slew_max;
         let d = p.drive;
         let d2 = d * d;
+        let clean_blend = p.clean_blend;
+        let wet_blend = 1.0 - clean_blend;
+        let level_gain = p.level_gain;
+        let ts_g = 1.4 + 18.0 * d2;
+        let rat_g = 1.8 + 34.0 * d2;
+        let fuzz_g = 1.5 + 28.0 * (0.25 * d + 0.75 * d2);
+        let fuzz_bias_k = 0.18 + 0.24 * d;
+        let klon_g = (1.3 + 22.0 * d2) * 0.75;
+        let klon_blend = (0.12 + 0.88 * d).clamp(0.0, 1.0);
+        let klon_dry_k = (1.0 - klon_blend) * 1.15;
+        let klon_wet_k = klon_blend * 1.25;
 
-        let n = l.len().min(r.len());
-        for i in 0..n {
-            let dry_l = l[i];
-            let dry_r = r[i];
-            let stereo = (dry_l - dry_r).abs() > 1e-6;
+        // 64 サンプル単位のスタックバッファで 4 倍レート非線形段をパイプライン化(ヒープ確保ゼロ)
+        const CHUNK: usize = 64;
+        let mut buf4 = [0.0f32; CHUNK * 4];
+        let mut dry_x = [0.0f32; CHUNK];
+        for chunk in buf.chunks_mut(CHUNK) {
+            let len = chunk.len();
+            let len4 = len * 4;
 
-            let run_ch = |ch: &mut PedalChan, x_in: f32| -> f32 {
+            for (i, &x_in) in chunk.iter().enumerate() {
                 let x = if x_in.is_finite() {
                     x_in.clamp(-12.0, 12.0)
                 } else {
                     0.0
                 };
-                let pre = ch.pre_hp.process(&p.pre_hp, 1.0, x);
-                let (u0, u1) = ch.os1.up(pre);
-
-                let mut step_4x = |s: f32| -> f32 {
-                    let shaped = match p.model {
-                        PedalModel::TsMid => {
-                            // TS 非反転帰還クリップ: 対称ソフト飽和 + 微量の原音芯(0.18)
-                            let g = 1.4 + 18.0 * d2;
-                            let clipped = diode_clip(s * g, 1.35, 1.42);
-                            0.18 * s + 0.88 * clipped
-                        }
-                        PedalModel::RatHard => {
-                            // RAT: 高ゲイン増幅 → LM308 スルーレート制限 → 対称ハードクリップ
-                            let g = 1.8 + 34.0 * d2;
-                            let target = (s * g).clamp(-16.0, 16.0);
-                            let diff = (target - ch.slew_y).clamp(-slew_max, slew_max);
-                            ch.slew_y += diff;
-                            hard_diode_clip(ch.slew_y * 0.55, 0.32) * 1.15
-                        }
-                        PedalModel::FuzzGe => {
-                            // ゲルマニウムファズ: 入力が小さいと自然にクリーンアップ、強打で非対称飽和
-                            let g = 1.5 + 28.0 * (0.25 * d + 0.75 * d2);
-                            let driven = s * g;
-                            let env_in = driven.abs();
-                            let c = if env_in > ch.ge_bias { ge_atk } else { ge_rel };
-                            ch.ge_bias += c * (env_in - ch.ge_bias);
-                            // バイアスシフトで偶数次倍音と独特の粘り
-                            let biased = driven - (0.18 + 0.24 * d) * ch.ge_bias.min(2.5);
-                            let fz = diode_clip(biased, 0.95, 2.35);
-                            fz * 1.25
-                        }
-                        PedalModel::KlonClean => {
-                            // Klon デュアルギャング(定理 14.1): 低ドライブはほぼ純クリーン、上げると歪みへ移行
-                            let g = 1.3 + 22.0 * d2;
-                            let wet_clip = hard_diode_clip(s * g * 0.75, 0.42);
-                            let blend_g = (0.12 + 0.88 * d).clamp(0.0, 1.0);
-                            (1.0 - blend_g) * (s * 1.15) + blend_g * (wet_clip * 1.25)
-                        }
-                    };
-                    // DC 遮断
-                    let dc = dc_r * (ch.dc_y + shaped - ch.dc_x);
-                    ch.dc_x = shaped;
-                    ch.dc_y = dc;
-                    dc
-                };
-
-                let (a0, a1) = ch.os2[0].up(u0);
-                let y0 = ch.os2[0].down(step_4x(a0), step_4x(a1));
-                let (b0, b1) = ch.os2[1].up(u1);
-                let y1 = ch.os2[1].down(step_4x(b0), step_4x(b1));
-                let mut y = ch.os1.down(y0, y1);
-
-                y = ch.mid_focus.process(&p.mid_focus, 1.0, y);
-                y = ch.post_tone.process(&p.post_tone, 1.0, y);
-                y = ch.post_lp.process(&p.post_lp, 1.0, y);
-
-                // 並列クリーンブレンド(定理 14.1 の凸結合)
-                let out = (1.0 - p.clean_blend) * y + p.clean_blend * x;
-                out * p.level_gain
-            };
-
-            if stereo {
-                l[i] = run_ch(&mut self.ch[0], dry_l);
-                r[i] = run_ch(&mut self.ch[1], dry_r);
-            } else {
-                let y = run_ch(&mut self.ch[0], 0.5 * (dry_l + dry_r));
-                l[i] = y;
-                r[i] = y;
+                dry_x[i] = x;
+                let pre = self.pre_hp.step_settled(x);
+                let (u0, u1) = self.os1.up(pre);
+                let (a0, a1) = self.os2[0].up(u0);
+                let (b0, b1) = self.os2[1].up(u1);
+                let o = i * 4;
+                buf4[o] = a0;
+                buf4[o + 1] = a1;
+                buf4[o + 2] = b0;
+                buf4[o + 3] = b1;
             }
+
+            let mut slew_y = self.slew_y;
+            let mut ge_bias = self.ge_bias;
+            let mut dc_x = self.dc_x;
+            let mut dc_y = self.dc_y;
+            for slot in &mut buf4[..len4] {
+                let s = *slot;
+                let shaped = match MODEL {
+                    0 => {
+                        let clipped = diode_clip(s * ts_g, 1.35, 1.42);
+                        0.18 * s + 0.88 * clipped
+                    }
+                    1 => {
+                        let target = (s * rat_g).clamp(-16.0, 16.0);
+                        let diff = (target - slew_y).clamp(-slew_max, slew_max);
+                        slew_y += diff;
+                        hard_diode_clip(slew_y * 0.55, 0.32) * 1.15
+                    }
+                    2 => {
+                        let driven = s * fuzz_g;
+                        let env_in = driven.abs();
+                        let c = if env_in > ge_bias { ge_atk } else { ge_rel };
+                        ge_bias += c * (env_in - ge_bias);
+                        let biased = driven - fuzz_bias_k * ge_bias.min(2.5);
+                        diode_clip(biased, 0.95, 2.35) * 1.25
+                    }
+                    _ => {
+                        let wet_clip = hard_diode_clip(s * klon_g, 0.42);
+                        klon_dry_k * s + klon_wet_k * wet_clip
+                    }
+                };
+                let dc = dc_r * (dc_y + shaped - dc_x);
+                dc_x = shaped;
+                dc_y = dc;
+                *slot = dc;
+            }
+            self.slew_y = slew_y;
+            self.ge_bias = ge_bias;
+            self.dc_x = dc_x;
+            self.dc_y = dc_y;
+
+            for (i, sample) in chunk.iter_mut().enumerate() {
+                let o = i * 4;
+                let y0 = self.os2[0].down(buf4[o], buf4[o + 1]);
+                let y1 = self.os2[1].down(buf4[o + 2], buf4[o + 3]);
+                let mut y = self.os1.down(y0, y1);
+
+                y = self.mid_focus.step_settled(y);
+                y = self.post_tone.step_settled(y);
+                y = self.post_lp.step_settled(y);
+
+                let out = wet_blend * y + clean_blend * dry_x[i];
+                *sample = out * level_gain;
+            }
+        }
+        self.flush_denorm();
+    }
+
+    fn dispatch(&mut self, p: &PedalDriveParams, buf: &mut [f32]) {
+        match p.model {
+            PedalModel::TsMid => self.process_block::<0>(p, buf),
+            PedalModel::RatHard => self.process_block::<1>(p, buf),
+            PedalModel::FuzzGe => self.process_block::<2>(p, buf),
+            PedalModel::KlonClean => self.process_block::<3>(p, buf),
+        }
+    }
+}
+
+impl PedalDriveState {
+    fn process_core(&mut self, p: &PedalDriveParams, l: &mut [f32], r: &mut [f32]) {
+        let n = l.len().min(r.len());
+        if n == 0 {
+            return;
+        }
+        let l = &mut l[..n];
+        let r = &mut r[..n];
+        let stereo = l.iter().zip(r.iter()).any(|(&a, &b)| (a - b).abs() > 1e-6);
+        if stereo {
+            self.ch[0].dispatch(p, l);
+            self.ch[1].dispatch(p, r);
+        } else {
+            self.ch[0].dispatch(p, l);
+            r.copy_from_slice(l);
         }
     }
 

@@ -145,6 +145,13 @@ pub struct AnalogReverbParams {
     pub sample_rate: f32,
     low_cut: SvfCoeffs,
     spring_band: SvfCoeffs,
+    /// ブロック毎の powf/exp/sin をゼロにする事前焼き込み係数
+    damp_a: f32,
+    g_fdn: [f32; 8],
+    g_sp: [f32; 3],
+    spring_lens: [usize; 3],
+    lfo_cos: f32,
+    lfo_sin: f32,
 }
 
 impl AnalogReverbParams {
@@ -170,6 +177,12 @@ impl AnalogReverbParams {
             sample_rate: sample_rate.max(8000.0),
             low_cut: SvfCoeffs::identity(),
             spring_band: SvfCoeffs::identity(),
+            damp_a: 0.5,
+            g_fdn: [0.5; 8],
+            g_sp: [0.5; 3],
+            spring_lens: [128; 3],
+            lfo_cos: 1.0,
+            lfo_sin: 0.0,
         };
         p.refresh();
         p
@@ -220,9 +233,36 @@ impl AnalogReverbParams {
     }
 
     fn refresh(&mut self) {
-        self.low_cut = SvfCoeffs::high_pass(self.sample_rate, self.low_cut_hz);
+        let sr = self.sample_rate;
+        self.low_cut = SvfCoeffs::high_pass(sr, self.low_cut_hz);
         // スプリングタンク特有の 2.2 kHz 付近の金属共鳴と 4.8 kHz 以上の自然な丸み
-        self.spring_band = SvfCoeffs::bell(self.sample_rate, 2150.0, 1.2, 3.2 * self.drip);
+        self.spring_band = SvfCoeffs::bell(sr, 2150.0, 1.2, 3.2 * self.drip);
+        let damp_hz = 1600.0 + (1.0 - self.damping) * (1.0 - self.damping) * 11_000.0;
+        self.damp_a = (1.0 - (-TAU * damp_hz.min(0.42 * sr) / sr).exp()).clamp(0.02, 0.99);
+        let fdn_lens = self.fdn_lens();
+        for (i, &len) in fdn_lens.iter().enumerate() {
+            let t = len as f32 / sr;
+            self.g_fdn[i] = 10.0_f32.powf(-3.0 * t / self.decay_s).clamp(0.05, 0.985);
+        }
+        let sc = self.scale();
+        let max_sp = fdn_lens[0].max(fdn_lens[2]);
+        for (i, &base) in SPRING_BASE_LEN.iter().enumerate() {
+            let len = ((base as f32 * sc).round() as usize)
+                .max(32)
+                .min(max_sp)
+                .min(fdn_lens[i]);
+            self.spring_lens[i] = len;
+            let t = len as f32 / sr;
+            self.g_sp[i] = 10.0_f32.powf(-3.0 * t / self.decay_s).clamp(0.05, 0.975);
+        }
+        let lfo_inc =
+            TAU * match self.model {
+                AnalogReverbModel::SpringTank => 0.65,
+                AnalogReverbModel::EmtPlate => 0.95,
+            } / sr;
+        let (s, c) = lfo_inc.sin_cos();
+        self.lfo_cos = c;
+        self.lfo_sin = s;
     }
 }
 
@@ -255,8 +295,10 @@ pub struct AnalogReverbState {
     /// 入力低域カット & スプリング共鳴
     in_hp: SvfState,
     spring_eq: SvfState,
-    /// LFO 位相(スプリング揺らぎ / プレート変調)
-    lfo_phase: f32,
+    /// 直交回転 LFO(毎サンプルの sin を廃止)
+    lfo_re: f32,
+    lfo_im: f32,
+    lfo_cnt: u8,
 }
 
 impl AnalogReverbState {
@@ -274,6 +316,9 @@ impl AnalogReverbState {
         if buf.len() < needed {
             return;
         }
+        if self.lfo_re == 0.0 && self.lfo_im == 0.0 {
+            self.lfo_re = 1.0;
+        }
 
         // 各領域の先頭オフセットを計算(スライス分割でヒープ確保ゼロ)
         let mut off = pre_cap;
@@ -290,166 +335,212 @@ impl AnalogReverbState {
 
         let sr = p.sample_rate;
         let pre_d = ((p.predelay_ms * 0.001 * sr).round() as usize).min(pre_cap.saturating_sub(2));
-        // 高域ダンピング 1 次 LPF 係数
-        let damp_hz = 1600.0 + (1.0 - p.damping) * (1.0 - p.damping) * 11_000.0;
-        let damp_a = (1.0 - (-TAU * damp_hz.min(0.42 * sr) / sr).exp()).clamp(0.02, 0.99);
-        // 8 本それぞれの遅延長に応じた減衰係数 g < 1(定理 14.4 の厳密受動条件)
-        let mut g_fdn = [0.5f32; 8];
-        for (i, &len) in fdn_lens.iter().enumerate() {
-            let t = len as f32 / sr;
-            g_fdn[i] = 10.0_f32.powf(-3.0 * t / p.decay_s).clamp(0.05, 0.985);
-        }
-        let spring_lens = SPRING_BASE_LEN.map(|n| {
-            ((n as f32 * p.scale()).round() as usize)
-                .max(32)
-                .min(fdn_lens[0].max(fdn_lens[2]))
-        });
-        let mut g_sp = [0.5f32; 3];
-        for (i, &len) in spring_lens.iter().enumerate() {
-            let t = len as f32 / sr;
-            g_sp[i] = 10.0_f32.powf(-3.0 * t / p.decay_s).clamp(0.05, 0.975);
-        }
-
-        // スプリング分散オールパス係数(|a| < 1、定理 14.3)
+        let damp_a = p.damp_a;
+        let g_fdn = p.g_fdn;
+        let spring_lens = p.spring_lens;
+        let g_sp = p.g_sp;
         let disp_a_coef = (0.35 + 0.42 * p.drip).clamp(0.05, 0.82);
         let diff_g = match p.model {
             AnalogReverbModel::SpringTank => 0.48,
             AnalogReverbModel::EmtPlate => 0.52 + 0.22 * p.drip,
         };
-        let lfo_inc =
-            TAU * match p.model {
-                AnalogReverbModel::SpringTank => 0.65,
-                AnalogReverbModel::EmtPlate => 0.95,
-            } / sr;
+        let lfo_cos = p.lfo_cos;
+        let lfo_sin = p.lfo_sin;
         let drive_k = p.drive * 2.2;
         let wet_mix = p.mix;
         let dry_mix = 1.0 - wet_mix;
         let width = p.width;
 
+        self.in_hp.settle(&p.low_cut);
+        self.spring_eq.settle(&p.spring_band);
+
+        // インデックスをブロック先頭で一度だけ範囲内へ正規化(ループ内 % 除算をゼロにする)
+        let mut pw = if self.pre_w < pre_cap {
+            self.pre_w
+        } else {
+            self.pre_w % pre_cap
+        };
+        for (w, &len) in self.fdn_w.iter_mut().zip(&fdn_lens) {
+            if *w >= len {
+                *w %= len;
+            }
+        }
+        for (w, &len) in self.diff_w.iter_mut().zip(&diff_lens) {
+            if *w >= len {
+                *w %= len;
+            }
+        }
+
         let n = l.len().min(r.len());
-        for i in 0..n {
-            let dry_l = if l[i].is_finite() { l[i] } else { 0.0 };
-            let dry_r = if r[i].is_finite() { r[i] } else { 0.0 };
-            let mono = 0.5 * (dry_l + dry_r);
+        match p.model {
+            AnalogReverbModel::SpringTank => {
+                for (w, &len) in self.fdn_w.iter_mut().zip(&spring_lens) {
+                    if *w >= len {
+                        *w %= len;
+                    }
+                }
+                for i in 0..n {
+                    let dry_l = if l[i].is_finite() { l[i] } else { 0.0 };
+                    let dry_r = if r[i].is_finite() { r[i] } else { 0.0 };
+                    let mut x = self.in_hp.step_settled(0.5 * (dry_l + dry_r));
+                    if drive_k > 1e-4 {
+                        let d = x * (1.0 + drive_k);
+                        x = d / (1.0 + 0.65 * drive_k * d.abs());
+                    }
 
-            // 入力低域カット + タンク駆動トランス飽和
-            let mut x = self.in_hp.process(&p.low_cut, 1.0, mono);
-            if drive_k > 1e-4 {
-                let d = x * (1.0 + drive_k);
-                x = d / (1.0 + 0.65 * drive_k * d.abs());
-            }
+                    buf[pw] = x;
+                    let pr = if pw >= pre_d {
+                        pw - pre_d
+                    } else {
+                        pw + pre_cap - pre_d
+                    };
+                    let pre_out = buf[pr];
+                    pw += 1;
+                    if pw >= pre_cap {
+                        pw = 0;
+                    }
 
-            // プリディレイ
-            let pw = self.pre_w % pre_cap;
-            buf[pw] = x;
-            let pr = (pw + pre_cap - pre_d) % pre_cap;
-            let pre_out = buf[pr];
-            self.pre_w = (pw + 1) % pre_cap;
+                    let mut nr = self.lfo_re * lfo_cos - self.lfo_im * lfo_sin;
+                    let mut ni = self.lfo_re * lfo_sin + self.lfo_im * lfo_cos;
+                    self.lfo_cnt = self.lfo_cnt.wrapping_add(1);
+                    if self.lfo_cnt == 0 {
+                        let norm = 1.5 - 0.5 * (nr * nr + ni * ni);
+                        nr *= norm;
+                        ni *= norm;
+                    }
+                    self.lfo_re = nr;
+                    self.lfo_im = ni;
+                    let lfo = ni;
 
-            // LFO 更新
-            self.lfo_phase += lfo_inc;
-            if self.lfo_phase >= TAU {
-                self.lfo_phase -= TAU;
-            }
-            let lfo = self.lfo_phase.sin();
-
-            let (wl, wr) = match p.model {
-                AnalogReverbModel::SpringTank => {
-                    // 12 段分散オールパス 2 系統でスプリング特有のチャープ(ドリップ)を生成(定理 14.3)
                     let mut d0 = pre_out;
                     let a_mod = (disp_a_coef + 0.03 * lfo).clamp(0.05, 0.86);
                     for ap in &mut self.disp_a {
                         d0 = ap.step(d0, a_mod);
                     }
-                    // 3 本の非調和スプリング遅延線(fdn[0..3] を再利用: 書き込む前の w が len サンプル前の値)
                     let mut sp = [0.0f32; 3];
                     for (k, slot) in sp.iter_mut().enumerate() {
-                        let len = spring_lens[k].min(fdn_lens[k]);
-                        let w = self.fdn_w[k] % len;
-                        let raw = buf[fdn_off[k] + w];
-                        // スプリングの高域ダンピング
+                        let raw = buf[fdn_off[k] + self.fdn_w[k]];
                         self.damp[k] += damp_a * (raw - self.damp[k]);
                         *slot = self.damp[k];
                     }
-                    // 3 本のスプリングの厳密直交 3x3 Householder 機械結合(H(v)_i = v_i - (2/3) Σ v_j)
                     let avg3 = (sp[0] + sp[1] + sp[2]) * (2.0 / 3.0);
+                    const IN_SP: [f32; 3] = [0.58, 0.48, 0.42];
                     for k in 0..3 {
-                        let len = spring_lens[k].min(fdn_lens[k]);
-                        let w = self.fdn_w[k] % len;
-                        let mixed = sp[k] - avg3;
-                        let mut fb = mixed * g_sp[k];
-                        // 1 本目のループ内に追加分散を挟み、跳ねる残響(ドリップ)を強化(定理 14.3)
+                        let w = self.fdn_w[k];
+                        let mut fb = (sp[k] - avg3) * g_sp[k];
                         if k == 0 {
                             let mut s = fb;
+                            let a9 = disp_a_coef * 0.9;
                             for ap in self.disp_b.iter_mut().take(6) {
-                                s = ap.step(s, disp_a_coef * 0.9);
+                                s = ap.step(s, a9);
                             }
                             fb = s;
                         }
-                        // ループ内安全飽和
-                        let write_v = (d0 * [0.58, 0.48, 0.42][k] + fb) / (1.0 + 0.12 * fb.abs());
-                        buf[fdn_off[k] + w] = write_v;
-                        self.fdn_w[k] = (w + 1) % len;
+                        buf[fdn_off[k] + w] = (d0 * IN_SP[k] + fb) / (1.0 + 0.12 * fb.abs());
+                        let nw = w + 1;
+                        self.fdn_w[k] = if nw >= spring_lens[k] { 0 } else { nw };
                     }
                     let sum_l = 0.55 * sp[0] + 0.45 * sp[1] - 0.25 * sp[2];
                     let sum_r = 0.45 * sp[0] - 0.35 * sp[1] + 0.55 * sp[2];
-                    let eq_m = self
-                        .spring_eq
-                        .process(&p.spring_band, 1.0, 0.5 * (sum_l + sum_r));
+                    let eq_m = self.spring_eq.step_settled(0.5 * (sum_l + sum_r));
                     let side = 0.5 * (sum_l - sum_r) * width;
-                    (eq_m + side, eq_m - side)
+                    l[i] = dry_mix * dry_l + wet_mix * (eq_m + side);
+                    r[i] = dry_mix * dry_r + wet_mix * (eq_m - side);
                 }
-                AnalogReverbModel::EmtPlate => {
-                    // 4 段初期拡散オールパス(鋼板の瞬時立ち上がり)
+            }
+            AnalogReverbModel::EmtPlate => {
+                const INJ: [f32; 8] = [0.35, -0.35, 0.35, -0.35, 0.35, -0.35, 0.35, -0.35];
+                for i in 0..n {
+                    let dry_l = if l[i].is_finite() { l[i] } else { 0.0 };
+                    let dry_r = if r[i].is_finite() { r[i] } else { 0.0 };
+                    let mut x = self.in_hp.step_settled(0.5 * (dry_l + dry_r));
+                    if drive_k > 1e-4 {
+                        let d = x * (1.0 + drive_k);
+                        x = d / (1.0 + 0.65 * drive_k * d.abs());
+                    }
+
+                    buf[pw] = x;
+                    let pr = if pw >= pre_d {
+                        pw - pre_d
+                    } else {
+                        pw + pre_cap - pre_d
+                    };
+                    let pre_out = buf[pr];
+                    pw += 1;
+                    if pw >= pre_cap {
+                        pw = 0;
+                    }
+
+                    let mut nr = self.lfo_re * lfo_cos - self.lfo_im * lfo_sin;
+                    let mut ni = self.lfo_re * lfo_sin + self.lfo_im * lfo_cos;
+                    self.lfo_cnt = self.lfo_cnt.wrapping_add(1);
+                    if self.lfo_cnt == 0 {
+                        let norm = 1.5 - 0.5 * (nr * nr + ni * ni);
+                        nr *= norm;
+                        ni *= norm;
+                    }
+                    self.lfo_re = nr;
+                    self.lfo_im = ni;
+                    let lfo = ni;
+
                     let mut sig = pre_out;
                     for k in 0..4 {
-                        let len = diff_lens[k];
-                        let w = self.diff_w[k] % len;
+                        let w = self.diff_w[k];
                         let idx = diff_off[k] + w;
                         let delayed = buf[idx];
                         let y = -diff_g * sig + delayed;
                         buf[idx] = sig + diff_g * y;
-                        self.diff_w[k] = (w + 1) % len;
+                        let nw = w + 1;
+                        self.diff_w[k] = if nw >= diff_lens[k] { 0 } else { nw };
                         sig = y;
                     }
-                    // 8×8 Householder FDN(定理 14.4 の厳密直交行列: H(v)_i = v_i - (1/4) Σ v_j)
+                    let mod_even = (2.0 + 1.5 * lfo) as usize;
+                    let mod_odd = (2.0 - 1.5 * lfo) as usize;
                     let mut tap = [0.0f32; 8];
                     let mut sum = 0.0f32;
                     for k in 0..8 {
                         let len = fdn_lens[k];
-                        let w = self.fdn_w[k] % len;
-                        // わずかな変調オフセット(len - mod_tap サンプル前を読む)で金属の硬い共鳴をほぐす
-                        let mod_tap = if k % 2 == 0 {
-                            (2.0 + 1.5 * lfo) as usize
-                        } else {
-                            (2.0 - 1.5 * lfo) as usize
-                        };
-                        let r_idx = (w + mod_tap.min(len - 1)) % len;
+                        let w = self.fdn_w[k];
+                        let mt = if k & 1 == 0 { mod_even } else { mod_odd };
+                        let mut r_idx = w + mt;
+                        if r_idx >= len {
+                            r_idx -= len;
+                        }
                         let raw = buf[fdn_off[k] + r_idx];
                         self.damp[k] += damp_a * (raw - self.damp[k]);
                         tap[k] = self.damp[k];
                         sum += tap[k];
                     }
                     let m4 = 0.25 * sum;
-                    const INJ: [f32; 8] = [0.35, -0.35, 0.35, -0.35, 0.35, -0.35, 0.35, -0.35];
                     for k in 0..8 {
-                        let len = fdn_lens[k];
-                        let w = self.fdn_w[k] % len;
+                        let w = self.fdn_w[k];
                         let h = tap[k] - m4;
-                        let v = sig * INJ[k] + h * g_fdn[k];
-                        buf[fdn_off[k] + w] = v;
-                        self.fdn_w[k] = (w + 1) % len;
+                        buf[fdn_off[k] + w] = sig * INJ[k] + h * g_fdn[k];
+                        let nw = w + 1;
+                        self.fdn_w[k] = if nw >= fdn_lens[k] { 0 } else { nw };
                     }
                     let raw_l = 0.38 * (tap[0] + tap[2] - tap[4] + tap[6]);
                     let raw_r = 0.38 * (tap[1] - tap[3] + tap[5] + tap[7]);
                     let mid = 0.5 * (raw_l + raw_r);
                     let side = 0.5 * (raw_l - raw_r) * width;
-                    (mid + side, mid - side)
+                    l[i] = dry_mix * dry_l + wet_mix * (mid + side);
+                    r[i] = dry_mix * dry_r + wet_mix * (mid - side);
                 }
-            };
-
-            l[i] = dry_mix * dry_l + wet_mix * wl;
-            r[i] = dry_mix * dry_r + wet_mix * wr;
+            }
+        }
+        self.pre_w = pw;
+        // デノーマル除去(ブロックに 1 回だけ)
+        self.in_hp.flush_denorm();
+        self.spring_eq.flush_denorm();
+        for d in &mut self.damp {
+            if d.abs() < 1e-24 {
+                *d = 0.0;
+            }
+        }
+        for ap in self.disp_a.iter_mut().chain(self.disp_b.iter_mut()) {
+            if ap.z.abs() < 1e-24 {
+                ap.z = 0.0;
+            }
         }
     }
 

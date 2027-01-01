@@ -692,6 +692,7 @@ struct BodyResonator {
     im: f32,
     rc: f32,
     rs: f32,
+    in_gain: f32,
     gain: f32,
 }
 
@@ -705,18 +706,28 @@ impl BodyResonator {
             im: 0.0,
             rc: r * c,
             rs: r * s,
+            in_gain: 1.0 - r,
             gain,
         }
     }
 
     #[inline(always)]
     fn step(&mut self, x: f32) -> f32 {
-        let re = self.rc * self.re - self.rs * self.im
-            + x * (1.0 - (self.rc * self.rc + self.rs * self.rs).sqrt());
+        let re = self.rc * self.re - self.rs * self.im + x * self.in_gain;
         let im = self.rs * self.re + self.rc * self.im;
         self.re = re;
         self.im = im;
         re * self.gain
+    }
+
+    #[inline]
+    fn flush_denorm(&mut self) {
+        if self.re.abs() < 1e-24 {
+            self.re = 0.0;
+        }
+        if self.im.abs() < 1e-24 {
+            self.im = 0.0;
+        }
     }
 }
 
@@ -1283,6 +1294,10 @@ impl ElectricStringVoice {
         let total_gain = p.gain * self.amp * pu_gain * vol_amp;
 
         let slap_decay = (-1.0 / (0.055 * sr)).exp();
+        self.rlc.settle(&rlc_coeffs);
+        let r_half = self.ratio.sqrt();
+        let inv_r_half = 1.0 / r_half;
+        let max_period = mask.saturating_sub(6) as f32;
         for (i, sample) in out.iter_mut().enumerate() {
             if stop && self.finished() {
                 return i;
@@ -1316,7 +1331,7 @@ impl ElectricStringVoice {
                 self.period
             };
             let cur_period = if self.bent {
-                (base_period / self.expr.next_ratio(sr)).clamp(4.0, (mask.saturating_sub(6)) as f32)
+                (base_period / self.expr.next_ratio(sr)).clamp(4.0, max_period)
             } else {
                 base_period
             };
@@ -1324,10 +1339,9 @@ impl ElectricStringVoice {
             // 1. 導波路ループ
             let mut x = if self.bent {
                 let rest = std::mem::take(&mut self.frac_s);
-                let r_half = self.ratio.sqrt();
                 [
                     lagrange(&a, w, mask, cur_period * r_half - self.fixed) + rest[0],
-                    lagrange(&b, w, mask, cur_period / r_half - self.fixed) + rest[1],
+                    lagrange(&b, w, mask, cur_period * inv_r_half - self.fixed) + rest[1],
                 ]
             } else {
                 let [d0, d1] = self.delay;
@@ -1373,7 +1387,7 @@ impl ElectricStringVoice {
             }
             let damp = (1.0 - self.damp * (1.0 - self.damp_gain)) * fall_damp;
 
-            // 基本減衰 + パームミュート(定理 12.4)
+            // 基本減衰 + パームミュート(定理 12.4) + 非正規化数(subnormal)混入防止
             for ((xk, bg), (ls, pms)) in x
                 .iter_mut()
                 .zip(self.base_gain)
@@ -1381,9 +1395,15 @@ impl ElectricStringVoice {
             {
                 let g = bg * damp * pm_gain;
                 *ls = g * (1.0 - self.base_loss) * *xk + self.base_loss * *ls;
+                if ls.abs() < 1e-24 {
+                    *ls = 0.0;
+                }
                 let mut y = *ls;
                 if pm_lp > 1e-5 {
                     *pms = (1.0 - pm_lp) * y + pm_lp * *pms;
+                    if pms.abs() < 1e-24 {
+                        *pms = 0.0;
+                    }
                     y = *pms;
                 }
                 *xk = y;
@@ -1449,13 +1469,42 @@ impl ElectricStringVoice {
             let hp = sig - self.dc_x + dc_r * self.dc_y;
             self.dc_x = sig;
             self.dc_y = hp;
-            let y = self.rlc.process(&rlc_coeffs, 1.0, hp) * total_gain;
+            let y = self.rlc.step_settled(hp) * total_gain;
 
             *sample = y;
             self.env = y.abs().max(self.env * 0.9995);
             if self.env < SILENT {
                 self.released = true;
             }
+        }
+        // ブロック末尾でフィルタ状態を非正規化数から保護
+        self.rlc.flush_denorm();
+        for m in &mut self.body {
+            m.flush_denorm();
+        }
+        if self.dc_x.abs() < 1e-24 {
+            self.dc_x = 0.0;
+        }
+        if self.dc_y.abs() < 1e-24 {
+            self.dc_y = 0.0;
+        }
+        if self.prev_flux.abs() < 1e-24 {
+            self.prev_flux = 0.0;
+        }
+        for s in &mut self.frac_s {
+            if s.abs() < 1e-24 {
+                *s = 0.0;
+            }
+        }
+        for st in &mut self.disp_s[..self.stages] {
+            for s in st.iter_mut() {
+                if s.abs() < 1e-24 {
+                    *s = 0.0;
+                }
+            }
+        }
+        if self.env < 1e-24 {
+            self.env = 0.0;
         }
         out.len()
     }

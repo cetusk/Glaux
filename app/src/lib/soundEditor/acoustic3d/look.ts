@@ -138,16 +138,24 @@ function hatch(points: readonly Vec3[], axes: readonly Vec3[], step: number): Se
 const X: Vec3 = [1, 0, 0],
   Y: Vec3 = [0, 1, 0],
   Z: Vec3 = [0, 0, 1];
-/** 木目の並ぶ向きと間隔(m)。ギターは弦(横)に沿い、バイオリン族は縦、ピアノの響板は斜め */
+const SOUNDBOARD_AXIS: Vec3 = normalize([1, 0.35, 0]);
+const grainCacheOther = new Map<string, [axis: Vec3, step: number] | null>();
+const grainCacheGuitar = new Map<string, [axis: Vec3, step: number] | null>();
+/** 木目の並ぶ向きと間隔(m)。ギターは弦(横)に沿い、バイオリン族は縦、ピアノの響板は斜め(部品名ごとにキャッシュ) */
 function grainOf(part: string, guitar: boolean): [axis: Vec3, step: number] | null {
-  if (part === "instrument/top") return guitar ? [Z, 0.007] : [X, 0.006];
-  if (part === "instrument/body") return [guitar ? Z : X, 0.018];
-  if (part === "instrument/soundboard") return [normalize([1, 0.35, 0]), 0.022];
-  if (/^instrument\/(front-board|cabinet|baffle)$/.test(part)) return [X, 0.03];
-  if (/^instrument\/(frame$|bar-)/.test(part)) return [X, 0.012];
-  if (/^instrument\/(struck-object|floorboard)/.test(part)) return [X, 0.016];
-  if (part === "instrument/shell") return [Z, 0.03];
-  return null;
+  const cache = guitar ? grainCacheGuitar : grainCacheOther;
+  const hit = cache.get(part);
+  if (hit !== undefined) return hit;
+  let res: [axis: Vec3, step: number] | null = null;
+  if (part === "instrument/top") res = guitar ? [Z, 0.007] : [X, 0.006];
+  else if (part === "instrument/body") res = [guitar ? Z : X, 0.018];
+  else if (part === "instrument/soundboard") res = [SOUNDBOARD_AXIS, 0.022];
+  else if (/^instrument\/(front-board|cabinet|baffle)$/.test(part)) res = [X, 0.03];
+  else if (/^instrument\/(frame$|bar-)/.test(part)) res = [X, 0.012];
+  else if (/^instrument\/(struck-object|floorboard)/.test(part)) res = [X, 0.016];
+  else if (part === "instrument/shell") res = [Z, 0.03];
+  cache.set(part, res);
+  return res;
 }
 
 /** 描く 1 枚の間、変わらない物 */
@@ -166,25 +174,37 @@ interface Frame {
 
 function finish(f: Finish, fr: Frame): MaterialShader {
   const t = fr.t;
+  const creaseStyle = f.crease ? { color: t.edge, opacity: f.crease, width: 0.8 } : undefined;
   return ({ mesh, normal, view, points, depth }): FaceStyle => {
     // 上から見るほど、開いた蓋を透かす(下のマイクと響板が隠れないように)
     const opacity = mesh.part === "instrument/lid" ? fr.lid : 1;
-    const key = Math.max(0, dot(normal, KEY)),
-      half = Math.max(0, dot(normal, normalize(add(KEY, view)))),
-      facing = Math.max(0, dot(normal, view));
+    const nx = normal[0], ny = normal[1], nz = normal[2];
+    const vx = view[0], vy = view[1], vz = view[2];
+    const key = Math.max(0, nx * KEY[0] + ny * KEY[1] + nz * KEY[2]);
+    const hx = KEY[0] + vx, hy = KEY[1] + vy, hz = KEY[2] + vz;
+    const hlen = Math.hypot(hx, hy, hz);
+    const half = hlen > 1e-10 ? Math.max(0, (nx * hx + ny * hy + nz * hz) / hlen) : 0;
+    const ndv = nx * vx + ny * vy + nz * vz;
+    const facing = Math.max(0, ndv);
     // 環境光は上からほど明るい。下を向く面ほど陰る
-    const lit = clamp(0.24 + 0.22 * (0.5 + 0.5 * normal[2]) + 0.62 * key, 0, 1);
-    const overlays: { color: string; opacity: number }[] = [];
+    const lit = clamp(0.24 + 0.22 * (0.5 + 0.5 * nz) + 0.62 * key, 0, 1);
     let floor = 0,
       shine = f.gloss * half ** f.power + 0.1 * key;
     if (f.metal) {
       // 映り込み: 反射した向きの高さで、明るい天井と暗い床が帯になって見える
-      const r = sub(scale(normal, 2 * dot(normal, view)), view);
-      const band = 0.5 + 0.5 * Math.sin(r[2] * 5.2 + r[0] * 2.1);
-      shine = 1 - (1 - Math.min(1, shine)) * (1 - f.metal * 0.7 * band ** 4);
-      floor = f.metal * 0.6 * clamp(0.25 - r[2], 0, 1);
+      const k2 = 2 * ndv;
+      const rx = nx * k2 - vx;
+      const rz = nz * k2 - vz;
+      const band = 0.5 + 0.5 * Math.sin(rz * 5.2 + rx * 2.1);
+      const b2 = band * band;
+      shine = 1 - (1 - Math.min(1, shine)) * (1 - f.metal * 0.7 * b2 * b2);
+      floor = f.metal * 0.6 * clamp(0.25 - rz, 0, 1);
     }
-    overlays.push({ color: t.light, opacity: shine }, { color: t.rim, opacity: f.rim * (1 - facing) ** 2.2 * (0.35 + 0.65 * Math.max(0, dot(normal, RIM))) });
+    const rimDot = Math.max(0, nx * RIM[0] + ny * RIM[1] + nz * RIM[2]);
+    const overlays = [
+      { color: t.light, opacity: shine },
+      { color: t.rim, opacity: f.rim * (1 - facing) ** 2.2 * (0.35 + 0.65 * rimDot) },
+    ];
     const net = mesh.material === "mic_grille",
       g = net ? null : grainOf(mesh.part, fr.guitar),
       step = net ? 0.005 : (g?.[1] ?? 0),
@@ -195,7 +215,7 @@ function finish(f: Finish, fr: Frame): MaterialShader {
       overlays,
       // 模様は、線の間が 2px より狭くなる遠さでは消えていく
       lines: px > 1.8 ? { segments: hatch(points, g ? [g[0]] : [X, Y, Z], step), color: t.shadow, opacity: clamp((px - 1.8) / 4, 0, 1) * (net ? 0.5 : 0.2), width: 0.7 } : undefined,
-      crease: f.crease ? { color: t.edge, opacity: f.crease, width: 0.8 } : undefined,
+      crease: creaseStyle,
     };
   };
 }
@@ -276,8 +296,30 @@ function dotAt(g: Ctx, p: ScreenPoint, r: number, fill: string, alpha: number) {
   g.arc(p.x, p.y, r, 0, TAU);
   g.fill();
 }
+/** 単位円テーブル(三角関数を毎フレーム回さないためキャッシュ) */
+const unitCircleCache = new Map<number, [Float64Array, Float64Array]>();
+function unitCircle(n: number): [Float64Array, Float64Array] {
+  let hit = unitCircleCache.get(n);
+  if (hit) return hit;
+  const cs = new Float64Array(n);
+  const sn = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * TAU;
+    cs[i] = Math.cos(a);
+    sn[i] = Math.sin(a);
+  }
+  hit = [cs, sn];
+  unitCircleCache.set(n, hit);
+  return hit;
+}
 /** 床と平行な円 */
-const ring = (project: Project, c: Vec3, r: number, n = 40) => Array.from({ length: n }, (_, i) => project([c[0] + r * Math.cos((i / n) * TAU), c[1] + r * Math.sin((i / n) * TAU), c[2]]));
+function ring(project: Project, c: Vec3, r: number, n = 40): ScreenPoint[] {
+  const [cs, sn] = unitCircle(n);
+  const out = new Array<ScreenPoint>(n);
+  const cx = c[0], cy = c[1], cz = c[2];
+  for (let i = 0; i < n; i++) out[i] = project([cx + r * cs[i], cy + r * sn[i], cz]);
+  return out;
+}
 
 /** 札(角を丸めた暗い下地 + 字)。画面からはみ出さない */
 function chip(g: Ctx, t: StudioTheme, text: string, x: number, y: number, w: number, opts: { color?: string; center?: boolean } = {}) {
@@ -335,11 +377,13 @@ function drawGround(g: Ctx, scene: AcousticScene, project: Project, camera: Orbi
     cut = cutawayWalls(scene, camera);
   const [ox, oy] = scene.origin;
   if (showRoom) {
-    // 真ん中の明かり。輪を細かく重ねて、段が見えないようにする
-    for (let i = 0; i < 36; i++) {
-      if (!path(g, ring(project, [ox, oy - 0.5, 0.003], (0.3 + i * 0.068) * Math.min(1.25, w / 5), 56), true)) continue;
-      g.globalAlpha = 0.0075;
-      g.fillStyle = t.light;
+    // 真ん中の明かり(12 段の同心円 + 事前計算テーブルで滑らかさと描画負荷を両立)
+    const spotScale = Math.min(1.25, w / 5);
+    const spotCenter: Vec3 = [ox, oy - 0.5, 0.003];
+    g.globalAlpha = 0.0225;
+    g.fillStyle = t.light;
+    for (let i = 0; i < 12; i++) {
+      if (!path(g, ring(project, spotCenter, (0.3 + i * 0.204) * spotScale, 36), true)) continue;
       g.fill();
     }
     const walls: ["left" | "right" | "back" | "front", Vec3, Vec3][] = [
@@ -409,18 +453,22 @@ function drawGround(g: Ctx, scene: AcousticScene, project: Project, camera: Orbi
     for (let y = 1; y <= d + 1e-6; y++) tick([atRight ? w : 0, y, 0], [atRight ? 1 : -1, 0, 0], `${y}`);
     g.textAlign = "left";
   }
-  // 楽器の影: 床へ落とした輪郭を、外ほど薄く重ねる
+  // 楽器の影: 床へ落とした輪郭を、外ほど薄く重ねる(放射距離を事前計算して 8 段で滑らかに描画)
   const feet = footprint(scene);
   if (feet.length > 2) {
     const c = scale(feet.reduce(add, [0, 0, 0] as Vec3), 1 / feet.length);
-    for (let i = 0; i < 16; i++) {
-      const pts = feet.map(([x, y]) => {
-        const k = 1 + (0.01 + i * 0.017) / (Math.hypot(x - c[0], y - c[1]) || 1);
-        return project([c[0] + (x - c[0]) * k + 0.05, c[1] + (y - c[1]) * k + 0.05, 0.004]);
-      });
+    const invDist = feet.map(([x, y]) => 1 / (Math.hypot(x - c[0], y - c[1]) || 1));
+    const pts = new Array<ScreenPoint>(feet.length);
+    g.globalAlpha = 0.105;
+    g.fillStyle = t.shadow;
+    for (let i = 0; i < 8; i++) {
+      const spread = 0.01 + i * 0.036;
+      for (let j = 0; j < feet.length; j++) {
+        const dx = feet[j][0] - c[0], dy = feet[j][1] - c[1];
+        const k = 1 + spread * invDist[j];
+        pts[j] = project([c[0] + dx * k + 0.05, c[1] + dy * k + 0.05, 0.004]);
+      }
       if (!path(g, pts, true)) continue;
-      g.globalAlpha = 0.055;
-      g.fillStyle = t.shadow;
       g.fill();
     }
   }
@@ -772,9 +820,14 @@ const LAYERS: [RegExp, number][] = [
   // 支える棒は、載せている物の裏へ
   [/\/(shaft|stereo-bar)$/, -0.04],
 ];
-/** 表が奥を向いているとき(弦楽器を後ろから見るとき)は、逆に胴の裏へ回す */
+const depthBiasCache = new Map<string, number>();
+/** 表が奥を向いているとき(弦楽器を後ろから見るとき)は、逆に胴の裏へ回す(部品名ごとにキャッシュ) */
 function depthBias(m: Mesh3D, behind: boolean): number {
-  const by = LAYERS.find(([re]) => re.test(m.part))?.[1] ?? 0;
+  let by = depthBiasCache.get(m.part);
+  if (by === undefined) {
+    by = LAYERS.find(([re]) => re.test(m.part))?.[1] ?? 0;
+    depthBiasCache.set(m.part, by);
+  }
   return behind && by > 0 ? -by : by;
 }
 

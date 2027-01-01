@@ -253,6 +253,43 @@ impl SvfState {
         c.m0 * v0 + c.m1 * v1 + c.m2 * v2
     }
 
+    /// ブロック先頭で係数を即座に `target` へ揃え、`step_settled` で分岐無し処理できるようにする
+    #[inline]
+    pub fn settle(&mut self, target: &SvfCoeffs) {
+        if !(self.settled && self.cur == *target) {
+            self.cur = *target;
+            self.primed = true;
+            self.settled = true;
+            let a1 = 1.0 / (1.0 + target.g * (target.g + target.k));
+            let a2 = target.g * a1;
+            self.a = [a1, a2, target.g * a2];
+        }
+    }
+
+    /// `settle` 済みの SVF を分岐・係数比較なしで 1 サンプル進める
+    #[inline(always)]
+    pub fn step_settled(&mut self, v0: f32) -> f32 {
+        let [a1, a2, a3] = self.a;
+        let v3 = v0 - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        let c = &self.cur;
+        c.m0 * v0 + c.m1 * v1 + c.m2 * v2
+    }
+
+    /// ブロック末尾でデノーマル(非正規化数)をゼロへ落とす
+    #[inline(always)]
+    pub fn flush_denorm(&mut self) {
+        if self.ic1.abs() < 1e-24 {
+            self.ic1 = 0.0;
+        }
+        if self.ic2.abs() < 1e-24 {
+            self.ic2 = 0.0;
+        }
+    }
+
     /// 係数が目標に落ち着いているか([`SvfLanes`] で進めてよいか)
     pub(crate) fn settled_at(&self, target: &SvfCoeffs) -> bool {
         self.settled && self.cur == *target
@@ -1200,18 +1237,18 @@ pub struct EffectState {
     rng: u32,
     // Tape のパチパチ(左右それぞれの減衰中の振幅。符号込み)
     crackle: [f32; 2],
-    // マルチバンドコンプ・トランジェントシェイパー
-    multiband: crate::dynamics::MultibandState,
+    // マルチバンドコンプ・トランジェントシェイパー(大きい状態は Box 化して未使用スロットの常駐メモリを大幅削減)
+    multiband: Option<Box<crate::dynamics::MultibandState>>,
     transient: crate::dynamics::TransientState,
     limiter: Option<Box<crate::limiter::LimiterState>>,
     width: Option<Box<crate::width::WidthState>>,
-    dyn_eq: crate::dynamics::DynEqState,
+    dyn_eq: Option<Box<crate::dynamics::DynEqState>>,
     resonance: Option<Box<crate::resonance::ResonanceState>>,
     /// 共振の係数の追従など(遅延線の本体は buf)
     resonator: Option<Box<crate::resonator::ResonatorState>>,
     virtual_bass: crate::dynamics::VirtualBassState,
     /// 変調系・質感系の状態
-    modfx: crate::modfx::ModFxState,
+    modfx: Option<Box<crate::modfx::ModFxState>>,
     /// スタジオ系・音程の状態
     studio: Option<Box<crate::studio::StudioState>>,
     vocoder: Option<Box<crate::vocoder::VocoderState>>,
@@ -1265,10 +1302,13 @@ impl EffectState {
     pub fn full(buf: ZeroBuf) -> Self {
         EffectState {
             buf,
+            multiband: Some(Default::default()),
             limiter: Some(Default::default()),
             width: Some(Default::default()),
+            dyn_eq: Some(Default::default()),
             resonance: Some(Default::default()),
             resonator: Some(Default::default()),
+            modfx: Some(Default::default()),
             studio: Some(Default::default()),
             vocoder: Some(Default::default()),
             grain_delay: Some(Default::default()),
@@ -1294,10 +1334,13 @@ impl EffectState {
         debug_assert!(buf.len() >= Self::buf_needed(p, automated));
         let mut st = EffectState {
             buf,
+            multiband: matches!(p, EffectParams::Multiband(_)).then(Default::default),
             limiter: matches!(p, EffectParams::Limiter(_)).then(Default::default),
             width: matches!(p, EffectParams::Width(_)).then(Default::default),
+            dyn_eq: matches!(p, EffectParams::DynamicEq(_)).then(Default::default),
             resonance: matches!(p, EffectParams::Resonance(_)).then(Default::default),
             resonator: matches!(p, EffectParams::Resonator(_)).then(Default::default),
+            modfx: matches!(p, EffectParams::Mod(_)).then(Default::default),
             studio: matches!(p, EffectParams::Studio(_)).then(Default::default),
             vocoder: matches!(p, EffectParams::Vocoder(_)).then(Default::default),
             grain_delay: matches!(p, EffectParams::GrainDelay(_)).then(Default::default),
@@ -1318,10 +1361,13 @@ impl EffectState {
     pub fn holds(&self, p: &EffectParams, automated: bool) -> bool {
         self.buf.len() >= Self::buf_needed(p, automated)
             && match p {
+                EffectParams::Multiband(_) => self.multiband.is_some(),
                 EffectParams::Limiter(_) => self.limiter.is_some(),
                 EffectParams::Width(_) => self.width.is_some(),
+                EffectParams::DynamicEq(_) => self.dyn_eq.is_some(),
                 EffectParams::Resonance(_) => self.resonance.is_some(),
                 EffectParams::Resonator(_) => self.resonator.is_some(),
+                EffectParams::Mod(_) => self.modfx.is_some(),
                 EffectParams::Studio(_) => self.studio.is_some(),
                 EffectParams::Vocoder(_) => self.vocoder.is_some(),
                 EffectParams::GrainDelay(_) => self.grain_delay.is_some(),
@@ -1369,6 +1415,18 @@ impl EffectState {
         use std::mem::size_of;
         size_of::<Self>()
             + self.buf.len() * size_of::<f32>()
+            + self
+                .multiband
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .dyn_eq
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
+            + self
+                .modfx
+                .as_ref()
+                .map_or(0, |v| std::mem::size_of_val(&**v))
             + self
                 .limiter
                 .as_ref()
@@ -1463,15 +1521,15 @@ impl EffectState {
             lfo: [0.0; 2],
             rng: RNG_SEED,
             crackle: [0.0; 2],
-            multiband: Default::default(),
+            multiband: None,
             transient: Default::default(),
             limiter: None,
             width: None,
-            dyn_eq: Default::default(),
+            dyn_eq: None,
             resonance: None,
             resonator: None,
             virtual_bass: Default::default(),
-            modfx: Default::default(),
+            modfx: None,
             studio: None,
             vocoder: None,
             grain_delay: None,
@@ -1496,7 +1554,9 @@ impl EffectState {
 
     /// このブロックの頭の曲の位置(tick)と 1 サンプルあたりの tick(テンポに合わせるエフェクト用。停止中は 0)
     pub fn set_clock(&mut self, tick: f64, ticks_per_sample: f64) {
-        self.modfx.set_clock(tick, ticks_per_sample);
+        if let Some(m) = &mut self.modfx {
+            m.set_clock(tick, ticks_per_sample);
+        }
         self.clock_tps = ticks_per_sample;
     }
 
@@ -1633,7 +1693,9 @@ impl EffectState {
             self.lfo = [0.0; 2];
             self.rng = RNG_SEED;
             self.crackle = [0.0; 2];
-            self.multiband = Default::default();
+            if let (EffectKind::Multiband, Some(s)) = (kind, &mut self.multiband) {
+                **s = Default::default();
+            }
             self.transient = Default::default();
             if let (EffectKind::Limiter, Some(s)) = (kind, &mut self.limiter) {
                 **s = Default::default();
@@ -1641,7 +1703,9 @@ impl EffectState {
             if let (EffectKind::Width, Some(s)) = (kind, &mut self.width) {
                 **s = Default::default();
             }
-            self.dyn_eq = Default::default();
+            if let (EffectKind::DynamicEq, Some(s)) = (kind, &mut self.dyn_eq) {
+                **s = Default::default();
+            }
             if let (EffectKind::Resonance, Some(s)) = (kind, &mut self.resonance) {
                 s.reset();
             }
@@ -1649,8 +1713,8 @@ impl EffectState {
                 **s = Default::default();
             }
             self.virtual_bass = Default::default();
-            if matches!(kind, EffectKind::Mod(_)) {
-                self.modfx.reset();
+            if let (EffectKind::Mod(_), Some(s)) = (kind, &mut self.modfx) {
+                s.reset();
             }
         }
         // 遅延線を使い始めるとき、前の種類が残した音を消す(書いた分だけ。まだ触っていない所は 0 のまま)
@@ -1716,7 +1780,11 @@ impl EffectState {
             }
             EffectParams::Delay(d) => each(l, r, |l, r| self.process_delay(d, l, r)),
             EffectParams::Chorus(c) => each(l, r, |l, r| self.chorus(c, l, r)),
-            EffectParams::Multiband(m) => self.multiband.process_block(m, l, r),
+            EffectParams::Multiband(m) => {
+                if let Some(s) = &mut self.multiband {
+                    s.process_block(m, l, r);
+                }
+            }
             EffectParams::Transient(t) => each(l, r, |l, r| self.transient.process(t, l, r)),
             EffectParams::Limiter(m) => {
                 if let Some(s) = &mut self.limiter {
@@ -1729,7 +1797,9 @@ impl EffectState {
                 }
             }
             EffectParams::DynamicEq(d) => {
-                each_keyed(l, r, key, |l, r, k| self.dyn_eq.process(d, l, r, k))
+                if let Some(s) = &mut self.dyn_eq {
+                    each_keyed(l, r, key, |l, r, k| s.process(d, l, r, k));
+                }
             }
             EffectParams::Resonance(rp) => {
                 if let Some(s) = &mut self.resonance {
@@ -1742,7 +1812,11 @@ impl EffectState {
                 }
             }
             EffectParams::VirtualBass(vb) => self.virtual_bass.process_block(vb, l, r),
-            EffectParams::Mod(m) => self.modfx.process_block(m, &mut self.buf, l, r),
+            EffectParams::Mod(m) => {
+                if let Some(s) = &mut self.modfx {
+                    s.process_block(m, &mut self.buf, l, r);
+                }
+            }
             EffectParams::Studio(sp) => {
                 if let Some(s) = &mut self.studio {
                     s.process_block(sp, l, r, key);
@@ -1814,7 +1888,10 @@ impl EffectState {
             EffectParams::Sidechain(sc) => self.sidechain(sc, l, r, key),
             EffectParams::Delay(d) => self.process_delay(d, l, r),
             EffectParams::Chorus(c) => self.chorus(c, l, r),
-            EffectParams::Multiband(m) => self.multiband.process(m, l, r),
+            EffectParams::Multiband(m) => match &mut self.multiband {
+                Some(s) => s.process(m, l, r),
+                None => (l, r),
+            },
             EffectParams::Transient(t) => self.transient.process(t, l, r),
             EffectParams::Limiter(m) => match &mut self.limiter {
                 Some(s) => s.process(m, l, r),
@@ -1824,7 +1901,10 @@ impl EffectState {
                 Some(s) => s.process(w, l, r),
                 None => (l, r),
             },
-            EffectParams::DynamicEq(d) => self.dyn_eq.process(d, l, r, key),
+            EffectParams::DynamicEq(d) => match &mut self.dyn_eq {
+                Some(s) => s.process(d, l, r, key),
+                None => (l, r),
+            },
             EffectParams::Resonance(rp) => match &mut self.resonance {
                 Some(s) => s.process(rp, l, r),
                 None => (l, r),
@@ -1834,7 +1914,10 @@ impl EffectState {
                 None => (l, r),
             },
             EffectParams::VirtualBass(vb) => self.virtual_bass.process(vb, l, r),
-            EffectParams::Mod(m) => self.modfx.process(m, &mut self.buf, l, r),
+            EffectParams::Mod(m) => match &mut self.modfx {
+                Some(s) => s.process(m, &mut self.buf, l, r),
+                None => (l, r),
+            },
             EffectParams::Studio(sp) => match &mut self.studio {
                 Some(s) => s.process(sp, l, r, key),
                 None => (l, r),

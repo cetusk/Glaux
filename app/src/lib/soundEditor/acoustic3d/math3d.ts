@@ -68,6 +68,21 @@ export function worldToView(p: Vec3, c: OrbitCamera): Vec3 {
   const f = cameraFrame(c), v = sub(p, f.eye); return [dot(v, f.right), dot(v, f.up), dot(v, f.forward)];
 }
 export interface ScreenPoint { x: number; y: number; depth: number; visible: boolean }
+/** 同一カメラ・画面サイズで多数の点を投影するための事前計算プロジェクタ(毎点の cameraFrame/tan 計算を省略) */
+export function createProjector(c: OrbitCamera, width: number, height: number): (p: Vec3) => ScreenPoint {
+  const { eye, right, up, forward } = cameraFrame(c);
+  const k = height / (2 * Math.tan(c.fov / 2));
+  const halfW = width * 0.5, halfH = height * 0.5;
+  const near = c.near, far = c.far;
+  return (p: Vec3): ScreenPoint => {
+    const dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
+    const x = dx * right[0] + dy * right[1] + dz * right[2];
+    const y = dx * up[0] + dy * up[1] + dz * up[2];
+    const z = dx * forward[0] + dy * forward[1] + dz * forward[2];
+    const iz = k / (Math.abs(z) < EPSILON ? EPSILON : z);
+    return { x: halfW + x * iz, y: halfH - y * iz, depth: z, visible: z >= near && z <= far };
+  };
+}
 export function projectPoint(p: Vec3, c: OrbitCamera, width: number, height: number): ScreenPoint {
   const [x, y, z] = worldToView(p, c), k = height / (2 * Math.tan(c.fov / 2));
   return { x: width / 2 + x * k / (Math.abs(z) < EPSILON ? EPSILON : z), y: height / 2 - y * k / (Math.abs(z) < EPSILON ? EPSILON : z), depth: z, visible: z >= c.near && z <= c.far };

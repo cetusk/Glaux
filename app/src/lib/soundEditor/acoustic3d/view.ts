@@ -2,7 +2,7 @@
 // 音の値は持たない。つまんだ値は host へ渡し、描くたびに host から今の場面を受け取る。
 import { ctx2d } from "../dom";
 import { axisGizmoLayout, renderStudio, type AxisId, type OverlayState, type ShowFlags } from "./look";
-import { add, cameraFrame, cameraPreset, clamp, closestRaySegment, dot, micDragHandle, orbitCamera, panCamera, projectPoint, scale, screenToRay, sub, zoomCamera, type CameraPreset, type OrbitCamera, type Ray3, type Vec3 } from "./math3d";
+import { add, cameraFrame, cameraPreset, clamp, closestRaySegment, createProjector, dot, micDragHandle, orbitCamera, panCamera, projectPoint, scale, screenToRay, sub, zoomCamera, type CameraPreset, type OrbitCamera, type Ray3, type Vec3 } from "./math3d";
 import { dragSceneHandle, pickScreenHandle, type AcousticScene, type SceneHandle } from "./scene";
 
 type HandleId = SceneHandle["id"];
@@ -291,6 +291,7 @@ export class StudioView {
     if (exact) return exact;
 
     const byId = (id: HandleId) => scene.handles.find((h) => h.id === id) ?? null;
+    const proj = createProjector(cam, width, height);
     // 2. 3D 機材メッシュ本体への直接ヒット(手前優先)
     let best: { id: HandleId; depth: number } | null = null;
     const consider = (id: HandleId, depth: number) => {
@@ -301,11 +302,11 @@ export class StudioView {
       if ((m.part.startsWith("close-") || m.part === "rig/stereo-bar") && (m.material === "mic_body" || m.material === "mic_grille" || m.material === "stand")) id = "mic-distance";
       else if (scene.actionPath && m.part.startsWith("instrument/bow-")) id = "action";
       if (!id || !m.faces.length) continue;
-      const proj = m.vertices.map((v) => projectPoint(v, cam, width, height));
+      const pts = m.vertices.map(proj);
       for (const f of m.faces) {
-        const a = proj[f.indices[0]],
-          b = proj[f.indices[1]],
-          c = proj[f.indices[2]];
+        const a = pts[f.indices[0]],
+          b = pts[f.indices[1]],
+          c = pts[f.indices[2]];
         if (!a.visible || !b.visible || !c.visible) continue;
         if (pointInTri(x, y, a.x, a.y, b.x, b.y, c.x, c.y)) consider(id, (a.depth + b.depth + c.depth) / 3);
       }
@@ -317,7 +318,7 @@ export class StudioView {
     let nearId: HandleId | null = null;
     for (const c of scene.capsules) {
       if (c.room) continue;
-      const p = projectPoint(c.pos, cam, width, height);
+      const p = proj(c.pos);
       if (!p.visible) continue;
       const d = Math.hypot(p.x - x, p.y - y);
       if (d <= PICK_PX && d < bestDist) {
@@ -328,8 +329,8 @@ export class StudioView {
     const distH = byId("mic-distance"),
       angH = byId("mic-angle");
     if (distH && angH) {
-      const a = projectPoint(distH.point, cam, width, height),
-        b = projectPoint(angH.point, cam, width, height);
+      const a = proj(distH.point),
+        b = proj(angH.point);
       if (a.visible && b.visible) {
         const d = distSeg2D(x, y, a.x, a.y, b.x, b.y);
         if (d <= LINE_PICK_PX && d < bestDist) {
@@ -339,9 +340,9 @@ export class StudioView {
       }
     }
     if (scene.actionPath) {
-      let prev = projectPoint(scene.actionPath(0), cam, width, height);
+      let prev = proj(scene.actionPath(0));
       for (let i = 1; i <= 24; i++) {
-        const cur = projectPoint(scene.actionPath(i / 24), cam, width, height);
+        const cur = proj(scene.actionPath(i / 24));
         if (prev.visible && cur.visible) {
           const d = distSeg2D(x, y, prev.x, prev.y, cur.x, cur.y);
           if (d <= LINE_PICK_PX && d < bestDist) {

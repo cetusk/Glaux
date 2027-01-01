@@ -188,10 +188,11 @@ function inflate(pts:readonly {x:number;y:number}[],px:number){
 export function renderAcousticScene(ctx:CanvasRenderingContext2D,width:number,height:number,scene:AcousticScene,camera:OrbitCamera,theme:Acoustic3dTheme,opts:RenderOptions={}):void {
   if(width<=0||height<=0)return;
   const {eye,right,up,forward}=cameraFrame(camera),{near,far}=camera,k=height/(2*Math.tan(camera.fov/2)),light=normalize(opts.lightDirection??[-.5,-.7,1]),ambient=clamp(opts.ambient??.35,0,1);
-  const project=(p:Vec3)=>projectPoint(p,camera,width,height);
+  const halfW=width*.5,halfH=height*.5;
+  const project=(p:Vec3)=>{const dx=p[0]-eye[0],dy=p[1]-eye[1],dz=p[2]-eye[2],x=dx*right[0]+dy*right[1]+dz*right[2],y=dx*up[0]+dy*up[1]+dz*up[2],z=dx*forward[0]+dy*forward[1]+dz*forward[2],iz=k/(Math.abs(z)<1e-10?1e-10:z);return {x:halfW+x*iz,y:halfH-y*iz,depth:z,visible:z>=near&&z<=far};};
   const view=(p:Vec3):Vec3=>{const x=p[0]-eye[0],y=p[1]-eye[1],z=p[2]-eye[2];return [x*right[0]+y*right[1]+z*right[2],x*up[0]+y*up[1]+z*up[2],x*forward[0]+y*forward[1]+z*forward[2]];};
-  type P2={x:number;y:number};const flat=(v:Vec3):P2=>({x:width/2+v[0]*k/v[2],y:height/2-v[1]*k/v[2]});
-  const outside=(p:readonly P2[])=>p.every(q=>q.x<0)||p.every(q=>q.x>width)||p.every(q=>q.y<0)||p.every(q=>q.y>height);
+  type P2={x:number;y:number};const flat=(v:Vec3):P2=>({x:halfW+v[0]*k/v[2],y:halfH-v[1]*k/v[2]});
+  const outside=(p:readonly P2[])=>{let l=true,r=true,t=true,b=true;for(let i=0;i<p.length;i++){const q=p[i];if(q.x>=0)l=false;if(q.x<=width)r=false;if(q.y>=0)t=false;if(q.y<=height)b=false;if(!l&&!r&&!t&&!b)return false;}return true;};
   /** layer: 0 = 部屋(必ず奥)、1 = 物、2 = 反射の線。rank は部屋の中の順(床・壁 → 目盛り → 壁の部品)。 */
   type Draw={mesh:Mesh3D;pts:P2[];layer:number;rank:number;depth:number;light?:number;style?:FaceStyle|void;crease?:boolean[];width?:number};const queue:Draw[]=[];
   const cut=opts.cutaway===false?new Set<WallId>():cutawayWalls(scene,camera),dims=ROOMS[scene.state.room].dims;
@@ -207,14 +208,32 @@ export function renderAcousticScene(ctx:CanvasRenderingContext2D,width:number,he
       for(let i=0;i<n;i++)pushLine(lerp3(a,b,i/n),lerp3(a,b,(i+1)/n),Math.max(.7,2*rod*k/Math.max(near,view(lerp3(a,b,(i+.5)/n))[2])));
       continue;
     }
+    const shader=opts.shaders?.[m.material];
     for(const piece of facePieces(m)){
-      const n=piece.face.normal,away=sub(eye,piece.points[0]),toward=dot(n,away);if(!m.doubleSided&&toward<=0)continue;
-      let v=piece.points.map(view),crease:boolean[]|undefined=piece.crease;const min=Math.min(...v.map(p=>p[2]));
-      if(min<near||Math.max(...v.map(p=>p[2]))>far){v=clipPolygon(v,near,far);crease=undefined;if(v.length<3)continue;}
-      const pts=v.map(flat);if(outside(pts))continue;
-      const lambert=ambient+(1-ambient)*Math.max(0,m.doubleSided?Math.abs(dot(n,light)):dot(n,light)),depth=v.reduce((s,p)=>s+p[2],0)/v.length;
-      const style=opts.shaders?.[m.material]?.({mesh:m,face:piece.face,center:piece.center,depth,light:lambert,theme,normal:toward<0?scale(n,-1):n,view:normalize(sub(eye,piece.center)),lightDirection:light,points:piece.points});
-      if(style?.opacity===0)continue;
+      const n=piece.face.normal,p0=piece.points[0];
+      const toward=n[0]*(eye[0]-p0[0])+n[1]*(eye[1]-p0[1])+n[2]*(eye[2]-p0[2]);
+      if(!m.doubleSided&&toward<=0)continue;
+      const plen=piece.points.length;
+      let v:Vec3[]=new Array(plen);
+      let minZ=Infinity,maxZ=-Infinity,sumZ=0;
+      for(let i=0;i<plen;i++){const vp=view(piece.points[i]);v[i]=vp;const z=vp[2];if(z<minZ)minZ=z;if(z>maxZ)maxZ=z;sumZ+=z;}
+      let crease:boolean[]|undefined=piece.crease;
+      if(minZ<near||maxZ>far){
+        v=clipPolygon(v,near,far);crease=undefined;if(v.length<3)continue;
+        sumZ=0;for(let i=0;i<v.length;i++)sumZ+=v[i][2];
+      }
+      const pts:P2[]=new Array(v.length);
+      for(let i=0;i<v.length;i++)pts[i]=flat(v[i]);
+      if(outside(pts))continue;
+      const ndl=n[0]*light[0]+n[1]*light[1]+n[2]*light[2];
+      const lambert=ambient+(1-ambient)*Math.max(0,m.doubleSided?Math.abs(ndl):ndl),depth=sumZ/v.length;
+      let style:FaceStyle|void=undefined;
+      if(shader){
+        const vx=eye[0]-piece.center[0],vy=eye[1]-piece.center[1],vz=eye[2]-piece.center[2];
+        const vl=Math.hypot(vx,vy,vz),ivl=vl>1e-10?1/vl:0;
+        style=shader({mesh:m,face:piece.face,center:piece.center,depth,light:lambert,theme,normal:toward<0?[-n[0],-n[1],-n[2]]:n,view:[vx*ivl,vy*ivl,vz*ivl],lightDirection:light,points:piece.points});
+        if(style?.opacity===0)continue;
+      }
       queue.push({mesh:m,pts,layer,rank,depth:depth-bias,light:lambert,style,crease});
     }
     for(const [a,b]of m.edges)pushLine(m.vertices[a],m.vertices[b]);

@@ -429,6 +429,20 @@ pub struct TubeAmpParams {
     pub cab_lp2: SvfCoeffs,
     pub mic_eq: SvfCoeffs,
     pub studio: StudioMicParams,
+    /// 4 倍レート処理用の事前焼き込み係数(オーディオスレッドでの exp/powf をゼロにしつつサイズ最小化)
+    stage_drive: [f32; 4],
+    stage_hp_a: [f32; 4],
+    stage_lp_a: [f32; 4],
+    bias_atk: f32,
+    bias_rel: f32,
+    sag_atk: f32,
+    sag_rel: f32,
+    pwr_dc_r: f32,
+    master_drive: f32,
+    sag_kappa: f32,
+    comp: f32,
+    fmv_gate: f32,
+    cone_c: f32,
 }
 
 impl TubeAmpParams {
@@ -479,6 +493,19 @@ impl TubeAmpParams {
                 },
                 sample_rate,
             ),
+            stage_drive: [1.0; 4],
+            stage_hp_a: [0.99; 4],
+            stage_lp_a: [0.5; 4],
+            bias_atk: 0.01,
+            bias_rel: 0.001,
+            sag_atk: 0.0,
+            sag_rel: 0.0,
+            pwr_dc_r: 0.999,
+            master_drive: 1.0,
+            sag_kappa: 0.0,
+            comp: 1.0,
+            fmv_gate: 1.0,
+            cone_c: 0.35,
         };
         p.refresh();
         p
@@ -596,20 +623,32 @@ impl TubeAmpParams {
             },
             sr,
         );
-    }
-}
 
-/// 三極管 1 段の 4 倍レート処理係数
-#[derive(Clone, Copy)]
-struct TriodeStageCfg {
-    drive: f32,
-    k_pos: f32,
-    k_neg: f32,
-    bias_amt: f32,
-    hp_a: f32,
-    lp_a: f32,
-    bias_atk: f32,
-    bias_rel: f32,
+        // 5. 4 倍オーバーサンプリング各段の係数を事前焼き込み(ブロックごとの exp/powf を廃止)
+        let os_sr = sr * 4.0;
+        self.bias_atk = 1.0 - (-1.0 / (0.0025 * os_sr)).exp();
+        self.bias_rel = 1.0 - (-1.0 / (0.045 * os_sr)).exp();
+        let g_curve = self.gain.powf(1.25);
+        for k in 0..4 {
+            self.stage_drive[k] =
+                c.stage_gain_min[k] + (c.stage_gain_max[k] - c.stage_gain_min[k]) * g_curve;
+            self.stage_hp_a[k] = (-TAU * c.inter_hp[k] / os_sr).exp().clamp(0.5, 0.9999);
+            self.stage_lp_a[k] = (1.0 - (-TAU * c.inter_lp[k] / os_sr).exp()).clamp(0.01, 1.0);
+        }
+        self.sag_atk = 1.0 - (-1.0 / (0.008 * os_sr)).exp();
+        self.sag_rel = 1.0 - (-1.0 / (0.110 * os_sr)).exp();
+        self.pwr_dc_r = (-TAU * 18.0 / os_sr).exp();
+        self.master_drive = c.power_drive * (0.25 + 1.55 * self.master);
+        self.sag_kappa = c.sag_kappa * self.sag * 1.4;
+        self.comp = c.trim / (0.55 + 0.65 * g_curve + 0.55 * self.master);
+        let fmv_floor = (0.35 * self.bass + 0.30 * self.mid + 0.35 * self.treble).clamp(0.0, 1.0);
+        self.fmv_gate = if fmv_floor < 0.05 {
+            fmv_floor / 0.05
+        } else {
+            1.0
+        };
+        self.cone_c = if is_bass { 0.22 } else { 0.35 };
+    }
 }
 
 /// 三極管 1 段の状態(WDF 結合コンデンサ HPF・グリッドバイアスシフト・ミラー容量 LPF)
@@ -622,40 +661,6 @@ struct TriodeStage {
     bias: f32,
     /// ミラー容量 1 次 LPF 状態
     lp_y: f32,
-}
-
-impl TriodeStage {
-    /// 定理 13.1 の非対称プレート飽和 + グリッドバイアスシフト + WDF 結合
-    #[inline(always)]
-    fn step(&mut self, x: f32, cfg: &TriodeStageCfg) -> f32 {
-        // カップリング HPF(段間 DC 遮断)
-        let hp = cfg.hp_a * (self.hp_y1 + x - self.hp_x1);
-        self.hp_x1 = x;
-        self.hp_y1 = hp;
-
-        // グリッド電流整流による動的バイアスシフト(定理 13.1)
-        let driven = hp * cfg.drive;
-        let grid_in = (driven - 0.35).max(0.0);
-        let coef = if grid_in > self.bias {
-            cfg.bias_atk
-        } else {
-            cfg.bias_rel
-        };
-        self.bias += coef * (grid_in - self.bias);
-        // バイアスは負側へシフトし、強打時に波形デューティ比と粘りが動く
-        let shifted = driven - cfg.bias_amt * self.bias;
-
-        // 非対称三極管プレート飽和(定理 13.1: 厳密有界)
-        let plate = if shifted >= 0.0 {
-            shifted / (1.0 + cfg.k_pos * shifted)
-        } else {
-            shifted / (1.0 - cfg.k_neg * shifted)
-        };
-
-        // ミラー容量 LPF
-        self.lp_y += cfg.lp_a * (plate - self.lp_y);
-        self.lp_y
-    }
 }
 
 /// 1 チャンネル分の真空管アンプ状態(4 倍オーバーサンプリング = Halfband × 2 段)
@@ -692,6 +697,188 @@ pub struct TubeAmpState {
 }
 
 impl TubeAmpState {
+    #[inline]
+    fn process_chan_block<const STAGES: usize>(
+        ch: &mut AmpChan,
+        p: &TubeAmpParams,
+        bypass_cab: bool,
+        samples: &mut [f32],
+    ) {
+        ch.in_hp.settle(&p.input_hp);
+        ch.tb.settle(&p.tone_bass);
+        ch.tm.settle(&p.tone_mid);
+        ch.tt.settle(&p.tone_treble);
+        ch.pres.settle(&p.presence_shelf);
+        if !bypass_cab {
+            ch.cab_hp.settle(&p.cab_hp);
+            ch.cab_res.settle(&p.cab_res);
+            ch.cab_mid.settle(&p.cab_mid);
+            ch.cab_bite.settle(&p.cab_bite);
+            ch.cab_lp1.settle(&p.cab_lp1);
+            ch.cab_lp2.settle(&p.cab_lp2);
+            ch.mic_eq.settle(&p.mic_eq);
+        }
+
+        let circ = p.model.circuit();
+        let stage_drive = p.stage_drive;
+        let stage_hp_a = p.stage_hp_a;
+        let stage_lp_a = p.stage_lp_a;
+        let k_pos = circ.k_pos;
+        let k_neg = circ.k_neg;
+        let bias_shift = circ.bias_shift;
+        let bias_atk = p.bias_atk;
+        let bias_rel = p.bias_rel;
+        let sag_atk = p.sag_atk;
+        let sag_rel = p.sag_rel;
+        let pwr_dc_r = p.pwr_dc_r;
+        let master_drive = p.master_drive;
+        let sag_kappa = p.sag_kappa;
+        let fmv_gate = p.fmv_gate;
+        let cone_c = p.cone_c;
+        let out_scale = p.comp * p.output_gain;
+
+        // 64 サンプル単位のスタックバッファ(ヒープ確保ゼロ)で 4 倍レート処理を段別パイプライン化:
+        // 各三極管段の状態 4 変数をレジスタに載せたまま連続処理し、レジスタ退避と除算ストールを激減させる
+        const CHUNK: usize = 64;
+        let mut buf4 = [0.0f32; CHUNK * 4];
+        for chunk in samples.chunks_mut(CHUNK) {
+            let len = chunk.len();
+            let len4 = len * 4;
+
+            // Pass 1: 入力 HPF + 4 倍アップサンプリング
+            for (i, &x_in) in chunk.iter().enumerate() {
+                let x = if x_in.is_finite() {
+                    x_in.clamp(-16.0, 16.0)
+                } else {
+                    0.0
+                };
+                let pre = ch.in_hp.step_settled(x);
+                let (u0, u1) = ch.os1.up(pre);
+                let (a0, a1) = ch.os2[0].up(u0);
+                let (b0, b1) = ch.os2[1].up(u1);
+                let o = i * 4;
+                buf4[o] = a0;
+                buf4[o + 1] = a1;
+                buf4[o + 2] = b0;
+                buf4[o + 3] = b1;
+            }
+
+            // Pass 2: 三極管各段を段ごとに連続処理(1 段ずつレジスタ常駐、出力は 1 サンプル単位と完全同一)
+            for k in 0..STAGES {
+                let mut hp_x1 = ch.stages[k].hp_x1;
+                let mut hp_y1 = ch.stages[k].hp_y1;
+                let mut bias = ch.stages[k].bias;
+                let mut lp_y = ch.stages[k].lp_y;
+                let drive = stage_drive[k];
+                let kp = k_pos[k];
+                let kn = k_neg[k];
+                let b_amt = bias_shift[k];
+                let hp_a = stage_hp_a[k];
+                let lp_a = stage_lp_a[k];
+                for s in &mut buf4[..len4] {
+                    let x = *s;
+                    let hp = hp_a * (hp_y1 + x - hp_x1);
+                    hp_x1 = x;
+                    hp_y1 = hp;
+                    let driven = hp * drive;
+                    let grid_in = (driven - 0.35).max(0.0);
+                    let coef = if grid_in > bias { bias_atk } else { bias_rel };
+                    bias += coef * (grid_in - bias);
+                    let shifted = driven - b_amt * bias;
+                    let kk = if shifted >= 0.0 { kp } else { kn };
+                    let plate = shifted / (1.0 + kk * shifted.abs());
+                    lp_y += lp_a * (plate - lp_y);
+                    *s = lp_y;
+                }
+                ch.stages[k].hp_x1 = hp_x1;
+                ch.stages[k].hp_y1 = hp_y1;
+                ch.stages[k].bias = bias;
+                ch.stages[k].lp_y = lp_y;
+            }
+
+            // Pass 3: パワー管プッシュプル飽和 + 電源サグ(定理 13.4) + トランス DC 除去
+            {
+                let mut sag_env = ch.sag_env;
+                let mut pwr_dc_x = ch.pwr_dc_x;
+                let mut pwr_dc_y = ch.pwr_dc_y;
+                for s in &mut buf4[..len4] {
+                    let pwr_in = *s * master_drive;
+                    let draw = pwr_in.abs();
+                    let sc = if draw > sag_env { sag_atk } else { sag_rel };
+                    sag_env += sc * (draw - sag_env);
+                    let denom = 1.0 + sag_kappa * sag_env;
+                    let scaled = pwr_in * denom.min(4.0);
+                    let pwr = scaled / (denom * (1.0 + 0.85 * scaled.abs()));
+                    let out = pwr_dc_r * (pwr_dc_y + pwr - pwr_dc_x);
+                    pwr_dc_x = pwr;
+                    pwr_dc_y = out;
+                    *s = out;
+                }
+                ch.sag_env = sag_env;
+                ch.pwr_dc_x = pwr_dc_x;
+                ch.pwr_dc_y = pwr_dc_y;
+            }
+
+            // Pass 4: 4 倍ダウンサンプリング + FMV トーンスタック + キャビネット/マイクフィルタ
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                let o = i * 4;
+                let y0 = ch.os2[0].down(buf4[o], buf4[o + 1]);
+                let y1 = ch.os2[1].down(buf4[o + 2], buf4[o + 3]);
+                let mut y = ch.os1.down(y0, y1);
+
+                y = ch.tb.step_settled(y);
+                y = ch.tm.step_settled(y);
+                y = ch.tt.step_settled(y);
+                y = ch.pres.step_settled(y) * fmv_gate;
+
+                if !bypass_cab {
+                    y /= 1.0 + cone_c * y.abs();
+                    y = ch.cab_hp.step_settled(y);
+                    y = ch.cab_res.step_settled(y);
+                    y = ch.cab_mid.step_settled(y);
+                    y = ch.cab_bite.step_settled(y);
+                    y = ch.cab_lp1.step_settled(y);
+                    y = ch.cab_lp2.step_settled(y);
+                    y = ch.mic_eq.step_settled(y);
+                }
+                *slot = y * out_scale;
+            }
+        }
+
+        // ブロック末尾でデノーマルをゼロ化(無音減衰時の CPU スパイク防止)
+        ch.in_hp.flush_denorm();
+        ch.tb.flush_denorm();
+        ch.tm.flush_denorm();
+        ch.tt.flush_denorm();
+        ch.pres.flush_denorm();
+        if !bypass_cab {
+            ch.cab_hp.flush_denorm();
+            ch.cab_res.flush_denorm();
+            ch.cab_mid.flush_denorm();
+            ch.cab_bite.flush_denorm();
+            ch.cab_lp1.flush_denorm();
+            ch.cab_lp2.flush_denorm();
+            ch.mic_eq.flush_denorm();
+        }
+        if ch.sag_env < 1e-24 {
+            ch.sag_env = 0.0;
+        }
+        if ch.pwr_dc_y.abs() < 1e-24 {
+            ch.pwr_dc_y = 0.0;
+        }
+        for st in &mut ch.stages[..STAGES] {
+            if st.hp_y1.abs() < 1e-24 {
+                st.hp_y1 = 0.0;
+            }
+            if st.bias < 1e-24 {
+                st.bias = 0.0;
+            }
+            if st.lp_y.abs() < 1e-24 {
+                st.lp_y = 0.0;
+            }
+        }
+    }
+
     pub fn process_block(
         &mut self,
         p: &TubeAmpParams,
@@ -699,119 +886,26 @@ impl TubeAmpState {
         l: &mut [f32],
         r: &mut [f32],
     ) {
-        let sr = p.sample_rate;
-        let os_sr = sr * 4.0;
-        let c = p.model.circuit();
+        let stages = p.model.circuit().stages;
         let bypass_cab = p.resolved_cab() == SpeakerCab::Bypass;
-
-        // 4 倍レートでの各段係数
-        let bias_atk = 1.0 - (-1.0 / (0.0025 * os_sr)).exp();
-        let bias_rel = 1.0 - (-1.0 / (0.045 * os_sr)).exp();
-        // ゲインカーブ: 0..1 でクリーンからハイゲインへ滑らかに連続変化
-        let g_curve = p.gain.powf(1.25);
-        let stage_cfg: [TriodeStageCfg; 4] = std::array::from_fn(|k| TriodeStageCfg {
-            drive: c.stage_gain_min[k] + (c.stage_gain_max[k] - c.stage_gain_min[k]) * g_curve,
-            k_pos: c.k_pos[k],
-            k_neg: c.k_neg[k],
-            bias_amt: c.bias_shift[k],
-            hp_a: (-TAU * c.inter_hp[k] / os_sr).exp().clamp(0.5, 0.9999),
-            lp_a: (1.0 - (-TAU * c.inter_lp[k] / os_sr).exp()).clamp(0.01, 1.0),
-            bias_atk,
-            bias_rel,
-        });
-        let sag_atk = 1.0 - (-1.0 / (0.008 * os_sr)).exp();
-        let sag_rel = 1.0 - (-1.0 / (0.110 * os_sr)).exp();
-        let pwr_dc_r = (-TAU * 18.0 / os_sr).exp();
-        let master_drive = c.power_drive * (0.25 + 1.55 * p.master);
-        let sag_kappa = c.sag_kappa * p.sag * 1.4;
-        // ゲイン・マスターを上げても爆音にならない自動レベル補償
-        let comp = c.trim / (0.55 + 0.65 * g_curve + 0.55 * p.master);
-        // パッシブ FMV 全閉(bass=mid=treble=0)で無音になる実機挙動(定理 13.3)
-        let fmv_floor = (0.35 * p.bass + 0.30 * p.mid + 0.35 * p.treble).clamp(0.0, 1.0);
-        let fmv_gate = if fmv_floor < 0.05 {
-            fmv_floor / 0.05
-        } else {
-            1.0
-        };
-        let cone_c = if p.model == TubeAmpModel::BassSvt {
-            0.22
-        } else {
-            0.35
-        };
-
         let n = l.len().min(r.len());
-        for i in 0..n {
-            let dry_l = l[i];
-            let dry_r = r[i];
-            let mono_in = 0.5 * (dry_l + dry_r);
-            let is_stereo_in = (dry_l - dry_r).abs() > 1e-6;
+        let is_stereo = l[..n]
+            .iter()
+            .zip(&r[..n])
+            .any(|(&a, &b)| (a - b).abs() > 1e-6);
 
-            let process_one = |ch: &mut AmpChan, x_in: f32| -> f32 {
-                let x = if x_in.is_finite() {
-                    x_in.clamp(-16.0, 16.0)
-                } else {
-                    0.0
-                };
-                // 入力タイト HPF
-                let pre = ch.in_hp.process(&p.input_hp, 1.0, x);
+        let run_ch = |ch: &mut AmpChan, slice: &mut [f32]| match stages {
+            2 => Self::process_chan_block::<2>(ch, p, bypass_cab, slice),
+            3 => Self::process_chan_block::<3>(ch, p, bypass_cab, slice),
+            _ => Self::process_chan_block::<4>(ch, p, bypass_cab, slice),
+        };
 
-                // 4 倍オーバーサンプリング: 多段 12AX7 プリ管 + パワー管 + 電源サグ
-                let (u0, u1) = ch.os1.up(pre);
-                let mut run_4x = |s_in: f32| -> f32 {
-                    let mut v = s_in;
-                    for (st, cfg) in ch.stages.iter_mut().zip(&stage_cfg).take(c.stages) {
-                        v = st.step(v, cfg);
-                    }
-                    // パワー管プッシュプル飽和 + 電源サグ(定理 13.4)
-                    let pwr_in = v * master_drive;
-                    let draw = pwr_in.abs();
-                    let sc = if draw > ch.sag_env { sag_atk } else { sag_rel };
-                    ch.sag_env += sc * (draw - ch.sag_env);
-                    let supply = 1.0 / (1.0 + sag_kappa * ch.sag_env);
-                    // 電源電圧が下がるとヘッドルームが縮み、早く柔らかく飽和する
-                    let scaled = pwr_in / supply.max(0.25);
-                    let pwr = supply * (scaled / (1.0 + 0.85 * scaled.abs()));
-                    // 出力トランス DC 除去
-                    let out = pwr_dc_r * (ch.pwr_dc_y + pwr - ch.pwr_dc_x);
-                    ch.pwr_dc_x = pwr;
-                    ch.pwr_dc_y = out;
-                    out
-                };
-                let (a0, a1) = ch.os2[0].up(u0);
-                let y0 = ch.os2[0].down(run_4x(a0), run_4x(a1));
-                let (b0, b1) = ch.os2[1].up(u1);
-                let y1 = ch.os2[1].down(run_4x(b0), run_4x(b1));
-                let mut y = ch.os1.down(y0, y1);
-
-                // FMV 3 バンドトーンスタック + プレゼンス(定理 13.3)
-                y = ch.tb.process(&p.tone_bass, 1.0, y);
-                y = ch.tm.process(&p.tone_mid, 1.0, y);
-                y = ch.tt.process(&p.tone_treble, 1.0, y);
-                y = ch.pres.process(&p.presence_shelf, 1.0, y) * fmv_gate;
-
-                // 非線形スピーカーキャビネット + マイク色付け(定理 13.5)
-                if !bypass_cab {
-                    // コーン変位飽和(定理 13.5: 縮小写像)
-                    y /= 1.0 + cone_c * y.abs();
-                    y = ch.cab_hp.process(&p.cab_hp, 1.0, y);
-                    y = ch.cab_res.process(&p.cab_res, 1.0, y);
-                    y = ch.cab_mid.process(&p.cab_mid, 1.0, y);
-                    y = ch.cab_bite.process(&p.cab_bite, 1.0, y);
-                    y = ch.cab_lp1.process(&p.cab_lp1, 1.0, y);
-                    y = ch.cab_lp2.process(&p.cab_lp2, 1.0, y);
-                    y = ch.mic_eq.process(&p.mic_eq, 1.0, y);
-                }
-                y * comp * p.output_gain
-            };
-
-            if is_stereo_in {
-                l[i] = process_one(&mut self.ch[0], dry_l);
-                r[i] = process_one(&mut self.ch[1], dry_r);
-            } else {
-                let y = process_one(&mut self.ch[0], mono_in);
-                l[i] = y;
-                r[i] = y;
-            }
+        if is_stereo {
+            run_ch(&mut self.ch[0], &mut l[..n]);
+            run_ch(&mut self.ch[1], &mut r[..n]);
+        } else {
+            run_ch(&mut self.ch[0], &mut l[..n]);
+            r[..n].copy_from_slice(&l[..n]);
         }
 
         // キャビネットのスタジオ部屋録り(dry_close かつ room_mic=0 ならスキップして超軽量)

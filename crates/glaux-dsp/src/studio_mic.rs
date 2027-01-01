@@ -1055,6 +1055,9 @@ impl<const N: usize> Glide<N> {
 /// 遅れ `delay` の音を `gain` 倍して、区間に足す(反射用の直線の補間)。`at` は区間の頭を書いた位置
 #[inline(always)]
 fn add_path(line: &[f32], at: usize, delay: f32, gain: f32, out: &mut [f32]) {
+    if gain == 0.0 {
+        return;
+    }
     let i = delay as usize;
     let t = delay - i as f32;
     let start = at.wrapping_sub(i + 1) & (line.len() - 1);
@@ -1081,19 +1084,35 @@ fn filter<const K: usize>(
     v: &mut [Chunk; 2],
     n: usize,
 ) {
-    let settled = || {
-        let mut all = st.iter().flatten().zip(co.iter().flatten());
-        all.all(|(s, c)| s.settled_at(c))
-    };
-    if mics == 2 && n > 1 && settled() {
-        let [a, b] = st;
-        let mut chain: [SvfLanes<2>; K] = std::array::from_fn(|k| SvfLanes::load([&a[k], &b[k]]));
-        let [l, r] = v;
-        run_svf_chain(&mut chain, &mut l[..n], &mut r[..n]);
-        for (k, lanes) in chain.iter().enumerate() {
-            lanes.store([&mut a[k], &mut b[k]]);
+    if n > 1 && mics == 2 {
+        let settled = st
+            .iter()
+            .flatten()
+            .zip(co.iter().flatten())
+            .all(|(s, c)| s.settled_at(c));
+        if settled {
+            let [a, b] = st;
+            let mut chain: [SvfLanes<2>; K] =
+                std::array::from_fn(|k| SvfLanes::load([&a[k], &b[k]]));
+            let [l, r] = v;
+            run_svf_chain(&mut chain, &mut l[..n], &mut r[..n]);
+            for (k, lanes) in chain.iter().enumerate() {
+                lanes.store([&mut a[k], &mut b[k]]);
+            }
+            return;
         }
-        return;
+    } else if n > 1 && mics == 1 {
+        let settled = st[0].iter().zip(&co[0]).all(|(s, c)| s.settled_at(c));
+        if settled {
+            for x in &mut v[0][..n] {
+                let mut y = *x;
+                for s in &mut st[0] {
+                    y = s.step_settled(y);
+                }
+                *x = y;
+            }
+            return;
+        }
     }
     for ((v, st), co) in v.iter_mut().zip(st).zip(co).take(mics) {
         for x in &mut v[..n] {
@@ -1195,6 +1214,7 @@ impl<const N: usize> State<N> {
             }
         }
         let mut room_out = [[0.0; CHUNK]; 2];
+        let room_mic_on = gliding || c.late_gain[2] != 0.0;
         if room {
             let other = (1.0 - c.late_same * c.late_same).max(0.0).sqrt();
             for (ch, mic) in mic.iter_mut().enumerate().take(mics) {
@@ -1209,14 +1229,34 @@ impl<const N: usize> State<N> {
                         + absorb(&mut w[4], c.wall[3], once);
                 }
             }
-            for k in 0..n {
-                let take = self.late(&c, late, at.wrapping_add(k), late_in[k]);
-                mic[0][k] += c.late_gain[0] * take[0];
-                mic[1][k] += c.late_gain[1] * (c.late_same * take[0] + other * take[1]);
-                for (ch, out) in room_out.iter_mut().enumerate() {
-                    out[k] = far[ch][0][k]
-                        + absorb(&mut self.room_walls[ch], c.wall[0], far[ch][1][k])
-                        + c.late_gain[2] * take[2 + ch];
+            if !gliding {
+                let late_len_i = c.late_len.map(|d| d as usize);
+                for k in 0..n {
+                    let take = self.late_int(&c, late, at.wrapping_add(k), late_in[k], &late_len_i);
+                    mic[0][k] += c.late_gain[0] * take[0];
+                    if !mono {
+                        mic[1][k] += c.late_gain[1] * (c.late_same * take[0] + other * take[1]);
+                    }
+                    if room_mic_on {
+                        for (ch, out) in room_out.iter_mut().enumerate() {
+                            out[k] = far[ch][0][k]
+                                + absorb(&mut self.room_walls[ch], c.wall[0], far[ch][1][k])
+                                + c.late_gain[2] * take[2 + ch];
+                        }
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    let take = self.late(&c, late, at.wrapping_add(k), late_in[k]);
+                    mic[0][k] += c.late_gain[0] * take[0];
+                    if !mono {
+                        mic[1][k] += c.late_gain[1] * (c.late_same * take[0] + other * take[1]);
+                    }
+                    for (ch, out) in room_out.iter_mut().enumerate() {
+                        out[k] = far[ch][0][k]
+                            + absorb(&mut self.room_walls[ch], c.wall[0], far[ch][1][k])
+                            + c.late_gain[2] * take[2 + ch];
+                    }
                 }
             }
         }
@@ -1257,6 +1297,43 @@ impl<const N: usize> State<N> {
         }
     }
 
+    /// 部屋の残り(整数遅延の高速経路: 定常時)
+    #[inline(always)]
+    fn late_int(
+        &mut self,
+        c: &Common,
+        late: &mut [f32],
+        at: usize,
+        x: f32,
+        d_int: &[usize; LATE],
+    ) -> [f32; 4] {
+        let len = late.len() / LATE;
+        let mask = len - 1;
+        let at = at & mask;
+        let damp = c.late_damp;
+        let one_m_damp = 1.0 - damp;
+        let mut v = [0.0f32; LATE];
+        let mut sum = 0.0;
+        for (k, line) in late.chunks_exact(len).enumerate() {
+            let y = line[at.wrapping_sub(d_int[k]) & mask];
+            let lp = one_m_damp * y + damp * self.late_lp[k];
+            self.late_lp[k] = lp;
+            let vk = lp * c.late_fb[k];
+            v[k] = vk;
+            sum += vk;
+        }
+        let mean = sum * (2.0 / LATE as f32);
+        for (k, line) in late.chunks_exact_mut(len).enumerate() {
+            line[at] = x * GIVE[k] + v[k] - mean;
+        }
+        [
+            v[0] - v[1] + v[2] - v[3] + v[4] - v[5] + v[6] - v[7],
+            v[0] + v[1] - v[2] - v[3] + v[4] + v[5] - v[6] - v[7],
+            v[0] - v[1] - v[2] + v[3] + v[4] - v[5] - v[6] + v[7],
+            v[0] + v[1] + v[2] + v[3] - v[4] - v[5] - v[6] - v[7],
+        ]
+    }
+
     /// 部屋の残り: 8 本の線を、エネルギーを変えない混ぜ方(ハウスホルダー)でつなぎ、1 周ごとに減らす
     #[inline(always)]
     fn late(&mut self, c: &Common, late: &mut [f32], at: usize, x: f32) -> [f32; 4] {
@@ -1274,6 +1351,46 @@ impl<const N: usize> State<N> {
             line[at] = x * GIVE[k] + v[k] - mean;
         }
         TAKE.map(|signs| signs.iter().zip(&v).map(|(s, v)| s * v).sum())
+    }
+
+    /// ブロック末尾の非正規化数フラッシュ
+    fn flush_denorm(&mut self) {
+        for ch in &mut self.walls {
+            for v in ch.iter_mut() {
+                if v.abs() < 1e-24 {
+                    *v = 0.0;
+                }
+            }
+        }
+        for v in &mut self.room_walls {
+            if v.abs() < 1e-24 {
+                *v = 0.0;
+            }
+        }
+        for v in &mut self.late_lp {
+            if v.abs() < 1e-24 {
+                *v = 0.0;
+            }
+        }
+        for pair in &mut self.dc {
+            for v in pair.iter_mut() {
+                if v.abs() < 1e-24 {
+                    *v = 0.0;
+                }
+            }
+        }
+        for src in &mut self.direct {
+            for ch in src.iter_mut() {
+                for s in ch.iter_mut() {
+                    s.flush_denorm();
+                }
+            }
+        }
+        for ch in &mut self.capsule {
+            for s in ch.iter_mut() {
+                s.flush_denorm();
+            }
+        }
     }
 }
 
@@ -1329,6 +1446,7 @@ impl StudioMicState {
             self.0.chunk(p, lines, late, &mid, &side, l, r);
             i += n;
         }
+        self.0.flush_denorm();
     }
 }
 
@@ -1447,6 +1565,7 @@ impl StudioMicStage {
             self.state.chunk(p, lines, late, &x, &[0.0; CHUNK], l, r);
             i += n;
         }
+        self.state.flush_denorm();
     }
 }
 
