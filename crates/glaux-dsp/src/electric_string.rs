@@ -596,38 +596,62 @@ fn turn((c, s): (f32, f32), [v, h]: [f32; 2]) -> [f32; 2] {
     [c * v - s * h, s * v + c * h]
 }
 
-/// ピック / 指の励振状態
+/// ピック / 指の 2 段階物理励振(接触・巻線擦過フェーズ → ピック先端からのスナップ離脱フェーズ)
 #[derive(Clone, Copy, Debug)]
 enum Touch {
     Pick {
         t: f32,
+        /// ピックが弦に接触して引き絞りながら擦る時間(サンプル)
         pull: f32,
+        /// ピック先端から弦が弾け離れるスナップ時間(サンプル)
         release: f32,
+        /// 引き絞り力の係数
         k: f32,
+        /// 接触中のピックエッジ・巻線擦過強度(導波路へ直接注入)
+        scrape: f32,
+        /// 離脱瞬間の非対称スナップ強調(硬いピック・速いストロークほど鋭い)
+        snap: f32,
+        /// 接触中のピック先端による弦ダンピング係数
+        grip_damp: f32,
     },
     Done,
 }
 
 impl Touch {
+    /// `(弦導波路への注入変位/力, ピック接触中の弦ダンピング倍率)` を返す
     #[inline(always)]
-    fn push(&mut self) -> f32 {
+    fn step(&mut self, rng: &mut u32) -> (f32, f32) {
         match self {
-            Touch::Done => 0.0,
+            Touch::Done => (0.0, 1.0),
             Touch::Pick {
                 t,
                 pull,
                 release,
                 k,
+                scrape,
+                snap,
+                grip_damp,
             } => {
                 *t += 1.0;
                 if *t <= *pull {
-                    *k * *t * *t
+                    // Phase 1: ピック接触・引き絞り・巻線擦過(弦を軽く抑えながら斜めに擦る)
+                    *rng ^= *rng << 13;
+                    *rng ^= *rng >> 17;
+                    *rng ^= *rng << 5;
+                    let grit = (*rng >> 8) as f32 / (1 << 23) as f32 - 1.0;
+                    let env = (*t / *pull).sqrt();
+                    let force = *k * *t * *t + *scrape * env * grit;
+                    (force, *grip_damp)
                 } else if *t < *pull + *release {
+                    // Phase 2: ピック先端から弦が弾け離れるスナップ解放
                     let x = (*t - *pull) / *release;
-                    *k * *pull * *pull * (0.5 + 0.5 * (PI * x).cos())
+                    let peak = *k * *pull * *pull;
+                    let base = peak * (0.5 + 0.5 * (PI * x).cos());
+                    let kick = -*snap * peak * (PI * x).sin();
+                    (base + kick, 1.0)
                 } else {
                     *self = Touch::Done;
-                    0.0
+                    (0.0, 1.0)
                 }
             }
         }
@@ -740,13 +764,14 @@ pub struct ElectricStringVoice {
     pm_s: [f32; 2],
     /// 奏法による強制パームミュート最小値
     art_pm: f32,
-    /// 左手完全ミュート・ブラッシング(GhostNote)の超短減衰フラグ
+    /// 左手完全ミュート・ブラッシング(GhostNote)の超短デッド弦フラグ
     ghost: bool,
-    /// ピックエッジのプラスチック対スチール瞬間クリック共振子(2.8〜4.8 kHz)
-    pick_re: f32,
-    pick_im: f32,
-    pick_rc: f32,
-    pick_rs: f32,
+    /// ピック擦過用の専用 RNG(導波路へ直接注入する巻線スクレープ)
+    pick_rng: u32,
+    /// トリル中の左手押弦状態(ハンマリング／プリング再励起用)
+    trill_hi: bool,
+    /// 通常の左手ハンマリング励起テンプレート(トリル用)
+    hammer_template: Touch,
     /// 離弦ダンパー
     damp: f32,
     damp_gain: f32,
@@ -813,10 +838,6 @@ impl ElectricStringVoice {
         } else {
             freq
         };
-        let period = sr / play_freq;
-        let oct = (play_freq / 261.6256).log2();
-        let vel = vel.clamp(0.0, 1.0);
-
         let mut rng = (play_freq.to_bits() ^ seed.wrapping_mul(0x9e37_79b9)) | 1;
         let mut vary = || {
             rng ^= rng << 13;
@@ -832,6 +853,15 @@ impl ElectricStringVoice {
         let ghost = articulation == Articulation::GhostNote;
         let slap = articulation == Articulation::Slap;
         let tremolo = articulation == Articulation::Tremolo;
+        // 左手ミュート・ブラッシング時は、左手の指腹が弦の途中に触れるため
+        // 元の押弦音程は消え、ブリッジ〜左手間の短く乾いたデッド振動長になる
+        let period = if ghost {
+            (sr / play_freq * (0.54 + 0.07 * wander[1])).clamp(18.0, 260.0)
+        } else {
+            sr / play_freq
+        };
+        let oct = (play_freq / 261.6256).log2();
+        let vel = vel.clamp(0.0, 1.0);
         let art_pm = match articulation {
             Articulation::PalmMute => 0.82,
             // 左手ミュート・ブラッシング: 極短減衰のパーカッシブ音
@@ -839,24 +869,24 @@ impl ElectricStringVoice {
             _ => 0.0,
         };
         let (hard_bias, amp_mul, noise_mul) = match articulation {
-            Articulation::Accent => (0.18, 1.25, 1.85),
+            Articulation::Accent => (0.18, 1.25, 1.5),
             Articulation::Legato => (-0.35, 0.82, 0.12),
             Articulation::Harmonic => (-0.45, 0.92, 0.15),
-            Articulation::PinchHarmonic => (0.32, 1.18, 2.4),
-            Articulation::PalmMute => (0.12, 1.08, 1.5),
-            // 左手ミュート・ブラッシング: ピック擦過が主役の乾いた「チャッ / ツク」
-            Articulation::GhostNote => (0.35, 0.62, 6.2),
-            Articulation::Slap => (0.38, 1.48, 2.8),
-            Articulation::Tremolo => (0.16, 0.95, 1.65),
-            Articulation::Staccato => (0.14, 1.04, 1.6),
-            _ => (0.0, 1.0, 1.25),
+            Articulation::PinchHarmonic => (0.32, 1.18, 2.0),
+            Articulation::PalmMute => (0.12, 1.08, 1.3),
+            // 左手ミュート・ブラッシング: デッド弦の乾いた木質パーカッション + 導波路内ピック擦過
+            Articulation::GhostNote => (0.32, 0.95, 2.6),
+            Articulation::Slap => (0.38, 1.58, 2.4),
+            Articulation::Tremolo => (0.16, 0.95, 1.5),
+            Articulation::Staccato => (0.14, 1.04, 1.4),
+            _ => (0.0, 1.0, 1.15),
         };
         let hardness = (p.pick_hardness + hard_bias + 0.025 * wander[0]).clamp(0.0, 1.0);
 
         // 減衰: 基音と高域の 2 点から 1 次ローパスを求める
         let w1 = TAU * play_freq / sr;
         let t1_mul = if ghost {
-            0.0028
+            0.0022
         } else if pinch {
             1.35
         } else if harmonic {
@@ -909,49 +939,86 @@ impl ElectricStringVoice {
         } * (1.0 + 0.03 * wander[1]);
         let detune = s.cents * if harmonic || pinch { 0.35 } else { 1.0 };
 
+        // ストロークの向き(ダウン / アップ): 奇数・偶数シードで自然にダウン／アップの偏波と接触角を変える
+        let upstroke = (seed & 1) == 1 && !s.bass;
         let speed = (0.03 + vel.powf(1.55)) * if slap { 1.65 } else { 1.0 };
         let soft = 2.0_f32.powf(2.2 * (0.5 - hardness));
-        let pull = (s.touch * soft * sr).max(3.0);
+        // 速いストローク(高ベロシティ / カッティング)ほど接触時間は短く、ピック離脱が鋭い
+        let stroke_speed_mul = (1.18 - 0.38 * vel) * if upstroke { 0.88 } else { 1.06 };
+        let pull = (s.touch * soft * stroke_speed_mul * sr).max(3.0);
         let release = (s.release * sr * soft / (0.35 + vel)).max(1.0);
-        let touch = Touch::Pick {
-            t: 0.0,
-            pull,
-            release,
-            k: 0.75 * speed / (pull * pull),
-        };
-        // トレモロ再励起用(定理 15.4: 少し軽めのオルタネイト弾きで連打が破綻しない)
-        let trem_template = Touch::Pick {
-            t: 0.0,
-            pull: (pull * 0.85).max(3.0),
-            release: (release * 0.85).max(1.0),
-            k: 0.42 * speed / ((pull * 0.85).max(3.0).powi(2)),
-        };
-
-        let hz = |f: f32| 1.0 - (-TAU * f / sr).exp();
-        let base_noise = if s.bass { 0.09 } else { 0.16 };
-        let noise_lvl = base_noise * p.noise_detail * noise_mul * speed * (0.45 + 0.85 * hardness);
-        // プラスチックピックがスチール弦を弾き離す瞬間クリック共振(2.8〜4.8 kHz、1.4ms 減衰)
-        let click_hz = if s.bass {
-            2100.0 + 900.0 * hardness
+        // 巻線弦(ギター低域・ベース)はピックエッジの擦過ザラつきが強め
+        let wound = if s.bass || play_freq < 245.0 {
+            1.35
         } else {
-            3100.0 + 1600.0 * hardness + 250.0 * wander[0]
+            0.9
         };
-        let click_r = (-1.0 / (if ghost { 0.0022 } else { 0.0014 } * sr)).exp();
-        let (click_s, click_c) = (TAU * click_hz.min(0.42 * sr) / sr).sin_cos();
-        let click_amp = if legato || harmonic {
+        let scrape_base = if legato || harmonic {
             0.0
         } else {
-            (0.06 + 0.12 * hardness)
-                * speed
-                * (0.35 + 0.65 * p.noise_detail)
+            0.16 * speed
+                * (0.35 + 0.65 * hardness)
+                * (0.3 + 0.7 * p.noise_detail)
+                * wound
+                * if ghost { 2.4 } else { 1.0 }
+                * if upstroke { 1.15 } else { 1.0 }
+        };
+        let snap_base = if legato || harmonic {
+            0.0
+        } else {
+            (0.25 + 0.55 * hardness)
                 * if ghost {
-                    1.45
+                    1.35
                 } else if s.bass {
-                    0.45
+                    0.35
                 } else {
                     1.0
                 }
         };
+        let grip_damp = if legato || harmonic {
+            1.0
+        } else if ghost {
+            0.94
+        } else {
+            0.985
+        };
+        // 速いストロークで接触時間が短くなっても、ピックの運動エネルギー(面積)が落ちないよう補正
+        let energy_comp = (1.0 / stroke_speed_mul).clamp(0.85, 1.35);
+        let touch = Touch::Pick {
+            t: 0.0,
+            pull,
+            release,
+            k: 0.80 * speed * energy_comp / (pull * pull),
+            scrape: scrape_base,
+            snap: snap_base,
+            grip_damp,
+        };
+        // トレモロ再励起用(定理 15.4: オルタネイトピッキングの連続接触・スナップ)
+        let trem_pull = (pull * 0.82).max(3.0);
+        let trem_template = Touch::Pick {
+            t: 0.0,
+            pull: trem_pull,
+            release: (release * 0.82).max(1.0),
+            k: 0.44 * speed / (trem_pull * trem_pull),
+            scrape: scrape_base * 0.65,
+            snap: snap_base * 0.65,
+            grip_damp: 0.92,
+        };
+        // トリル用の左手ハンマリング／プリング指タップ励起
+        let ham_pull = (0.0022 * sr).max(3.0);
+        let hammer_template = Touch::Pick {
+            t: 0.0,
+            pull: ham_pull,
+            release: (0.0007 * sr).max(1.0),
+            k: 0.16 * speed / (ham_pull * ham_pull),
+            scrape: 0.0,
+            snap: 0.0,
+            grip_damp: 0.94,
+        };
+
+        let hz = |f: f32| 1.0 - (-TAU * f / sr).exp();
+        let base_noise = if s.bass { 0.08 } else { 0.09 };
+        let noise_lvl = base_noise * p.noise_detail * noise_mul * speed * (0.4 + 0.8 * hardness);
         let two = period * 1.02 + 8.0 > STRING_LEN as f32;
         let lines = Line::alloc(two).and_then(|a| Some([a, Line::alloc(two)?]));
         let silent = lines.is_none();
@@ -985,42 +1052,47 @@ impl ElectricStringVoice {
             pm_s: [0.0; 2],
             art_pm,
             ghost,
-            pick_re: click_amp,
-            pick_im: 0.0,
-            pick_rc: click_r * click_c,
-            pick_rs: click_r * click_s,
+            pick_rng: rng ^ 0xa5a5_5a5a | 1,
+            trill_hi: false,
+            hammer_template,
             damp: 0.0,
             damp_gain: decay_gain(
                 period,
-                s.t_off * if staccato { 0.20 } else { 1.0 } * 0.85_f32.powf(oct),
+                s.t_off * if staccato { 0.18 } else { 1.0 } * 0.85_f32.powf(oct),
                 sr,
             ),
-            damp_k: 1.0 - (-1.0 / (if staccato { 0.0025 } else { 0.006 } * sr)).exp(),
+            damp_k: 1.0 - (-1.0 / (if staccato { 0.0022 } else { 0.006 } * sr)).exp(),
             pos: (1, 0.0),
             touch,
-            share: if legato { [0.75, 0.55] } else { [0.92, 0.36] },
+            share: if legato {
+                [0.75, 0.55]
+            } else if upstroke {
+                [0.86, 0.52]
+            } else {
+                [0.95, 0.30]
+            },
             amp: s.level * amp_mul,
             noise: PickNoise {
                 rng,
                 level: noise_lvl,
                 fall: (-1.0
                     / (if ghost {
-                        0.0042
+                        0.0032
                     } else if s.bass {
                         0.0055
                     } else {
-                        0.0024
+                        0.0022
                     } * sr))
                     .exp(),
                 lp: [0.0; 2],
                 coef: if ghost {
-                    [hz(6800.0), hz(1500.0)]
+                    [hz(5400.0), hz(950.0)]
                 } else if s.bass && slap {
                     [hz(5800.0), hz(1100.0)]
                 } else if s.bass {
                     [hz(3600.0), hz(650.0)]
                 } else {
-                    [hz(7200.0), hz(1800.0)]
+                    [hz(6800.0), hz(1600.0)]
                 },
             },
             off_noise: 0.28 * noise_lvl,
@@ -1111,6 +1183,9 @@ impl ElectricStringVoice {
             pull,
             release: (0.0006 * sr).max(1.0),
             k: 0.55 * tap_speed / (pull * pull),
+            scrape: 0.0,
+            snap: 0.0,
+            grip_damp: 0.95,
         };
         self.noise.level = self.noise.level.max(self.off_noise * 1.4);
     }
@@ -1182,10 +1257,10 @@ impl ElectricStringVoice {
 
         // パームミュート / 左手ミュート(GhostNote)の減衰(定理 12.4)
         let pm = p.palm_mute.max(self.art_pm).clamp(0.0, 1.0);
-        // ミュート量に応じて高域が先に落ち、低音の芯が残る。GhostNote は乾いた中域デッド音にするため LP は軽め
-        let pm_lp = if self.ghost { 0.08 } else { 0.22 * pm * pm };
+        // 左手ミュート(GhostNote)は指腹の広帯域吸収で乾いた木質デッド音(9ms)にする
+        let pm_lp = if self.ghost { 0.26 } else { 0.22 * pm * pm };
         let pm_gain = if self.ghost {
-            decay_gain(self.period, if spec.bass { 0.024 } else { 0.014 }, sr).min(0.95)
+            decay_gain(self.period, if spec.bass { 0.018 } else { 0.0095 }, sr).min(0.88)
         } else if pm > 1e-4 {
             let t_pm = (0.16 + 0.65 * (1.0 - pm) * (1.0 - pm)) * if spec.bass { 1.4 } else { 1.0 };
             decay_gain(self.period, t_pm, sr).min(0.998)
@@ -1222,6 +1297,13 @@ impl ElectricStringVoice {
                     self.trem_phase -= 1.0;
                     self.touch = self.trem_template;
                     self.noise.level = self.noise.level.max(self.off_noise * 1.8);
+                }
+            }
+            // トリル: 左手指がフレットへハンマリング／プリングするたびに弦を再励起
+            if let Some(hi) = self.expr.trill_state(sr) {
+                if hi != self.trill_hi && !self.released {
+                    self.trill_hi = hi;
+                    self.touch = self.hammer_template;
                 }
             }
 
@@ -1307,14 +1389,14 @@ impl ElectricStringVoice {
                 *xk = y;
             }
 
-            // ピック励振の注入
+            // ピック 2 段階励振(接触・巻線擦過 → スナップ離脱)を導波路へ直接注入
             let (pi, pf) = self.pos;
             let i0 = w.wrapping_sub(pi) & mask;
             let i1 = w.wrapping_sub(pi + 1) & mask;
-            let push = self.touch.push();
+            let (push, pick_damp) = self.touch.step(&mut self.pick_rng);
             let give = self.share.map(|s| s * push);
             for (k, line) in [&mut a, &mut b].into_iter().enumerate() {
-                line.change(w, |_| x[k] + give[k]);
+                line.change(w, |_| x[k] * pick_damp + give[k]);
                 if push != 0.0 {
                     line.change(i0, |v| v - give[k] * (1.0 - pf));
                     line.change(i1, |v| v - give[k] * pf);
@@ -1349,18 +1431,9 @@ impl ElectricStringVoice {
             let induced = (flux - self.prev_flux) * vel_scale + disp_mix * flux;
             self.prev_flux = flux;
 
-            // ピックエッジ雑音・瞬間クリックとボディ微小共鳴(定理 12.5)
+            // ピックエッジ微小空気音とボディ微小共鳴(定理 12.5: 主体のピック音は導波路内励振で生成)
             let hiss = self.noise.next();
-            let click = if self.pick_re.abs() + self.pick_im.abs() > 1e-6 {
-                let nr = self.pick_rc * self.pick_re - self.pick_rs * self.pick_im;
-                let ni = self.pick_rs * self.pick_re + self.pick_rc * self.pick_im;
-                self.pick_re = nr;
-                self.pick_im = ni;
-                nr
-            } else {
-                0.0
-            };
-            let raw = induced + 0.85 * hiss + click;
+            let raw = induced + if self.ghost { 0.35 } else { 0.55 } * hiss;
             let body_sig = if body_mix > 1e-4 {
                 let mut sum = 0.0;
                 for m in &mut self.body {
@@ -1746,59 +1819,89 @@ mod tests {
             di
         };
 
-        // 1. ストラト・ファンクカッティング(左手ミュート主体の乾いた 16 分カッティング：ダウン/アップ交互レイク + ブラッシング + しゃくり + フォール)
+        // 1. ストラト: 単音ピッキング + ゆったりコードストローク(0.0〜1.55s) → 左手ミュート主体の乾いた 108BPM ファンクカッティング(1.65〜5.6s)
         let strat = make_params(
             "strat_single",
             &[
                 ("pickup", ParamValue::Enum("bridge_mid".into())),
-                ("pick_hardness", ParamValue::Float(0.78)),
-                ("noise_detail", ParamValue::Float(0.85)),
-                ("tone", ParamValue::Float(0.90)),
+                ("pick_hardness", ParamValue::Float(0.72)),
+                ("noise_detail", ParamValue::Float(0.70)),
+                ("tone", ParamValue::Float(0.88)),
             ],
         );
-        let step = 0.125; // 16分音符 @ 120 BPM
         let mut cut_evs = Vec::new();
+        // 冒頭 0.0〜1.50s: 単音ピッキングとダウン／アップストローク(弦を弾く物理感の確認用)
+        for &(t0, dur, m, vel, art) in &[
+            (0.00, 0.24, 52u8, 0.88, Articulation::Normal),
+            (0.26, 0.24, 59, 0.82, Articulation::Normal),
+            (0.52, 0.28, 64, 0.90, Articulation::Accent),
+        ] {
+            cut_evs.push((t0, dur, m, vel, art));
+        }
+        // 0.85s ゆっくりダウンストローク(低→高、18ms レイク) / 1.25s アップストローク(高→低、12ms)
         let chord = [56u8, 62, 66, 68]; // E9 上4弦
+        for (k, &m) in chord.iter().enumerate() {
+            cut_evs.push((0.85 + k as f32 * 0.018, 0.30, m, 0.84, Articulation::Normal));
+        }
+        for k in 0..chord.len() {
+            let idx = chord.len() - 1 - k;
+            cut_evs.push((
+                1.25 + k as f32 * 0.012,
+                0.24,
+                chord[idx],
+                0.78,
+                Articulation::Staccato,
+            ));
+        }
+        // 1.65s〜: 108 BPM(16分 = 0.1389s) 乾いた左手ミュート主体ファンクカッティング
+        let step = 60.0 / 108.0 / 4.0;
+        let base_t = 1.65;
         for bar in 0..2 {
-            let b = bar as f32 * 2.0;
-            // 16分の表はダウンストローク(低→高)、裏はアップストローク(高→低)でピックのレイク感を出す
+            let b = base_t + bar as f32 * step * 16.0;
             for (s, art, vel, dur) in [
-                (0, Articulation::Staccato, 0.92, 0.060),
-                (1, Articulation::GhostNote, 0.82, 0.045),
-                (2, Articulation::GhostNote, 0.78, 0.045),
-                (3, Articulation::Accent, 0.90, 0.055),
-                (4, Articulation::GhostNote, 0.80, 0.045),
-                (5, Articulation::GhostNote, 0.76, 0.045),
-                (6, Articulation::Scoop, 0.90, 0.080),
-                (7, Articulation::GhostNote, 0.78, 0.045),
-                (8, Articulation::GhostNote, 0.82, 0.045),
-                (9, Articulation::Staccato, 0.92, 0.058),
-                (10, Articulation::GhostNote, 0.78, 0.045),
-                (11, Articulation::GhostNote, 0.76, 0.045),
-                (12, Articulation::Accent, 0.94, 0.062),
-                (13, Articulation::GhostNote, 0.78, 0.045),
-                (14, Articulation::Fall, 0.90, 0.24),
+                (0, Articulation::Staccato, 0.92, 0.052),
+                (1, Articulation::GhostNote, 0.86, 0.040),
+                (2, Articulation::GhostNote, 0.80, 0.040),
+                (3, Articulation::Accent, 0.90, 0.048),
+                (4, Articulation::GhostNote, 0.84, 0.040),
+                (5, Articulation::GhostNote, 0.78, 0.040),
+                (6, Articulation::Scoop, 0.88, 0.072),
+                (7, Articulation::GhostNote, 0.80, 0.040),
+                (8, Articulation::GhostNote, 0.84, 0.040),
+                (9, Articulation::Staccato, 0.92, 0.050),
+                (10, Articulation::GhostNote, 0.80, 0.040),
+                (11, Articulation::GhostNote, 0.76, 0.040),
+                (12, Articulation::Accent, 0.94, 0.054),
+                (13, Articulation::GhostNote, 0.82, 0.040),
+                (14, Articulation::Fall, 0.88, 0.22),
             ] {
-                let t = b + s as f32 * step;
+                let swing = if s % 2 == 1 { 0.006 } else { 0.0 };
+                let t = b + s as f32 * step + swing;
                 let upstroke = s % 2 == 1;
-                let rake = if upstroke { 0.0075 } else { 0.0095 };
+                // カッティングのレイク幅: ゴーストはやや広めにざっくり擦り、アクセントは素早く振り抜く
+                let rake = match (upstroke, art == Articulation::GhostNote) {
+                    (false, true) => 0.014,
+                    (false, false) => 0.010,
+                    (true, true) => 0.011,
+                    (true, false) => 0.0085,
+                };
                 for k in 0..chord.len() {
                     let idx = if upstroke { chord.len() - 1 - k } else { k };
-                    let v = vel * if upstroke { 0.92 } else { 1.0 };
+                    let v = vel * if upstroke { 0.90 } else { 1.0 };
                     cut_evs.push((t + k as f32 * rake, dur, chord[idx], v, art));
                 }
             }
         }
-        let di1 = render_di(&strat, &cut_evs, 4.6);
+        let di1 = render_di(&strat, &cut_evs, 6.2);
         let (l1, r1) = run_amp(
             "clean_twin",
             &[
                 ("gain", ParamValue::Float(0.24)),
-                ("treble", ParamValue::Float(0.68)),
+                ("treble", ParamValue::Float(0.66)),
                 ("mid", ParamValue::Float(0.58)),
-                ("bass", ParamValue::Float(0.36)),
+                ("bass", ParamValue::Float(0.35)),
                 ("cab", ParamValue::Enum("open_2x12".into())),
-                ("room_mic", ParamValue::Float(0.04)),
+                ("room_mic", ParamValue::Float(0.03)),
                 ("output_db", ParamValue::Float(-1.5)),
             ],
             &di1,
@@ -1936,13 +2039,13 @@ mod tests {
         );
         write_wav(&out_dir.join("03_bass_slap_thumb_pop_ghost.wav"), &l3, &r3);
 
-        // 4. アコースティック生楽器 3種(ヴァイオリン通常→弓トレモロ/バルトークピチカート/人工フラジオ、サックスしゃくり/フラッター/フォール、スネアゴースト/リムショット/ロール)
-        let total4 = (7.9 * SR) as usize;
+        // 4. アコースティック生楽器 3種(ヴァイオリン通常→左手指トレモロ/トリル→右手弓トレモロ→バルトークピチカート→人工フラジオ、サックス、スネア)
+        let total4 = (9.0 * SR) as usize;
         let mut l4 = vec![0.0f32; total4];
         let mut r4 = vec![0.0f32; total4];
         let mut stage = AcousticStage::new(SR);
 
-        // 4a. ヴァイオリン (0.0〜3.0s): 通常弓 → 弓トレモロ → バルトークピチカート → 人工フラジオレット
+        // 4a. ヴァイオリン (0.0〜4.25s): 通常弓 → 左手指トレモロ/トリル(高速ハンマリング) → 右手弓トレモロ → バルトークピチカート → 人工フラジオレット
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("violin".into()));
@@ -1951,9 +2054,10 @@ mod tests {
             let mut side = vec![0.0f32; total4];
             for &(t0, dur, midi, vel, art) in &[
                 (0.00, 0.55, 69u8, 0.80, Articulation::Normal),
-                (0.62, 1.00, 69, 0.82, Articulation::Tremolo),
-                (1.70, 0.45, 69, 0.92, Articulation::Slap),
-                (2.22, 0.72, 69, 0.85, Articulation::PinchHarmonic),
+                (0.62, 1.15, 69, 0.82, Articulation::Trill),
+                (1.88, 0.90, 69, 0.82, Articulation::Tremolo),
+                (2.88, 0.45, 69, 0.92, Articulation::Slap),
+                (3.42, 0.72, 69, 0.85, Articulation::PinchHarmonic),
             ] {
                 let s0 = (t0 * SR) as usize;
                 let n = (dur * SR) as usize;
@@ -1976,7 +2080,7 @@ mod tests {
             }
             stage.reset();
         }
-        // 4b. サックス (3.15〜5.55s)
+        // 4b. サックス (4.35〜6.65s)
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("saxophone".into()));
@@ -1984,9 +2088,9 @@ mod tests {
             let mut mid = vec![0.0f32; total4];
             let mut side = vec![0.0f32; total4];
             for &(t0, dur, midi, vel, art) in &[
-                (3.15, 0.65, 62u8, 0.85, Articulation::Scoop),
-                (3.90, 0.75, 65, 0.88, Articulation::Tremolo),
-                (4.75, 0.75, 67, 0.88, Articulation::Fall),
+                (4.35, 0.65, 62u8, 0.85, Articulation::Scoop),
+                (5.10, 0.75, 65, 0.88, Articulation::Tremolo),
+                (5.95, 0.75, 67, 0.88, Articulation::Fall),
             ] {
                 let s0 = (t0 * SR) as usize;
                 let n = (dur * SR) as usize;
@@ -2009,7 +2113,7 @@ mod tests {
             }
             stage.reset();
         }
-        // 4c. スネア (5.7〜7.8s): ゴースト → リムショット → ロール
+        // 4c. スネア (6.85〜8.9s): ゴースト → リムショット → ロール
         {
             let mut m = ParamMap::new();
             m.insert("model".into(), ParamValue::Enum("snare_drum".into()));
@@ -2017,11 +2121,11 @@ mod tests {
             let mut mid = vec![0.0f32; total4];
             let mut side = vec![0.0f32; total4];
             for (idx, &(t0, dur, vel, art)) in [
-                (5.70, 0.14, 0.85, Articulation::GhostNote),
-                (5.86, 0.14, 0.85, Articulation::GhostNote),
-                (6.02, 0.25, 0.92, Articulation::Slap),
-                (6.35, 0.14, 0.85, Articulation::GhostNote),
-                (6.52, 0.95, 0.88, Articulation::Tremolo),
+                (6.85, 0.14, 0.85, Articulation::GhostNote),
+                (7.01, 0.14, 0.85, Articulation::GhostNote),
+                (7.17, 0.25, 0.92, Articulation::Slap),
+                (7.50, 0.14, 0.85, Articulation::GhostNote),
+                (7.67, 0.95, 0.88, Articulation::Tremolo),
             ]
             .iter()
             .enumerate()

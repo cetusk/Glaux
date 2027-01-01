@@ -284,7 +284,7 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             let t = ((secs - 0.14) / 0.28).clamp(0.0, 1.0);
             -350.0 * t * t
         }
-        // トリル(定理 15.2): 0.04 秒後から 8.5 Hz で 0 ↔ +200c を滑らか台形波往復
+        // トリル / 左手指トレモロ(定理 15.2): 0.04 秒後から 8.5 Hz で 0 ↔ +200c を指の鋭い押弦(約 6ms)で往復
         Articulation::Trill => {
             let secs = age / sample_rate;
             if secs < 0.04 {
@@ -292,9 +292,9 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             }
             let p = ((secs - 0.04) * 8.5).fract();
             let u = if p < 0.5 {
-                (p * 6.0).clamp(0.0, 1.0)
+                (p * 20.0).clamp(0.0, 1.0)
             } else {
-                ((1.0 - p) * 6.0).clamp(0.0, 1.0)
+                ((1.0 - p) * 20.0).clamp(0.0, 1.0)
             };
             200.0 * u
         }
@@ -423,6 +423,19 @@ impl PitchExpr {
     /// ノートに書かれた(奏法・引数の)ビブラートを持つか
     pub(crate) fn has_vibrato(&self) -> bool {
         self.vib_cents != 0.0 || self.vib.is_active()
+    }
+
+    /// トリル中なら現在の指状態(Some(true) = 上の指を押弦中、Some(false) = 開放側)を返す
+    pub(crate) fn trill_state(&self, sample_rate: f32) -> Option<bool> {
+        if self.extra != ExtraPitchMode::Trill {
+            return None;
+        }
+        let secs = self.age / sample_rate;
+        if secs < 0.04 {
+            return Some(false);
+        }
+        let p = ((secs - 0.04) * 8.5).fract();
+        Some(p < 0.5)
     }
 
     /// 効果を持つか(持たないボイスは呼び出しを省ける)。

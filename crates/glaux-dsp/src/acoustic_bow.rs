@@ -495,6 +495,10 @@ pub struct AcousticBowVoice {
     trem_phase: f32,
     /// バルトーク・ピチカートの指板スナップ強度
     bartok_snap: f32,
+    /// トリル／左手指トレモロの押弦・離弦フィジカル状態(指板タップ衝撃と一瞬の指腹ダンピング)
+    trill_hi: bool,
+    finger_damp: f32,
+    finger_tap: f32,
     pub(crate) expr: PitchExpr,
     /// 今の端の決め方([`Self::tune`])をしたときの高さ(Hz)
     tuned_hz: f32,
@@ -590,6 +594,9 @@ impl AcousticBowVoice {
             },
             trem_phase: 0.0,
             bartok_snap: if bartok { 1.0 } else { 0.0 },
+            trill_hi: false,
+            finger_damp: 0.0,
+            finger_tap: 0.0,
             expr: PitchExpr::new(articulation, sample_rate),
             tuned_hz: freq,
             tuned: 0.0,
@@ -753,6 +760,8 @@ impl AcousticBowVoice {
         let tilt = 1.6 * (p.bow_position - 0.5);
         let hiss_level = 0.12 * s.noise * p.rosin_noise;
         let plucked = self.pluck.0 > 0.0;
+        let fd_decay = (-1.0 / (0.0045 * self.sample_rate)).exp();
+        let ft_decay = (-1.0 / (0.0020 * self.sample_rate)).exp();
         for (i, (m, sd)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
             if stop && self.finished() {
                 return i;
@@ -796,7 +805,23 @@ impl AcousticBowVoice {
             if self.released {
                 self.damp += (1.0 - self.damp) * self.damp_k;
             }
-            let damp = lerp(1.0, self.damp_gain, self.damp);
+            // トリル／指トレモロ: 左手指が指板を押す(ハンマリング)・離す(プリング)瞬間の物理アーティキュレーション
+            if let Some(hi) = self.expr.trill_state(self.sample_rate) {
+                if hi != self.trill_hi {
+                    self.trill_hi = hi;
+                    if hi {
+                        // 指板へ指先が着地する一瞬の指腹ダンピング + 黒檀指板タップ衝撃
+                        self.finger_damp = 0.34;
+                        self.finger_tap = 0.42 * speed;
+                    } else {
+                        // 指を離す瞬間の軽いプリング・オフ引き上げ
+                        self.finger_damp = 0.18;
+                        self.finger_tap = -0.24 * speed;
+                    }
+                }
+            }
+            let damp = lerp(1.0, self.damp_gain, self.damp) * (1.0 - self.finger_damp);
+            self.finger_damp *= fd_decay;
             for ((s, x), g) in self.loss_s.iter_mut().zip(x).zip(self.gain) {
                 *s = g * damp * (1.0 - self.loss) * x + self.loss * *s;
             }
@@ -845,7 +870,14 @@ impl AcousticBowVoice {
             } else {
                 0.0
             };
-            nut.change(w, |_| from_bridge + push);
+            let tap_force = if self.finger_tap.abs() > 1e-6 {
+                let f = self.finger_tap * (0.55 + 0.45 * white);
+                self.finger_tap *= ft_decay;
+                f
+            } else {
+                0.0
+            };
+            nut.change(w, |_| from_bridge + push + tap_force);
             bridge.change(w, |_| from_nut + push);
             cross.change(w, |_| self.loss_s[1]);
             self.write = (w + 1) & mask;
