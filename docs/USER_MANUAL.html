@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="ja" data-accent="turquoise">
+<html lang="ja" data-lang="ja" data-accent="turquoise">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Glaux（AI と一緒に曲を作る軽量デスクトップ DAW）の全機能取扱説明書" />
+  <meta name="description" content="Glaux — Lightweight AI-collaborative desktop DAW User Manual (Japanese / English)" />
   <meta name="theme-color" content="#141414" />
   <link rel="icon" href="images/glaux-logo.png" type="image/png" />
   <title>Glaux 取扱説明書 — ユーザーマニュアル</title>
@@ -97,6 +97,10 @@
     html[data-accent="rose"]      { --accent: #fb7185; --accent-dim: #c05467; }
     html[data-accent="lime"]      { --accent: #a3e635; --accent-dim: #7cae28; }
 
+    /* 日英切替表示制御 */
+    html[data-lang="ja"] .lang-en { display: none !important; }
+    html[data-lang="en"] .lang-ja { display: none !important; }
+
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
@@ -111,7 +115,7 @@
     /* レイアウト */
     .layout {
       display: grid;
-      grid-template-columns: 276px minmax(0, 1fr);
+      grid-template-columns: 280px minmax(0, 1fr);
       min-height: 100vh;
     }
 
@@ -123,10 +127,10 @@
       overflow-y: auto;
       background: var(--bg-panel);
       border-right: 1px solid var(--border);
-      padding: 18px 14px 28px;
+      padding: 18px 14px 22px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 11px;
     }
     .brand {
       display: flex;
@@ -149,6 +153,71 @@
       border-radius: 999px;
       padding: 2px 8px;
       font-family: var(--mono);
+    }
+
+    /* 言語切替コントロール（地球儀アイコン付き） */
+    .lang-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 6px 5px 9px;
+    }
+    .globe-icon {
+      width: 15px;
+      height: 15px;
+      flex: 0 0 auto;
+      color: var(--accent);
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .lang-seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      flex: 1;
+    }
+    .lang-opt {
+      background: transparent;
+      color: var(--text-dim);
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .lang-opt:hover { color: var(--text); background: var(--bg-raised); }
+    .lang-opt.active {
+      background: var(--accent);
+      color: var(--text-on-accent);
+      border-color: var(--accent);
+    }
+    .lang-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-inset);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.15s, background 0.15s, color 0.15s;
+    }
+    .lang-pill-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
     }
 
     .search-box {
@@ -317,7 +386,7 @@
     }
     .hero-top {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 20px;
       flex-wrap: wrap;
@@ -361,7 +430,7 @@
       margin-bottom: 48px;
       scroll-margin-top: 20px;
     }
-    section.chapter > h2 {
+    section.chapter h2 {
       font-size: 21px;
       margin: 0 0 14px;
       padding-bottom: 8px;
@@ -370,7 +439,7 @@
       align-items: center;
       gap: 10px;
     }
-    section.chapter > h2 .ch-badge {
+    section.chapter h2 .ch-badge {
       font-family: var(--mono);
       font-size: 12px;
       color: var(--text-on-accent);
@@ -572,12 +641,6 @@
     }
     tr:last-child td { border-bottom: none; }
     tr.hidden-by-filter, .card.hidden-by-filter { display: none !important; }
-    mark.hit {
-      background: var(--accent);
-      color: #111;
-      border-radius: 3px;
-      padding: 0 2px;
-    }
 
     /* ライトボックス */
     .lightbox {
@@ -607,9 +670,15 @@
       z-index: 20;
       background: var(--bg-panel);
       border-bottom: 1px solid var(--border);
-      padding: 10px 14px;
+      padding: 9px 12px;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
+    }
+    .mobile-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
     }
 
     @media (max-width: 900px) {
@@ -629,7 +698,7 @@
     }
 
     @media print {
-      .sidebar, .mobile-bar, .filter-bar { display: none !important; }
+      .sidebar, .mobile-bar, .filter-bar, .lang-pill-btn { display: none !important; }
       .layout { display: block; }
       body { background: #fff; color: #111; }
       .card, .table-wrap, .hero { box-shadow: none; break-inside: avoid; }
@@ -638,9 +707,22 @@
 </head>
 <body>
   <div class="mobile-bar">
-    <button class="btn" id="menuToggle">☰ 目次</button>
-    <strong style="color:var(--accent)">Glaux 取扱説明書</strong>
-    <button class="btn" id="accentCycleMobile" title="アクセントカラー切替">● 色切替</button>
+    <button class="btn" id="menuToggle">
+      <span class="lang-ja">☰ 目次</span>
+      <span class="lang-en">☰ Menu</span>
+    </button>
+    <strong style="color:var(--accent)">
+      <span class="lang-ja">Glaux 取扱説明書</span>
+      <span class="lang-en">Glaux Manual</span>
+    </strong>
+    <div class="mobile-actions">
+      <button class="lang-pill-btn" id="langToggleMobile" aria-label="Switch language / 言語を切り替え" title="言語切替 / Switch Language" style="padding:5px 9px;font-size:12px;">
+        <svg class="globe-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+        <span class="lang-ja">EN</span>
+        <span class="lang-en">日本語</span>
+      </button>
+      <button class="btn" id="accentCycleMobile" title="アクセントカラー / Accent color" aria-label="Accent color">●</button>
+    </div>
   </div>
 
   <div class="layout">
@@ -650,42 +732,61 @@
         <span class="brand-meta">v0.3.6</span>
       </div>
 
+      <!-- 言語切替（地球儀アイコン付き・常時表示） -->
+      <div class="lang-bar" role="group" aria-label="言語切替 / Language">
+        <svg class="globe-icon" viewBox="0 0 24 24" aria-hidden="true" title="Language / 言語">
+          <circle cx="12" cy="12" r="10"/>
+          <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>
+          <path d="M2 12h20"/>
+        </svg>
+        <div class="lang-seg">
+          <button class="lang-opt active" data-set-lang="ja" aria-pressed="true">日本語</button>
+          <button class="lang-opt" data-set-lang="en" aria-pressed="false">English</button>
+        </div>
+      </div>
+
       <div class="search-box">
         <input type="search" id="searchInput" placeholder="機能・エフェクト・キーを検索…" autocomplete="off" />
-        <button class="search-clear" id="searchClear" title="クリア">✕</button>
+        <button class="search-clear" id="searchClear" title="クリア / Clear">✕</button>
       </div>
       <div class="search-status" id="searchStatus"></div>
 
       <ul class="toc" id="toc">
-        <li><a href="#ch1"><span class="num">01</span>全体像と画面構成</a></li>
-        <li><a href="#ch2"><span class="num">02</span>再生・録音・履歴</a></li>
-        <li><a href="#ch3"><span class="num">03</span>タイムラインとクリップ</a></li>
-        <li><a href="#ch4"><span class="num">04</span>ピアノロールと全16奏法</a></li>
-        <li><a href="#ch5"><span class="num">05</span>音源ガイド（15種＋外部）</a></li>
-        <li><a href="#ch6"><span class="num">06</span>エフェクト44種＆ミキサー</a></li>
-        <li><a href="#ch7"><span class="num">07</span>曲の設計と「案」の比較</a></li>
-        <li><a href="#ch8"><span class="num">08</span>AI 共同制作・MCP 連携</a></li>
-        <li><a href="#ch9"><span class="num">09</span>参考曲・譜起こし・物理逆問題</a></li>
-        <li><a href="#ch10"><span class="num">10</span>書き出し・Godot 4 連携</a></li>
-        <li><a href="#ch11"><span class="num">11</span>設定・追加モデル・保存先</a></li>
-        <li><a href="#ch12"><span class="num">12</span>ショートカット早見表</a></li>
+        <li><a href="#ch1"><span class="num">01</span><span class="lang-ja">全体像と画面構成</span><span class="lang-en">Overview &amp; Layout</span></a></li>
+        <li><a href="#ch2"><span class="num">02</span><span class="lang-ja">再生・録音・履歴</span><span class="lang-en">Playback, Recording &amp; History</span></a></li>
+        <li><a href="#ch3"><span class="num">03</span><span class="lang-ja">タイムラインとクリップ</span><span class="lang-en">Timeline &amp; Clips</span></a></li>
+        <li><a href="#ch4"><span class="num">04</span><span class="lang-ja">ピアノロールと全16奏法</span><span class="lang-en">Piano Roll &amp; 16 Articulations</span></a></li>
+        <li><a href="#ch5"><span class="num">05</span><span class="lang-ja">音源ガイド（15種＋外部）</span><span class="lang-en">Instruments (15+ &amp; Plugins)</span></a></li>
+        <li><a href="#ch6"><span class="num">06</span><span class="lang-ja">エフェクト44種＆ミキサー</span><span class="lang-en">44 Effects &amp; Mixer</span></a></li>
+        <li><a href="#ch7"><span class="num">07</span><span class="lang-ja">曲の設計と「案」の比較</span><span class="lang-en">Song Design &amp; Proposals</span></a></li>
+        <li><a href="#ch8"><span class="num">08</span><span class="lang-ja">AI 共同制作・MCP 連携</span><span class="lang-en">AI Collaboration &amp; MCP</span></a></li>
+        <li><a href="#ch9"><span class="num">09</span><span class="lang-ja">参考曲・譜起こし・物理逆問題</span><span class="lang-en">Reference, AMT &amp; Physics</span></a></li>
+        <li><a href="#ch10"><span class="num">10</span><span class="lang-ja">書き出し・Godot 4 連携</span><span class="lang-en">Export &amp; Godot 4</span></a></li>
+        <li><a href="#ch11"><span class="num">11</span><span class="lang-ja">設定・追加モデル・保存先</span><span class="lang-en">Settings &amp; Model Storage</span></a></li>
+        <li><a href="#ch12"><span class="num">12</span><span class="lang-ja">ショートカット早見表</span><span class="lang-en">Keyboard Shortcuts</span></a></li>
       </ul>
 
       <div class="sidebar-foot">
         <div class="accent-row">
-          <span class="accent-label">アクセント</span>
-          <div class="swatches" id="accentSwatches" role="radiogroup" aria-label="アクセントカラー">
-            <button class="swatch active" data-accent="turquoise" style="--sw:#2dd4bf" title="ターコイズ（既定）" aria-label="ターコイズ"></button>
-            <button class="swatch" data-accent="amber" style="--sw:#ffc247" title="アンバー" aria-label="アンバー"></button>
-            <button class="swatch" data-accent="violet" style="--sw:#b07ce8" title="バイオレット" aria-label="バイオレット"></button>
-            <button class="swatch" data-accent="sky" style="--sw:#38bdf8" title="スカイ" aria-label="スカイ"></button>
-            <button class="swatch" data-accent="rose" style="--sw:#fb7185" title="ローズ" aria-label="ローズ"></button>
-            <button class="swatch" data-accent="lime" style="--sw:#a3e635" title="ライム" aria-label="ライム"></button>
+          <span class="accent-label">
+            <span class="lang-ja">アクセント</span>
+            <span class="lang-en">Accent</span>
+          </span>
+          <div class="swatches" id="accentSwatches" role="radiogroup" aria-label="アクセントカラー / Accent color">
+            <button class="swatch active" data-accent="turquoise" style="--sw:#2dd4bf" title="ターコイズ / Turquoise (Default)" aria-label="Turquoise"></button>
+            <button class="swatch" data-accent="amber" style="--sw:#ffc247" title="アンバー / Amber" aria-label="Amber"></button>
+            <button class="swatch" data-accent="violet" style="--sw:#b07ce8" title="バイオレット / Violet" aria-label="Violet"></button>
+            <button class="swatch" data-accent="sky" style="--sw:#38bdf8" title="スカイ / Sky" aria-label="Sky"></button>
+            <button class="swatch" data-accent="rose" style="--sw:#fb7185" title="ローズ / Rose" aria-label="Rose"></button>
+            <button class="swatch" data-accent="lime" style="--sw:#a3e635" title="ライム / Lime" aria-label="Lime"></button>
           </div>
         </div>
         <div class="foot-links">
           <a href="https://github.com/cetusk/Glaux" target="_blank" rel="noopener">GitHub</a>
-          <a href="https://github.com/cetusk/Glaux/blob/main/docs/USER_MANUAL.md" target="_blank" rel="noopener">Markdown 版</a>
+          <a href="https://github.com/cetusk/Glaux/blob/main/docs/USER_MANUAL.md" target="_blank" rel="noopener">
+            <span class="lang-ja">Markdown 版</span>
+            <span class="lang-en">Markdown (JA)</span>
+          </a>
         </div>
       </div>
     </aside>
@@ -694,392 +795,765 @@
       <header class="hero">
         <div class="hero-top">
           <div>
-            <h1><span>Glaux</span> 取扱説明書</h1>
-            <p>AI（Claude / GPT / Gemini）と一緒に曲を作れる軽量デスクトップ DAW の全機能リファレンス。画面操作から物理モデル楽器・44 種エフェクト・自動譜起こし・ショートカットまでを 1 ページで引けます。</p>
+            <div class="lang-ja">
+              <h1><span>Glaux</span> 取扱説明書</h1>
+              <p>AI（Claude / GPT / Gemini）と一緒に曲を作れる軽量デスクトップ DAW の全機能リファレンス。画面操作から物理モデル楽器・44 種エフェクト・自動譜起こし・ショートカットまでを 1 ページで引けます。</p>
+            </div>
+            <div class="lang-en">
+              <h1><span>Glaux</span> User Manual</h1>
+              <p>Complete reference for Glaux, a lightweight desktop DAW for making music together with AI (Claude / GPT / Gemini). Look up views, physical-modeling instruments, 44 effects, transcription engines, and shortcuts on one page.</p>
+            </div>
           </div>
+          <button class="lang-pill-btn" id="langToggleHero" aria-label="Switch language / 言語を切り替え" title="言語切替 / Switch Language">
+            <svg class="globe-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+            <span class="lang-ja">English</span>
+            <span class="lang-en">日本語</span>
+          </button>
         </div>
-        <div class="stat-row">
+
+        <div class="stat-row lang-ja">
           <div class="stat"><div class="val">15+</div><div class="lbl">内蔵音源・SF2/SFZ・CLAP/VST3</div></div>
           <div class="stat"><div class="val">44</div><div class="lbl">内蔵エフェクト（物理アンプ/ペダル含）</div></div>
           <div class="stat"><div class="val">16</div><div class="lbl">ノート単位の奏法（アーティキュレーション）</div></div>
           <div class="stat"><div class="val">129</div><div class="lbl">AI / MCP 編集・分析ツール</div></div>
         </div>
+        <div class="stat-row lang-en">
+          <div class="stat"><div class="val">15+</div><div class="lbl">Built-in Instruments, SF2/SFZ &amp; CLAP/VST3</div></div>
+          <div class="stat"><div class="val">44</div><div class="lbl">Built-in Effects (incl. Tube Amp &amp; Pedals)</div></div>
+          <div class="stat"><div class="val">16</div><div class="lbl">Per-Note Articulations</div></div>
+          <div class="stat"><div class="val">129</div><div class="lbl">AI / MCP Editing &amp; Analysis Tools</div></div>
+        </div>
       </header>
 
       <!-- 1. 全体像 -->
       <section class="chapter" id="ch1">
-        <h2><span class="ch-badge">01</span>全体像と画面構成</h2>
-        <p>Glaux は Rust + Tauri + Svelte 5 で作られたデスクトップ DAW です。上部 <strong>トップバー</strong>、中央 <strong>メイン画面</strong>、右側 <strong>AI チャット / インスペクター / 履歴</strong>、下部 <strong>ピアノロール・クリップ編集エリア</strong> で構成されます。</p>
-
-        <figure class="shot">
-          <img src="images/screenshot-timeline.png" alt="タイムラインと AI への指示・履歴" />
-          <figcaption><span>タイムライン・AI チャット・共通履歴</span><span>クリックで拡大</span></figcaption>
-        </figure>
-
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-title">タイムライン <span class="tag tag-midi">メイン</span></div>
-            <p>トラック一覧、MIDI / オーディオクリップ配置、セクション構成、変拍子、オートメーションレーンを扱います。</p>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">01</span>全体像と画面構成</h2>
+          <p>Glaux は Rust + Tauri + Svelte 5 で作られたデスクトップ DAW です。上部 <strong>トップバー</strong>、中央 <strong>メイン画面</strong>、右側 <strong>AI チャット / インスペクター / 履歴</strong>、下部 <strong>ピアノロール・クリップ編集エリア</strong> で構成されます。</p>
+          <figure class="shot">
+            <img src="images/screenshot-timeline.png" alt="タイムラインと AI への指示・履歴" />
+            <figcaption><span>タイムライン・AI チャット・共通履歴</span><span>クリックで拡大</span></figcaption>
+          </figure>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">タイムライン <span class="tag tag-midi">メイン</span></div>
+              <p>トラック一覧、MIDI / オーディオクリップ配置、セクション構成、変拍子、オートメーションレーンを扱います。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">ミキサー <span class="tag tag-audio">仕上げ</span></div>
+              <p>全トラックの音量・パン・センド・メーター、エフェクトの<strong>ノード表示（並列ルーティング）</strong>、モニターセクションを集約。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">設計 <span class="tag tag-ai">構成</span></div>
+              <p>曲全体の計画・盛り上がり曲線・パート音域・役割マトリクスを実測値と並べて表示。AI の複数「案」の聴き比べも行えます。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">音色エディタ <span class="tag tag-phys">音作り</span></div>
+              <p>インスペクターの「音色を作り込む」から開く専用パネル。波形・倍音・3D 物理楽器・サンプラーを視覚的に編集します。</p>
+            </div>
           </div>
-          <div class="card">
-            <div class="card-title">ミキサー <span class="tag tag-audio">仕上げ</span></div>
-            <p>全トラックの音量・パン・センド・メーター、エフェクトの<strong>ノード表示（並列ルーティング）</strong>、モニターセクションを集約。</p>
-          </div>
-          <div class="card">
-            <div class="card-title">設計 <span class="tag tag-ai">構成</span></div>
-            <p>曲全体の計画・盛り上がり曲線・パート音域・役割マトリクスを実測値と並べて表示。AI の複数「案」の聴き比べも行えます。</p>
-          </div>
-          <div class="card">
-            <div class="card-title">音色エディタ <span class="tag tag-phys">音作り</span></div>
-            <p>インスペクターの「音色を作り込む」から開く専用パネル。波形・倍音・3D 物理楽器・サンプラーを視覚的に編集します。</p>
+          <div class="callout">
+            <strong>プロジェクト形式と自動保存:</strong> 曲は 1 曲 1 フォルダ（<code>MySong.glaux/</code>、既定は <code>Music\Glaux\</code>）で、編集のたびに自動保存されます。中身は人間にも AI にも読める JSON（<code>project.json</code>）です。表示言語（日本語 / English）は右上のボタンまたは 設定 → 一般 からいつでも切替できます。
           </div>
         </div>
 
-        <div class="callout">
-          <strong>プロジェクト形式と自動保存:</strong> 曲は 1 曲 1 フォルダ（<code>MySong.glaux/</code>、既定は <code>Music\Glaux\</code>）で、編集のたびに自動保存されます。中身は人間にも AI にも読める JSON（<code>project.json</code>）です。表示言語（日本語 / English）は右上のボタンまたは 設定 → 一般 からいつでも切替できます。
+        <div class="lang-en">
+          <h2><span class="ch-badge">01</span>Overview &amp; Window Layout</h2>
+          <p>Glaux is a lightweight desktop DAW built with Rust + Tauri + Svelte 5. The window is organized into a <strong>Top Bar</strong>, central <strong>Main View</strong>, right-side <strong>AI Chat / Inspector / History</strong> panel, and bottom <strong>Piano Roll / Clip Editor</strong>.</p>
+          <figure class="shot">
+            <img src="images/screenshot-timeline.png" alt="Timeline, AI chat, and shared edit history" />
+            <figcaption><span>Timeline, AI Chat, and Shared History (UI can be switched to English in-app)</span><span>Click to zoom</span></figcaption>
+          </figure>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">Timeline <span class="tag tag-midi">Main</span></div>
+              <p>Tracks, MIDI &amp; audio clips, song sections, time signature changes, and automation lanes.</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Mixer <span class="tag tag-audio">Mix</span></div>
+              <p>Channel strips with volume, pan, sends, meters, <strong>Effect Node View (parallel routing)</strong>, and the Monitor section.</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Design <span class="tag tag-ai">Plan</span></div>
+              <p>Song plan, energy curve, part registers, and role matrix shown side by side with measured audio; also compares AI proposals.</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Sound Editor <span class="tag tag-phys">Sound</span></div>
+              <p>Opened from the Inspector ("Shape sound"). Visually edits wavetables, harmonics, 4-OP FM, 3D physical instruments, and samplers.</p>
+            </div>
+          </div>
+          <div class="callout">
+            <strong>Project format &amp; auto-save:</strong> Each song is a folder (<code>MySong.glaux/</code>, default in <code>Music\Glaux\</code>) containing readable JSON (<code>project.json</code>) that auto-saves on every edit. Switch UI and AI reply language between Japanese and English anytime via the top-right button or Settings → General.
+          </div>
         </div>
       </section>
 
       <!-- 2. 再生・録音・履歴 -->
       <section class="chapter" id="ch2">
-        <h2><span class="ch-badge">02</span>再生・録音・プロジェクト管理・履歴</h2>
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-title">トランスポート＆録音</div>
-            <p><kbd>Space</kbd> で再生/停止、<kbd>L</kbd> でループ、<kbd>←</kbd>/<kbd>→</kbd> で小節移動、<kbd>Home</kbd>/<kbd>End</kbd> で先頭/曲末。オーディオ録音・MIDI キーボード録音・再生速度変更・参考曲切替スイッチを備えます。</p>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">02</span>再生・録音・プロジェクト管理・履歴</h2>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">トランスポート＆録音</div>
+              <p><kbd>Space</kbd> で再生/停止、<kbd>L</kbd> でループ、<kbd>←</kbd>/<kbd>→</kbd> で小節移動、<kbd>Home</kbd>/<kbd>End</kbd> で先頭/曲末。オーディオ録音・MIDI キーボード録音・再生速度変更・参考曲切替スイッチを備えます。</p>
+            </div>
+            <div class="card">
+              <div class="card-title">共通履歴と音量揃え A/B 比較</div>
+              <p>人と AI の編集は 1 本の履歴に並び、<kbd>Ctrl+Z</kbd> で AI の 1 ターン分を丸ごと戻せます。過去の途中 1 件だけを取り消す <code>revert</code> や、編集前 (A) と今 (B) を音量揃えで聴き比べるヘッドホンボタンも搭載。</p>
+            </div>
           </div>
-          <div class="card">
-            <div class="card-title">共通履歴と音量揃え A/B 比較</div>
-            <p>人と AI の編集は 1 本の履歴に並び、<kbd>Ctrl+Z</kbd> で AI の 1 ターン分を丸ごと戻せます。過去の途中 1 件だけを取り消す <code>revert</code> や、編集前 (A) と今 (B) を音量揃えで聴き比べるヘッドホンボタンも搭載。</p>
+        </div>
+
+        <div class="lang-en">
+          <h2><span class="ch-badge">02</span>Playback, Recording &amp; Shared History</h2>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">Transport &amp; Recording</div>
+              <p><kbd>Space</kbd> plays/pauses, <kbd>L</kbd> toggles loop, <kbd>←</kbd>/<kbd>→</kbd> steps bars, and <kbd>Home</kbd>/<kbd>End</kbd> jumps to start/end. Includes audio recording, MIDI keyboard recording, playback speed control, and a Reference A/B switch.</p>
+            </div>
+            <div class="card">
+              <div class="card-title">Unified History &amp; Loudness-Matched A/B</div>
+              <p>Human and AI edits share a single timeline of undoable entries. <kbd>Ctrl+Z</kbd> undoes an entire AI turn in one step; selective <code>revert</code> undoes any single past step, and the headphone button A/B-compares before vs. now at matched loudness.</p>
+            </div>
           </div>
         </div>
       </section>
 
       <!-- 3. タイムライン -->
       <section class="chapter" id="ch3">
-        <h2><span class="ch-badge">03</span>タイムラインとクリップ編集</h2>
-        <h3>トラックの種類</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>種類</th><th>用途と操作</th></tr></thead>
-            <tbody>
-              <tr><td><span class="tag tag-midi">MIDI</span></td><td>内蔵音源・SoundFont・SFZ・サンプラー・CLAP/VST3 を鳴らす。空欄ダブルクリックで MIDI クリップ作成。</td></tr>
-              <tr><td><span class="tag tag-audio">オーディオ</span></td><td>WAV / MP3 / FLAC / OGG / M4A を配置・録音。空欄ダブルクリックで読み込み。</td></tr>
-              <tr><td><span class="tag tag-warn">バス</span></td><td>複数トラックをまとめるグループバスや、リバーブ・ディレイのセンド先（リターン）。</td></tr>
-              <tr><td><span class="tag tag-ref">参考曲</span></td><td>書き出しには含めず、トップバーの A/B 切替・音響比較・自動譜起こしの基準にするトラック。</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">03</span>タイムラインとクリップ編集</h2>
+          <h3>トラックの種類</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>種類</th><th>用途と操作</th></tr></thead>
+              <tbody>
+                <tr><td><span class="tag tag-midi">MIDI</span></td><td>内蔵音源・SoundFont・SFZ・サンプラー・CLAP/VST3 を鳴らす。空欄ダブルクリックで MIDI クリップ作成。</td></tr>
+                <tr><td><span class="tag tag-audio">オーディオ</span></td><td>WAV / MP3 / FLAC / OGG / M4A を配置・録音。空欄ダブルクリックで読み込み。</td></tr>
+                <tr><td><span class="tag tag-warn">バス</span></td><td>複数トラックをまとめるグループバスや、リバーブ・ディレイのセンド先（リターン）。</td></tr>
+                <tr><td><span class="tag tag-ref">参考曲</span></td><td>書き出しには含めず、トップバーの A/B 切替・音響比較・自動譜起こしの基準にするトラック。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>オーディオクリップの非破壊編集</h3>
+          <ul>
+            <li><strong>基本調整:</strong> ゲイン、フェードイン/アウト（カーブ形状選択）、逆再生、ピッチシフト、無音トリミング（元 WAV は書き換えません）。</li>
+            <li><strong>テンポ追従＆ワープマーカー:</strong> BPM 変化への自動追従、ワープマーカーによるタイミング微調整。</li>
+            <li><strong>スペクトル編集:</strong> 専用モーダル上で特定の周波数・時間帯のノイズや被りを直接減衰。</li>
+            <li><strong>パート分離（ステム分離）:</strong> 内蔵 HPSS（打楽器 / 音程の 2 分離）に加え、<code>Demucs</code> が入っていれば 4 パート（歌・ドラム・ベース・その他）へ自動分離。</li>
+            <li><strong>鼻歌・単音譜起こし:</strong> 録音したメロディをそのまま MIDI ノートへ変換。</li>
+          </ul>
         </div>
 
-        <h3>オーディオクリップの非破壊編集</h3>
-        <ul>
-          <li><strong>基本調整:</strong> ゲイン、フェードイン/アウト（カーブ形状選択）、逆再生、ピッチシフト、無音トリミング（元 WAV は書き換えません）。</li>
-          <li><strong>テンポ追従＆ワープマーカー:</strong> BPM 変化への自動追従、ワープマーカーによるタイミング微調整。</li>
-          <li><strong>スペクトル編集:</strong> 専用モーダル上で特定の周波数・時間帯のノイズや被りを直接減衰。</li>
-          <li><strong>パート分離（ステム分離）:</strong> 内蔵 HPSS（打楽器 / 音程の 2 分離）に加え、<code>Demucs</code> が入っていれば 4 パート（歌・ドラム・ベース・その他）へ自動分離。</li>
-          <li><strong>鼻歌・単音譜起こし:</strong> 録音したメロディをそのまま MIDI ノートへ変換。</li>
-        </ul>
+        <div class="lang-en">
+          <h2><span class="ch-badge">03</span>Timeline &amp; Clip Editing</h2>
+          <h3>Track Types</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Type</th><th>Role &amp; Quick Action</th></tr></thead>
+              <tbody>
+                <tr><td><span class="tag tag-midi">MIDI</span></td><td>Drives built-in instruments, SoundFonts, SFZ, Sampler, and CLAP/VST3 plugins. Double-click an empty lane to create a MIDI clip.</td></tr>
+                <tr><td><span class="tag tag-audio">Audio</span></td><td>Places or records WAV / MP3 / FLAC / OGG / M4A clips. Double-click an empty lane to import audio.</td></tr>
+                <tr><td><span class="tag tag-warn">Bus</span></td><td>Groups multiple tracks together or serves as a send/return destination for reverb and delay.</td></tr>
+                <tr><td><span class="tag tag-ref">Reference</span></td><td>Excluded from exports; used for top-bar loudness-matched A/B listening, acoustic comparison, and transcription.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Non-Destructive Audio Clip Editing</h3>
+          <ul>
+            <li><strong>Core controls:</strong> Gain, fade-in/out with selectable curves, reverse, pitch shift, and silence trimming (original audio files are never overwritten).</li>
+            <li><strong>Tempo follow &amp; warp markers:</strong> Automatically follows BPM changes and lets you tighten timing with warp markers.</li>
+            <li><strong>Spectral editing:</strong> Draw attenuation regions directly in time-frequency space to suppress noise or bleed.</li>
+            <li><strong>Stem separation:</strong> Built-in HPSS (percussive / harmonic 2-way split), plus 4-stem separation (vocals / drums / bass / other) when <code>Demucs</code> is installed.</li>
+            <li><strong>Humming / monophonic transcription:</strong> Converts recorded vocal or single-line melodies directly into MIDI notes.</li>
+          </ul>
+        </div>
       </section>
 
       <!-- 4. ピアノロール・奏法 -->
       <section class="chapter" id="ch4">
-        <h2><span class="ch-badge">04</span>ピアノロール・ドラムキット・フレット盤・奏法</h2>
-        <figure class="shot">
-          <img src="images/screenshot-pianoroll.png" alt="ピアノロール" />
-          <figcaption><span>ピアノロール（他パートのゴースト表示・ベロシティ・ピッチカーブ）</span><span>クリックで拡大</span></figcaption>
-        </figure>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">04</span>ピアノロール・ドラムキット・フレット盤・奏法</h2>
+          <figure class="shot">
+            <img src="images/screenshot-pianoroll.png" alt="ピアノロール" />
+            <figcaption><span>ピアノロール（他パートのゴースト表示・ベロシティ・ピッチカーブ）</span><span>クリックで拡大</span></figcaption>
+          </figure>
+          <ul>
+            <li><strong>3 つの編集ビュー:</strong> 通常の<strong>ピアノロール</strong>（他パート重ね表示・衝突警告付き）、ドラムトラック用の<strong>ドラムキットビュー</strong>、弦楽器用の<strong>ギターフレット盤ビュー</strong>。</li>
+            <li><strong>ノートの固定 (<kbd>K</kbd>):</strong> 選んだ音をロックすると、AI の作り直し・編曲時にもその音は保持されます。</li>
+            <li><strong>連続表現レーン:</strong> ベロシティ、手動ピッチカーブ、ビブラート、音量カーブ、明るさカーブ、ループ回数などの条件付き再生（<code>condition</code>）を設定可能。</li>
+          </ul>
+          <h3>全 16 種の奏法（アーティキュレーション）早見表</h3>
+          <p>ピアノロールでノートを選び、下のキーを押すとその楽器で有効な奏法が切り替わります。</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>奏法</th><th>キー</th><th>識別子</th><th>演奏表現・効き方</th></tr></thead>
+              <tbody>
+                <tr><td>通常</td><td>—</td><td><code>normal</code></td><td>既定の演奏</td></tr>
+                <tr><td>ブリッジミュート / ミュート</td><td><kbd>M</kbd></td><td><code>palm_mute</code></td><td>減衰が速く、こもった「ズンズン」した刻み</td></tr>
+                <tr><td>スタッカート</td><td><kbd>S</kbd></td><td><code>staccato</code></td><td>音価を短く切る歯切れよい発音</td></tr>
+                <tr><td>アクセント</td><td><kbd>A</kbd></td><td><code>accent</code></td><td>音量・明るさを強調</td></tr>
+                <tr><td>ビブラート</td><td><kbd>V</kbd></td><td><code>vibrato</code></td><td>音の後半にかけてピッチ揺れが深くなる</td></tr>
+                <tr><td>チョーキング / ベンド</td><td><kbd>B</kbd></td><td><code>bend</code></td><td>全音下から書かれた音程へ滑り上がる</td></tr>
+                <tr><td>レガート / ハンマリング</td><td><kbd>T</kbd></td><td><code>legato</code></td><td>直前の音から弾き直さずに滑らかに接続</td></tr>
+                <tr><td>ポルタメント / スライド</td><td><kbd>P</kbd></td><td><code>portamento</code></td><td>直前の音程から滑らかにグライド接続</td></tr>
+                <tr><td>ハーモニクス</td><td><kbd>O</kbd></td><td><code>harmonic</code></td><td>弦の節に軽く触れて弾く澄んだ自然倍音（物理弦音源で有効）</td></tr>
+                <tr><td>ゴーストノート / ブラッシング</td><td><kbd>G</kbd></td><td><code>ghost_note</code></td><td>弦を軽く押さえた打撃音・極弱スネア連打など</td></tr>
+                <tr><td>スラップ / リムショット</td><td><kbd>D</kbd></td><td><code>slap</code></td><td>ベースのスラップ、弦の指板スナップ、スネアのリムショット、管のスラップタンギング</td></tr>
+                <tr><td>ピッキング・ハーモニクス</td><td><kbd>H</kbd></td><td><code>pinch_harmonic</code></td><td>弦の 1/3 節タッチによる第 3 倍音スクイール、人工フラジオレット、管のフラジオ</td></tr>
+                <tr><td>トレモロ奏法 / ロール</td><td><kbd>R</kbd></td><td><code>tremolo</code></td><td>高速オルタネイト連弾・弓の高速返し・巻き舌フラッター・ドラムロール</td></tr>
+                <tr><td>フォール / グリスダウン</td><td><kbd>F</kbd></td><td><code>fall</code></td><td>音の後半で音程が下降しながら消える</td></tr>
+                <tr><td>しゃくり / スクープ</td><td><kbd>C</kbd></td><td><code>scoop</code></td><td>半音〜短 3 度下から素早く目標音程へしゃくり上げる</td></tr>
+                <tr><td>トリル</td><td><kbd>X</kbd></td><td><code>trill</code></td><td>主音と全音上の音を滑らかに高速往復</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
-        <ul>
-          <li><strong>3 つの編集ビュー:</strong> 通常の<strong>ピアノロール</strong>（他パート重ね表示・衝突警告付き）、ドラムトラック用の<strong>ドラムキットビュー</strong>、弦楽器用の<strong>ギターフレット盤ビュー</strong>。</li>
-          <li><strong>ノートの固定 (<kbd>K</kbd>):</strong> 選んだ音をロックすると、AI の作り直し・編曲時にもその音は保持されます。</li>
-          <li><strong>連続表現レーン:</strong> ベロシティ、手動ピッチカーブ、ビブラート、音量カーブ、明るさカーブ、ループ回数などの条件付き再生（<code>condition</code>）を設定可能。</li>
-        </ul>
-
-        <h3>全 16 種の奏法（アーティキュレーション）早見表</h3>
-        <p>ピアノロールでノートを選び、下のキーを押すとその楽器で有効な奏法が切り替わります。</p>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>奏法</th><th>キー</th><th>識別子</th><th>演奏表現・効き方</th></tr></thead>
-            <tbody>
-              <tr><td>通常</td><td>—</td><td><code>normal</code></td><td>既定の演奏</td></tr>
-              <tr><td>ブリッジミュート / ミュート</td><td><kbd>M</kbd></td><td><code>palm_mute</code></td><td>減衰が速く、こもった「ズンズン」した刻み</td></tr>
-              <tr><td>スタッカート</td><td><kbd>S</kbd></td><td><code>staccato</code></td><td>音価を短く切る歯切れよい発音</td></tr>
-              <tr><td>アクセント</td><td><kbd>A</kbd></td><td><code>accent</code></td><td>音量・明るさを強調</td></tr>
-              <tr><td>ビブラート</td><td><kbd>V</kbd></td><td><code>vibrato</code></td><td>音の後半にかけてピッチ揺れが深くなる</td></tr>
-              <tr><td>チョーキング / ベンド</td><td><kbd>B</kbd></td><td><code>bend</code></td><td>全音下から書かれた音程へ滑り上がる</td></tr>
-              <tr><td>レガート / ハンマリング</td><td><kbd>T</kbd></td><td><code>legato</code></td><td>直前の音から弾き直さずに滑らかに接続</td></tr>
-              <tr><td>ポルタメント / スライド</td><td><kbd>P</kbd></td><td><code>portamento</code></td><td>直前の音程から滑らかにグライド接続</td></tr>
-              <tr><td>ハーモニクス</td><td><kbd>O</kbd></td><td><code>harmonic</code></td><td>弦の節に軽く触れて弾く澄んだ自然倍音（物理弦音源で有効）</td></tr>
-              <tr><td>ゴーストノート / ブラッシング</td><td><kbd>G</kbd></td><td><code>ghost_note</code></td><td>弦を軽く押さえた打撃音・極弱スネア連打など</td></tr>
-              <tr><td>スラップ / リムショット</td><td><kbd>D</kbd></td><td><code>slap</code></td><td>ベースのスラップ、弦の指板スナップ、スネアのリムショット、管のスラップタンギング</td></tr>
-              <tr><td>ピッキング・ハーモニクス</td><td><kbd>H</kbd></td><td><code>pinch_harmonic</code></td><td>弦の 1/3 節タッチによる第 3 倍音スクイール、人工フラジオレット、管のフラジオ</td></tr>
-              <tr><td>トレモロ奏法 / ロール</td><td><kbd>R</kbd></td><td><code>tremolo</code></td><td>高速オルタネイト連弾・弓の高速返し・巻き舌フラッター・ドラムロール</td></tr>
-              <tr><td>フォール / グリスダウン</td><td><kbd>F</kbd></td><td><code>fall</code></td><td>音の後半で音程が下降しながら消える</td></tr>
-              <tr><td>しゃくり / スクープ</td><td><kbd>C</kbd></td><td><code>scoop</code></td><td>半音〜短 3 度下から素早く目標音程へしゃくり上げる</td></tr>
-              <tr><td>トリル</td><td><kbd>X</kbd></td><td><code>trill</code></td><td>主音と全音上の音を滑らかに高速往復</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-en">
+          <h2><span class="ch-badge">04</span>Piano Roll, Drum Kit, Fretboard &amp; 16 Articulations</h2>
+          <figure class="shot">
+            <img src="images/screenshot-pianoroll.png" alt="Piano roll with ghost notes, velocity, and pitch curves" />
+            <figcaption><span>Piano Roll (ghost notes from other tracks, velocity, and pitch curves)</span><span>Click to zoom</span></figcaption>
+          </figure>
+          <ul>
+            <li><strong>Three note views:</strong> Standard <strong>Piano Roll</strong> (with ghost notes and harmonic clash warnings), <strong>Drum Kit</strong> view for drum tracks, and <strong>Guitar Fretboard</strong> view for stringed instruments.</li>
+            <li><strong>Lock notes (<kbd>K</kbd>):</strong> Locked notes are preserved whenever the AI revises or re-arranges a passage.</li>
+            <li><strong>Expression lanes:</strong> Velocity, hand-drawn pitch curves, vibrato, volume/brightness envelopes, and conditional playback (<code>condition</code>) such as loop-cycle triggers.</li>
+          </ul>
+          <h3>All 16 Per-Note Articulations</h3>
+          <p>Select notes in the piano roll and press a key below to toggle any articulation supported by that instrument.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Articulation</th><th>Key</th><th>ID</th><th>Musical Behavior</th></tr></thead>
+              <tbody>
+                <tr><td>Normal</td><td>—</td><td><code>normal</code></td><td>Default playing style</td></tr>
+                <tr><td>Palm Mute</td><td><kbd>M</kbd></td><td><code>palm_mute</code></td><td>Damped bridge mute with fast decay and tight chugging low end</td></tr>
+                <tr><td>Staccato</td><td><kbd>S</kbd></td><td><code>staccato</code></td><td>Short, crisp detached articulation</td></tr>
+                <tr><td>Accent</td><td><kbd>A</kbd></td><td><code>accent</code></td><td>Emphasized attack, loudness, and brightness</td></tr>
+                <tr><td>Vibrato</td><td><kbd>V</kbd></td><td><code>vibrato</code></td><td>Expressive pitch modulation deepening through the sustain</td></tr>
+                <tr><td>Bend</td><td><kbd>B</kbd></td><td><code>bend</code></td><td>String bend / pitch glide up from a whole step below</td></tr>
+                <tr><td>Legato / Hammer-on</td><td><kbd>T</kbd></td><td><code>legato</code></td><td>Smooth transition from the previous note without re-picking</td></tr>
+                <tr><td>Portamento / Slide</td><td><kbd>P</kbd></td><td><code>portamento</code></td><td>Continuous pitch slide from the preceding note</td></tr>
+                <tr><td>Harmonic</td><td><kbd>O</kbd></td><td><code>harmonic</code></td><td>Bell-like natural harmonic touched at a string node (physical strings)</td></tr>
+                <tr><td>Ghost Note / Muted Brush</td><td><kbd>G</kbd></td><td><code>ghost_note</code></td><td>Percussive muted guitar rake or soft snare ghost stroke</td></tr>
+                <tr><td>Slap / Rimshot</td><td><kbd>D</kbd></td><td><code>slap</code></td><td>Bass thumb slap, Bartók pizzicato snap, snare rimshot, or slap tonguing</td></tr>
+                <tr><td>Pinch Harmonic</td><td><kbd>H</kbd></td><td><code>pinch_harmonic</code></td><td>3rd-harmonic pick squeal, artificial harmonic, or altissimo overblow</td></tr>
+                <tr><td>Tremolo / Roll</td><td><kbd>R</kbd></td><td><code>tremolo</code></td><td>Fast alternate picking, rapid bow tremolo, flutter-tongue, or drum roll</td></tr>
+                <tr><td>Fall / Gliss Down</td><td><kbd>F</kbd></td><td><code>fall</code></td><td>Downward pitch drop into silence near the end of the note</td></tr>
+                <tr><td>Scoop</td><td><kbd>C</kbd></td><td><code>scoop</code></td><td>Quick upward pitch scoop from a semitone–minor third below</td></tr>
+                <tr><td>Trill</td><td><kbd>X</kbd></td><td><code>trill</code></td><td>Rapid smooth alternation with the whole step above</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
       <!-- 5. 音源ガイド -->
       <section class="chapter" id="ch5">
-        <h2><span class="ch-badge">05</span>音源ガイド（内蔵 13 種＋サンプラー・SF2・SFZ・プラグイン）</h2>
-        <figure class="shot">
-          <img src="images/screenshot-sound-editor.png" alt="音色エディタ" />
-          <figcaption><span>音色エディタ（ウェーブテーブル・加算合成・4-OP FM・グラニュラー・物理楽器 3D ビュー対応）</span><span>クリックで拡大</span></figcaption>
-        </figure>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">05</span>音源ガイド（内蔵 13 種＋サンプラー・SF2・SFZ・プラグイン）</h2>
+          <figure class="shot">
+            <img src="images/screenshot-sound-editor.png" alt="音色エディタ" />
+            <figcaption><span>音色エディタ（ウェーブテーブル・加算合成・4-OP FM・グラニュラー・物理楽器 3D ビュー対応）</span><span>クリックで拡大</span></figcaption>
+          </figure>
+          <div class="filter-bar" data-filter-group="inst">
+            <button class="pill active" data-filter="all">すべて (17)</button>
+            <button class="pill" data-filter="synth">内蔵シンセ・ドラム (8)</button>
+            <button class="pill" data-filter="phys">物理モデル生楽器・エレキ (5)</button>
+            <button class="pill" data-filter="ext">サンプル・SF2/SFZ・プラグイン (4)</button>
+          </div>
+          <div class="grid-2" data-filter-target="inst">
+            <div class="card" data-cat="synth"><div class="card-title"><code>subtractive</code> <span class="tag tag-midi">シンセ</span></div><p>汎用減算シンセ（ユニゾン・アナログ揺らぎ・広がり・フィルターエンベロープ・サブオシレータ）。リード・ベース・パッド全般。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>wavetable</code> <span class="tag tag-midi">専用エディタ</span></div><p>波形モーフィング・数式波形・倍音編集に対応。うねるベース・変化するパッド・母音系。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>fm</code> <span class="tag tag-midi">シンセ</span></div><p>2 オペレーター FM。エレピ・ベル・マレット・FM ベース。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>fm4</code> <span class="tag tag-midi">専用エディタ</span></div><p>4 オペレーター FM（アルゴリズム・フィードバック・比率）。DX 風エレピ・ベル・ブラス・オルガン。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>additive</code> <span class="tag tag-midi">専用エディタ</span></div><p>部分音ごとの音量・デチューン・揺らぎを操作する加算合成。澄んだパッド・オルガン・クワイア風。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>granular</code> <span class="tag tag-midi">専用エディタ</span></div><p>取り込んだ音声から粒（グレイン）の雲・パッド・テクスチャを生成。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>pluck</code> <span class="tag tag-midi">シンセ</span></div><p>Karplus-Strong 系の軽量撥弦シンセ。ギター・ベース・ハープ・刻みリフ。</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>drum</code> <span class="tag tag-midi">キットビュー</span></div><p>GM 配置ドラムシンセ（modern / 808 / 909 等のキット切替対応）。</p></div>
 
-        <div class="filter-bar" data-filter-group="inst">
-          <button class="pill active" data-filter="all">すべて (17)</button>
-          <button class="pill" data-filter="synth">内蔵シンセ・ドラム (8)</button>
-          <button class="pill" data-filter="phys">物理モデル生楽器・エレキ (5)</button>
-          <button class="pill" data-filter="ext">サンプル・SF2/SFZ・プラグイン (4)</button>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_string</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>グランド / アップライトピアノ・鉄弦 / ナイロンギター・ウッドベース。弦の非調和性・ピッキング位置・胴共鳴・スタジオ収録を再現。</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_bow</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>独奏バイオリン・ビオラ・チェロ・コントラバス。弓圧・弓位置・松脂摩擦のスティック・スリップを物理再現。</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_wind</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>独奏フルート・クラリネット・サックス・トランペット・フレンチホルン。リード／リップ物理・息圧・ミュートを再現。</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_perc</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>スネア・キック＆タム・シンバル・ティンパニ・マリンバ / ビブラフォン・打撃音・足音・機械音。</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>electric_string</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>ストラト・レスポール・テレキャス・セミアコ・ジャズベ・プレベ。磁気ピックアップ空間コムと RLC トーン回路の純粋 DI 出力（<code>pedal_drive</code> / <code>tube_amp</code> と直結）。</p></div>
+
+            <div class="card" data-cat="ext"><div class="card-title"><code>sampler</code> <span class="tag tag-audio">専用エディタ</span></div><p>任意の WAV を音階演奏・ループ・スライスできるサンプラー。</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">SoundFont (<code>.sf2</code>) <span class="tag tag-audio">GM 128音色</span></div><p>初回起動時に GeneralUser GS（約 32 MB）を自動導入。手持ちの <code>.sf2</code> も追加可能。</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">SFZ (<code>.sfz</code>) <span class="tag tag-audio">専用エディタ</span></div><p>無料の生楽器 SFZ ライブラリを音源ピッカーから直接取得・利用可能。</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">CLAP / VST3 プラグイン <span class="tag tag-ai">外部プラグイン</span></div><p>導入済みプラグインを読み込み。Surge XT / Dexed / OB-Xf 等の無料プラグイン取得導線あり（Windows）。</p></div>
+          </div>
+          <div class="callout ok">
+            <strong>音作りを助ける仕組み:</strong> インスペクターから <strong>レイヤー重ね</strong>、<strong>マクロ（キャラクターつまみ）</strong>、<strong>モジュレーター（LFO）</strong>、<strong>プリセット棚（CLAP 類似音検索）</strong>、言葉で音を動かす <strong>Easy Sound</strong> が使えます。
+          </div>
         </div>
 
-        <div class="grid-2" data-filter-target="inst">
-          <div class="card" data-cat="synth"><div class="card-title"><code>subtractive</code> <span class="tag tag-midi">シンセ</span></div><p>汎用減算シンセ（ユニゾン・アナログ揺らぎ・広がり・フィルターエンベロープ・サブオシレータ）。リード・ベース・パッド全般。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>wavetable</code> <span class="tag tag-midi">専用エディタ</span></div><p>波形モーフィング・数式波形・倍音編集に対応。うねるベース・変化するパッド・母音系。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>fm</code> <span class="tag tag-midi">シンセ</span></div><p>2 オペレーター FM。エレピ・ベル・マレット・FM ベース。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>fm4</code> <span class="tag tag-midi">専用エディタ</span></div><p>4 オペレーター FM（アルゴリズム・フィードバック・比率）。DX 風エレピ・ベル・ブラス・オルガン。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>additive</code> <span class="tag tag-midi">専用エディタ</span></div><p>部分音ごとの音量・デチューン・揺らぎを操作する加算合成。澄んだパッド・オルガン・クワイア風。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>granular</code> <span class="tag tag-midi">専用エディタ</span></div><p>取り込んだ音声から粒（グレイン）の雲・パッド・テクスチャを生成。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>pluck</code> <span class="tag tag-midi">シンセ</span></div><p>Karplus-Strong 系の軽量撥弦シンセ。ギター・ベース・ハープ・刻みリフ。</p></div>
-          <div class="card" data-cat="synth"><div class="card-title"><code>drum</code> <span class="tag tag-midi">キットビュー</span></div><p>GM 配置ドラムシンセ（modern / 808 / 909 等のキット切替対応）。</p></div>
+        <div class="lang-en">
+          <h2><span class="ch-badge">05</span>Instruments Guide (13 Built-in + Sampler, SF2/SFZ &amp; Plugins)</h2>
+          <figure class="shot">
+            <img src="images/screenshot-sound-editor.png" alt="Sound editor showing wavetable morphing and harmonics" />
+            <figcaption><span>Sound Editor (Wavetable, Additive, 4-OP FM, Granular, Sampler, SFZ &amp; 3D Physical Views)</span><span>Click to zoom</span></figcaption>
+          </figure>
+          <div class="filter-bar" data-filter-group="inst">
+            <button class="pill active" data-filter="all">All (17)</button>
+            <button class="pill" data-filter="synth">Synths &amp; Drums (8)</button>
+            <button class="pill" data-filter="phys">Physical Modeling (5)</button>
+            <button class="pill" data-filter="ext">Sampler, SF2/SFZ &amp; Plugins (4)</button>
+          </div>
+          <div class="grid-2" data-filter-target="inst">
+            <div class="card" data-cat="synth"><div class="card-title"><code>subtractive</code> <span class="tag tag-midi">Synth</span></div><p>All-purpose subtractive synth with unison, analog drift, stereo spread, filter envelope, and sub-oscillator.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>wavetable</code> <span class="tag tag-midi">Dedicated Editor</span></div><p>Morphing wavetable synth supporting formula waves and per-harmonic editing for evolving pads, vocal formants, and modern basses.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>fm</code> <span class="tag tag-midi">Synth</span></div><p>2-operator FM synth for electric pianos, bells, mallets, and punchy FM bass.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>fm4</code> <span class="tag tag-midi">Dedicated Editor</span></div><p>4-operator FM synth with selectable routing algorithms, feedback, and operator ratios (DX-style keys, brass, organ, bells).</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>additive</code> <span class="tag tag-midi">Dedicated Editor</span></div><p>Per-partial amplitude, detune, and drift control for shimmering pads, organs, and choir-like textures.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>granular</code> <span class="tag tag-midi">Dedicated Editor</span></div><p>Generates lush grain clouds, drones, and evolving textures from any imported audio sample.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>pluck</code> <span class="tag tag-midi">Synth</span></div><p>Lightweight Karplus-Strong plucked string synth for guitars, bass, harp, and rhythmic plucks.</p></div>
+            <div class="card" data-cat="synth"><div class="card-title"><code>drum</code> <span class="tag tag-midi">Kit View</span></div><p>GM-mapped drum synth with swappable kits (modern, 808, 909, and more).</p></div>
 
-          <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_string</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>グランド / アップライトピアノ・鉄弦 / ナイロンギター・ウッドベース。弦の非調和性・ピッキング位置・胴共鳴・スタジオ収録を再現。</p></div>
-          <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_bow</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>独奏バイオリン・ビオラ・チェロ・コントラバス。弓圧・弓位置・松脂摩擦のスティック・スリップを物理再現。</p></div>
-          <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_wind</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>独奏フルート・クラリネット・サックス・トランペット・フレンチホルン。リード／リップ物理・息圧・ミュートを再現。</p></div>
-          <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_perc</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>スネア・キック＆タム・シンバル・ティンパニ・マリンバ / ビブラフォン・打撃音・足音・機械音。</p></div>
-          <div class="card" data-cat="phys"><div class="card-title"><code>electric_string</code> <span class="tag tag-phys">物理モデル / 3D</span></div><p>ストラト・レスポール・テレキャス・セミアコ・ジャズベ・プレベ。磁気ピックアップ空間コムと RLC トーン回路の純粋 DI 出力（<code>pedal_drive</code> / <code>tube_amp</code> と直結）。</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_string</code> <span class="tag tag-phys">Physical / 3D</span></div><p>Grand &amp; upright piano, steel/nylon acoustic guitar, and upright bass with string inharmonicity, pluck position, body resonance, and studio room.</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_bow</code> <span class="tag tag-phys">Physical / 3D</span></div><p>Solo violin, viola, cello, and double bass modeled with bow pressure, bow position, and rosin stick-slip friction.</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_wind</code> <span class="tag tag-phys">Physical / 3D</span></div><p>Solo flute, clarinet, saxophone, trumpet, and French horn with reed/lip physics, breath pressure, and mutes.</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>acoustic_perc</code> <span class="tag tag-phys">Physical / 3D</span></div><p>Modeled snare, kick &amp; toms, cymbals, timpani, marimba/vibraphone, struck objects, footsteps, and mechanical foley.</p></div>
+            <div class="card" data-cat="phys"><div class="card-title"><code>electric_string</code> <span class="tag tag-phys">Physical / 3D</span></div><p>Strat, Les Paul, Tele, semi-hollow, Jazz &amp; Precision bass with magnetic pickup comb response and RLC tone circuit pure DI output (pairs with <code>pedal_drive</code> &amp; <code>tube_amp</code>).</p></div>
 
-          <div class="card" data-cat="ext"><div class="card-title"><code>sampler</code> <span class="tag tag-audio">専用エディタ</span></div><p>任意の WAV を音階演奏・ループ・スライスできるサンプラー。</p></div>
-          <div class="card" data-cat="ext"><div class="card-title">SoundFont (<code>.sf2</code>) <span class="tag tag-audio">GM 128音色</span></div><p>初回起動時に GeneralUser GS（約 32 MB）を自動導入。手持ちの <code>.sf2</code> も追加可能。</p></div>
-          <div class="card" data-cat="ext"><div class="card-title">SFZ (<code>.sfz</code>) <span class="tag tag-audio">専用エディタ</span></div><p>無料の生楽器 SFZ ライブラリを音源ピッカーから直接取得・利用可能。</p></div>
-          <div class="card" data-cat="ext"><div class="card-title">CLAP / VST3 プラグイン <span class="tag tag-ai">外部プラグイン</span></div><p>導入済みプラグインを読み込み。Surge XT / Dexed / OB-Xf 等の無料プラグイン取得導線あり（Windows）。</p></div>
-        </div>
-
-        <div class="callout ok">
-          <strong>音作りを助ける仕組み:</strong> インスペクターから <strong>レイヤー重ね</strong>、<strong>マクロ（キャラクターつまみ）</strong>、<strong>モジュレーター（LFO）</strong>、<strong>プリセット棚（CLAP 類似音検索）</strong>、言葉で音を動かす <strong>Easy Sound</strong> が使えます。
+            <div class="card" data-cat="ext"><div class="card-title"><code>sampler</code> <span class="tag tag-audio">Dedicated Editor</span></div><p>Play any WAV chromatically, loop smoothly, or slice beats across the keyboard.</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">SoundFont (<code>.sf2</code>) <span class="tag tag-audio">GM 128</span></div><p>GeneralUser GS (~32 MB, 128 GM instruments) downloads automatically on first launch; load your own <code>.sf2</code> banks too.</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">SFZ (<code>.sfz</code>) <span class="tag tag-audio">Dedicated Editor</span></div><p>Download and use free acoustic SFZ libraries directly from the instrument picker.</p></div>
+            <div class="card" data-cat="ext"><div class="card-title">CLAP / VST3 Plugins <span class="tag tag-ai">External</span></div><p>Host your installed CLAP / VST3 synths. Includes "Get free plugins" installer for Surge XT, Dexed, OB-Xf, and more (Windows).</p></div>
+          </div>
+          <div class="callout ok">
+            <strong>Sound-shaping helpers:</strong> Use <strong>Instrument Layers</strong>, <strong>Macros (character knobs)</strong>, <strong>LFO Modulators</strong>, the <strong>Preset Shelf (LAION-CLAP similarity search)</strong>, and plain-language <strong>Easy Sound</strong> directly from the Inspector.
+          </div>
         </div>
       </section>
 
       <!-- 6. エフェクト＆ミキサー -->
       <section class="chapter" id="ch6">
-        <h2><span class="ch-badge">06</span>エフェクト 44 種＆ミキシング</h2>
-        <figure class="shot">
-          <img src="images/screenshot-mixer.png" alt="ミキサーとエフェクトノード表示" />
-          <figcaption><span>ミキサー・エフェクトのノード表示（分岐/並列ルーティング）・モニターセクション</span><span>クリックで拡大</span></figcaption>
-        </figure>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">06</span>エフェクト 44 種＆ミキシング</h2>
+          <figure class="shot">
+            <img src="images/screenshot-mixer.png" alt="ミキサーとエフェクトノード表示" />
+            <figcaption><span>ミキサー・エフェクトのノード表示（分岐/並列ルーティング）・モニターセクション</span><span>クリックで拡大</span></figcaption>
+          </figure>
+          <div class="filter-bar" data-filter-group="fx">
+            <button class="pill active" data-filter="all">すべて (44)</button>
+            <button class="pill" data-filter="eq">EQ・帯域 (6)</button>
+            <button class="pill" data-filter="dyn">ダイナミクス (9)</button>
+            <button class="pill" data-filter="drive">歪み・アンプ・ペダル (7)</button>
+            <button class="pill" data-filter="space">空間・ディレイ・スタジオ (7)</button>
+            <button class="pill" data-filter="mod">モジュレーション・特殊・ピッチ (15)</button>
+          </div>
+          <div class="table-wrap">
+            <table data-filter-target="fx">
+              <thead><tr><th>分類</th><th>名前</th><th>説明</th></tr></thead>
+              <tbody>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq</code></td><td>5 バンド基本 EQ（HPF / ローシェルフ / ミッド / ハイシェルフ / LPF）</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq8</code></td><td>8 バンド・パラメトリック EQ（帯域ごとのダイナミック動作・L/R・M/S 対応）</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>dynamic_eq</code></td><td>指定帯域が大きくなったときだけ自動で抑圧・強調するダイナミック EQ</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>resonance</code></td><td>耳障りな狭い共振ピークだけを鳴っている間だけ抑える共鳴抑制</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>deesser</code></td><td>ボーカル等の歯擦音（サ行）を抑圧（スプリットモード対応）</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>virtual_bass</code></td><td>倍音付加によりスマホ・ノート PC でも低音が聴こえる仮想低音</td></tr>
 
-        <div class="filter-bar" data-filter-group="fx">
-          <button class="pill active" data-filter="all">すべて (44)</button>
-          <button class="pill" data-filter="eq">EQ・帯域 (6)</button>
-          <button class="pill" data-filter="dyn">ダイナミクス (9)</button>
-          <button class="pill" data-filter="drive">歪み・アンプ・ペダル (7)</button>
-          <button class="pill" data-filter="space">空間・ディレイ・スタジオ (7)</button>
-          <button class="pill" data-filter="mod">モジュレーション・特殊・ピッチ (15)</button>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>compressor</code></td><td>汎用コンプレッサー（音量均一化・密度アップ）</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-phys">物理アナログ</span></td><td><code>analog_comp</code></td><td>1176 FET / LA-2A 光学 2 段リリース / SSL VCA バス。トランス・真空管の質感＆サイドチェイン HPF</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>multiband</code></td><td>帯域別コンプ（上向き圧縮による OTT 風の持ち上げ対応）</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>transient</code></td><td>音量に依らずアタックとサステインを独立調整するトランジェントシェイパー</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>limiter</code></td><td>ピークを天井以下に抑えながら音圧を上げるリミッタ</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>clipper</code></td><td>瞬間ピークを削ってパンチと音圧を稼ぐクリッパー（soft / hard / fold）</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>gate</code></td><td>しきい値以下を遮断（外部トラック連動キー入力対応）</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>sidechain</code></td><td>キック等の外部トラック入力でダッキングするサイドチェインコンプ</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>volume_shaper</code></td><td>拍周期でポンピングさせる音量シェイパー（サイドチェイン不要）</td></tr>
+
+                <tr data-cat="drive"><td><span class="tag tag-phys">物理アンプ</span></td><td><code>tube_amp</code></td><td>多段真空管ギター／ベースアンプ（<code>clean_twin</code> / <code>chime_ac</code> / <code>brit_plexi</code> / <code>modern_highgain</code> / <code>bass_svt</code>、WDF・FMV トーンスタック・電源サグ・非線形キャビネット＋部屋マイキング）</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-phys">物理ペダル</span></td><td><code>pedal_drive</code></td><td>4 倍オーバーサンプリング歪みペダル（TS / RAT / Fuzz Face / Klon）</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>amp</code></td><td>軽量ギターアンプシミュレーター（キャビネット 5 種）</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>distortion</code></td><td>汎用ディストーション / オーバードライブ</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>saturation</code></td><td>テープ / チューブ / トランジスタ / ソフトクリップの倍音サチュレーション</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>tape</code></td><td>ワウ・フラッター・磁気飽和・ヒスノイズによるビンテージテープ／ローファイ</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>bitcrush</code></td><td>ビット深度・サンプルレート低下によるチップチューン・グリッチ質感</td></tr>
+
+                <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>reverb</code></td><td>アルゴリズムリバーブ（金属箱鳴り・ダッキング・フリーズ対応）</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">物理空間</span></td><td><code>analog_reverb</code></td><td>スプリングタンク（分散オールパスのドリップ感）＆ EMT 鉄板プレート（8×8 FDN）</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>convolution</code></td><td>任意のインパルス応答（IR）を読み込む畳み込みリバーブ</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>delay</code></td><td>テンポ同期ステレオ / ピンポンディレイ</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">物理空間</span></td><td><code>analog_delay</code></td><td>ヒステリシス磁気テープエコー（マルチヘッド・ワウフラッター・安全発振）＆ BBD アナログディレイ</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>grain_delay</code></td><td>音を粒に刻んでピッチシフト＆ステレオ散布するシマー／シネマティックディレイ</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">スタジオ</span></td><td><code>studio_mic</code></td><td>部屋・マイク配置・マイク種類・距離・ルームマイク・プリアンプ質感を再現するスタジオ収録シミュレーター</td></tr>
+
+                <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>chorus</code></td><td>厚みとステレオ広がりを与えるコーラス</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>flanger</code></td><td>ジェット機のような金属的うねりを作るフランジャー</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>phaser</code></td><td>位相ノッチのうねりを作るフェイザー</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>tremolo</code></td><td>テンポ同期トレモロ / オートパン</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>auto_filter</code></td><td>LFO や入力音量に連動するフィルター（オートワウ・ライザー）</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>trance_gate</code></td><td>16 分音符パターンで音を刻むトランスゲート</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>ring_mod</code></td><td>金属・ロボット・機械音を作るリングモジュレーター</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>disperser</code></td><td>周波数ごとに位相遅延をずらすオールパス連鎖（キック・うねるベース向け）</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>freq_shift</code></td><td>全成分を一定 Hz ずらす周波数シフター</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>resonator</code></td><td>鉄骨・金属板・パイプのような共鳴を加える金属レゾネーター</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">空間幅</span></td><td><code>width</code></td><td>低域を中央に締め、中高域のステレオ幅を広げるモノ互換 M/S ワイドナー</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>pitch_shift</code></td><td>長さを変えずに ±24 半音＋セント単位で移調</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>harmonizer</code></td><td>3 度・5 度など指定音程で 1〜2 声のハモリを重ねる</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>pitch_correct</code></td><td>単音の音程を指定キー＆スケールへ自動補正</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>vocoder</code></td><td>別トラックの声やドラムでシンセを帯域変調するボコーダー</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="color:var(--text-dim);font-size:13px;">※ CLAP / VST3 エフェクトプラグインも同じチェーンに混在でき、ミキサーの<strong>ノード表示</strong>で並列分岐・エフェクトプリセット保存が可能です。右端の<strong>モニターセクション</strong>（ゴニオメーター・相関計・モノ/サイド/入替・スピーカー模擬・クロスフィード）は試聴専用で書き出しに入りません。</p>
         </div>
 
-        <div class="table-wrap">
-          <table data-filter-target="fx">
-            <thead><tr><th>分類</th><th>名前</th><th>説明</th></tr></thead>
-            <tbody>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq</code></td><td>5 バンド基本 EQ（HPF / ローシェルフ / ミッド / ハイシェルフ / LPF）</td></tr>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq8</code></td><td>8 バンド・パラメトリック EQ（帯域ごとのダイナミック動作・L/R・M/S 対応）</td></tr>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>dynamic_eq</code></td><td>指定帯域が大きくなったときだけ自動で抑圧・強調するダイナミック EQ</td></tr>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>resonance</code></td><td>耳障りな狭い共振ピークだけを鳴っている間だけ抑える共鳴抑制</td></tr>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>deesser</code></td><td>ボーカル等の歯擦音（サ行）を抑圧（スプリットモード対応）</td></tr>
-              <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>virtual_bass</code></td><td>倍音付加によりスマホ・ノート PC でも低音が聴こえる仮想低音</td></tr>
+        <div class="lang-en">
+          <h2><span class="ch-badge">06</span>44 Built-in Effects &amp; Mixing</h2>
+          <figure class="shot">
+            <img src="images/screenshot-mixer.png" alt="Mixer and effect node view" />
+            <figcaption><span>Mixer, Effect Node View (parallel routing), and Monitor Section</span><span>Click to zoom</span></figcaption>
+          </figure>
+          <div class="filter-bar" data-filter-group="fx">
+            <button class="pill active" data-filter="all">All (44)</button>
+            <button class="pill" data-filter="eq">EQ &amp; Tone (6)</button>
+            <button class="pill" data-filter="dyn">Dynamics (9)</button>
+            <button class="pill" data-filter="drive">Drive, Amp &amp; Pedal (7)</button>
+            <button class="pill" data-filter="space">Space, Delay &amp; Studio (7)</button>
+            <button class="pill" data-filter="mod">Modulation, FX &amp; Pitch (15)</button>
+          </div>
+          <div class="table-wrap">
+            <table data-filter-target="fx">
+              <thead><tr><th>Group</th><th>Effect</th><th>Description</th></tr></thead>
+              <tbody>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq</code></td><td>5-band core EQ (HPF, low shelf, mid bell, high shelf, LPF)</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>eq8</code></td><td>8-band parametric EQ with per-band dynamic mode and L/R or M/S processing</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>dynamic_eq</code></td><td>Automatically attenuates or boosts a frequency band only when it exceeds threshold</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>resonance</code></td><td>Dynamic resonance suppressor that tames harsh narrow peaks only while they ring</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>deesser</code></td><td>Tames vocal sibilance with optional split-band detection</td></tr>
+                <tr data-cat="eq"><td><span class="tag tag-midi">EQ</span></td><td><code>virtual_bass</code></td><td>Psychoacoustic harmonic generator so bass stays audible on laptop and phone speakers</td></tr>
 
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>compressor</code></td><td>汎用コンプレッサー（音量均一化・密度アップ）</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-phys">物理アナログ</span></td><td><code>analog_comp</code></td><td>1176 FET / LA-2A 光学 2 段リリース / SSL VCA バス。トランス・真空管の質感＆サイドチェイン HPF</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>multiband</code></td><td>帯域別コンプ（上向き圧縮による OTT 風の持ち上げ対応）</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>transient</code></td><td>音量に依らずアタックとサステインを独立調整するトランジェントシェイパー</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>limiter</code></td><td>ピークを天井以下に抑えながら音圧を上げるリミッタ</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>clipper</code></td><td>瞬間ピークを削ってパンチと音圧を稼ぐクリッパー（soft / hard / fold）</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>gate</code></td><td>しきい値以下を遮断（外部トラック連動キー入力対応）</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>sidechain</code></td><td>キック等の外部トラック入力でダッキングするサイドチェインコンプ</td></tr>
-              <tr data-cat="dyn"><td><span class="tag tag-audio">ダイナミクス</span></td><td><code>volume_shaper</code></td><td>拍周期でポンピングさせる音量シェイパー（サイドチェイン不要）</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>compressor</code></td><td>General-purpose compressor for leveling and punch</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-phys">Analog Model</span></td><td><code>analog_comp</code></td><td>1176 FET, LA-2A dual-stage optical, and SSL VCA bus modes with transformer/tube saturation and SC HPF</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>multiband</code></td><td>Multiband compressor supporting OTT-style upward compression</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>transient</code></td><td>Level-independent attack and sustain transient shaper</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>limiter</code></td><td>True-peak-style ceiling limiter for loudness control</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>clipper</code></td><td>Peak clipper (soft / hard / fold) for punch and headroom</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>gate</code></td><td>Noise gate with external track sidechain key input</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>sidechain</code></td><td>Sidechain ducking compressor triggered by another track (e.g. kick)</td></tr>
+                <tr data-cat="dyn"><td><span class="tag tag-audio">Dynamics</span></td><td><code>volume_shaper</code></td><td>Tempo-synced rhythmic ducking shaper (no external sidechain needed)</td></tr>
 
-              <tr data-cat="drive"><td><span class="tag tag-phys">物理アンプ</span></td><td><code>tube_amp</code></td><td>多段真空管ギター／ベースアンプ（<code>clean_twin</code> / <code>chime_ac</code> / <code>brit_plexi</code> / <code>modern_highgain</code> / <code>bass_svt</code>、WDF・FMV トーンスタック・電源サグ・非線形キャビネット＋部屋マイキング）</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-phys">物理ペダル</span></td><td><code>pedal_drive</code></td><td>4 倍オーバーサンプリング歪みペダル（TS / RAT / Fuzz Face / Klon）</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>amp</code></td><td>軽量ギターアンプシミュレーター（キャビネット 5 種）</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>distortion</code></td><td>汎用ディストーション / オーバードライブ</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>saturation</code></td><td>テープ / チューブ / トランジスタ / ソフトクリップの倍音サチュレーション</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>tape</code></td><td>ワウ・フラッター・磁気飽和・ヒスノイズによるビンテージテープ／ローファイ</td></tr>
-              <tr data-cat="drive"><td><span class="tag tag-warn">歪み</span></td><td><code>bitcrush</code></td><td>ビット深度・サンプルレート低下によるチップチューン・グリッチ質感</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-phys">Tube Amp</span></td><td><code>tube_amp</code></td><td>Multi-stage WDF tube guitar/bass amp (<code>clean_twin</code>, <code>chime_ac</code>, <code>brit_plexi</code>, <code>modern_highgain</code>, <code>bass_svt</code>) with FMV tone stack, PSU sag, nonlinear cabinet &amp; room mic</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-phys">Drive Pedal</span></td><td><code>pedal_drive</code></td><td>4× oversampled stompbox overdrive/fuzz (TS, RAT, Fuzz Face, Klon)</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">Drive</span></td><td><code>amp</code></td><td>Lightweight guitar amp simulator with 5 cabinets</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">Drive</span></td><td><code>distortion</code></td><td>General-purpose overdrive and distortion</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">Drive</span></td><td><code>saturation</code></td><td>Tape, tube, transistor, and soft-clip harmonic saturation</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">Drive</span></td><td><code>tape</code></td><td>Vintage tape color with wow/flutter, magnetic saturation, and hiss</td></tr>
+                <tr data-cat="drive"><td><span class="tag tag-warn">Drive</span></td><td><code>bitcrush</code></td><td>Bit-depth and sample-rate reduction for lo-fi, chiptune, and glitch textures</td></tr>
 
-              <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>reverb</code></td><td>アルゴリズムリバーブ（金属箱鳴り・ダッキング・フリーズ対応）</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-phys">物理空間</span></td><td><code>analog_reverb</code></td><td>スプリングタンク（分散オールパスのドリップ感）＆ EMT 鉄板プレート（8×8 FDN）</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>convolution</code></td><td>任意のインパルス応答（IR）を読み込む畳み込みリバーブ</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>delay</code></td><td>テンポ同期ステレオ / ピンポンディレイ</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-phys">物理空間</span></td><td><code>analog_delay</code></td><td>ヒステリシス磁気テープエコー（マルチヘッド・ワウフラッター・安全発振）＆ BBD アナログディレイ</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-ai">空間</span></td><td><code>grain_delay</code></td><td>音を粒に刻んでピッチシフト＆ステレオ散布するシマー／シネマティックディレイ</td></tr>
-              <tr data-cat="space"><td><span class="tag tag-phys">スタジオ</span></td><td><code>studio_mic</code></td><td>部屋・マイク配置・マイク種類・距離・ルームマイク・プリアンプ質感を再現するスタジオ収録シミュレーター</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">Space</span></td><td><code>reverb</code></td><td>Algorithmic reverb with metallic chamber, ducking, and freeze modes</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">Analog Space</span></td><td><code>analog_reverb</code></td><td>Dispersive allpass spring tank (authentic surf drip) and 8×8 FDN EMT steel plate</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">Space</span></td><td><code>convolution</code></td><td>Convolution reverb loading any custom impulse response (IR)</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">Space</span></td><td><code>delay</code></td><td>Tempo-synced stereo and ping-pong delay</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">Analog Space</span></td><td><code>analog_delay</code></td><td>Hysteresis multi-head tape echo (wow/flutter &amp; safe self-oscillation) and BBD analog delay</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-ai">Space</span></td><td><code>grain_delay</code></td><td>Granular pitch-shifted delay for shimmer and cinematic clouds</td></tr>
+                <tr data-cat="space"><td><span class="tag tag-phys">Studio</span></td><td><code>studio_mic</code></td><td>Acoustic recording simulator controlling room, mic placement, mic type, distance, room mics, and preamp color</td></tr>
 
-              <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>chorus</code></td><td>厚みとステレオ広がりを与えるコーラス</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>flanger</code></td><td>ジェット機のような金属的うねりを作るフランジャー</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>phaser</code></td><td>位相ノッチのうねりを作るフェイザー</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>tremolo</code></td><td>テンポ同期トレモロ / オートパン</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">モジュレーション</span></td><td><code>auto_filter</code></td><td>LFO や入力音量に連動するフィルター（オートワウ・ライザー）</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>trance_gate</code></td><td>16 分音符パターンで音を刻むトランスゲート</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>ring_mod</code></td><td>金属・ロボット・機械音を作るリングモジュレーター</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>disperser</code></td><td>周波数ごとに位相遅延をずらすオールパス連鎖（キック・うねるベース向け）</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>freq_shift</code></td><td>全成分を一定 Hz ずらす周波数シフター</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>resonator</code></td><td>鉄骨・金属板・パイプのような共鳴を加える金属レゾネーター</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">空間幅</span></td><td><code>width</code></td><td>低域を中央に締め、中高域のステレオ幅を広げるモノ互換 M/S ワイドナー</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>pitch_shift</code></td><td>長さを変えずに ±24 半音＋セント単位で移調</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>harmonizer</code></td><td>3 度・5 度など指定音程で 1〜2 声のハモリを重ねる</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">ピッチ</span></td><td><code>pitch_correct</code></td><td>単音の音程を指定キー＆スケールへ自動補正</td></tr>
-              <tr data-cat="mod"><td><span class="tag tag-ref">特殊</span></td><td><code>vocoder</code></td><td>別トラックの声やドラムでシンセを帯域変調するボコーダー</td></tr>
-            </tbody>
-          </table>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Modulation</span></td><td><code>chorus</code></td><td>Lush stereo chorus for width and thickness</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Modulation</span></td><td><code>flanger</code></td><td>Jet-plane metallic sweep flanger</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Modulation</span></td><td><code>phaser</code></td><td>Swirling allpass phase-notch phaser</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Modulation</span></td><td><code>tremolo</code></td><td>Tempo-synced tremolo and auto-pan</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Modulation</span></td><td><code>auto_filter</code></td><td>LFO and envelope-following filter (auto-wah, risers)</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>trance_gate</code></td><td>16th-note rhythmic chopper gate</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>ring_mod</code></td><td>Metallic, robotic, and sci-fi ring modulator</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>disperser</code></td><td>Allpass phase-dispersion chain for laser kicks and liquid bass</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>freq_shift</code></td><td>Linear Hz frequency shifter</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>resonator</code></td><td>Metallic beam, plate, and pipe modal resonator</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Stereo</span></td><td><code>width</code></td><td>Mono-compatible M/S stereo widener that keeps low end tight in the center</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Pitch</span></td><td><code>pitch_shift</code></td><td>Time-preserving ±24 semitone + cents pitch shifter</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Pitch</span></td><td><code>harmonizer</code></td><td>Adds 1–2 diatonic or fixed-interval harmony voices</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Pitch</span></td><td><code>pitch_correct</code></td><td>Automatic monophonic pitch correction locked to key &amp; scale</td></tr>
+                <tr data-cat="mod"><td><span class="tag tag-ref">Creative</span></td><td><code>vocoder</code></td><td>Modulates a synth track with vocals or drums from another track</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="color:var(--text-dim);font-size:13px;">Note: CLAP and VST3 effect plugins mix seamlessly in the same chain, and the Mixer's <strong>Node View</strong> supports parallel splits and reusable effect presets. The right-hand <strong>Monitor section</strong> (goniometer, correlation meter, mono/side/swap, speaker emulations, and headphone crossfeed) is strictly for listening and never affects exports.</p>
         </div>
-        <p style="color:var(--text-dim);font-size:13px;">※ CLAP / VST3 エフェクトプラグインも同じチェーンに混在でき、ミキサーの<strong>ノード表示</strong>で並列分岐・エフェクトプリセット保存が可能です。右端の<strong>モニターセクション</strong>（ゴニオメーター・相関計・モノ/サイド/入替・スピーカー模擬・クロスフィード）は試聴専用で書き出しに入りません。</p>
       </section>
 
       <!-- 7. 設計と案 -->
       <section class="chapter" id="ch7">
-        <h2><span class="ch-badge">07</span>曲の設計画面と「案」の聴き比べ</h2>
-        <figure class="shot">
-          <img src="images/screenshot-design.png" alt="設計画面" />
-          <figcaption><span>設計画面：全体の計画・盛り上がり曲線・音域帯・6段階の役割マトリクス</span><span>クリックで拡大</span></figcaption>
-        </figure>
-        <p>曲全体のジャンル・雰囲気・キー・盛り上がり曲線・パート音域・役割（主役 / 前面 / 支え / 背景 / 気配 / 鳴らさない）を、現在の曲の実測値と並べて編集できます。AI は計画と実測のズレを読んで制作・修正し、手で直した小節や固定ノートを尊重します。</p>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">07</span>曲の設計画面と「案」の聴き比べ</h2>
+          <figure class="shot">
+            <img src="images/screenshot-design.png" alt="設計画面" />
+            <figcaption><span>設計画面：全体の計画・盛り上がり曲線・音域帯・6段階の役割マトリクス</span><span>クリックで拡大</span></figcaption>
+          </figure>
+          <p>曲全体のジャンル・雰囲気・キー・盛り上がり曲線・パート音域・役割（主役 / 前面 / 支え / 背景 / 気配 / 鳴らさない）を、現在の曲の実測値と並べて編集できます。AI は計画と実測のズレを読んで制作・修正し、手で直した小節や固定ノートを尊重します。</p>
+          <figure class="shot">
+            <img src="images/screenshot-proposals.png" alt="案の聴き比べ" />
+            <figcaption><span>複数案（最大 4 案）の音量揃え A/B/C/D 聴き比べと 1 回 Undo 採用</span><span>クリックで拡大</span></figcaption>
+          </figure>
+        </div>
 
-        <figure class="shot">
-          <img src="images/screenshot-proposals.png" alt="案の聴き比べ" />
-          <figcaption><span>複数案（最大 4 案）の音量揃え A/B/C/D 聴き比べと 1 回 Undo 採用</span><span>クリックで拡大</span></figcaption>
-        </figure>
+        <div class="lang-en">
+          <h2><span class="ch-badge">07</span>Song Design &amp; Proposal Comparison</h2>
+          <figure class="shot">
+            <img src="images/screenshot-design.png" alt="Song design view" />
+            <figcaption><span>Design View: global plan, energy curve, part registers, and 6-level role matrix</span><span>Click to zoom</span></figcaption>
+          </figure>
+          <p>Edit the song's genre, mood, key, section energy curve, part register bands, and 6-level part roles right alongside what the song actually measures. The AI reads the gap between plan and reality when composing or revising, while keeping your hand-edited bars and locked notes intact.</p>
+          <figure class="shot">
+            <img src="images/screenshot-proposals.png" alt="Comparing AI proposals at matched loudness" />
+            <figcaption><span>Compare up to 4 AI proposals at matched loudness (A/B/C/D) and adopt with single-step Undo</span><span>Click to zoom</span></figcaption>
+          </figure>
+        </div>
       </section>
 
       <!-- 8. AI・MCP -->
       <section class="chapter" id="ch8">
-        <h2><span class="ch-badge">08</span>AI との共同制作・チャット・MCP 連携</h2>
-        <div class="grid-3">
-          <div class="card"><div class="card-title">対応 AI CLI <span class="tag tag-ai">チャット</span></div><p><strong>Claude Code</strong> / <strong>Codex CLI</strong> / <strong>Gemini CLI</strong> のうち導入・ログイン済みのものをチャット左上で選択。</p></div>
-          <div class="card"><div class="card-title">対象札 &amp; <code>/goal</code></div><p>選択中の小節・クリップ・トラックが札として自動添付され、そこだけに効きます。質問無しで一任したいときは頭に <code>/goal</code>。</p></div>
-          <div class="card"><div class="card-title">外部 MCP 接続</div><p>アプリ起動中は <code>http://127.0.0.1:41920/mcp</code> が稼働。ヘッドレス stdio 版 <code>scripts\glaux-mcp.bat</code> も利用可能。</p></div>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">08</span>AI との共同制作・チャット・MCP 連携</h2>
+          <div class="grid-3">
+            <div class="card"><div class="card-title">対応 AI CLI <span class="tag tag-ai">チャット</span></div><p><strong>Claude Code</strong> / <strong>Codex CLI</strong> / <strong>Gemini CLI</strong> のうち導入・ログイン済みのものをチャット左上で選択。</p></div>
+            <div class="card"><div class="card-title">対象札 &amp; <code>/goal</code></div><p>選択中の小節・クリップ・トラックが札として自動添付され、そこだけに効きます。質問無しで一任したいときは頭に <code>/goal</code>。</p></div>
+            <div class="card"><div class="card-title">外部 MCP 接続</div><p>アプリ起動中は <code>http://127.0.0.1:41920/mcp</code> が稼働。ヘッドレス stdio 版 <code>scripts\glaux-mcp.bat</code> も利用可能。</p></div>
+          </div>
+          <pre><code>claude mcp add --transport http glaux http://127.0.0.1:41920/mcp</code></pre>
+          <div class="callout ai">
+            <strong>AI に頼める 129 の道具（カテゴリ）:</strong> 基本操作・Undo/履歴 / 曲構成・変拍子・書き出し / 音響・和声・ミックス診断 / ノート生成・奏法・グルーブ / 音色設計・プリセット / エフェクトプリセット / CLAP・VST3 操作 / 旋律計画 / 素材取り込み・譜起こし・物理逆問題（全一覧は <code>docs/CAPABILITIES.md</code>）。
+          </div>
         </div>
-        <pre><code>claude mcp add --transport http glaux http://127.0.0.1:41920/mcp</code></pre>
-        <div class="callout ai">
-          <strong>AI に頼める 129 の道具（カテゴリ）:</strong> 基本操作・Undo/履歴 / 曲構成・変拍子・書き出し / 音響・和声・ミックス診断 / ノート生成・奏法・グルーブ / 音色設計・プリセット / エフェクトプリセット / CLAP・VST3 操作 / 旋律計画 / 素材取り込み・譜起こし・物理逆問題（全一覧は <code>docs/CAPABILITIES.md</code>）。
+
+        <div class="lang-en">
+          <h2><span class="ch-badge">08</span>AI Collaboration, Chat &amp; MCP Integration</h2>
+          <div class="grid-3">
+            <div class="card"><div class="card-title">Supported AI CLIs <span class="tag tag-ai">Chat</span></div><p>Pick any installed &amp; signed-in CLI at the top left of the chat panel: <strong>Claude Code</strong>, <strong>Codex CLI</strong>, or <strong>Gemini CLI</strong>.</p></div>
+            <div class="card"><div class="card-title">Scope Chips &amp; <code>/goal</code></div><p>Selected bars, clips, or tracks attach automatically so edits apply only there. Prefix with <code>/goal</code> to let the AI decide without asking first.</p></div>
+            <div class="card"><div class="card-title">External MCP Server</div><p>While Glaux runs, HTTP MCP listens at <code>http://127.0.0.1:41920/mcp</code>. A headless stdio server (<code>scripts\glaux-mcp.bat</code>) is also available.</p></div>
+          </div>
+          <pre><code>claude mcp add --transport http glaux http://127.0.0.1:41920/mcp</code></pre>
+          <div class="callout ai">
+            <strong>129 AI / MCP Tools by category:</strong> Basics &amp; Undo / Arrangement, Meters &amp; Export / Audio, Harmony &amp; Mix Analysis / Notes, Articulations &amp; Groove / Sound Design &amp; Presets / Effect Presets / CLAP &amp; VST3 Control / Melody Plans / Audio Import, Transcription &amp; Physics Inverse Problem (full table in <code>README.en.md</code>).
+          </div>
         </div>
       </section>
 
       <!-- 9. 参考曲・譜起こし・物理逆問題 -->
       <section class="chapter" id="ch9">
-        <h2><span class="ch-badge">09</span>参考曲解析・自動譜起こし・物理シミュレーション逆問題</h2>
-        <p>参考曲をオーディオトラックへ置いて「参考曲」に設定すると、トップバーから音量揃えの A/B 比較ができ、AI の <code>compare_with_reference</code> で周波数バランス・ラウドネス・ステレオ幅・ダイナミクス・BPM・キー・コードを数値比較できます。</p>
-
-        <h3>自動譜起こし（<code>transcribe_reference</code>）の 2 つのエンジン</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>エンジン</th><th>方式</th><th>得意な曲・特徴</th></tr></thead>
-            <tbody>
-              <tr>
-                <td><code>engine: "auto"</code> / <code>"basic_pitch"</code></td>
-                <td><code>basic-pitch</code> + <code>notefit</code> + <strong>Common Fate</strong>（時間・位相・包絡同期補正）</td>
-                <td>高速（数秒）・同梱モデルだけで動作。シンセ密集エレクトロでも高再現率を保ちつつ、Common Fate によりメロディ／アルペジオの +12 偽倍音吸着を音色非依存で抑制。</td>
-              </tr>
-              <tr>
-                <td><code>engine: "yourmt3"</code></td>
-                <td><strong>純 Rust <code>YourMT3+</code></strong>（<code>YPTF.MoE+Multi</code>、181 MB オンデマンド取得）</td>
-                <td>13 チャンネル同時デコードでドラム・ベース・ピアノ・エレピ・ギター・弦・管・シンセ・ボーカルを多楽器分離。<strong>生楽器・歪みギター・単体ステム・ドラムオンセットで極めて高精度</strong>（偽倍音も激減）。</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">09</span>参考曲解析・自動譜起こし・物理シミュレーション逆問題</h2>
+          <p>参考曲をオーディオトラックへ置いて「参考曲」に設定すると、トップバーから音量揃えの A/B 比較ができ、AI の <code>compare_with_reference</code> で周波数バランス・ラウドネス・ステレオ幅・ダイナミクス・BPM・キー・コードを数値比較できます。</p>
+          <h3>自動譜起こし（<code>transcribe_reference</code>）の 2 つのエンジン</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>エンジン</th><th>方式</th><th>得意な曲・特徴</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><code>engine: "auto"</code> / <code>"basic_pitch"</code></td>
+                  <td><code>basic-pitch</code> + <code>notefit</code> + <strong>Common Fate</strong>（時間・位相・包絡同期補正）</td>
+                  <td>高速（数秒）・同梱モデルだけで動作。シンセ密集エレクトロでも高再現率を保ちつつ、Common Fate によりメロディ／アルペジオの +12 偽倍音吸着を音色非依存で抑制。</td>
+                </tr>
+                <tr>
+                  <td><code>engine: "yourmt3"</code></td>
+                  <td><strong>純 Rust <code>YourMT3+</code></strong>（<code>YPTF.MoE+Multi</code>、181 MB オンデマンド取得）</td>
+                  <td>13 チャンネル同時デコードでドラム・ベース・ピアノ・エレピ・ギター・弦・管・シンセ・ボーカルを多楽器分離。<strong>生楽器・歪みギター・単体ステム・ドラムオンセットで極めて高精度</strong>（偽倍音も激減）。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>物理シミュレーション逆問題（<code>infer_physical_performance</code>）</h3>
+          <div class="callout ref">
+            物理モデル音源（<code>electric_string</code> / <code>acoustic_*</code>）トラックと参考音声を渡すと、Glaux 自身の物理エンジンによる順合成比較（Analysis-by-Synthesis）で、<strong>① 歪み・非調和性による偽倍音ゴースト除去</strong>、<strong>② ノート単位の奏法逆推定</strong>（F0 軌跡＋AbS＋トラック内相対減衰比によるクロスモデル <code>PalmMute</code> 検出）、<strong>③ 弦の非調和性 B・ピッキング位置推定</strong>、<strong>④ 真空管アンプ・ギター・マイクの連続パラメータ逆算</strong> までを行い、<code>apply: true</code> で 1 回の Undo バッチとして反映します。
+          </div>
         </div>
 
-        <h3>物理シミュレーション逆問題（<code>infer_physical_performance</code>）</h3>
-        <div class="callout ref">
-          物理モデル音源（<code>electric_string</code> / <code>acoustic_*</code>）トラックと参考音声を渡すと、Glaux 自身の物理エンジンによる順合成比較（Analysis-by-Synthesis）で、<strong>① 歪み・非調和性による偽倍音ゴースト除去</strong>、<strong>② ノート単位の奏法逆推定</strong>（F0 軌跡＋AbS＋トラック内相対減衰比によるクロスモデル <code>PalmMute</code> 検出）、<strong>③ 弦の非調和性 B・ピッキング位置推定</strong>、<strong>④ 真空管アンプ・ギター・マイクの連続パラメータ逆算</strong> までを行い、<code>apply: true</code> で 1 回の Undo バッチとして反映します。
+        <div class="lang-en">
+          <h2><span class="ch-badge">09</span>Reference Analysis, Transcription &amp; Physics Inverse Problem</h2>
+          <p>Mark any audio track as a Reference track to A/B-listen at matched loudness from the top bar, or run <code>compare_with_reference</code> to compare spectral balance, LUFS, stereo width, dynamics, BPM, key, and chords numerically.</p>
+          <h3>Two Automatic Transcription Engines (<code>transcribe_reference</code>)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Engine</th><th>Architecture</th><th>Best For &amp; Strengths</th></tr></thead>
+              <tbody>
+                <tr>
+                  <td><code>engine: "auto"</code> / <code>"basic_pitch"</code></td>
+                  <td><code>basic-pitch</code> + <code>notefit</code> + <strong>Common Fate</strong> (time/phase/envelope coherence)</td>
+                  <td>Fast (seconds) using bundled models only. High recall even on dense electronic mixes, while Common Fate suppresses +12 octave ghost harmonics regardless of timbre.</td>
+                </tr>
+                <tr>
+                  <td><code>engine: "yourmt3"</code></td>
+                  <td><strong>Pure-Rust <code>YourMT3+</code></strong> (<code>YPTF.MoE+Multi</code>, 181 MB on-demand)</td>
+                  <td>Decodes 13 instrument channels simultaneously (drums, bass, piano, EP, guitar, strings, winds, synth, vocals). <strong>Exceptional accuracy on acoustic instruments, distorted guitars, isolated stems, and drum onsets.</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Physical Simulation Inverse Problem (<code>infer_physical_performance</code>)</h3>
+          <div class="callout ref">
+            Given a physical-modeling track (<code>electric_string</code> or <code>acoustic_*</code>) and reference audio, Glaux runs Analysis-by-Synthesis with its own physics engine to perform: <strong>(1) distortion &amp; inharmonicity ghost-note pruning</strong>, <strong>(2) per-note articulation inference</strong> (including cross-model <code>PalmMute</code> detection via F0 trajectory, AbS, and relative decay ratio), <strong>(3) string inharmonicity B &amp; pluck position estimation</strong>, and <strong>(4) continuous parameter inversion</strong> for tube amps, guitars, and microphones — applied in one undoable batch with <code>apply: true</code>.
+          </div>
         </div>
       </section>
 
       <!-- 10. 書き出し・Godot -->
       <section class="chapter" id="ch10">
-        <h2><span class="ch-badge">10</span>書き出しと Godot 4 ゲーム連携</h2>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>モード</th><th>出力内容・オプション</th></tr></thead>
-            <tbody>
-              <tr><td><strong>ミックス（曲全体）</strong></td><td>WAV / FLAC、44.1k / 48kHz、16 / 24bit（WAV は 32bit float も可）、範囲（全体 / ループ / 選択）、ノイズシェーピング、ラウドネス正規化（<code>-14</code> / <code>-16</code> / <code>-23 LUFS</code>＋リミッタ）</td></tr>
-              <tr><td><strong>ステム</strong></td><td>トラックごとに一括書き出し</td></tr>
-              <tr><td><strong>MIDI</strong></td><td>標準 MIDI（<code>.mid</code>）書き出し（MusicXML <code>.musicxml</code> / <code>.mxl</code> 読み書きも対応）</td></tr>
-              <tr><td><strong>ゲーム用</strong></td><td>Godot 4 <code>GlauxPlayer</code> 向け出力。CLAP / SFZ トラックは自動でオーディオ焼き込み済みの写しを生成</td></tr>
-              <tr><td><strong>効果音用</strong></td><td>ゲームの BGM コード進行に合わせて <code>play_note</code> で鳴らせる効果音ソングを作成</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">10</span>書き出しと Godot 4 ゲーム連携</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>モード</th><th>出力内容・オプション</th></tr></thead>
+              <tbody>
+                <tr><td><strong>ミックス（曲全体）</strong></td><td>WAV / FLAC、44.1k / 48kHz、16 / 24bit（WAV は 32bit float も可）、範囲（全体 / ループ / 選択）、ノイズシェーピング、ラウドネス正規化（<code>-14</code> / <code>-16</code> / <code>-23 LUFS</code>＋リミッタ）</td></tr>
+                <tr><td><strong>ステム</strong></td><td>トラックごとに一括書き出し</td></tr>
+                <tr><td><strong>MIDI</strong></td><td>標準 MIDI（<code>.mid</code>）書き出し（MusicXML <code>.musicxml</code> / <code>.mxl</code> 読み書きも対応）</td></tr>
+                <tr><td><strong>ゲーム用</strong></td><td>Godot 4 <code>GlauxPlayer</code> 向け出力。CLAP / SFZ トラックは自動でオーディオ焼き込み済みの写しを生成</td></tr>
+                <tr><td><strong>効果音用</strong></td><td>ゲームの BGM コード進行に合わせて <code>play_note</code> で鳴らせる効果音ソングを作成</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="lang-en">
+          <h2><span class="ch-badge">10</span>Export &amp; Godot 4 Integration</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Mode</th><th>Output &amp; Options</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Mix (Full Song)</strong></td><td>WAV / FLAC, 44.1k / 48kHz, 16 / 24-bit (plus 32-bit float WAV), range (full / loop / selection), noise shaping, and loudness normalization (<code>-14</code> / <code>-16</code> / <code>-23 LUFS</code> + limiter).</td></tr>
+                <tr><td><strong>Stems</strong></td><td>Batch-exports each track as an individual audio file.</td></tr>
+                <tr><td><strong>MIDI</strong></td><td>Standard MIDI (<code>.mid</code>) export; MusicXML (<code>.musicxml</code> / <code>.mxl</code>) import &amp; export are also supported.</td></tr>
+                <tr><td><strong>For Games</strong></td><td>Exports a self-contained copy for Godot 4's <code>GlauxPlayer</code> node with CLAP / SFZ tracks automatically bounced to audio.</td></tr>
+                <tr><td><strong>Sound Effects</strong></td><td>Builds a sound-effect song whose notes adapt live to your in-game BGM chords via <code>play_note</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
       <!-- 11. 設定・追加モデル -->
       <section class="chapter" id="ch11">
-        <h2><span class="ch-badge">11</span>設定・追加モデル管理・保存先</h2>
-        <p>右上の歯車（設定）から <strong>一般・オーディオ・MIDI・AI・プラグイン・SoundFont</strong> を構成できます。大きな学習済みモデルは同梱せずオンデマンド取得（SHA-256 検証付き・5 分未使用で自動メモリ解放）です。</p>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>モデル / 音源</th><th>扱い</th><th>サイズ</th><th>保存先（Windows 既定）</th></tr></thead>
-            <tbody>
-              <tr><td><code>basic-pitch</code> / <code>SwiftF0</code> / <code>Beat This!</code></td><td>アプリ同梱</td><td>約 12 MB</td><td>バイナリ内蔵</td></tr>
-              <tr><td><code>GeneralUser GS</code> (GM 128 音色 SF2)</td><td>初回自動取得</td><td>約 32 MB</td><td><code>%APPDATA%\glaux\soundfonts\GeneralUser-GS.sf2</code></td></tr>
-              <tr><td><code>LAION-CLAP</code>（音声側・類似音検索用）</td><td>オンデマンド</td><td>約 282 MB</td><td><code>%APPDATA%\glaux\models\clap_audio.onnx</code>（<code>GLAUX_CLAP_MODEL</code>）</td></tr>
-              <tr><td><code>YourMT3+</code>（多楽器 AMT）</td><td>オンデマンド</td><td>約 181 MB</td><td><code>%APPDATA%\glaux\models\yourmt3\</code>（<code>GLAUX_YOURMT3_DIR</code>）</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">11</span>設定・追加モデル管理・保存先</h2>
+          <p>右上の歯車（設定）から <strong>一般・オーディオ・MIDI・AI・プラグイン・SoundFont</strong> を構成できます。大きな学習済みモデルは同梱せずオンデマンド取得（SHA-256 検証付き・5 分未使用で自動メモリ解放）です。</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>モデル / 音源</th><th>扱い</th><th>サイズ</th><th>保存先（Windows 既定）</th></tr></thead>
+              <tbody>
+                <tr><td><code>basic-pitch</code> / <code>SwiftF0</code> / <code>Beat This!</code></td><td>アプリ同梱</td><td>約 12 MB</td><td>バイナリ内蔵</td></tr>
+                <tr><td><code>GeneralUser GS</code> (GM 128 音色 SF2)</td><td>初回自動取得</td><td>約 32 MB</td><td><code>%APPDATA%\glaux\soundfonts\GeneralUser-GS.sf2</code></td></tr>
+                <tr><td><code>LAION-CLAP</code>（音声側・類似音検索用）</td><td>オンデマンド</td><td>約 282 MB</td><td><code>%APPDATA%\glaux\models\clap_audio.onnx</code>（<code>GLAUX_CLAP_MODEL</code>）</td></tr>
+                <tr><td><code>YourMT3+</code>（多楽器 AMT）</td><td>オンデマンド</td><td>約 181 MB</td><td><code>%APPDATA%\glaux\models\yourmt3\</code>（<code>GLAUX_YOURMT3_DIR</code>）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="lang-en">
+          <h2><span class="ch-badge">11</span>Settings, Optional Models &amp; Storage Paths</h2>
+          <p>Open Settings (top-right gear) to configure <strong>General, Audio, MIDI, AI, Plugins, and SoundFonts</strong>. Large ML models are not bundled; they download on demand with SHA-256 verification and automatically unload from RAM after 5 minutes of idle time.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Model / Bank</th><th>Delivery</th><th>Size</th><th>Storage Path (Windows default)</th></tr></thead>
+              <tbody>
+                <tr><td><code>basic-pitch</code> / <code>SwiftF0</code> / <code>Beat This!</code></td><td>Bundled</td><td>~12 MB</td><td>Embedded in binary</td></tr>
+                <tr><td><code>GeneralUser GS</code> (128 GM SF2)</td><td>Auto on first launch</td><td>~32 MB</td><td><code>%APPDATA%\glaux\soundfonts\GeneralUser-GS.sf2</code></td></tr>
+                <tr><td><code>LAION-CLAP</code> (audio similarity)</td><td>On demand</td><td>~282 MB</td><td><code>%APPDATA%\glaux\models\clap_audio.onnx</code> (<code>GLAUX_CLAP_MODEL</code>)</td></tr>
+                <tr><td><code>YourMT3+</code> (multi-instrument AMT)</td><td>On demand</td><td>~181 MB</td><td><code>%APPDATA%\glaux\models\yourmt3\</code> (<code>GLAUX_YOURMT3_DIR</code>)</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
       <!-- 12. ショートカット -->
       <section class="chapter" id="ch12">
-        <h2><span class="ch-badge">12</span>キーボードショートカット早見表</h2>
-
-        <h3>アプリ全体</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>キー</th><th>動作</th></tr></thead>
-            <tbody>
-              <tr><td><kbd>Space</kbd></td><td>再生 / 一時停止</td></tr>
-              <tr><td><kbd>L</kbd></td><td>ループ ON / OFF</td></tr>
-              <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>前 / 次の小節頭へ（ピアノロール非フォーカス時）</td></tr>
-              <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>曲の先頭 / 末尾へ移動</td></tr>
-              <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>取り消し（Undo） / やり直し（Redo。<code>Ctrl+Shift+Z</code> も可）</td></tr>
-              <tr><td><kbd>Esc</kbd></td><td>開いているダイアログ・メニューを閉じる</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-ja">
+          <h2><span class="ch-badge">12</span>キーボードショートカット早見表</h2>
+          <h3>アプリ全体</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>キー</th><th>動作</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Space</kbd></td><td>再生 / 一時停止</td></tr>
+                <tr><td><kbd>L</kbd></td><td>ループ ON / OFF</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>前 / 次の小節頭へ（ピアノロール非フォーカス時）</td></tr>
+                <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>曲の先頭 / 末尾へ移動</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>取り消し（Undo） / やり直し（Redo。<code>Ctrl+Shift+Z</code> も可）</td></tr>
+                <tr><td><kbd>Esc</kbd></td><td>開いているダイアログ・メニューを閉じる</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>タイムライン</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>キー</th><th>動作</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Ctrl</kbd>+ホイール</td><td>横方向の拡大・縮小</td></tr>
+                <tr><td><kbd>[</kbd> / <kbd>]</kbd> または <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>前 / 次のクリップを選択</td></tr>
+                <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>選択クリップをグリッド単位で移動（<kbd>Shift</kbd> 追加で右端伸縮）</td></tr>
+                <tr><td><kbd>Enter</kbd></td><td>選択クリップをピアノロールで開く</td></tr>
+                <tr><td><kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>選択クリップを再生位置で分割 / 複製</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>Delete</kbd></td><td>全選択 / コピー / 切り取り / 貼り付け / 削除</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>ピアノロール</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>キー</th><th>動作</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>次 / 前のノートを選択</td></tr>
+                <tr><td><kbd>↑</kbd> / <kbd>↓</kbd>（<kbd>Shift</kbd> で 1 オクターブ）</td><td>選択ノートを移調（未選択時は打ち込み音高を変更）</td></tr>
+                <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>選択ノートをスナップ幅で移動（<kbd>Shift</kbd> 追加で長さ変更）</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd>・<kbd>[</kbd> / <kbd>]</kbd>・<kbd>Enter</kbd></td><td>挿入カーソル移動・音高選択・ノート打ち込み</td></tr>
+                <tr><td><kbd>Q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd></td><td>クオンタイズ（100% / 50%）</td></tr>
+                <tr><td><kbd>K</kbd></td><td>選択ノートの固定（Keep）トグル（AI 編集から保護）</td></tr>
+                <tr><td><kbd>M</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>V</kbd> <kbd>B</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>O</kbd> <kbd>G</kbd> <kbd>D</kbd> <kbd>H</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>C</kbd> <kbd>X</kbd></td><td>選択ノートの奏法トグル（第 4 章参照）</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <h3>タイムライン</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>キー</th><th>動作</th></tr></thead>
-            <tbody>
-              <tr><td><kbd>Ctrl</kbd>+ホイール</td><td>横方向の拡大・縮小</td></tr>
-              <tr><td><kbd>[</kbd> / <kbd>]</kbd> または <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>前 / 次のクリップを選択</td></tr>
-              <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>選択クリップをグリッド単位で移動（<kbd>Shift</kbd> 追加で右端伸縮）</td></tr>
-              <tr><td><kbd>Enter</kbd></td><td>選択クリップをピアノロールで開く</td></tr>
-              <tr><td><kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>選択クリップを再生位置で分割 / 複製</td></tr>
-              <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>Delete</kbd></td><td>全選択 / コピー / 切り取り / 貼り付け / 削除</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <h3>ピアノロール</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>キー</th><th>動作</th></tr></thead>
-            <tbody>
-              <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>次 / 前のノートを選択</td></tr>
-              <tr><td><kbd>↑</kbd> / <kbd>↓</kbd>（<kbd>Shift</kbd> で 1 オクターブ）</td><td>選択ノートを移調（未選択時は打ち込み音高を変更）</td></tr>
-              <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>選択ノートをスナップ幅で移動（<kbd>Shift</kbd> 追加で長さ変更）</td></tr>
-              <tr><td><kbd>←</kbd> / <kbd>→</kbd>・<kbd>[</kbd> / <kbd>]</kbd>・<kbd>Enter</kbd></td><td>挿入カーソル移動・音高選択・ノート打ち込み</td></tr>
-              <tr><td><kbd>Q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd></td><td>クオンタイズ（100% / 50%）</td></tr>
-              <tr><td><kbd>K</kbd></td><td>選択ノートの固定（Keep）トグル（AI 編集から保護）</td></tr>
-              <tr><td><kbd>M</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>V</kbd> <kbd>B</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>O</kbd> <kbd>G</kbd> <kbd>D</kbd> <kbd>H</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>C</kbd> <kbd>X</kbd></td><td>選択ノートの奏法トグル（第 4 章参照）</td></tr>
-            </tbody>
-          </table>
+        <div class="lang-en">
+          <h2><span class="ch-badge">12</span>Keyboard Shortcuts</h2>
+          <h3>Global</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Key</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Space</kbd></td><td>Play / Pause</td></tr>
+                <tr><td><kbd>L</kbd></td><td>Toggle Loop</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Jump to previous / next bar (when piano roll is not focused)</td></tr>
+                <tr><td><kbd>Home</kbd> / <kbd>End</kbd></td><td>Jump to song start / end</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Undo / Redo (<code>Ctrl+Shift+Z</code> also works)</td></tr>
+                <tr><td><kbd>Esc</kbd></td><td>Close active dialog or menu</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Timeline</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Key</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Ctrl</kbd>+Wheel</td><td>Horizontal zoom in / out</td></tr>
+                <tr><td><kbd>[</kbd> / <kbd>]</kbd> or <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Select previous / next clip</td></tr>
+                <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Nudge selected clip by grid (add <kbd>Shift</kbd> to resize right edge)</td></tr>
+                <tr><td><kbd>Enter</kbd></td><td>Open selected clip in the Piano Roll</td></tr>
+                <tr><td><kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Split clip at playhead / Duplicate selected clip</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> / <kbd>Delete</kbd></td><td>Select All / Copy / Cut / Paste / Delete</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <h3>Piano Roll</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Key</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Select next / previous note</td></tr>
+                <tr><td><kbd>↑</kbd> / <kbd>↓</kbd> (<kbd>Shift</kbd> for octave)</td><td>Transpose selected notes (or change insert pitch when none selected)</td></tr>
+                <tr><td><kbd>Alt</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Nudge selected notes by snap grid (add <kbd>Shift</kbd> to resize duration)</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd>, <kbd>[</kbd> / <kbd>]</kbd>, <kbd>Enter</kbd></td><td>Move insert cursor, pick pitch, and insert note</td></tr>
+                <tr><td><kbd>Q</kbd> / <kbd>Shift</kbd>+<kbd>Q</kbd></td><td>Quantize (100% / 50%)</td></tr>
+                <tr><td><kbd>K</kbd></td><td>Toggle Keep/Lock on selected notes (protects from AI edits)</td></tr>
+                <tr><td><kbd>M</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>V</kbd> <kbd>B</kbd> <kbd>T</kbd> <kbd>P</kbd> <kbd>O</kbd> <kbd>G</kbd> <kbd>D</kbd> <kbd>H</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>C</kbd> <kbd>X</kbd></td><td>Toggle per-note articulations (see Chapter 04)</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
     </main>
@@ -1090,9 +1564,69 @@
   </div>
 
   <script>
-    // Glaux 公式 6 種アクセントカラー切替 (settings.svelte.ts 準拠)
-    const ACCENTS = ["turquoise", "amber", "violet", "sky", "rose", "lime"];
     const html = document.documentElement;
+
+    // 1. 日英言語切替（URL ?lang=ja|en → localStorage → ブラウザ言語）
+    const LANG_META = {
+      ja: {
+        title: "Glaux 取扱説明書 — ユーザーマニュアル",
+        placeholder: "機能・エフェクト・キーを検索…",
+        hits: (n) => `${n} 件の項目が一致`,
+        none: "一致する項目がありません",
+      },
+      en: {
+        title: "Glaux User Manual",
+        placeholder: "Search features, effects, keys…",
+        hits: (n) => `${n} matching item${n === 1 ? "" : "s"}`,
+        none: "No matching items",
+      },
+    };
+    const langOpts = [...document.querySelectorAll("[data-set-lang]")];
+    const searchInput = document.getElementById("searchInput");
+    const searchClear = document.getElementById("searchClear");
+    const searchStatus = document.getElementById("searchStatus");
+    const chapters = [...document.querySelectorAll("section.chapter")];
+
+    function detectInitialLang() {
+      const q = new URLSearchParams(location.search).get("lang");
+      if (q === "ja" || q === "en") return q;
+      try {
+        const saved = localStorage.getItem("glaux-manual-lang");
+        if (saved === "ja" || saved === "en") return saved;
+      } catch {}
+      const nav = (navigator.language || "ja").toLowerCase();
+      return nav.startsWith("ja") ? "ja" : "en";
+    }
+
+    function applyLang(lang, updateUrl) {
+      const next = lang === "en" ? "en" : "ja";
+      html.lang = next;
+      html.dataset.lang = next;
+      document.title = LANG_META[next].title;
+      searchInput.placeholder = LANG_META[next].placeholder;
+      langOpts.forEach((btn) => {
+        const on = btn.dataset.setLang === next;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-pressed", String(on));
+      });
+      try { localStorage.setItem("glaux-manual-lang", next); } catch {}
+      if (updateUrl && location.protocol !== "file:") {
+        const url = new URL(location.href);
+        url.searchParams.set("lang", next);
+        history.replaceState(null, "", url.toString());
+      }
+      applySearch();
+    }
+
+    langOpts.forEach((btn) => btn.addEventListener("click", () => applyLang(btn.dataset.setLang, true)));
+    function toggleLang() {
+      applyLang(html.dataset.lang === "ja" ? "en" : "ja", true);
+    }
+    document.getElementById("langToggleHero").addEventListener("click", toggleLang);
+    document.getElementById("langToggleMobile").addEventListener("click", toggleLang);
+
+    // 2. Glaux 公式 6 種アクセントカラー切替 (settings.svelte.ts 準拠)
+    const ACCENTS = ["turquoise", "amber", "violet", "sky", "rose", "lime"];
     const swatches = [...document.querySelectorAll("#accentSwatches .swatch")];
 
     function applyAccent(id) {
@@ -1102,8 +1636,7 @@
       try { localStorage.setItem("glaux-manual-accent", next); } catch {}
     }
     try {
-      const saved = localStorage.getItem("glaux-manual-accent");
-      applyAccent(saved || "turquoise");
+      applyAccent(localStorage.getItem("glaux-manual-accent") || "turquoise");
     } catch {
       applyAccent("turquoise");
     }
@@ -1113,7 +1646,7 @@
       applyAccent(ACCENTS[(idx + 1) % ACCENTS.length]);
     });
 
-    // 第 6 章エフェクト一覧へアプリ公式の --fx-* カラードットを付与
+    // 3. 第 6 章エフェクト一覧へアプリ公式の --fx-* カラードットを日英両方に付与
     document.querySelectorAll('table[data-filter-target="fx"] tbody tr').forEach((tr) => {
       const codeEl = tr.querySelector("td:nth-child(2) code");
       if (!codeEl) return;
@@ -1124,15 +1657,14 @@
       codeEl.parentElement.insertBefore(dot, codeEl);
     });
 
-    // モバイル目次開閉
+    // 4. モバイル目次開閉
     const sidebar = document.getElementById("sidebar");
     document.getElementById("menuToggle").addEventListener("click", () => sidebar.classList.toggle("open"));
     document.querySelectorAll(".toc a").forEach((a) => {
       a.addEventListener("click", () => sidebar.classList.remove("open"));
     });
 
-    // スクロール追従 TOC
-    const chapters = [...document.querySelectorAll("section.chapter")];
+    // 5. スクロール追従 TOC
     const tocLinks = new Map([...document.querySelectorAll(".toc a")].map((a) => [a.getAttribute("href").slice(1), a]));
     const io = new IntersectionObserver((entries) => {
       for (const e of entries) {
@@ -1144,50 +1676,47 @@
     }, { rootMargin: "-15% 0px -70% 0px" });
     chapters.forEach((c) => io.observe(c));
 
-    // カテゴリフィルタ（音源・エフェクト）
+    // 6. カテゴリフィルタ（日英両方の同名グループを連動）
     document.querySelectorAll(".filter-bar").forEach((bar) => {
       const group = bar.dataset.filterGroup;
-      const target = document.querySelector(`[data-filter-target="${group}"]`);
-      if (!target) return;
-      const items = [...target.querySelectorAll("[data-cat]")];
       bar.querySelectorAll(".pill").forEach((btn) => {
         btn.addEventListener("click", () => {
-          bar.querySelectorAll(".pill").forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
           const f = btn.dataset.filter;
-          items.forEach((el) => {
+          document.querySelectorAll(`.filter-bar[data-filter-group="${group}"] .pill`).forEach((b) => {
+            b.classList.toggle("active", b.dataset.filter === f);
+          });
+          document.querySelectorAll(`[data-filter-target="${group}"] [data-cat]`).forEach((el) => {
             el.classList.toggle("hidden-by-filter", f !== "all" && el.dataset.cat !== f);
           });
         });
       });
     });
 
-    // リアルタイム全文検索（テーブル行・カード・セクションをフィルタ）
-    const searchInput = document.getElementById("searchInput");
-    const searchClear = document.getElementById("searchClear");
-    const searchStatus = document.getElementById("searchStatus");
-    const searchableBlocks = [...document.querySelectorAll(".main table tbody tr, .main .card")];
-
+    // 7. リアルタイム全文検索（表示中言語のブロックのみを対象）
     function applySearch() {
+      const lang = html.dataset.lang === "en" ? "en" : "ja";
       const q = searchInput.value.trim().toLowerCase();
       searchClear.classList.toggle("visible", q.length > 0);
+      const allBlocks = document.querySelectorAll(".main table tbody tr, .main .card");
       if (!q) {
-        searchableBlocks.forEach((el) => (el.style.display = ""));
+        allBlocks.forEach((el) => (el.style.display = ""));
         chapters.forEach((c) => (c.style.display = ""));
         searchStatus.textContent = "";
         return;
       }
       let hits = 0;
-      searchableBlocks.forEach((el) => {
+      const activeBlocks = document.querySelectorAll(`.main .lang-${lang} table tbody tr, .main .lang-${lang} .card`);
+      activeBlocks.forEach((el) => {
         const match = el.textContent.toLowerCase().includes(q);
         el.style.display = match ? "" : "none";
         if (match) hits++;
       });
       chapters.forEach((c) => {
-        const match = c.textContent.toLowerCase().includes(q);
+        const activeBlock = c.querySelector(`.lang-${lang}`);
+        const match = activeBlock ? activeBlock.textContent.toLowerCase().includes(q) : false;
         c.style.display = match ? "" : "none";
       });
-      searchStatus.textContent = hits > 0 ? `${hits} 件の項目が一致` : "一致する項目がありません";
+      searchStatus.textContent = hits > 0 ? LANG_META[lang].hits(hits) : LANG_META[lang].none;
     }
     searchInput.addEventListener("input", applySearch);
     searchClear.addEventListener("click", () => {
@@ -1196,7 +1725,7 @@
       searchInput.focus();
     });
 
-    // 画像ライトボックス
+    // 8. 画像ライトボックス
     const lb = document.getElementById("lightbox");
     const lbImg = document.getElementById("lightboxImg");
     document.querySelectorAll("figure.shot img").forEach((img) => {
@@ -1217,6 +1746,9 @@
         lb.setAttribute("aria-hidden", "true");
       }
     });
+
+    // 初期化
+    applyLang(detectInitialLang(), false);
   </script>
 </body>
 </html>
