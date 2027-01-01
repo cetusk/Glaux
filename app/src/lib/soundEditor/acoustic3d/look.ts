@@ -764,8 +764,11 @@ const LAYERS: [RegExp, number][] = [
   [/\/(bridge|fingerboard|f-hole-.*|soundhole|tuner-.*)$/, 0.08],
   [/\/(plate|rim-top)$/, 0.07],
   [/\/key-black-/, 0.09],
-  [/\/(top|soundboard|front-board|key-white-.*|woofer.*|tweeter.*)$/, 0.05],
-  [/\/(lug|baffle)/, 0.03],
+  [/\/knob-/, 0.1],
+  [/\/sp-.*-cap$/, 0.09],
+  [/\/sp-.*-cone$/, 0.07],
+  [/\/(top|soundboard|front-board|key-white-.*|woofer.*|tweeter.*|sp-.*-frame|amp-panel|trim|riser-trim)$/, 0.05],
+  [/\/(lug|baffle|grille|amp-vent)/, 0.025],
   // 支える棒は、載せている物の裏へ
   [/\/(shaft|stereo-bar)$/, -0.04],
 ];
