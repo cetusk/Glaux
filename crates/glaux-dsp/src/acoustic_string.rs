@@ -794,6 +794,16 @@ pub struct AcousticStringVoice {
     /// ピッチ表現
     pub(crate) expr: PitchExpr,
     bent: bool,
+    /// レガート／スライド周期補間(定理 15.5)
+    glide_from: f32,
+    glide_pos: f32,
+    glide_len: f32,
+    /// スラップの指板バズ(定理 15.3)
+    slap_buzz: f32,
+    /// トレモロ連弾再励起(定理 15.4)
+    trem_rate: f32,
+    trem_phase: f32,
+    trem_template: Touch,
     released: bool,
     /// 離してからの経過(サンプル)
     since_off: u32,
@@ -819,8 +829,6 @@ impl AcousticStringVoice {
         } else {
             440.0
         };
-        let period = sr / freq;
-        let oct = (freq / 261.6256).log2();
         let vel = vel.clamp(0.0, 1.0);
 
         // 音ごとの小さなばらつき(−1〜1)
@@ -836,13 +844,25 @@ impl AcousticStringVoice {
 
         // 奏法: 長さ・高域の残り・硬さ・大きさ
         let harmonic = articulation == Articulation::Harmonic;
-        let (long, bright, hard, amp) = match articulation {
+        let pinch = articulation == Articulation::PinchHarmonic;
+        let freq = if pinch {
+            (freq * 3.0).min(0.24 * sr)
+        } else {
+            freq
+        };
+        let period = sr / freq;
+        let oct = (freq / 261.6256).log2();
+        let (long, bright, hard, amp, noise_mul) = match articulation {
             // 掌(ピアノは弦に置いた指)で押さえる
-            Articulation::PalmMute => (0.07, 0.35, -0.4, 1.0),
-            Articulation::Accent => (1.0, 1.1, 0.12, 1.3),
+            Articulation::PalmMute => (0.07, 0.35, -0.4, 1.0, 1.0),
+            Articulation::GhostNote => (0.05, 0.45, 0.2, 0.38, 3.8),
+            Articulation::Slap => (0.75, 1.35, 0.4, 1.28, 3.2),
+            Articulation::Accent => (1.0, 1.1, 0.12, 1.3, 1.2),
             // 弦の節に触れて弾く: 高い倍音の少ない、澄んだ長い音
-            Articulation::Harmonic => (1.2, 0.5, -0.6, 1.0),
-            _ => (1.0, 1.0, 0.0, 1.0),
+            Articulation::Harmonic => (1.2, 0.5, -0.6, 1.0, 0.3),
+            Articulation::PinchHarmonic => (1.15, 0.85, 0.15, 1.0, 1.4),
+            Articulation::Tremolo => (0.85, 1.05, 0.1, 0.92, 1.3),
+            _ => (1.0, 1.0, 0.0, 1.0, 1.0),
         };
         let hardness = (p.hammer_hardness + hard + 0.03 * wander[0]).clamp(0.0, 1.0);
 
@@ -912,7 +932,8 @@ impl AcousticStringVoice {
         } else {
             s.level_up * oct
         };
-        let noise = if s.piano { 0.2 } else { 0.05 } * s.noise * p.noise_detail * speed;
+        let noise = if s.piano { 0.2 } else { 0.05 } * s.noise * p.noise_detail * speed * noise_mul;
+        let trem_template = touch;
         let hz = |f: f32| 1.0 - (-TAU * f / sr).exp();
         let two = period * 1.02 + 8.0 > STRING_LEN as f32;
         let lines = Line::alloc(two).and_then(|a| Some([a, Line::alloc(two)?]));
@@ -971,6 +992,21 @@ impl AcousticStringVoice {
             off_noise: 0.35 * noise,
             expr: PitchExpr::new(articulation, sample_rate),
             bent: false,
+            glide_from: period,
+            glide_pos: 1.0,
+            glide_len: 1.0,
+            slap_buzz: if articulation == Articulation::Slap && !s.piano {
+                1.1
+            } else {
+                0.0
+            },
+            trem_rate: if articulation == Articulation::Tremolo && !s.piano {
+                13.0 / sr
+            } else {
+                0.0
+            },
+            trem_phase: 0.0,
+            trem_template,
             released: silent,
             since_off: 0,
             // ピアノの高い弦にはダンパーが無い(F6 から上)
@@ -990,6 +1026,48 @@ impl AcousticStringVoice {
         v.pos = (d as usize, d.fract());
         v.mid_tap = ((0.5 * period) as usize).clamp(1, v.delay[0]);
         v
+    }
+
+    /// 振動中のアコギ／ベース弦を止めずにハンマリング／スライド(定理 15.5)
+    pub(crate) fn glide_to(&mut self, freq: f32, articulation: Articulation) {
+        let sr = self.sample_rate;
+        let clamped = if freq.is_finite() {
+            freq.clamp(
+                sr / (self.mask.saturating_sub(6) as f32).max(16.0),
+                0.2 * sr,
+            )
+        } else {
+            220.0
+        };
+        let target_period = (sr / clamped).clamp(4.0, (self.mask.saturating_sub(6)) as f32);
+        let cur = if self.glide_pos < 1.0 {
+            self.glide_from + (self.period - self.glide_from) * self.glide_pos
+        } else {
+            self.period
+        };
+        self.glide_from = cur;
+        self.period = target_period;
+        self.glide_pos = 0.0;
+        let dur_s = if articulation == Articulation::Portamento {
+            0.09
+        } else {
+            0.012
+        };
+        self.glide_len = (dur_s * sr).max(1.0);
+        self.bent = true;
+        self.released = false;
+        self.damp = 0.0;
+        self.expr = PitchExpr::new(articulation, sr);
+        self.hiss.level = self.hiss.level.max(self.off_noise * 1.2);
+    }
+
+    /// 外部ピッチカーブを設定する(ポルタメントの曲線が付くときは内部グライドを即完了させ二重グライドを防ぐ)
+    pub(crate) fn set_curve(&mut self, curve: &crate::expr::PitchCurve) {
+        self.expr.set_curve(curve);
+        if !curve.is_empty() {
+            self.glide_pos = 1.0;
+            self.glide_from = self.period;
+        }
     }
 
     pub fn note_off(&mut self) {
@@ -1037,14 +1115,31 @@ impl AcousticStringVoice {
         let lifted = 1.0 - ((p.pedal - 0.25) * 2.0).clamp(0.0, 1.0);
         let hold = (PEDAL_HOLD_SECS * self.sample_rate) as u32;
         let out = p.gain * self.amp;
+        let slap_decay = (-1.0 / (0.045 * self.sample_rate)).exp();
         for (i, (m, sd)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
             if stop && self.finished() {
                 return i;
             }
             let w = self.write;
+            if self.trem_rate > 0.0 && !self.released {
+                self.trem_phase += self.trem_rate;
+                if self.trem_phase >= 1.0 {
+                    self.trem_phase -= 1.0;
+                    self.touch = self.trem_template;
+                    self.hiss.level = self.hiss.level.max(self.off_noise * 1.5);
+                }
+            }
+            let base_period = if self.glide_pos < 1.0 {
+                self.glide_pos = (self.glide_pos + 1.0 / self.glide_len).min(1.0);
+                let e = self.glide_pos * (2.0 - self.glide_pos);
+                self.glide_from + (self.period - self.glide_from) * e
+            } else {
+                self.period
+            };
             // 1 周前の音: 線 → 端数 → 分散 → 混ざり → 減衰
             let mut x = if self.bent {
-                let base = self.period / self.expr.next_ratio(self.sample_rate);
+                let base = (base_period / self.expr.next_ratio(self.sample_rate))
+                    .clamp(4.0, (mask.saturating_sub(6)) as f32);
                 let rest = std::mem::take(&mut self.frac_s);
                 [
                     lagrange(&a, w, mask, base - self.fixed) + rest[0],
@@ -1065,6 +1160,19 @@ impl AcousticStringVoice {
                 ];
             }
             x = turn(self.turn, x);
+            // スラップ奏法の指板・フレット衝突クリップ(定理 15.3: 閾値超え変位のみ縮小受動写像)
+            if self.slap_buzz > 1e-4 {
+                let k = self.slap_buzz;
+                let thresh = 0.04;
+                for xk in &mut x {
+                    let ax = xk.abs();
+                    if ax > thresh {
+                        let excess = ax - thresh;
+                        *xk = xk.signum() * (thresh + excess / (1.0 + k * excess));
+                    }
+                }
+                self.slap_buzz *= slap_decay;
+            }
             if self.released {
                 self.since_off = self.since_off.saturating_add(1);
                 let to = if self.never_damped {

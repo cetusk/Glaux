@@ -2693,6 +2693,31 @@ const ART_PORTAMENTO: ArticulationInfo = ArticulationInfo {
         "レガートでつなぎ、直前の音の高さから約 0.15 秒で滑らせる(直前の音が無いフレーズの頭では\
         全音下から滑り込む)。ストリングスのポルタメント、シンセリードのグライド、808 ベースの滑り。",
 };
+const ART_GHOST_NOTE: ArticulationInfo = ArticulationInfo {
+    name: "ghost_note",
+    key: "G",
+    display_name: "ゴーストノート",
+    description: "ごく弱く短く添える装飾的な音。グルーヴの隙間やリズムのノリを作る。",
+};
+const ART_FALL: ArticulationInfo = ArticulationInfo {
+    name: "fall",
+    key: "F",
+    display_name: "フォール",
+    description:
+        "フレーズの終わりなどで音程を下へずり落とす(0c → -350c)。ジャズやロックの決め音の余韻に。",
+};
+const ART_SCOOP: ArticulationInfo = ArticulationInfo {
+    name: "scoop",
+    key: "C",
+    display_name: "しゃくり",
+    description: "音の頭を半音ちょっと下(-120c)から素早くしゃくり上げて着地する。歌い回しやグルーヴのアクセントに。",
+};
+const ART_TRILL: ArticulationInfo = ArticulationInfo {
+    name: "trill",
+    key: "X",
+    display_name: "トリル",
+    description: "書いた音と全音上の音を 11 Hz で素早く往復する装飾奏法。ソロの盛り上がりやクラシックの装飾に。",
+};
 
 pub static SUBTRACTIVE_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
@@ -2707,13 +2732,19 @@ pub static SUBTRACTIVE_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
-pub static DRUM_ARTS: &[ArticulationInfo] = &[ArticulationInfo {
-    name: "accent",
-    key: "A",
-    display_name: "アクセント",
-    description: "そのヒットだけ強く。ゴーストノートとの対比でグルーヴを作る。",
-}];
+pub static DRUM_ARTS: &[ArticulationInfo] = &[
+    ArticulationInfo {
+        name: "accent",
+        key: "A",
+        display_name: "アクセント",
+        description: "そのヒットだけ強く。ゴーストノートとの対比でグルーヴを作る。",
+    },
+    ART_GHOST_NOTE,
+];
 pub static PLUCK_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
         name: "palm_mute",
@@ -2740,6 +2771,9 @@ pub static PLUCK_ARTS: &[ArticulationInfo] = &[
         description:
             "直前の音から弦の上を滑らせて移る(グリッサンド)。直前の音が無ければ全音下から滑り込む。",
     },
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 /// 生の弦楽器(acoustic_string)。ピアノでは、ビブラート・チョーキング・スライドは弾けない奏法だが、効きはする
 pub static ACOUSTIC_STRING_ARTS: &[ArticulationInfo] = &[
@@ -2750,6 +2784,18 @@ pub static ACOUSTIC_STRING_ARTS: &[ArticulationInfo] = &[
         description:
             "弦を掌で押さえた、短くこもった音。アコギの刻み、ベースの古い録音のような詰まった音、\
             ピアノでは弦に手を置いた「コッ」という音。",
+    },
+    ArticulationInfo {
+        name: "ghost_note",
+        key: "G",
+        display_name: "ブラッシング",
+        description: "左手で弦を軽く止めて弾く「チャッ」という打楽器的ゴーストノート。カッティングやパーカッシブな伴奏に。",
+    },
+    ArticulationInfo {
+        name: "slap",
+        key: "D",
+        display_name: "スラップ",
+        description: "指板へ強く弾き当ててバズ音を生むアタック。アコギのボディヒット風刻みやウッドベースのスラップに。",
     },
     ART_STACCATO,
     ArticulationInfo {
@@ -2765,20 +2811,35 @@ pub static ACOUSTIC_STRING_ARTS: &[ArticulationInfo] = &[
         description: "弦の節に軽く触れて弾く、丸く澄んだ鐘のような音。書かれた音程で鳴る(開放弦の 1 オクターブ上などの\
             高めの音に付ける)。フレーズの終わり・静かなイントロに。",
     },
+    ArticulationInfo {
+        name: "pinch_harmonic",
+        key: "H",
+        display_name: "人工ハーモニクス",
+        description: "弦を弾いた直後に親指で触れて第 3 倍音を鳴らす鋭いハーモニクス。",
+    },
+    ArticulationInfo {
+        name: "tremolo",
+        key: "R",
+        display_name: "トレモロ奏法",
+        description: "約 13 Hz で弦を連続再励起するクラシックギター／マンドリン風のトレモロ連打。",
+    },
     ART_VIBRATO,
     ART_BEND,
     ArticulationInfo {
         name: "legato",
         key: "T",
         display_name: "ハンマリング / プリング",
-        description: "弾き直さずに左手だけで音を変える(弾く音を消して直前の音からつなぐ)。",
+        description: "弦の振動を保ったまま左手だけで音程を移す真のレガート(ピッキング無しで滑らかにつながる)。",
     },
     ArticulationInfo {
         name: "portamento",
         key: "P",
         display_name: "スライド",
-        description: "直前の音から弦の上を滑らせて移る。ウッドベースの歌い回し、ギターのスライドに。",
+        description: "振動中の弦の上を指で滑らせて次の音へ移る。ウッドベースの歌い回し、ギターのスライドに。",
     },
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 /// 擦弦楽器(acoustic_bow)
 pub static ACOUSTIC_BOW_ARTS: &[ArticulationInfo] = &[
@@ -2787,6 +2848,18 @@ pub static ACOUSTIC_BOW_ARTS: &[ArticulationInfo] = &[
         key: "M",
         display_name: "ピチカート",
         description: "弓を置いて、指で弦をはじく。短く丸い「ポン」という音。伴奏の刻み・ジャズのチェロやコントラバスに。",
+    },
+    ArticulationInfo {
+        name: "ghost_note",
+        key: "G",
+        display_name: "弱音デタシェ",
+        description: "弓圧を極端に抜いた静かで繊細なタッチ。伴奏のささやきや弱音のつなぎに。",
+    },
+    ArticulationInfo {
+        name: "slap",
+        key: "D",
+        display_name: "バルトークピチカート",
+        description: "弦を垂直に強く弾き上げて指板にバチッと叩きつける打撃的ピチカート。",
     },
     ART_STACCATO,
     ArticulationInfo {
@@ -2800,6 +2873,18 @@ pub static ACOUSTIC_BOW_ARTS: &[ArticulationInfo] = &[
         key: "O",
         display_name: "ハーモニクス",
         description: "弦に軽く触れて弾く、口笛のように澄んだ倍音の少ない音。書かれた音程で鳴る。高い音・静かな終わりに。",
+    },
+    ArticulationInfo {
+        name: "pinch_harmonic",
+        key: "H",
+        display_name: "人工フラジオレット",
+        description: "オクターブ上の高次倍音を澄んだフラジオレット音色で鳴らす。",
+    },
+    ArticulationInfo {
+        name: "tremolo",
+        key: "R",
+        display_name: "弓トレモロ",
+        description: "弓先で 12.5 Hz の細かい往復運動を続け、緊張感・映画的な揺らめきを生む。",
     },
     ART_VIBRATO,
     ART_BEND,
@@ -2815,6 +2900,9 @@ pub static ACOUSTIC_BOW_ARTS: &[ArticulationInfo] = &[
         display_name: "ポルタメント",
         description: "弓を返さずに、弦の上で指を滑らせて次の音へ移る。大きな跳躍・泣きの旋律に少しだけ。",
     },
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 /// 管楽器(acoustic_wind)
 pub static ACOUSTIC_WIND_ARTS: &[ArticulationInfo] = &[
@@ -2824,12 +2912,36 @@ pub static ACOUSTIC_WIND_ARTS: &[ArticulationInfo] = &[
         display_name: "ミュート",
         description: "その音だけ抑える。トランペットは弱音器、ホルンは手で塞いだ音、木管は息の混じった囁き(サブトーン)。",
     },
+    ArticulationInfo {
+        name: "ghost_note",
+        key: "G",
+        display_name: "ゴーストトーン",
+        description: "舌を添えて息を抑えたジャズの控えめな装飾音。サックス・トランペットのスウィング感に。",
+    },
+    ArticulationInfo {
+        name: "slap",
+        key: "D",
+        display_name: "スラップタンギング",
+        description: "リードを舌で強く弾き離すパーカッシブな「ポッ」という強いアタック。",
+    },
     ART_STACCATO,
     ArticulationInfo {
         name: "accent",
         key: "A",
         display_name: "アクセント",
         description: "その音だけ舌を強く突いて鳴らす(大きく、頭が鋭い)。ホーンの決め・ファンファーレに。",
+    },
+    ArticulationInfo {
+        name: "pinch_harmonic",
+        key: "H",
+        display_name: "オーバーブロー",
+        description: "息圧を強めて 1 オクターブ上のレジスターへ跳ね上げる倍音奏法。",
+    },
+    ArticulationInfo {
+        name: "tremolo",
+        key: "R",
+        display_name: "フラッタータンギング",
+        description: "舌を巻きながら 18 Hz で息を震わせる激しいフラッター奏法。ビッグバンドや劇伴のアクセントに。",
     },
     ART_VIBRATO,
     ART_BEND,
@@ -2845,6 +2957,14 @@ pub static ACOUSTIC_WIND_ARTS: &[ArticulationInfo] = &[
         display_name: "グリッサンド",
         description: "息を続けたまま、直前の音から滑らせて移る。サックスのしゃくり・トランペットの上がり下がりに。",
     },
+    ART_SCOOP,
+    ArticulationInfo {
+        name: "fall",
+        key: "F",
+        display_name: "フォールオフ",
+        description: "フレーズの終端で息を抜きながら音程を下へずり落とすジャズ・ホーン定番の決め。",
+    },
+    ART_TRILL,
 ];
 /// 打楽器と効果音(acoustic_perc)
 pub static ACOUSTIC_PERC_ARTS: &[ArticulationInfo] = &[
@@ -2853,6 +2973,18 @@ pub static ACOUSTIC_PERC_ARTS: &[ArticulationInfo] = &[
         key: "M",
         display_name: "手で押さえる",
         description: "手や布で押さえて叩いた、詰まった短い音。シンバルでは、ノートの終わりで手で掴んで止める(チョーク)。",
+    },
+    ArticulationInfo {
+        name: "ghost_note",
+        key: "G",
+        display_name: "ゴーストノート",
+        description: "スティックを低く落とした極めて繊細な弱打。スネアの 16 分裏のグルーヴに。",
+    },
+    ArticulationInfo {
+        name: "slap",
+        key: "D",
+        display_name: "リムショット",
+        description: "ヘッドとフープ(縁)を同時に硬く叩く鋭いクラック音。スネアのバックビートやキメに。",
     },
     ArticulationInfo {
         name: "staccato",
@@ -2865,6 +2997,12 @@ pub static ACOUSTIC_PERC_ARTS: &[ArticulationInfo] = &[
         key: "A",
         display_name: "アクセント",
         description: "その音だけ強く叩く(大きく、明るく、膜の音は高く始まる)。拍の要・ロールの終わりに。",
+    },
+    ArticulationInfo {
+        name: "tremolo",
+        key: "R",
+        display_name: "ロール",
+        description: "ノートを押さえている間、約 16 Hz の連続ロール(左右スティックの微細な強弱ゆらぎ付き)を叩き続ける。",
     },
     ArticulationInfo {
         name: "bend",
@@ -2881,6 +3019,18 @@ pub static ELECTRIC_STRING_ARTS: &[ArticulationInfo] = &[
         display_name: "パームミュート",
         description: "ブリッジ側を手刀で軽く押さえて弾く。高域が素早く消えて低音の芯が残るタイトなロック・メタルの刻みに。",
     },
+    ArticulationInfo {
+        name: "ghost_note",
+        key: "G",
+        display_name: "ブラッシング",
+        description: "左手で弦を軽く止めて弾く「チャッ・ツク」というパーカッシブ音。ファンクカッティングやスラップの裏拍に。",
+    },
+    ArticulationInfo {
+        name: "slap",
+        key: "D",
+        display_name: "スラップ",
+        description: "親指のサムピング・人差し指のプルによるフレット衝突バズを伴う強烈なアタック。ファンク・フュージョンのベースに。",
+    },
     ART_STACCATO,
     ArticulationInfo {
         name: "accent",
@@ -2891,8 +3041,20 @@ pub static ELECTRIC_STRING_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
         name: "harmonic",
         key: "O",
-        display_name: "ハーモニクス",
+        display_name: "ナチュラルハーモニクス",
         description: "弦の節に触れて鳴らす 1 オクターブ上の澄んだ倍音。イントロやフレーズのアクセントに。",
+    },
+    ArticulationInfo {
+        name: "pinch_harmonic",
+        key: "H",
+        display_name: "ピッキングハーモニクス",
+        description: "ピックと親指の腹を同時に当てて第 3 倍音(+1902c)を叫ばせるロック・メタルの決め技(+tube_amp 歪みで本領発揮)。",
+    },
+    ArticulationInfo {
+        name: "tremolo",
+        key: "R",
+        display_name: "トレモロピッキング",
+        description: "13.5 Hz の高速オルタネイトピッキングで弦を連続再励起する。サーフ・メタル・ポストロックの疾走感に。",
     },
     ART_VIBRATO,
     ART_BEND,
@@ -2900,14 +3062,17 @@ pub static ELECTRIC_STRING_ARTS: &[ArticulationInfo] = &[
         name: "legato",
         key: "T",
         display_name: "ハンマリング / プリング",
-        description: "ピッキングせず左手で滑らかに音をつなぐ。速弾きやブルースのフレーズに。",
+        description: "弦の振動を保ったまま左手の指タップだけで音程を移す真のレガート。速弾きやブルースのフレーズに。",
     },
     ArticulationInfo {
         name: "portamento",
         key: "P",
         display_name: "スライド",
-        description: "フレット上を滑らせて次の音へ移る。ギター・ベースの歌い回しに。",
+        description: "振動中の弦の上をフレット擦過音とともに滑らせて移る。ギター・ベースの歌い回しに。",
     },
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
@@ -2916,6 +3081,9 @@ pub static SAMPLER_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static SF2_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
@@ -2924,6 +3092,9 @@ pub static SF2_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static FM_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
@@ -2938,6 +3109,9 @@ pub static FM_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static FM4_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
@@ -2952,6 +3126,9 @@ pub static FM4_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static GRANULAR_ARTS: &[ArticulationInfo] = &[
     ART_STACCATO,
@@ -2960,6 +3137,9 @@ pub static GRANULAR_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static ADDITIVE_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
@@ -2974,6 +3154,9 @@ pub static ADDITIVE_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 pub static WAVETABLE_ARTS: &[ArticulationInfo] = &[
     ArticulationInfo {
@@ -2993,6 +3176,9 @@ pub static WAVETABLE_ARTS: &[ArticulationInfo] = &[
     ART_BEND,
     ART_LEGATO,
     ART_PORTAMENTO,
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 /// CLAP 音源: ビブラート・ベンドは 1 音ごとの音程変化として送る(CLAP のノート表現に対応したプラグインのみ。
 /// MIDI だけのプラグインには届かない)。アクセントは強く、パームミュートは短く弱く鳴らして近づける
@@ -3022,6 +3208,9 @@ pub static CLAP_ARTS: &[ArticulationInfo] = &[
         description: "レガートで送り、直前の音の高さ(無ければ全音下)から滑らせる変化を 1 音ごとの\
             音程の変化として送る(CLAP のノート表現に対応したプラグインのみ)。",
     },
+    ART_SCOOP,
+    ART_FALL,
+    ART_TRILL,
 ];
 
 /// 楽器名 → 対応する奏法の一覧。載っていない奏法を付けてもエラーにはならないが

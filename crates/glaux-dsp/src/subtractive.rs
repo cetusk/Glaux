@@ -139,21 +139,35 @@ impl ArtMod {
     fn from(a: glaux_core::Articulation) -> ArtMod {
         use glaux_core::Articulation as A;
         match a {
-            // レガート・ポルタメントはエンジン側(つなぎ目のフェードと音程の滑り)で表現する。
-            // ハーモニクスは弦の物理モデルだけの奏法
+            // レガート・ポルタメントはエンジン側、しゃくり・フォール・トリルは PitchExpr 側で表現する。
+            // 物理弦・管・打楽器専用の奏法は通常扱い
             A::Normal
             | A::Staccato
             | A::Vibrato
             | A::Bend
             | A::Legato
             | A::Portamento
-            | A::Harmonic => ArtMod {
+            | A::Harmonic
+            | A::Slap
+            | A::PinchHarmonic
+            | A::Tremolo
+            | A::Fall
+            | A::Scoop
+            | A::Trill => ArtMod {
                 cutoff_mul: 1.0,
                 decay_mul: 1.0,
                 sustain_mul: 1.0,
                 // スタッカートは音価の短縮(エンジン側)が主。切れ際だけ締める
                 release_mul: if a == A::Staccato { 0.5 } else { 1.0 },
                 amp_mul: 1.0,
+            },
+            // ゴーストノート: 軽く短く控えめ
+            A::GhostNote => ArtMod {
+                cutoff_mul: 0.65,
+                decay_mul: 0.35,
+                sustain_mul: 0.25,
+                release_mul: 0.5,
+                amp_mul: 0.42,
             },
             // こもった「ズンズン」: カットオフを絞り、速く減衰しきる
             A::PalmMute => ArtMod {

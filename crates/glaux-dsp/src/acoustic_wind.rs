@@ -587,6 +587,11 @@ pub struct AcousticWindVoice {
     /// 頭のクリックを防ぐ
     fade: f32,
     fade_step: f32,
+    /// フラッタータンギング(巻き舌の高速息変調)とフォール終端の息抜き
+    flutter_rate: f32,
+    flutter_phase: f32,
+    fall_fade: bool,
+    age_samples: f32,
     pub(crate) expr: PitchExpr,
     /// 今の端の決め方([`Self::tune`])をしたときの高さ(Hz)
     tuned_hz: f32,
@@ -607,15 +612,20 @@ impl AcousticWindVoice {
     ) -> Self {
         let s = p.model.spec();
         let sr = sample_rate.max(8000.0);
-        let freq = clean_freq(freq, sr);
+        let overblow = articulation == Articulation::PinchHarmonic;
+        let freq = clean_freq(if overblow { freq * 2.0 } else { freq }, sr);
         let lowest = lowest(s);
         let oct = (freq / lowest).log2();
         let vel = vel.clamp(0.0, 1.0);
-        // 奏法: 舌の硬さ・大きさ
-        let (hard, amp) = match articulation {
-            Articulation::Staccato => (0.2, 1.05),
-            Articulation::Accent => (0.35, 1.3),
-            _ => (0.0, 1.0),
+        // 奏法: 舌の硬さ・大きさ・追加タンギング衝撃
+        let (hard, amp, extra_tongue) = match articulation {
+            Articulation::Staccato => (0.2, 1.05, 0.0),
+            Articulation::Accent => (0.35, 1.3, 0.15),
+            Articulation::GhostNote => (-0.35, 0.45, 0.0),
+            Articulation::Slap => (0.45, 1.25, 1.1),
+            Articulation::PinchHarmonic => (0.25, 0.92, 0.2),
+            Articulation::Scoop => (-0.1, 1.05, 0.0),
+            _ => (0.0, 1.0, 0.0),
         };
         let attack = (p.attack + hard).clamp(0.0, 1.0);
         let up =
@@ -641,7 +651,10 @@ impl AcousticWindVoice {
             gesture: Gesture::new(up, s.release, sr),
             now: [0.0; NOW],
             step: [0.0; NOW],
-            tongue: (0.35 * attack * attack, (-1.0 / (0.012 * sr)).exp()),
+            tongue: (
+                0.35 * attack * attack + extra_tongue,
+                (-1.0 / (0.012 * sr)).exp(),
+            ),
             vel,
             opening: Opening::default(),
             bell: Opening::default(),
@@ -673,6 +686,14 @@ impl AcousticWindVoice {
             level_db: 0.0,
             fade: 0.0,
             fade_step: 1.0 / (0.004 * sr),
+            flutter_rate: if articulation == Articulation::Tremolo {
+                18.0 / sr
+            } else {
+                0.0
+            },
+            flutter_phase: 0.0,
+            fall_fade: articulation == Articulation::Fall,
+            age_samples: 0.0,
             expr: PitchExpr::new(articulation, sample_rate),
             tuned_hz: freq,
             released: silent,
@@ -884,7 +905,25 @@ impl AcousticWindVoice {
             // 息の乱れ(流れに混ざる分は、低い方が主)
             let rough = self.hiss[0];
             let grip = self.gesture.next(!self.released);
-            let mut blow = grip * (1.0 + self.tongue.0);
+            self.age_samples += 1.0;
+            // フォールオフ: 音程下降に合わせて息圧も抜けてかすれて消える
+            let fall_breath = if self.fall_fade {
+                let t = ((self.age_samples / self.sample_rate - 0.14) / 0.30).clamp(0.0, 1.0);
+                1.0 - 0.72 * t * t
+            } else {
+                1.0
+            };
+            // フラッタータンギング: 18 Hz の巻き舌変調で息圧を揺らす
+            let flutter = if self.flutter_rate > 0.0 {
+                self.flutter_phase += self.flutter_rate;
+                if self.flutter_phase >= 1.0 {
+                    self.flutter_phase -= 1.0;
+                }
+                0.68 + 0.32 * (TAU * self.flutter_phase).sin()
+            } else {
+                1.0
+            };
+            let mut blow = grip * fall_breath * flutter * (1.0 + self.tongue.0);
             // 息が止まると、開いた口が管の波を吸う
             let keep = self.keep
                 * if self.released {
@@ -1289,5 +1328,46 @@ mod tests {
             let (dry, wet) = torture(WIND, model, 31 + i as u32);
             assert!(dry < 6.0 && wet < 10.0, "{model}: 声 {dry} / 録音 {wet}");
         }
+    }
+
+    #[test]
+    fn new_wind_articulations_are_musical_and_bounded() {
+        let p = params(
+            WIND,
+            "saxophone",
+            &[("vibrato", 0.0), ("breath_noise", 0.0)],
+        );
+        let norm = Play {
+            secs: 1.0,
+            ..Play::new(&p, 62, 0.8)
+        }
+        .dry();
+        let ghost = Play {
+            art: Articulation::GhostNote,
+            secs: 1.0,
+            ..Play::new(&p, 62, 0.8)
+        }
+        .dry();
+        let flutter = Play {
+            art: Articulation::Tremolo,
+            secs: 1.0,
+            ..Play::new(&p, 62, 0.8)
+        }
+        .dry();
+        let fall = Play {
+            art: Articulation::Fall,
+            secs: 1.0,
+            ..Play::new(&p, 62, 0.8)
+        }
+        .dry();
+        for xs in [&ghost, &flutter, &fall] {
+            assert!(xs.iter().all(|v| v.is_finite() && v.abs() < 8.0));
+        }
+        // GhostNote は通常より弱い
+        assert!(rms(cut(&ghost, 0.25, 0.8)) < rms(cut(&norm, 0.25, 0.8)) * 0.75);
+        // Fall は終端で息が抜けて小さくなる
+        assert!(rms(cut(&fall, 0.75, 0.98)) < rms(cut(&norm, 0.75, 0.98)) * 0.55);
+        // フラッタータンギングは持続し、振幅の揺らぎが大きい
+        assert!(rms(cut(&flutter, 0.25, 0.85)) > 1e-3);
     }
 }

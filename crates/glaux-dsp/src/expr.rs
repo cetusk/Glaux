@@ -272,13 +272,55 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             let ratio = start + (1.0 - start) * ease;
             1200.0 * ratio.log2()
         }
+        // しゃくり(定理 15.1): -120c から 0.085 秒の鋭い EaseOut で書かれた音程へ着地
+        Articulation::Scoop => {
+            let t = (age / (0.085 * sample_rate)).clamp(0.0, 1.0);
+            let ease = t * (2.0 - t);
+            -120.0 * (1.0 - ease)
+        }
+        // フォール(定理 15.1): 0.14 秒保持のあと 0.28 秒かけて -350c へ EaseIn 下降
+        Articulation::Fall => {
+            let secs = age / sample_rate;
+            let t = ((secs - 0.14) / 0.28).clamp(0.0, 1.0);
+            -350.0 * t * t
+        }
+        // トリル(定理 15.2): 0.04 秒後から 8.5 Hz で 0 ↔ +200c を滑らか台形波往復
+        Articulation::Trill => {
+            let secs = age / sample_rate;
+            if secs < 0.04 {
+                return 0.0;
+            }
+            let p = ((secs - 0.04) * 8.5).fract();
+            let u = if p < 0.5 {
+                (p * 6.0).clamp(0.0, 1.0)
+            } else {
+                ((1.0 - p) * 6.0).clamp(0.0, 1.0)
+            };
+            200.0 * u
+        }
         _ => 0.0,
     }
 }
 
 /// 奏法が音程を動かすか(CLAP 音源へ音程の変化を送る必要があるか)。
 pub fn articulation_moves_pitch(a: Articulation) -> bool {
-    matches!(a, Articulation::Vibrato | Articulation::Bend)
+    matches!(
+        a,
+        Articulation::Vibrato
+            | Articulation::Bend
+            | Articulation::Scoop
+            | Articulation::Fall
+            | Articulation::Trill
+    )
+}
+
+/// 奏法固有の追加ピッチモード(Scoop / Fall / Trill)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtraPitchMode {
+    None,
+    Scoop,
+    Fall,
+    Trill,
 }
 
 /// ピッチの時間変化。1 サンプルごとに `next_ratio` で周波数比を得る。
@@ -292,6 +334,8 @@ pub(crate) struct PitchExpr {
     bend_start: f32,
     /// ベンドが目標(1.0)に到達するまでのサンプル数
     bend_samples: f32,
+    /// Scoop / Fall / Trill などの追加奏法モード
+    extra: ExtraPitchMode,
     phase: f32,
     age: f32,
     /// ノートに描かれた連続ピッチカーブ(空なら無効)
@@ -313,6 +357,7 @@ const INERT: PitchExpr = PitchExpr {
     vib_inc: 0.0,
     bend_start: 1.0,
     bend_samples: 1.0,
+    extra: ExtraPitchMode::None,
     phase: 0.0,
     age: 0.0,
     curve: PitchCurve::EMPTY,
@@ -335,6 +380,18 @@ impl PitchExpr {
             Articulation::Bend => PitchExpr {
                 bend_start: (2.0_f32).powf(-2.0 / 12.0),
                 bend_samples: 0.22 * sample_rate,
+                ..INERT
+            },
+            Articulation::Scoop => PitchExpr {
+                extra: ExtraPitchMode::Scoop,
+                ..INERT
+            },
+            Articulation::Fall => PitchExpr {
+                extra: ExtraPitchMode::Fall,
+                ..INERT
+            },
+            Articulation::Trill => PitchExpr {
+                extra: ExtraPitchMode::Trill,
                 ..INERT
             },
             _ => INERT,
@@ -372,6 +429,7 @@ impl PitchExpr {
     pub(crate) fn is_active(&self) -> bool {
         self.vib_cents != 0.0
             || self.bend_start != 1.0
+            || self.extra != ExtraPitchMode::None
             || !self.curve.is_empty()
             || self.vib.is_active()
             || self.wheel_on()
@@ -385,6 +443,18 @@ impl PitchExpr {
             let t = (self.age / self.bend_samples).min(1.0);
             let ease = t * (2.0 - t); // 減速しながら到達(指の押し込みの感じ)
             ratio *= self.bend_start + (1.0 - self.bend_start) * ease;
+        }
+        if self.extra != ExtraPitchMode::None {
+            let art = match self.extra {
+                ExtraPitchMode::Scoop => Articulation::Scoop,
+                ExtraPitchMode::Fall => Articulation::Fall,
+                ExtraPitchMode::Trill => Articulation::Trill,
+                ExtraPitchMode::None => Articulation::Normal,
+            };
+            let cents = articulation_cents(art, self.age, sample_rate);
+            if cents != 0.0 {
+                ratio *= (cents * (std::f32::consts::LN_2 / 1200.0)).exp();
+            }
         }
         if self.vib_cents != 0.0 {
             self.phase += self.vib_inc;
@@ -505,7 +575,13 @@ mod tests {
     #[test]
     fn articulation_cents_matches_the_voice_expression() {
         let sr = 48_000.0;
-        for a in [Articulation::Vibrato, Articulation::Bend] {
+        for a in [
+            Articulation::Vibrato,
+            Articulation::Bend,
+            Articulation::Scoop,
+            Articulation::Fall,
+            Articulation::Trill,
+        ] {
             let mut e = PitchExpr::new(a, sr);
             for i in 1..40_000u32 {
                 let r = e.next_ratio(sr);

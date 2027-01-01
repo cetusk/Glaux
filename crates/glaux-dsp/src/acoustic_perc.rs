@@ -739,6 +739,8 @@ enum Next {
     Latch,
     /// 歯車の歯
     Tooth,
+    /// ドラムロール／マリンバロール連打(定理 15.4)
+    Roll,
 }
 
 /// 発音中の 1 打。左右は放射の 2 か所(打面・触れた所と、裏面・縁・筐体)
@@ -864,21 +866,34 @@ impl AcousticPercVoice {
             s.pitch.1
         };
         let mut vel = vel.clamp(0.0, 1.0);
-        let (hush, choke) = match articulation {
-            Articulation::PalmMute => (0.42, true),
-            Articulation::Staccato => (0.1, true),
+        let roll = articulation == Articulation::Tremolo;
+        let (hush, choke, hard_bias, place_override) = match articulation {
+            Articulation::PalmMute => (0.42, true, 0.0, None),
+            Articulation::Staccato => (0.1, true, 0.0, None),
+            Articulation::GhostNote => {
+                vel *= 0.36;
+                (0.18, false, -0.22, None)
+            }
+            Articulation::Slap => {
+                vel = (vel * 1.25).min(1.15);
+                // リムショット: 縁(0.86)付近を硬く叩き、金属リムモードを強く鳴らす
+                (0.0, false, 0.28, Some(0.86))
+            }
             Articulation::Accent => {
                 vel = (vel * 1.25).min(1.15);
-                (0.0, false)
+                (0.0, false, 0.12, None)
             }
-            _ => (0.0, false),
+            Articulation::Tremolo => (0.0, false, 0.05, None),
+            _ => (0.0, false, 0.0, None),
         };
         let mut dice = Noise::new(seed ^ freq.to_bits());
         let amp = (vel * (1.0 + 0.03 * dice.next())).powf(1.6);
-        let hard = (p.mallet_hardness + 0.05 * dice.next() + 0.25 * (vel - 0.7)
+        let hard = (p.mallet_hardness + hard_bias + 0.05 * dice.next() + 0.25 * (vel - 0.7)
             - if hush > 0.3 { 0.12 } else { 0.0 })
         .clamp(0.0, 1.0);
-        let place = (bend3(p.strike_pos, 0.35, s.place) + 0.035 * dice.next()).clamp(0.0, 1.0);
+        let place = (place_override.unwrap_or_else(|| bend3(p.strike_pos, 0.35, s.place))
+            + 0.035 * dice.next())
+        .clamp(0.0, 1.0);
         // 硬いほど・強いほど短い(Hertz の接触。強さの 1/5 乗)
         let touch = s.touch.0 * s.touch.1.powf(1.0 - 2.0 * hard) * (0.15 + vel).powf(-0.2);
         let hz = s.pitch.1 * (freq / hz_of(s.pitch.0)).powf(s.pitch.2);
@@ -906,8 +921,8 @@ impl AcousticPercVoice {
             grain_amp: 0.0,
             grain_k: 1.0,
             rub: 0.0,
-            next: Next::Rest,
-            wait: 0.0,
+            next: if roll { Next::Roll } else { Next::Rest },
+            wait: if roll { 0.062 * sr } else { 0.0 },
             count: 0,
             touch,
             amp,
@@ -948,10 +963,12 @@ impl AcousticPercVoice {
         }
         self.released = true;
         self.left = 0;
-        // 機械は、離したときに掛け金が戻る
+        // 機械は、離したときに掛け金が戻る。ロールは離した瞬間に停止
         if self.next == Next::Tooth {
             self.next = Next::Latch;
             self.wait = 0.004 * self.sample_rate;
+        } else if self.next == Next::Roll {
+            self.next = Next::Rest;
         }
     }
 
@@ -1214,6 +1231,16 @@ impl AcousticPercVoice {
         };
         match self.next {
             Next::Rest => {}
+            Next::Roll => {
+                if self.released {
+                    self.next = Next::Rest;
+                } else {
+                    // 16 Hz 前後のドラム／マリンバロール(左右スティックの微妙な強弱ゆらぎ付き、定理 15.4)
+                    self.pulse = Pulse::new(self.touch, 0.58 * wobble * self.amp, sr);
+                    self.next = Next::Roll;
+                    self.wait = (0.058 * (0.88 + 0.24 * self.noise.next().abs())) * sr;
+                }
+            }
             Next::Toe => {
                 self.pulse = Pulse::new(0.8 * self.touch, 0.55 * wobble * self.amp, sr);
                 // 爪先に体重が乗り、もう一度踏みしめる
@@ -2256,5 +2283,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_perc_articulations_roll_rimshot_ghost() {
+        let p = knobs("snare_drum", &[]);
+        let run = |art: Articulation, hold: usize, total: usize| {
+            let mut v = AcousticPercVoice::start(inner(&p), hz(38), 0.8, art, SR, 7);
+            let mut out = Vec::with_capacity(total);
+            for i in 0..total {
+                if i == hold {
+                    v.note_off();
+                }
+                let (m, _) = v.next_stereo(inner(&p));
+                out.push(m);
+            }
+            out
+        };
+        let norm = run(Articulation::Normal, 12_000, 32_000);
+        let ghost = run(Articulation::GhostNote, 12_000, 32_000);
+        let rim = run(Articulation::Slap, 12_000, 32_000);
+        let roll = run(Articulation::Tremolo, 24_000, 48_000);
+
+        for xs in [&ghost, &rim, &roll] {
+            assert!(xs.iter().all(|x| x.is_finite() && x.abs() < 6.0));
+        }
+        // GhostNote は通常打より明確に弱い
+        assert!(peak(&ghost) < peak(&norm) * 0.45);
+        // Rimshot (Slap) は通常打より強いアタック
+        assert!(peak(&rim) > peak(&norm) * 1.05);
+        // Roll (Tremolo) は押さえている 0.25〜0.45 秒でも連打エネルギーを保ち、離すと終わる
+        assert!(rms(&roll[12_000..22_000]) > rms(&norm[12_000..22_000]) * 3.0);
+        assert!(rms(&roll[42_000..48_000]) < rms(&roll[12_000..22_000]) * 0.25);
     }
 }

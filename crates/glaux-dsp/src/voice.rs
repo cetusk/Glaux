@@ -161,11 +161,11 @@ impl VoiceState {
                 sample_rate,
             )),
             InstrumentParams::Drum(p) => {
-                // ドラムは音程楽器ほど奏法の情報がない。アクセントの強調だけ反映する
-                let vel = if articulation == glaux_core::Articulation::Accent {
-                    (vel * 1.3).min(1.0)
-                } else {
-                    vel
+                // ドラムは音程楽器ほど奏法の情報がない。アクセントとゴーストノートの強弱を反映する
+                let vel = match articulation {
+                    glaux_core::Articulation::Accent => (vel * 1.3).min(1.0),
+                    glaux_core::Articulation::GhostNote => (vel * 0.38).max(0.04),
+                    _ => vel,
                 };
                 VoiceState::Drum(DrumVoice::start(p, pitch, vel, sample_rate))
             }
@@ -244,11 +244,11 @@ impl VoiceState {
             VoiceState::Wavetable(v) => v.expr.set_curve(curve),
             VoiceState::Sampler(v) => v.expr.set_curve(curve),
             VoiceState::Sf2(v) => v.expr.set_curve(curve),
-            VoiceState::AcousticString(v) => v.expr.set_curve(curve),
+            VoiceState::AcousticString(v) => v.set_curve(curve),
             VoiceState::AcousticBow(v) => v.expr.set_curve(curve),
             VoiceState::AcousticWind(v) => v.expr.set_curve(curve),
             VoiceState::AcousticPerc(v) => v.expr.set_curve(curve),
-            VoiceState::ElectricString(v) => v.expr.set_curve(curve),
+            VoiceState::ElectricString(v) => v.set_curve(curve),
             VoiceState::Drum(_) => {}
         }
     }
@@ -432,8 +432,10 @@ impl VoiceState {
                 | VoiceState::Fm(_)
                 | VoiceState::Fm4(_)
                 | VoiceState::Additive(_)
+                | VoiceState::AcousticString(_)
                 | VoiceState::AcousticBow(_)
                 | VoiceState::AcousticWind(_)
+                | VoiceState::ElectricString(_)
         )
     }
 
@@ -450,8 +452,10 @@ impl VoiceState {
             VoiceState::Fm(v) => v.glide_to(freq, articulation, sample_rate),
             VoiceState::Fm4(v) => v.glide_to(freq, articulation, sample_rate),
             VoiceState::Additive(v) => v.glide_to(freq, articulation, sample_rate),
+            VoiceState::AcousticString(v) => v.glide_to(freq, articulation),
             VoiceState::AcousticBow(v) => v.glide_to(freq, articulation),
             VoiceState::AcousticWind(v) => v.glide_to(freq, articulation),
+            VoiceState::ElectricString(v) => v.glide_to(freq, articulation),
             _ => return false,
         }
         true

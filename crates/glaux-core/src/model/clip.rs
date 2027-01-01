@@ -33,8 +33,29 @@ pub enum Articulation {
     /// (ストリングスのポルタメント、シンセリードのグライド、ギターのスライド)
     Portamento,
     /// ハーモニクス: 弦の節に軽く触れて弾く、倍音の少ない澄んだ音(書かれた音程で鳴る)。
-    /// 物理モデルの弦楽器(acoustic_string・acoustic_bow)で効く
+    /// 物理モデルの弦楽器(acoustic_string・acoustic_bow・electric_string)で効く
     Harmonic,
+    /// ゴーストノート / ブラッシング: 弦を軽く押さえて弾く歯切れよい打撃音(ギターのカッティング、
+    /// ベースのゴースト、スネアの極弱連打、管のゴーストトーン)
+    GhostNote,
+    /// スラップ / バルトーク・ピチカート / リムショット: ベースの親指サム＆指プル(フレット衝突付き)、
+    /// 弦楽器の指板スナップ、スネアのリムショット、管のスラップタンギング
+    Slap,
+    /// ピッキング・ハーモニクス / 人工フラジオレット / オーバーブロー: 弦の 1/3 節タッチによる
+    /// 鋭い第 3 倍音スクイール(エレキギターの泣き)、弦のフラジオレット、管のフラジオ
+    PinchHarmonic,
+    /// トレモロ奏法 / フラッタータンギング / ドラムロール: 弦の高速オルタネイト連弾・弓の高速返し・
+    /// 管の巻き舌フラッター・打楽器の連打ロール
+    Tremolo,
+    /// フォール / グリスダウン: 音の後半で音程が滑らかに下降し抜けて消える
+    /// (ジャズのサックス・トランペット、ギターのグリスダウン、ティンパニのペダルダウン)
+    Fall,
+    /// しゃくり(スクープ): 半音〜短 3 度下から素早く書かれた音程へしゃくり上げる
+    /// (ギターのハーフチョーク／スライドイン、サックス・バイオリンのしゃくり)
+    Scoop,
+    /// トリル: ノート持続中に主音と全音上の音を滑らかに高速往復(ギターのハンマリング＆プリング連続、
+    /// 弦・管の指トリル)
+    Trill,
 }
 
 impl Articulation {
@@ -51,7 +72,22 @@ impl Articulation {
     pub fn from_code(c: u8) -> Articulation {
         use Articulation::*;
         [
-            Normal, PalmMute, Staccato, Accent, Vibrato, Bend, Legato, Portamento, Harmonic,
+            Normal,
+            PalmMute,
+            Staccato,
+            Accent,
+            Vibrato,
+            Bend,
+            Legato,
+            Portamento,
+            Harmonic,
+            GhostNote,
+            Slap,
+            PinchHarmonic,
+            Tremolo,
+            Fall,
+            Scoop,
+            Trill,
         ]
         .get(c as usize)
         .copied()

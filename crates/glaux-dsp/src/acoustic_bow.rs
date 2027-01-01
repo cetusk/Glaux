@@ -490,6 +490,11 @@ pub struct AcousticBowVoice {
     amp: f32,
     level_db: f32,
     harmonic: bool,
+    /// 弓トレモロ(高速な弓返し方向反転)の周波数比と位相
+    trem_rate: f32,
+    trem_phase: f32,
+    /// バルトーク・ピチカートの指板スナップ強度
+    bartok_snap: f32,
     pub(crate) expr: PitchExpr,
     /// 今の端の決め方([`Self::tune`])をしたときの高さ(Hz)
     tuned_hz: f32,
@@ -516,17 +521,22 @@ impl AcousticBowVoice {
     ) -> Self {
         let s = p.model.spec();
         let sr = sample_rate.max(8000.0);
-        let freq = clean_freq(freq, sr);
+        let pinch = articulation == Articulation::PinchHarmonic;
+        let freq = clean_freq(if pinch { freq * 2.0 } else { freq }, sr);
         let lowest = lowest(s);
         let oct = (freq / lowest).log2();
         let vel = vel.clamp(0.0, 1.0);
 
-        let pizz = articulation == Articulation::PalmMute;
+        let bartok = articulation == Articulation::Slap;
+        let pizz = articulation == Articulation::PalmMute || bartok;
         // 奏法: 弾き始めの硬さ・噛み付き・大きさ
         let (hard, bite, amp) = match articulation {
             Articulation::Staccato => (0.25, 0.5, 1.05),
             Articulation::Accent => (0.35, 1.0, 1.3),
-            Articulation::Harmonic => (-0.1, 0.0, 0.8),
+            Articulation::GhostNote => (-0.25, 0.05, 0.42),
+            Articulation::Slap => (0.45, 1.2, 1.38),
+            Articulation::Harmonic | Articulation::PinchHarmonic => (-0.1, 0.0, 0.8),
+            Articulation::Tremolo => (0.25, 0.65, 1.02),
             _ => (0.0, 0.15, 1.0),
         };
         let attack = (p.attack + hard).clamp(0.0, 1.0);
@@ -572,7 +582,14 @@ impl AcousticBowVoice {
             heard: 0.0,
             amp,
             level_db: 0.0,
-            harmonic: articulation == Articulation::Harmonic,
+            harmonic: articulation == Articulation::Harmonic || pinch,
+            trem_rate: if articulation == Articulation::Tremolo && !pizz {
+                12.5 / sr
+            } else {
+                0.0
+            },
+            trem_phase: 0.0,
+            bartok_snap: if bartok { 1.0 } else { 0.0 },
             expr: PitchExpr::new(articulation, sample_rate),
             tuned_hz: freq,
             tuned: 0.0,
@@ -789,9 +806,28 @@ impl AcousticBowVoice {
             let grip = self.gesture.next(!self.released);
             let white = self.noise.next();
             let push = if plucked {
-                self.finger(speed)
+                let mut f = self.finger(speed);
+                // バルトーク・ピチカート: 放した直後に指板への強いスナップ衝撃を足す
+                if self.bartok_snap > 1e-3 {
+                    f += 0.45 * speed * self.bartok_snap * white;
+                    self.bartok_snap *= 0.992;
+                }
+                f
             } else if grip > 0.0 {
-                let force = press * speed * grip * (1.0 + self.bite.0);
+                // 弓トレモロ: 12.5 Hz で弓を高速に往復反転(返し瞬間にわずかな松脂アタック)
+                let (dir, trem_bite) = if self.trem_rate > 0.0 {
+                    self.trem_phase += self.trem_rate;
+                    if self.trem_phase >= 1.0 {
+                        self.trem_phase -= 1.0;
+                    }
+                    let s = (TAU * self.trem_phase).sin();
+                    let d = if s >= 0.0 { 1.0 } else { -1.0 };
+                    let turn = (1.0 - s.abs()).powi(2);
+                    (d * (0.45 + 0.55 * s.abs()), 0.55 * turn)
+                } else {
+                    (1.0, 0.0)
+                };
+                let force = press * speed * grip * (1.0 + self.bite.0 + trem_bite);
                 self.bite.0 *= self.bite.1;
                 let ruffle = if self.bow.slipping {
                     grain * white
@@ -799,7 +835,7 @@ impl AcousticBowVoice {
                     0.0
                 };
                 self.bow.rub(
-                    speed * grip - (from_nut + from_bridge),
+                    dir * speed * grip - (from_nut + from_bridge),
                     force * (1.0 + ruffle),
                     KNEE * speed * grip,
                 )
@@ -1088,5 +1124,49 @@ mod tests {
             let (dry, wet) = torture(BOW, model, 11 + i as u32);
             assert!(dry < 3.0 && wet < 6.0, "{model}: 声 {dry} / 録音 {wet}");
         }
+    }
+
+    #[test]
+    fn new_bow_articulations_are_musical_and_bounded() {
+        let p = params(BOW, "violin", &[("vibrato", 0.0)]);
+        let norm = Play {
+            secs: 1.0,
+            ..Play::new(&p, 69, 0.8)
+        }
+        .dry();
+        let ghost = Play {
+            art: Articulation::GhostNote,
+            secs: 1.0,
+            ..Play::new(&p, 69, 0.8)
+        }
+        .dry();
+        let bartok = Play {
+            art: Articulation::Slap,
+            secs: 1.0,
+            ..Play::new(&p, 69, 0.8)
+        }
+        .dry();
+        let trem = Play {
+            art: Articulation::Tremolo,
+            secs: 1.0,
+            ..Play::new(&p, 69, 0.8)
+        }
+        .dry();
+        let pinch = Play {
+            art: Articulation::PinchHarmonic,
+            secs: 1.0,
+            ..Play::new(&p, 69, 0.8)
+        }
+        .dry();
+        for xs in [&ghost, &bartok, &trem, &pinch] {
+            assert!(xs.iter().all(|v| v.is_finite() && v.abs() < 6.0));
+        }
+        // GhostNote は通常より控えめ
+        assert!(rms(cut(&ghost, 0.2, 0.8)) < rms(cut(&norm, 0.2, 0.8)) * 0.75);
+        // Bartok pizz は強い頭を持ち減衰する
+        assert!(rms(cut(&bartok, 0.0, 0.1)) > 1e-3);
+        assert!(rms(cut(&bartok, 0.7, 1.0)) < rms(cut(&bartok, 0.0, 0.1)) * 0.25);
+        // 弓トレモロは持続して鳴る
+        assert!(rms(cut(&trem, 0.2, 0.9)) > 1e-3);
     }
 }

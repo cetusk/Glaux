@@ -36,8 +36,14 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート", "Legato"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
-  drum: [artEntry("accent", "A", "アクセント", "Accent")],
+  drum: [
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("ghost_note", "G", "ゴーストノート", "Ghost note"),
+  ],
   pluck: [
     artEntry("palm_mute", "M", "ブリッジミュート", "Palm mute"),
     artEntry("staccato", "S", "スタッカート", "Staccato"),
@@ -46,51 +52,85 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "ハンマリング", "Hammer-on"),
     artEntry("portamento", "P", "スライド", "Slide"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   acoustic_string: [
     artEntry("palm_mute", "M", "ミュート", "Mute"),
+    artEntry("ghost_note", "G", "ブラッシング", "Brushing"),
+    artEntry("slap", "D", "スラップ", "Slap"),
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),
     artEntry("harmonic", "O", "ハーモニクス", "Harmonic"),
+    artEntry("pinch_harmonic", "H", "人工ハーモニクス", "Artificial harmonic"),
+    artEntry("tremolo", "R", "トレモロ奏法", "Tremolo"),
     artEntry("vibrato", "V", "ビブラート", "Vibrato"),
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "ハンマリング", "Hammer-on"),
     artEntry("portamento", "P", "スライド", "Slide"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   acoustic_bow: [
     artEntry("palm_mute", "M", "ピチカート", "Pizzicato"),
+    artEntry("ghost_note", "G", "弱音デタシェ", "Soft detache"),
+    artEntry("slap", "D", "バルトークピチカート", "Bartok pizz"),
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),
     artEntry("harmonic", "O", "ハーモニクス", "Harmonic"),
+    artEntry("pinch_harmonic", "H", "人工フラジオレット", "Artificial flageolet"),
+    artEntry("tremolo", "R", "弓トレモロ", "Bow tremolo"),
     artEntry("vibrato", "V", "ビブラート", "Vibrato"),
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "スラー", "Slur"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   acoustic_wind: [
     artEntry("palm_mute", "M", "ミュート", "Mute"),
+    artEntry("ghost_note", "G", "ゴーストトーン", "Ghost tone"),
+    artEntry("slap", "D", "スラップタンギング", "Slap tongue"),
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("pinch_harmonic", "H", "オーバーブロー", "Overblow"),
+    artEntry("tremolo", "R", "フラッタータンギング", "Flutter tongue"),
     artEntry("vibrato", "V", "ビブラート", "Vibrato"),
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "スラー", "Slur"),
     artEntry("portamento", "P", "グリッサンド", "Glissando"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォールオフ", "Fall-off"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   acoustic_perc: [
     artEntry("palm_mute", "M", "手で押さえる", "Hand-muted"),
+    artEntry("ghost_note", "G", "ゴーストノート", "Ghost note"),
+    artEntry("slap", "D", "リムショット", "Rimshot"),
     artEntry("staccato", "S", "すぐ止める", "Choke"),
     artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("tremolo", "R", "ロール", "Roll"),
     artEntry("bend", "B", "ペダルで上げる", "Pedal up"),
   ],
   electric_string: [
     artEntry("palm_mute", "M", "パームミュート", "Palm mute"),
+    artEntry("ghost_note", "G", "ブラッシング", "Brushing"),
+    artEntry("slap", "D", "スラップ", "Slap"),
     artEntry("staccato", "S", "スタッカート", "Staccato"),
     artEntry("accent", "A", "アクセント", "Accent"),
     artEntry("harmonic", "O", "ハーモニクス", "Harmonic"),
+    artEntry("pinch_harmonic", "H", "ピッキングハーモニクス", "Pinch harmonic"),
+    artEntry("tremolo", "R", "トレモロピッキング", "Tremolo picking"),
     artEntry("vibrato", "V", "ビブラート", "Vibrato"),
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "ハンマリング", "Hammer-on"),
     artEntry("portamento", "P", "スライド", "Slide"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   sampler: [
     artEntry("staccato", "S", "スタッカート", "Staccato"),
@@ -99,6 +139,9 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート", "Legato"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   sf2: [
     artEntry("staccato", "S", "スタッカート", "Staccato"),
@@ -107,6 +150,9 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート", "Legato"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   fm: [
     artEntry("palm_mute", "M", "ミュート", "Mute"),
@@ -116,6 +162,44 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート", "Legato"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
+  ],
+  fm4: [
+    artEntry("palm_mute", "M", "ミュート", "Mute"),
+    artEntry("staccato", "S", "スタッカート", "Staccato"),
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("vibrato", "V", "ビブラート", "Vibrato"),
+    artEntry("bend", "B", "チョーキング", "Bend"),
+    artEntry("legato", "T", "レガート", "Legato"),
+    artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
+  ],
+  additive: [
+    artEntry("palm_mute", "M", "ミュート", "Mute"),
+    artEntry("staccato", "S", "スタッカート", "Staccato"),
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("vibrato", "V", "ビブラート", "Vibrato"),
+    artEntry("bend", "B", "チョーキング", "Bend"),
+    artEntry("legato", "T", "レガート", "Legato"),
+    artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
+  ],
+  granular: [
+    artEntry("staccato", "S", "スタッカート", "Staccato"),
+    artEntry("accent", "A", "アクセント", "Accent"),
+    artEntry("vibrato", "V", "ビブラート", "Vibrato"),
+    artEntry("bend", "B", "チョーキング", "Bend"),
+    artEntry("legato", "T", "レガート", "Legato"),
+    artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   wavetable: [
     artEntry("palm_mute", "M", "ミュート", "Mute"),
@@ -125,6 +209,9 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート", "Legato"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
   // CLAP 音源: ビブラート・ベンドは音程の変化として送り、ミュート・アクセントは長さと強さで近づける
   clap: [
@@ -135,6 +222,9 @@ export const ARTS_BY_INSTRUMENT: Record<string, ArtEntry[]> = {
     artEntry("bend", "B", "チョーキング", "Bend"),
     artEntry("legato", "T", "レガート(重ねて送る)", "Legato (overlapped)"),
     artEntry("portamento", "P", "ポルタメント", "Portamento"),
+    artEntry("scoop", "C", "しゃくり", "Scoop"),
+    artEntry("fall", "F", "フォール", "Fall"),
+    artEntry("trill", "X", "トリル", "Trill"),
   ],
 };
 
@@ -166,6 +256,27 @@ export const ART_LABELS: Record<Articulation, string> = {
   },
   get harmonic() {
     return tr("ハーモニクス", "Harmonic");
+  },
+  get ghost_note() {
+    return tr("ゴーストノート", "Ghost note");
+  },
+  get slap() {
+    return tr("スラップ", "Slap");
+  },
+  get pinch_harmonic() {
+    return tr("ピッキングハーモニクス", "Pinch harmonic");
+  },
+  get tremolo() {
+    return tr("トレモロ", "Tremolo");
+  },
+  get fall() {
+    return tr("フォール", "Fall");
+  },
+  get scoop() {
+    return tr("しゃくり", "Scoop");
+  },
+  get trill() {
+    return tr("トリル", "Trill");
   },
 };
 

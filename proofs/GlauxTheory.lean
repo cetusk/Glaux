@@ -12,4 +12,5 @@ import GlauxTheory.AcousticPerc
 import GlauxTheory.ElectricString
 import GlauxTheory.TubeAmp
 import GlauxTheory.AnalogFx
+import GlauxTheory.ArticulationPhysics
 import GlauxTheory.AxiomCheck

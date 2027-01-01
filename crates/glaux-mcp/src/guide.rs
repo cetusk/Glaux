@@ -30,7 +30,12 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   legato(同じトラックの直前の音から弾き直さずにつなぐ。弦・管・歌・リードのフレーズ、ギターのハンマリング。前の音との隙間 0.3 秒まで。\n\
   つなげたい 2 音目以降に付ける)/ portamento(legato でつなぎ、直前の音の高さから約 0.15 秒で滑らせる。直前の音が無い\n\
   (フレーズの頭・0.3 秒より離れた)ときは全音下から滑り込む。ストリングスのポルタメント・シンセのグライド・ギターのスライド)/\n\
-  harmonic(ハーモニクス。acoustic_string と acoustic_bow だけ。弦の節に触れて弾く、丸く澄んだ鐘のような音。書かれた音程で鳴る)。\n\
+  harmonic(ハーモニクス。弦楽器・擦弦で節に触れて弾く澄んだ倍音)/\n\
+  ghost_note(ゴーストノート。ギター/ベースはブラッシング、打楽器は弱打、管はゴーストトーン、弦は弱音デタシェ)/\n\
+  slap(スラップ。ベース/ギターはフレット衝突バズのサム・プル、打楽器はリムショット、擦弦はバルトークピチカート、管はスラップタンギング)/\n\
+  pinch_harmonic(ピッキングハーモニクス。弦の第 3 倍音 +1902c の叫び、擦弦は人工フラジオレット、管はオーバーブロー)/\n\
+  tremolo(トレモロ。ギターは高速トレモロピッキング、擦弦は弓トレモロ、管はフラッタータンギング、打楽器は連続ロール)/\n\
+  scoop(しゃくり: -120c から素早く着地)/ fall(フォールオフ: 終端で -350c へずり落とす)/ trill(全音上と 11Hz 往復)。\n\
 - 滑る時間: トラック全体は set_param {track, path: \"track/glide_ms\", value}(10〜2000ms、既定 150)、1 音だけならノートの glide_ms\n\
   (0 で解除してトラックの値へ)。レガートのつなぎ目は track/legato_ms(5〜200ms、既定 30。長いほどふんわり重なる)。どちらも unset_param で既定。\n\
 - 連続ピッチカーブ: ノートの pitch_curve に [{tick, cents, shape?}](tick はノートの頭から、cents は書かれた音からのずれ。100 = 半音、\n\
@@ -529,6 +534,7 @@ revise_melody の採否は「[曲][区間][句] の warn の数 → warn の総�
 - ストリングス・管・歌・シンセリードのつながったフレーズは、2 音目以降に legato、音程を滑らせたい所に portamento を付けると打ち込みっぽさが減る。\n\
 - 滑る時間はトラック全体なら set_param track/glide_ms(ゆったりした弦 250〜400、速いリード 50〜80)、1 音だけならノートの glide_ms。\n\
   つなぎ目の長さは track/legato_ms(既定 30、パッド的にふんわりなら 80〜150)。\n\
+- 物理音源の奏法活用: electric_string のファンクカッティングは ghost_note(ブラッシング)+ accent + scoop、メタルは palm_mute + pinch_harmonic + tremolo + legato(真のハンマリング)、スラップベースは slap + ghost_note。acoustic_bow は tremolo(弓トレモロ)・slap(バルトークピチカート)、acoustic_wind は scoop・tremolo(フラッター)・fall(フォールオフ)、acoustic_perc は ghost_note・slap(リムショット)・tremolo(ロール)で生演奏の説得力が出る。\n\
 - 自由なピッチの動き(ゆっくりしたチョーキング・ダイブ・うねり)はノートの pitch_curve。\n\
 - 定番の音程の表情は pitch_gesture: 歌メロ = 上への跳躍に shakuri(しゃくり)、伸ばしに kobushi を少し、句の終わりに fall を少し /\n\
   ジャズの管 = 句の頭に scoop・plop、句の終わりに fall・doit、伸ばしに shake / ギター = bend・prebend_release・slide_in。\n\

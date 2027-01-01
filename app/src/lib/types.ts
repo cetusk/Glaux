@@ -11,7 +11,14 @@ export type Articulation =
   | "bend"
   | "legato"
   | "portamento"
-  | "harmonic";
+  | "harmonic"
+  | "ghost_note"
+  | "slap"
+  | "pinch_harmonic"
+  | "tremolo"
+  | "fall"
+  | "scoop"
+  | "trill";
 
 export interface Note {
   id: string;

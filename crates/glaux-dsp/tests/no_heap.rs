@@ -92,15 +92,33 @@ fn acoustic_strings_never_touch_the_heap_after_the_stage_is_built() {
         let mut p = bake_instrument(Some(&d)).1;
         for sr in [48_000.0, 96_000.0] {
             let n = heap_uses(|| {
-                let mut v = [28u8, 40, 64, 88].map(|key| {
+                let arts = [
+                    Articulation::Accent,
+                    Articulation::GhostNote,
+                    Articulation::Slap,
+                    Articulation::PinchHarmonic,
+                    Articulation::Tremolo,
+                    Articulation::Scoop,
+                    Articulation::Fall,
+                    Articulation::Trill,
+                ];
+                let mut v = [(28u8, 0), (40, 1), (64, 2), (88, 3)].map(|(key, idx)| {
                     let hz = 440.0 * 2.0f32.powf((key as f32 - 69.0) / 12.0);
-                    VoiceState::start_variant(&p, hz, key, 0.8, Articulation::Accent, sr, 3)
+                    VoiceState::start_variant(&p, hz, key, 0.8, arts[(i + idx) % arts.len()], sr, 3)
                 });
                 for block in 0..60 {
                     mid.fill(0.0);
                     side.fill(0.0);
-                    for v in &mut v {
+                    for (vi, v) in v.iter_mut().enumerate() {
                         v.set_mod_wheel(if block > 20 { 0.5 } else { 0.0 });
+                        if block == 15 && v.can_glide() {
+                            let hz = 110.0 * (1 + vi) as f32 * 1.12;
+                            v.glide_to(hz, Articulation::Legato, sr);
+                        }
+                        if block == 28 && v.can_glide() {
+                            let hz = 110.0 * (1 + vi) as f32 * 1.25;
+                            v.glide_to(hz, Articulation::Portamento, sr);
+                        }
                         if block == 40 {
                             v.note_off();
                         }
@@ -155,10 +173,17 @@ fn bowed_and_blown_instruments_never_touch_the_heap() {
                     Articulation::PalmMute,
                     Articulation::Harmonic,
                     Articulation::Vibrato,
+                    Articulation::GhostNote,
+                    Articulation::Slap,
+                    Articulation::PinchHarmonic,
+                    Articulation::Tremolo,
+                    Articulation::Fall,
+                    Articulation::Scoop,
+                    Articulation::Trill,
                 ];
-                let mut v = [(40u8, 0), (52, 1), (64, 2), (79, 3)].map(|(key, art)| {
+                let mut v = [(40u8, 0), (52, 4), (64, 5), (79, 7)].map(|(key, art)| {
                     let hz = 440.0 * 2.0f32.powf((key as f32 - 69.0) / 12.0);
-                    VoiceState::start_variant(&p, hz, key, 0.8, arts[art], sr, 3)
+                    VoiceState::start_variant(&p, hz, key, 0.8, arts[art % arts.len()], sr, 3)
                 });
                 for block in 0..60 {
                     mid.fill(0.0);
@@ -227,6 +252,9 @@ fn struck_and_scraped_things_never_touch_the_heap() {
                     Articulation::PalmMute,
                     Articulation::Staccato,
                     Articulation::Bend,
+                    Articulation::GhostNote,
+                    Articulation::Slap,
+                    Articulation::Tremolo,
                 ];
                 for block in 0..80usize {
                     mid.fill(0.0);
@@ -301,6 +329,13 @@ fn electric_strings_never_touch_the_heap() {
                     Articulation::Legato,
                     Articulation::Accent,
                     Articulation::Bend,
+                    Articulation::GhostNote,
+                    Articulation::Slap,
+                    Articulation::PinchHarmonic,
+                    Articulation::Tremolo,
+                    Articulation::Fall,
+                    Articulation::Scoop,
+                    Articulation::Trill,
                 ];
                 for block in 0..60usize {
                     if block % 5 == 0 {
@@ -332,6 +367,16 @@ fn electric_strings_never_touch_the_heap() {
                     }
                     for (i, v) in voices.iter_mut().enumerate() {
                         let Some(v) = v else { continue };
+                        if (block + i) % 11 == 4 && v.can_glide() {
+                            let hz = if model.contains("bass") { 65.4 } else { 220.0 }
+                                * 1.06f32.powi((i as i32) + 1);
+                            let art = if i % 2 == 0 {
+                                Articulation::Legato
+                            } else {
+                                Articulation::Portamento
+                            };
+                            v.glide_to(hz, art, sr);
+                        }
                         if (block + i) % 13 == 12 {
                             v.note_off();
                         }

@@ -762,6 +762,19 @@ pub struct ElectricStringVoice {
     /// ピッチ表現
     pub(crate) expr: PitchExpr,
     bent: bool,
+    /// レガート(ハンマリング／プリング)・スライドの連続周期補間(定理 15.5)
+    glide_from: f32,
+    glide_pos: f32,
+    glide_len: f32,
+    /// スラップのフレット衝突非線形バズ強さ(定理 15.3)
+    slap_buzz: f32,
+    /// トレモロピッキング再励起(定理 15.4)
+    trem_rate: f32,
+    trem_phase: f32,
+    trem_template: Touch,
+    /// Fall 奏法の終端フェード
+    fall_fade: bool,
+    age_samples: f32,
     released: bool,
     env: f32,
     sample_rate: f32,
@@ -784,8 +797,11 @@ impl ElectricStringVoice {
             220.0
         };
         let harmonic = articulation == Articulation::Harmonic;
-        // ハーモニクスは 1 オクターブ上(2 倍音)を澄んで鳴らす
-        let play_freq = if harmonic {
+        let pinch = articulation == Articulation::PinchHarmonic;
+        // ナチュラルハーモニクスは 2 倍音(+1200c)、ピッキングハーモニクスは第 3 倍音(+1902c)で叫ぶ
+        let play_freq = if pinch {
+            (freq * 3.0).min(0.24 * sr)
+        } else if harmonic {
             (freq * 2.0).min(0.22 * sr)
         } else {
             freq
@@ -806,16 +822,24 @@ impl ElectricStringVoice {
 
         let legato = articulation == Articulation::Legato;
         let staccato = articulation == Articulation::Staccato;
-        let art_pm = if articulation == Articulation::PalmMute {
-            0.82
-        } else {
-            0.0
+        let ghost = articulation == Articulation::GhostNote;
+        let slap = articulation == Articulation::Slap;
+        let tremolo = articulation == Articulation::Tremolo;
+        let art_pm = match articulation {
+            Articulation::PalmMute => 0.82,
+            // 左手ミュート・ブラッシング: 極短減衰のパーカッシブ音
+            Articulation::GhostNote => 0.98,
+            _ => 0.0,
         };
         let (hard_bias, amp_mul, noise_mul) = match articulation {
             Articulation::Accent => (0.14, 1.25, 1.2),
             Articulation::Legato => (-0.35, 0.82, 0.12),
             Articulation::Harmonic => (-0.45, 0.92, 0.15),
+            Articulation::PinchHarmonic => (0.32, 1.18, 2.2),
             Articulation::PalmMute => (0.08, 1.08, 1.1),
+            Articulation::GhostNote => (0.28, 0.42, 4.4),
+            Articulation::Slap => (0.38, 1.48, 2.8),
+            Articulation::Tremolo => (0.12, 0.95, 1.35),
             Articulation::Staccato => (0.06, 1.0, 1.0),
             _ => (0.0, 1.0, 1.0),
         };
@@ -823,12 +847,27 @@ impl ElectricStringVoice {
 
         // 減衰: 基音と高域の 2 点から 1 次ローパスを求める
         let w1 = TAU * play_freq / sr;
-        let t1 =
-            by_octave(s.t60, s.t_down, s.t_up, oct) * p.sustain * if harmonic { 1.25 } else { 1.0 };
+        let t1_mul = if ghost {
+            0.07
+        } else if pinch {
+            1.35
+        } else if harmonic {
+            1.25
+        } else {
+            1.0
+        };
+        let t1 = by_octave(s.t60, s.t_down, s.t_up, oct) * p.sustain * t1_mul;
         let f_ref: f32 = if s.bass { 1600.0 } else { 4000.0 };
         let f2 = f_ref.max(3.0 * play_freq).min(0.4 * sr);
         // string_age が上がるほど高域減衰が速くなる
-        let age_bright = 10.0_f32.powf(-0.85 * p.string_age) * if harmonic { 0.7 } else { 1.0 };
+        let age_bright = 10.0_f32.powf(-0.85 * p.string_age)
+            * if harmonic {
+                0.7
+            } else if slap || pinch {
+                1.45
+            } else {
+                1.0
+            };
         let t2 = (by_octave(s.t_hi, s.t_hi_down, 1.0, oct)
             * age_bright
             * p.sustain.sqrt()
@@ -844,16 +883,25 @@ impl ElectricStringVoice {
 
         let (stages, r) = dispersion(period, w1, p.stiffness(play_freq), base_loss);
 
-        let pos = if harmonic {
+        let pos = if pinch {
+            0.16
+        } else if harmonic {
             0.33
+        } else if slap {
+            // ベース低域は親指サム(0.22)、高域は指プル(0.29)
+            if s.bass && play_freq >= 82.0 {
+                0.29
+            } else {
+                0.22
+            }
         } else if p.pick_pos > 0.0 {
             p.pick_pos.max(0.03)
         } else {
             s.pick_pos
         } * (1.0 + 0.03 * wander[1]);
-        let detune = s.cents * if harmonic { 0.35 } else { 1.0 };
+        let detune = s.cents * if harmonic || pinch { 0.35 } else { 1.0 };
 
-        let speed = 0.03 + vel.powf(1.55);
+        let speed = (0.03 + vel.powf(1.55)) * if slap { 1.65 } else { 1.0 };
         let soft = 2.0_f32.powf(2.2 * (0.5 - hardness));
         let pull = (s.touch * soft * sr).max(3.0);
         let release = (s.release * sr * soft / (0.35 + vel)).max(1.0);
@@ -862,6 +910,13 @@ impl ElectricStringVoice {
             pull,
             release,
             k: 0.75 * speed / (pull * pull),
+        };
+        // トレモロ再励起用(定理 15.4: 少し軽めのオルタネイト弾きで連打が破綻しない)
+        let trem_template = Touch::Pick {
+            t: 0.0,
+            pull: (pull * 0.85).max(3.0),
+            release: (release * 0.85).max(1.0),
+            k: 0.42 * speed / ((pull * 0.85).max(3.0).powi(2)),
         };
 
         let hz = |f: f32| 1.0 - (-TAU * f / sr).exp();
@@ -914,7 +969,9 @@ impl ElectricStringVoice {
                 level: noise_lvl,
                 fall: (-1.0 / (if s.bass { 0.0055 } else { 0.0032 } * sr)).exp(),
                 lp: [0.0; 2],
-                coef: if s.bass {
+                coef: if s.bass && slap {
+                    [hz(5800.0), hz(1100.0)]
+                } else if s.bass {
                     [hz(3600.0), hz(650.0)]
                 } else {
                     [hz(7800.0), hz(1300.0)]
@@ -928,6 +985,23 @@ impl ElectricStringVoice {
             body,
             expr: PitchExpr::new(articulation, sample_rate),
             bent: false,
+            glide_from: period,
+            glide_pos: 1.0,
+            glide_len: 1.0,
+            slap_buzz: if slap {
+                if s.bass {
+                    1.35
+                } else {
+                    0.85
+                }
+            } else {
+                0.0
+            },
+            trem_rate: if tremolo { 13.5 / sr } else { 0.0 },
+            trem_phase: 0.0,
+            trem_template,
+            fall_fade: articulation == Articulation::Fall,
+            age_samples: 0.0,
             released: silent,
             env: if silent { 0.0 } else { 0.5 },
             sample_rate: sr,
@@ -946,6 +1020,62 @@ impl ElectricStringVoice {
         let d = (pos * period).clamp(1.0, (v.delay[0] as f32 - 2.0).max(1.0));
         v.pos = (d as usize, d.fract());
         v
+    }
+
+    /// 振動中の弦を止めずに音程だけ移す(ハンマリング・オン／プリング・オフ／スライド、定理 15.5)
+    pub(crate) fn glide_to(&mut self, freq: f32, articulation: Articulation) {
+        let sr = self.sample_rate;
+        let clamped = if freq.is_finite() {
+            freq.clamp(
+                sr / (self.mask.saturating_sub(6) as f32).max(16.0),
+                0.2 * sr,
+            )
+        } else {
+            220.0
+        };
+        let target_period = (sr / clamped).clamp(4.0, (self.mask.saturating_sub(6)) as f32);
+        let cur = if self.glide_pos < 1.0 {
+            self.glide_from + (self.period - self.glide_from) * self.glide_pos
+        } else {
+            self.period
+        };
+        self.glide_from = cur;
+        self.period = target_period;
+        self.glide_pos = 0.0;
+        // Legato(ハンマリング/プリング)は素早く 10ms、Portamento(スライド)は 85ms で滑らかに移動
+        let dur_s = if articulation == Articulation::Portamento {
+            0.085
+        } else {
+            0.010
+        };
+        self.glide_len = (dur_s * sr).max(1.0);
+        self.bent = true;
+        self.released = false;
+        self.damp = 0.0;
+        self.expr = PitchExpr::new(articulation, sr);
+        // ハンマリングの柔らかい指タップ励起 or スライド時の微細なフレット擦過音
+        let pull = (0.0022 * sr).max(3.0);
+        let tap_speed = if articulation == Articulation::Portamento {
+            0.08
+        } else {
+            0.22
+        };
+        self.touch = Touch::Pick {
+            t: 0.0,
+            pull,
+            release: (0.0006 * sr).max(1.0),
+            k: 0.55 * tap_speed / (pull * pull),
+        };
+        self.noise.level = self.noise.level.max(self.off_noise * 1.4);
+    }
+
+    /// 外部ピッチカーブを設定する(ポルタメントの曲線が付くときは内部グライドを即完了させ二重グライドを防ぐ)
+    pub(crate) fn set_curve(&mut self, curve: &crate::expr::PitchCurve) {
+        self.expr.set_curve(curve);
+        if !curve.is_empty() {
+            self.glide_pos = 1.0;
+            self.glide_from = self.period;
+        }
     }
 
     pub fn note_off(&mut self) {
@@ -1029,15 +1159,36 @@ impl ElectricStringVoice {
         let vol_amp = p.volume.powf(1.45);
         let total_gain = p.gain * self.amp * pu_gain * vol_amp;
 
+        let slap_decay = (-1.0 / (0.055 * sr)).exp();
         for (i, sample) in out.iter_mut().enumerate() {
             if stop && self.finished() {
                 return i;
             }
             let w = self.write;
-            let cur_period = if self.bent {
-                self.period / self.expr.next_ratio(sr)
+            self.age_samples += 1.0;
+
+            // トレモロピッキング再励起(定理 15.4: ノート継続中のみ 13.5 Hz で連弾)
+            if self.trem_rate > 0.0 && !self.released {
+                self.trem_phase += self.trem_rate;
+                if self.trem_phase >= 1.0 {
+                    self.trem_phase -= 1.0;
+                    self.touch = self.trem_template;
+                    self.noise.level = self.noise.level.max(self.off_noise * 1.8);
+                }
+            }
+
+            // レガート／スライド周期補間(定理 15.5: 常に厳密正値)
+            let base_period = if self.glide_pos < 1.0 {
+                self.glide_pos = (self.glide_pos + 1.0 / self.glide_len).min(1.0);
+                let e = self.glide_pos * (2.0 - self.glide_pos);
+                self.glide_from + (self.period - self.glide_from) * e
             } else {
                 self.period
+            };
+            let cur_period = if self.bent {
+                (base_period / self.expr.next_ratio(sr)).clamp(4.0, (mask.saturating_sub(6)) as f32)
+            } else {
+                base_period
             };
 
             // 1. 導波路ループ
@@ -1064,14 +1215,33 @@ impl ElectricStringVoice {
             }
             x = turn(self.turn, x);
 
-            // 離弦ダンパー
+            // スラップ奏法のフレット衝突非線形クリップ(定理 15.3: フレット高さを超えた変位のみ縮小受動クリップ)
+            if self.slap_buzz > 1e-4 {
+                let k = self.slap_buzz;
+                let thresh = 0.022;
+                for xk in &mut x {
+                    let ax = xk.abs();
+                    if ax > thresh {
+                        let excess = ax - thresh;
+                        *xk = xk.signum() * (thresh + excess / (1.0 + k * excess));
+                    }
+                }
+                self.slap_buzz *= slap_decay;
+            }
+
+            // 離弦ダンパー + Fall 終端フェード
+            let fall_damp = if self.fall_fade && self.age_samples > 0.30 * sr {
+                0.96
+            } else {
+                1.0
+            };
             if self.released {
                 if self.damp < 0.4 {
                     self.noise.level = self.noise.level.max(self.off_noise);
                 }
                 self.damp += (1.0 - self.damp) * self.damp_k;
             }
-            let damp = 1.0 - self.damp * (1.0 - self.damp_gain);
+            let damp = (1.0 - self.damp * (1.0 - self.damp_gain)) * fall_damp;
 
             // 基本減衰 + パームミュート(定理 12.4)
             for ((xk, bg), (ls, pms)) in x
@@ -1360,5 +1530,464 @@ mod tests {
         );
         let out = render(&p, 82.41, 1.0, Articulation::Accent, 10.0);
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 20.0));
+    }
+
+    #[test]
+    fn new_articulations_and_legato_glide_physics() {
+        let lp = make_params("les_paul_humbucker", &[("tone", ParamValue::Float(0.9))]);
+        let jb = make_params("jazz_bass", &[("tone", ParamValue::Float(0.9))]);
+
+        // 1. ブラッシング (GhostNote): 頭はパーカッシブで、後半はすぐ消える
+        let open = render(&lp, 220.0, 0.85, Articulation::Normal, 0.5);
+        let ghost = render(&lp, 220.0, 0.85, Articulation::GhostNote, 0.5);
+        assert!(rms(&ghost[..2400]) > 0.005);
+        assert!(rms(&ghost[12_000..22_000]) < rms(&open[12_000..22_000]) * 0.12);
+
+        // 2. スラップ (Slap): ベースで強いアタックと金属的フレットバズが生まれ、発散しない
+        let bass_norm = render(&jb, 82.41, 0.85, Articulation::Normal, 0.5);
+        let bass_slap = render(&jb, 82.41, 0.85, Articulation::Slap, 0.5);
+        assert!(bass_slap.iter().all(|v| v.is_finite() && v.abs() < 10.0));
+        assert!(
+            rms(&bass_slap[..4000]) > rms(&bass_norm[..4000]) * 1.05,
+            "slap_rms={} norm_rms={}",
+            rms(&bass_slap[..4000]),
+            rms(&bass_norm[..4000])
+        );
+        let clank_slap = band_energy(&bass_slap[..6000], 1500.0, 5000.0);
+        let clank_norm = band_energy(&bass_norm[..6000], 1500.0, 5000.0);
+        assert!(
+            clank_slap > clank_norm * 1.5,
+            "clank_slap={clank_slap} clank_norm={clank_norm}"
+        );
+
+        // 3. ピッキングハーモニクス (PinchHarmonic): 第 3 倍音(660 Hz 付近)が主成分になる
+        let pinch = render(&lp, 220.0, 0.9, Articulation::PinchHarmonic, 0.4);
+        let e_fund = band_energy(&pinch[2048..14_000], 190.0, 260.0);
+        let e_3rd = band_energy(&pinch[2048..14_000], 600.0, 720.0);
+        assert!(e_3rd > e_fund * 4.0, "3rd={e_3rd} fund={e_fund}");
+
+        // 4. トレモロピッキング (Tremolo): 長時間でも再励起が持続し有界(定理 15.4)
+        let trem = render(&lp, 220.0, 0.85, Articulation::Tremolo, 1.2);
+        assert!(trem.iter().all(|v| v.is_finite() && v.abs() < 10.0));
+        assert!(rms(&trem[35_000..52_000]) > 0.015);
+
+        // 5. Scoop / Fall / Trill: すべて有限で発散せず、Fall は終端が減衰する
+        for art in [Articulation::Scoop, Articulation::Fall, Articulation::Trill] {
+            let xs = render(&lp, 220.0, 0.85, art, 0.6);
+            assert!(
+                xs.iter().all(|v| v.is_finite() && v.abs() < 10.0),
+                "{art:?}"
+            );
+            assert!(rms(&xs[..12_000]) > 0.01, "{art:?}");
+        }
+
+        // 6. 真のレガート(ハンマリング／スライド): 振動中の弦を止めずに音程遷移(定理 15.5)
+        let mut v = ElectricStringVoice::start(&lp, 220.0, 0.85, Articulation::Normal, SR, 1);
+        let mut buf = vec![0.0f32; 4800];
+        v.render_block(&lp, &mut buf, false);
+        v.glide_to(293.66, Articulation::Legato);
+        let mut buf2 = vec![0.0f32; 9600];
+        v.render_block(&lp, &mut buf2, false);
+        assert!(buf2.iter().all(|x| x.is_finite() && x.abs() < 10.0));
+        assert!(rms(&buf2[1000..8000]) > 0.01);
+        v.glide_to(329.63, Articulation::Portamento);
+        let mut buf3 = vec![0.0f32; 9600];
+        v.render_block(&lp, &mut buf3, false);
+        assert!(buf3.iter().all(|x| x.is_finite() && x.abs() < 10.0));
+        assert!(rms(&buf3[1000..8000]) > 0.01);
+    }
+
+    #[test]
+    #[ignore = "耳チェック用 Track P 奏法デモWAVリール生成"]
+    fn render_track_p_articulation_reels() {
+        use crate::acoustic_bow::{AcousticBowParams, AcousticBowVoice};
+        use crate::acoustic_perc::{AcousticPercParams, AcousticPercVoice};
+        use crate::acoustic_stage::{AcousticPatch, AcousticStage};
+        use crate::acoustic_wind::{AcousticWindParams, AcousticWindVoice};
+        use crate::analog_comp::{AnalogCompParams, AnalogCompState};
+        use crate::pedal_drive::{PedalDriveParams, PedalDriveState};
+        use crate::tube_amp::{TubeAmpParams, TubeAmpState};
+        use std::io::Write;
+        use std::path::PathBuf;
+
+        crate::string_pool::init();
+        let out_dir = PathBuf::from(
+            std::env::var("GLAUX_SAMPLE_OUT").unwrap_or_else(|_| "target/track_p_samples".into()),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let write_wav = |path: &std::path::Path, l: &[f32], r: &[f32]| {
+            let n = l.len().min(r.len());
+            let data_bytes = (n * 4) as u32;
+            let mut f = std::fs::File::create(path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&(SR as u32).to_le_bytes()).unwrap();
+            f.write_all(&(SR as u32 * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            for i in 0..n {
+                let sl = (l[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                let sr = (r[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                f.write_all(&sl.to_le_bytes()).unwrap();
+                f.write_all(&sr.to_le_bytes()).unwrap();
+            }
+        };
+
+        let midi_hz = |m: u8| 440.0 * 2.0f32.powf((m as f32 - 69.0) / 12.0);
+        let run_amp =
+            |model: &str, ov: &[(&str, ParamValue)], di: &[f32]| -> (Vec<f32>, Vec<f32>) {
+                let mut map = ParamMap::new();
+                map.insert("model".into(), ParamValue::Enum(model.into()));
+                for (k, v) in ov {
+                    map.insert((*k).into(), v.clone());
+                }
+                let ap = TubeAmpParams::from_map(&map, SR);
+                let mut st = TubeAmpState::default();
+                let mut buf = vec![0.0f32; 131_072];
+                let mut l = di.to_vec();
+                let mut r = di.to_vec();
+                for i in (0..di.len()).step_by(256) {
+                    let end = (i + 256).min(di.len());
+                    st.process_block(&ap, &mut buf, &mut l[i..end], &mut r[i..end]);
+                }
+                (l, r)
+            };
+        let render_di = |gp: &ElectricStringParams,
+                         evs: &[(f32, f32, u8, f32, Articulation)],
+                         total_sec: f32|
+         -> Vec<f32> {
+            let total = (total_sec * SR) as usize;
+            let mut di = vec![0.0f32; total];
+            for (idx, &(t0, dur, midi, vel, art)) in evs.iter().enumerate() {
+                let start = (t0 * SR) as usize;
+                let len = (dur * SR) as usize;
+                let end = (start + len + (0.4 * SR) as usize).min(total);
+                let note_end = (start + len).min(total);
+                if start >= total {
+                    continue;
+                }
+                let mut v =
+                    ElectricStringVoice::start(gp, midi_hz(midi), vel, art, SR, idx as u32 + 1);
+                let mut tmp = vec![0.0f32; end - start];
+                let first = note_end - start;
+                v.render_block(gp, &mut tmp[..first], false);
+                v.note_off();
+                if end > note_end {
+                    v.render_block(gp, &mut tmp[first..], false);
+                }
+                for (i, s) in tmp.iter().enumerate() {
+                    di[start + i] += *s;
+                }
+            }
+            di
+        };
+
+        // 1. ストラト・ファンクカッティング(ブラッシング + アクセント + しゃくり + フォール)
+        let strat = make_params(
+            "strat_single",
+            &[
+                ("pickup", ParamValue::Enum("neck_mid".into())),
+                ("tone", ParamValue::Float(0.88)),
+            ],
+        );
+        let step = 0.125; // 16分音符 @ 120 BPM
+        let mut cut_evs = Vec::new();
+        for bar in 0..2 {
+            let b = bar as f32 * 2.0;
+            // E9 コードの16分カッティング: アクセントとブラッシング(GhostNote)の交互
+            for (s, art, vel) in [
+                (0, Articulation::Accent, 0.92),
+                (1, Articulation::GhostNote, 0.78),
+                (2, Articulation::GhostNote, 0.72),
+                (3, Articulation::Staccato, 0.85),
+                (4, Articulation::GhostNote, 0.75),
+                (5, Articulation::GhostNote, 0.72),
+                (6, Articulation::Scoop, 0.88),
+                (7, Articulation::GhostNote, 0.74),
+                (8, Articulation::Accent, 0.94),
+                (9, Articulation::GhostNote, 0.76),
+                (10, Articulation::Staccato, 0.84),
+                (11, Articulation::GhostNote, 0.74),
+                (12, Articulation::GhostNote, 0.72),
+                (13, Articulation::Scoop, 0.86),
+                (14, Articulation::Fall, 0.90),
+            ] {
+                let t = b + s as f32 * step;
+                let dur = if art == Articulation::Fall {
+                    0.28
+                } else {
+                    0.11
+                };
+                for (k, &m) in [56u8, 62, 66, 68].iter().enumerate() {
+                    cut_evs.push((t + k as f32 * 0.004, dur, m, vel, art));
+                }
+            }
+        }
+        let di1 = render_di(&strat, &cut_evs, 4.6);
+        let (l1, r1) = run_amp(
+            "clean_twin",
+            &[
+                ("gain", ParamValue::Float(0.28)),
+                ("cab", ParamValue::Enum("open_2x12".into())),
+                ("output_db", ParamValue::Float(-2.0)),
+            ],
+            &di1,
+        );
+        write_wav(
+            &out_dir.join("01_guitar_cutting_brushing_scoop.wav"),
+            &l1,
+            &r1,
+        );
+
+        // 2. メタル・リード(パームミュート刻み + ピッキングハーモニクス + トレモロピッキング + 真のレガート/スライド + トリル)
+        let lp = make_params(
+            "les_paul_humbucker",
+            &[
+                ("pickup", ParamValue::Enum("bridge".into())),
+                ("tone", ParamValue::Float(0.92)),
+            ],
+        );
+        let mut metal_di = render_di(
+            &lp,
+            &[
+                (0.00, 0.18, 40, 0.95, Articulation::PalmMute),
+                (0.20, 0.18, 40, 0.92, Articulation::PalmMute),
+                (0.40, 0.18, 40, 0.95, Articulation::PalmMute),
+                (0.60, 0.75, 52, 0.98, Articulation::PinchHarmonic),
+                (1.45, 0.95, 59, 0.92, Articulation::Tremolo),
+                (3.90, 0.95, 64, 0.92, Articulation::Trill),
+            ],
+            5.4,
+        );
+        // 2.50〜3.80s: 同一ボイスでの真のハンマリング・スライド連弾(glide_to)
+        {
+            let mut v =
+                ElectricStringVoice::start(&lp, midi_hz(55), 0.92, Articulation::Normal, SR, 99);
+            let segs = [
+                (0.22, None, Articulation::Normal),
+                (0.20, Some(57u8), Articulation::Legato),
+                (0.20, Some(59u8), Articulation::Legato),
+                (0.24, Some(62u8), Articulation::Portamento),
+                (0.35, Some(64u8), Articulation::Legato),
+            ];
+            let mut cur = (2.50 * SR) as usize;
+            for (dur, next_m, art) in segs {
+                if let Some(m) = next_m {
+                    v.glide_to(midi_hz(m), art);
+                }
+                let n = (dur * SR) as usize;
+                let mut tmp = vec![0.0f32; n];
+                v.render_block(&lp, &mut tmp, false);
+                for (i, s) in tmp.iter().enumerate() {
+                    if cur + i < metal_di.len() {
+                        metal_di[cur + i] += *s;
+                    }
+                }
+                cur += n;
+            }
+            v.note_off();
+            let mut tail = vec![0.0f32; (0.25 * SR) as usize];
+            v.render_block(&lp, &mut tail, false);
+            for (i, s) in tail.iter().enumerate() {
+                if cur + i < metal_di.len() {
+                    metal_di[cur + i] += *s;
+                }
+            }
+        }
+        // TS-Mid ブースター → Modern Highgain
+        let mut ped_map = ParamMap::new();
+        ped_map.insert("model".into(), ParamValue::Enum("ts_mid".into()));
+        ped_map.insert("drive".into(), ParamValue::Float(0.28));
+        ped_map.insert("level".into(), ParamValue::Float(0.75));
+        let pp = PedalDriveParams::from_map(&ped_map, SR);
+        let mut pst = PedalDriveState::default();
+        let mut metal_boosted = metal_di.clone();
+        for s in &mut metal_boosted {
+            (*s, _) = pst.process(&pp, *s, *s);
+        }
+        let (l2, r2) = run_amp(
+            "modern_highgain",
+            &[
+                ("gain", ParamValue::Float(0.72)),
+                ("cab", ParamValue::Enum("v30_4x12".into())),
+                ("output_db", ParamValue::Float(-3.0)),
+            ],
+            &metal_boosted,
+        );
+        write_wav(
+            &out_dir.join("02_guitar_metal_pinch_tremolo_legato.wav"),
+            &l2,
+            &r2,
+        );
+
+        // 3. スラップベース(サム + プル + ゴースト + しゃくり) → 1176 FET → Bass SVT
+        let jb = make_params(
+            "jazz_bass",
+            &[
+                ("pickup", ParamValue::Enum("both".into())),
+                ("tone", ParamValue::Float(0.95)),
+            ],
+        );
+        let mut bass_evs = Vec::new();
+        for bar in 0..2 {
+            let b = bar as f32 * 2.0;
+            for &(off, dur, midi, vel, art) in &[
+                (0.00, 0.22, 28u8, 0.96, Articulation::Slap), // Low E thumb
+                (0.25, 0.10, 28, 0.72, Articulation::GhostNote), // Dead slap
+                (0.375, 0.20, 40, 0.95, Articulation::Slap),  // Octave E pop
+                (0.625, 0.10, 28, 0.70, Articulation::GhostNote),
+                (0.75, 0.22, 31, 0.92, Articulation::Slap), // G thumb
+                (1.00, 0.20, 43, 0.96, Articulation::Slap), // G pop
+                (1.25, 0.10, 28, 0.72, Articulation::GhostNote),
+                (1.375, 0.24, 33, 0.92, Articulation::Scoop), // A scoop
+                (1.625, 0.24, 45, 0.95, Articulation::Slap),  // A pop
+            ] {
+                bass_evs.push((b + off, dur, midi, vel, art));
+            }
+        }
+        let mut bass_di = render_di(&jb, &bass_evs, 4.5);
+        let mut comp_map = ParamMap::new();
+        comp_map.insert("model".into(), ParamValue::Enum("fet_1176".into()));
+        comp_map.insert("input_db".into(), ParamValue::Float(8.0));
+        comp_map.insert("ratio".into(), ParamValue::Float(8.0));
+        let cp = AnalogCompParams::from_map(&comp_map, SR);
+        let mut cst = AnalogCompState::default();
+        for s in &mut bass_di {
+            (*s, _) = cst.process(&cp, *s, *s);
+        }
+        let (l3, r3) = run_amp(
+            "bass_svt",
+            &[
+                ("gain", ParamValue::Float(0.38)),
+                ("cab", ParamValue::Enum("bass_8x10".into())),
+                ("output_db", ParamValue::Float(-2.0)),
+            ],
+            &bass_di,
+        );
+        write_wav(&out_dir.join("03_bass_slap_thumb_pop_ghost.wav"), &l3, &r3);
+
+        // 4. アコースティック生楽器 3種(ヴァイオリン弓トレモロ/バルトークピチカート/人工フラジオ、サックスしゃくり/フラッター/フォール、スネアゴースト/リムショット/ロール)
+        let total4 = (7.2 * SR) as usize;
+        let mut l4 = vec![0.0f32; total4];
+        let mut r4 = vec![0.0f32; total4];
+        let mut stage = AcousticStage::new(SR);
+
+        // 4a. ヴァイオリン (0.0〜2.3s)
+        {
+            let mut m = ParamMap::new();
+            m.insert("model".into(), ParamValue::Enum("violin".into()));
+            let bp = AcousticBowParams::from_map(&m);
+            let mut mid = vec![0.0f32; total4];
+            let mut side = vec![0.0f32; total4];
+            for &(t0, dur, midi, vel, art) in &[
+                (0.00, 0.85, 69u8, 0.85, Articulation::Tremolo),
+                (0.95, 0.45, 69, 0.95, Articulation::Slap),
+                (1.45, 0.75, 69, 0.85, Articulation::PinchHarmonic),
+            ] {
+                let s0 = (t0 * SR) as usize;
+                let n = (dur * SR) as usize;
+                let e = (s0 + n + (0.3 * SR) as usize).min(total4);
+                let mut v = AcousticBowVoice::start(&bp, midi_hz(midi), vel, art, SR, 5);
+                let (mut a, mut b) = (vec![0.0f32; e - s0], vec![0.0f32; e - s0]);
+                v.render_block(&bp, &mut a[..n], &mut b[..n], false);
+                v.note_off();
+                v.render_block(&bp, &mut a[n..], &mut b[n..], false);
+                for i in 0..(e - s0) {
+                    mid[s0 + i] += a[i];
+                    side[s0 + i] += b[i];
+                }
+            }
+            stage.follow(AcousticPatch::Bow(bp), 0.0, 0);
+            stage.process_block(&mut mid, &mut side);
+            for i in 0..total4 {
+                l4[i] += mid[i] + side[i];
+                r4[i] += mid[i] - side[i];
+            }
+            stage.reset();
+        }
+        // 4b. サックス (2.4〜4.8s)
+        {
+            let mut m = ParamMap::new();
+            m.insert("model".into(), ParamValue::Enum("saxophone".into()));
+            let wp = AcousticWindParams::from_map(&m);
+            let mut mid = vec![0.0f32; total4];
+            let mut side = vec![0.0f32; total4];
+            for &(t0, dur, midi, vel, art) in &[
+                (2.40, 0.65, 62u8, 0.85, Articulation::Scoop),
+                (3.15, 0.75, 65, 0.88, Articulation::Tremolo),
+                (4.00, 0.75, 67, 0.88, Articulation::Fall),
+            ] {
+                let s0 = (t0 * SR) as usize;
+                let n = (dur * SR) as usize;
+                let e = (s0 + n + (0.2 * SR) as usize).min(total4);
+                let mut v = AcousticWindVoice::start(&wp, midi_hz(midi), vel, art, SR, 7);
+                let (mut a, mut b) = (vec![0.0f32; e - s0], vec![0.0f32; e - s0]);
+                v.render_block(&wp, &mut a[..n], &mut b[..n], false);
+                v.note_off();
+                v.render_block(&wp, &mut a[n..], &mut b[n..], false);
+                for i in 0..(e - s0) {
+                    mid[s0 + i] += a[i];
+                    side[s0 + i] += b[i];
+                }
+            }
+            stage.follow(AcousticPatch::Wind(wp), 0.0, 0);
+            stage.process_block(&mut mid, &mut side);
+            for i in 0..total4 {
+                l4[i] += mid[i] + side[i];
+                r4[i] += mid[i] - side[i];
+            }
+            stage.reset();
+        }
+        // 4c. スネア (5.0〜7.1s): ゴースト → リムショット → ロール
+        {
+            let mut m = ParamMap::new();
+            m.insert("model".into(), ParamValue::Enum("snare_drum".into()));
+            let pp = AcousticPercParams::from_map(&m);
+            let mut mid = vec![0.0f32; total4];
+            let mut side = vec![0.0f32; total4];
+            for (idx, &(t0, dur, vel, art)) in [
+                (5.00, 0.14, 0.85, Articulation::GhostNote),
+                (5.16, 0.14, 0.85, Articulation::GhostNote),
+                (5.32, 0.25, 0.92, Articulation::Slap),
+                (5.65, 0.14, 0.85, Articulation::GhostNote),
+                (5.82, 0.95, 0.88, Articulation::Tremolo),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let s0 = (t0 * SR) as usize;
+                let n = (dur * SR) as usize;
+                let e = (s0 + n + (0.3 * SR) as usize).min(total4);
+                let mut v =
+                    AcousticPercVoice::start(&pp, midi_hz(38), vel, art, SR, idx as u32 + 11);
+                let (mut a, mut b) = (vec![0.0f32; e - s0], vec![0.0f32; e - s0]);
+                v.render_block(&pp, &mut a[..n], &mut b[..n], false);
+                v.note_off();
+                v.render_block(&pp, &mut a[n..], &mut b[n..], false);
+                for i in 0..(e - s0) {
+                    mid[s0 + i] += a[i];
+                    side[s0 + i] += b[i];
+                }
+            }
+            stage.follow(AcousticPatch::Perc(pp), 0.0, 0);
+            stage.process_block(&mut mid, &mut side);
+            for i in 0..total4 {
+                l4[i] += mid[i] + side[i];
+                r4[i] += mid[i] - side[i];
+            }
+        }
+        write_wav(
+            &out_dir.join("04_acoustic_bow_wind_perc_techniques.wav"),
+            &l4,
+            &r4,
+        );
+        println!("Track P demo reels written to {}", out_dir.display());
     }
 }
