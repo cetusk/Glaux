@@ -874,8 +874,8 @@ impl ElectricStringVoice {
             Articulation::Harmonic => (-0.45, 0.92, 0.15),
             Articulation::PinchHarmonic => (0.32, 1.18, 2.0),
             Articulation::PalmMute => (0.12, 1.08, 1.3),
-            // 左手ミュート・ブラッシング: デッド弦の乾いた木質パーカッション + 導波路内ピック擦過
-            Articulation::GhostNote => (0.32, 0.95, 2.6),
+            // 左手ミュート・ブラッシング: ストロークと同速度でしっかり当たる乾いたデッド弦打撃
+            Articulation::GhostNote => (0.34, 1.48, 2.8),
             Articulation::Slap => (0.38, 1.58, 2.4),
             Articulation::Tremolo => (0.16, 0.95, 1.5),
             Articulation::Staccato => (0.14, 1.04, 1.4),
@@ -966,11 +966,11 @@ impl ElectricStringVoice {
         let snap_base = if legato || harmonic {
             0.0
         } else {
-            (0.25 + 0.55 * hardness)
+            (0.42 + 0.58 * hardness)
                 * if ghost {
-                    1.35
+                    1.15
                 } else if s.bass {
-                    0.35
+                    0.38
                 } else {
                     1.0
                 }
@@ -978,7 +978,7 @@ impl ElectricStringVoice {
         let grip_damp = if legato || harmonic {
             1.0
         } else if ghost {
-            0.94
+            0.975
         } else {
             0.985
         };
@@ -1257,10 +1257,10 @@ impl ElectricStringVoice {
 
         // パームミュート / 左手ミュート(GhostNote)の減衰(定理 12.4)
         let pm = p.palm_mute.max(self.art_pm).clamp(0.0, 1.0);
-        // 左手ミュート(GhostNote)は指腹の広帯域吸収で乾いた木質デッド音(9ms)にする
-        let pm_lp = if self.ghost { 0.26 } else { 0.22 * pm * pm };
+        // 左手ミュート(GhostNote)は乾いたデッド減衰(12ms)にしつつ、ピックの輪郭が残る軽めの LP にする
+        let pm_lp = if self.ghost { 0.16 } else { 0.22 * pm * pm };
         let pm_gain = if self.ghost {
-            decay_gain(self.period, if spec.bass { 0.018 } else { 0.0095 }, sr).min(0.88)
+            decay_gain(self.period, if spec.bass { 0.020 } else { 0.012 }, sr).min(0.91)
         } else if pm > 1e-4 {
             let t_pm = (0.16 + 0.65 * (1.0 - pm) * (1.0 - pm)) * if spec.bass { 1.4 } else { 1.0 };
             decay_gain(self.period, t_pm, sr).min(0.998)
@@ -1875,19 +1875,13 @@ mod tests {
                 (13, Articulation::GhostNote, 0.82, 0.040),
                 (14, Articulation::Fall, 0.88, 0.22),
             ] {
-                let swing = if s % 2 == 1 { 0.006 } else { 0.0 };
-                let t = b + s as f32 * step + swing;
+                let t = b + s as f32 * step;
                 let upstroke = s % 2 == 1;
-                // カッティングのレイク幅: ゴーストはやや広めにざっくり擦り、アクセントは素早く振り抜く
-                let rake = match (upstroke, art == Articulation::GhostNote) {
-                    (false, true) => 0.014,
-                    (false, false) => 0.010,
-                    (true, true) => 0.011,
-                    (true, false) => 0.0085,
-                };
+                // カッティングはゴーストもアクセントも同じ手首の振り速度(ダウン 9.5ms / アップ 7.5ms)でしっかり弾き抜く
+                let rake = if upstroke { 0.0075 } else { 0.0095 };
                 for k in 0..chord.len() {
                     let idx = if upstroke { chord.len() - 1 - k } else { k };
-                    let v = vel * if upstroke { 0.90 } else { 1.0 };
+                    let v = vel * if upstroke { 0.94 } else { 1.0 };
                     cut_evs.push((t + k as f32 * rake, dur, chord[idx], v, art));
                 }
             }

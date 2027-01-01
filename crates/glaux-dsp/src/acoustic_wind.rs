@@ -687,7 +687,7 @@ impl AcousticWindVoice {
             fade: 0.0,
             fade_step: 1.0 / (0.004 * sr),
             flutter_rate: if articulation == Articulation::Tremolo {
-                18.0 / sr
+                22.0 / sr
             } else {
                 0.0
             },
@@ -867,7 +867,8 @@ impl AcousticWindVoice {
             if stop && self.finished() {
                 return i;
             }
-            let trust = !self.released && self.gesture.level > 0.6;
+            // ピッチ奏法(しゃくり・フォール・トリル)中は閉ループ耳補正を止めて滑らかに動かす
+            let trust = !self.released && self.gesture.level > 0.6 && !self.expr.is_active();
             if self.player.step(
                 self.heard,
                 0.01,
@@ -906,22 +907,24 @@ impl AcousticWindVoice {
             let rough = self.hiss[0];
             let grip = self.gesture.next(!self.released);
             self.age_samples += 1.0;
-            // フォールオフ: 音程下降に合わせて息圧も抜けてかすれて消える
-            let fall_breath = if self.fall_fade {
-                let t = ((self.age_samples / self.sample_rate - 0.14) / 0.30).clamp(0.0, 1.0);
-                1.0 - 0.72 * t * t
+            // フォールオフ: リード発振が途切れて荒れない範囲で息を抜き、出口側で滑らかにフェードアウト
+            let (fall_breath, fall_out) = if self.fall_fade {
+                let t = ((self.age_samples / self.sample_rate - 0.14) / 0.32).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                (1.0 - 0.32 * s, 1.0 - 0.72 * s)
             } else {
-                1.0
+                (1.0, 1.0)
             };
-            // フラッタータンギング: 18 Hz の巻き舌変調で息圧を揺らす
-            let flutter = if self.flutter_rate > 0.0 {
+            // フラッタータンギング: 22 Hz の巻き舌変調(リード発振閾値を割らない 0.84±0.16 で均一に震わせる)
+            let (flutter, flutter_noise) = if self.flutter_rate > 0.0 {
                 self.flutter_phase += self.flutter_rate;
                 if self.flutter_phase >= 1.0 {
                     self.flutter_phase -= 1.0;
                 }
-                0.68 + 0.32 * (TAU * self.flutter_phase).sin()
+                let s = (TAU * self.flutter_phase).sin();
+                (0.84 + 0.16 * s, 1.0 + 0.45 * (0.5 - 0.5 * s))
             } else {
-                1.0
+                (1.0, 1.0)
             };
             let mut blow = grip * fall_breath * flutter * (1.0 + self.tongue.0);
             // 息が止まると、開いた口が管の波を吸う
@@ -1018,7 +1021,7 @@ impl AcousticWindVoice {
             self.write = (w + 1) & mask;
             self.heard = heard;
 
-            let hiss = (self.hiss[1] - self.hiss[0]) * 0.03 * noisy * blow.min(1.0);
+            let hiss = (self.hiss[1] - self.hiss[0]) * 0.03 * noisy * flutter_noise * blow.min(1.0);
             let [d0, d1] = &mut self.dc;
             let near = d0.next(near, self.dc_r);
             let mut far = d1.next(far, self.dc_r);
@@ -1034,7 +1037,7 @@ impl AcousticWindVoice {
                 far = self.hush(far, mute, wood);
             }
             self.fade = (self.fade + self.fade_step).min(1.0);
-            let g = out * level * self.fade * rasp;
+            let g = out * level * self.fade * rasp * fall_out;
             let u = (near * if wood { 1.0 - 0.4 * mute } else { 1.0 } + hiss) * g;
             let v = (far + 0.4 * hiss) * g;
             *m = 0.5 * (u + v);

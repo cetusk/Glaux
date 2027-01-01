@@ -538,9 +538,9 @@ impl AcousticBowVoice {
             Articulation::Staccato => (0.25, 0.5, 1.05),
             Articulation::Accent => (0.35, 1.0, 1.3),
             Articulation::GhostNote => (-0.25, 0.05, 0.42),
-            Articulation::Slap => (0.45, 1.2, 1.38),
+            Articulation::Slap => (0.45, 1.2, 2.35),
             Articulation::Harmonic | Articulation::PinchHarmonic => (-0.1, 0.0, 0.8),
-            Articulation::Tremolo => (0.12, 0.18, 1.0),
+            Articulation::Tremolo => (0.08, 0.12, 1.0),
             _ => (0.0, 0.15, 1.0),
         };
         let attack = (p.attack + hard).clamp(0.0, 1.0);
@@ -588,7 +588,7 @@ impl AcousticBowVoice {
             level_db: 0.0,
             harmonic: articulation == Articulation::Harmonic || pinch,
             trem_rate: if articulation == Articulation::Tremolo && !pizz {
-                10.5 / sr
+                12.0 / sr
             } else {
                 0.0
             },
@@ -760,13 +760,15 @@ impl AcousticBowVoice {
         let tilt = 1.6 * (p.bow_position - 0.5);
         let hiss_level = 0.12 * s.noise * p.rosin_noise;
         let plucked = self.pluck.0 > 0.0;
-        let fd_decay = (-1.0 / (0.0045 * self.sample_rate)).exp();
-        let ft_decay = (-1.0 / (0.0020 * self.sample_rate)).exp();
+        let fd_decay = (-1.0 / (0.0025 * self.sample_rate)).exp();
+        let ft_decay = (-1.0 / (0.0016 * self.sample_rate)).exp();
         for (i, (m, sd)) in mid.iter_mut().zip(side.iter_mut()).enumerate() {
             if stop && self.finished() {
                 return i;
             }
-            let trust = !plucked && !self.released && self.gesture.level > 0.7;
+            // トリル・しゃくり・フォール等の高速ピッチ移動中は閉ループ耳補正を止めて干渉・揺らぎを防ぐ
+            let trust =
+                !plucked && !self.released && self.gesture.level > 0.7 && !self.expr.is_active();
             if self.player.step(
                 self.heard,
                 0.02,
@@ -805,18 +807,16 @@ impl AcousticBowVoice {
             if self.released {
                 self.damp += (1.0 - self.damp) * self.damp_k;
             }
-            // トリル／指トレモロ: 左手指が指板を押す(ハンマリング)・離す(プリング)瞬間の物理アーティキュレーション
+            // トリル／指トレモロ: ヘルムホルツ振動を壊さないごく繊細な指腹ダンピング + 指板タップで滑らかかつ均一に押弦する
             if let Some(hi) = self.expr.trill_state(self.sample_rate) {
                 if hi != self.trill_hi {
                     self.trill_hi = hi;
                     if hi {
-                        // 指板へ指先が着地する一瞬の指腹ダンピング + 黒檀指板タップ衝撃
-                        self.finger_damp = 0.34;
-                        self.finger_tap = 0.42 * speed;
+                        self.finger_damp = 0.018;
+                        self.finger_tap = 0.045 * speed;
                     } else {
-                        // 指を離す瞬間の軽いプリング・オフ引き上げ
-                        self.finger_damp = 0.18;
-                        self.finger_tap = -0.24 * speed;
+                        self.finger_damp = 0.010;
+                        self.finger_tap = -0.028 * speed;
                     }
                 }
             }
@@ -840,17 +840,16 @@ impl AcousticBowVoice {
                 }
                 f
             } else if grip > 0.0 {
-                // 弓トレモロ: 半周期ごとの弓返し(約 21 strokes/sec)で速さと弓圧を同時に抜き、
-                // ヘルムホルツ運動の単一角を保ったまま澄んだトレモロの揺らめきを作る(シェレン上限を超えない)
+                // 弓トレモロ: 12 Hz の滑らかな余弦包絡で速度と弓圧を比例変調(シェレン上限を超えず均一で澄んだ揺らめき)
                 let (vel_mod, press_mod) = if self.trem_rate > 0.0 {
                     self.trem_phase += self.trem_rate;
                     if self.trem_phase >= 1.0 {
                         self.trem_phase -= 1.0;
                     }
-                    let s = (TAU * self.trem_phase).sin().abs();
-                    let stroke = 0.50 + 0.50 * s.powf(0.55);
-                    turn_hiss = 0.35 * (1.0 - s).powi(2);
-                    (stroke, 0.72 + 0.28 * stroke)
+                    let c = (TAU * self.trem_phase).cos();
+                    let stroke = 0.72 + 0.28 * c;
+                    turn_hiss = 0.18 * (0.5 - 0.5 * c).powi(2);
+                    (stroke, stroke)
                 } else {
                     (1.0, 1.0)
                 };

@@ -284,18 +284,19 @@ pub fn articulation_cents(a: Articulation, age: f32, sample_rate: f32) -> f32 {
             let t = ((secs - 0.14) / 0.28).clamp(0.0, 1.0);
             -350.0 * t * t
         }
-        // トリル / 左手指トレモロ(定理 15.2): 0.04 秒後から 8.5 Hz で 0 ↔ +200c を指の鋭い押弦(約 6ms)で往復
+        // トリル / 左手指トレモロ(定理 15.2): 0.04 秒後から 8.0 Hz で 0 ↔ +200c を滑らかな S 字(約 8ms)で均一往復
         Articulation::Trill => {
             let secs = age / sample_rate;
             if secs < 0.04 {
                 return 0.0;
             }
-            let p = ((secs - 0.04) * 8.5).fract();
-            let u = if p < 0.5 {
-                (p * 20.0).clamp(0.0, 1.0)
+            let p = ((secs - 0.04) * 8.0).fract();
+            let lin = if p < 0.5 {
+                (p * 15.0).clamp(0.0, 1.0)
             } else {
-                ((1.0 - p) * 20.0).clamp(0.0, 1.0)
+                ((1.0 - p) * 15.0).clamp(0.0, 1.0)
             };
+            let u = lin * lin * (3.0 - 2.0 * lin);
             200.0 * u
         }
         _ => 0.0,
@@ -434,7 +435,7 @@ impl PitchExpr {
         if secs < 0.04 {
             return Some(false);
         }
-        let p = ((secs - 0.04) * 8.5).fract();
+        let p = ((secs - 0.04) * 8.0).fract();
         Some(p < 0.5)
     }
 
